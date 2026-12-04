@@ -889,7 +889,7 @@ The user's 2026-12-01 reaffirmation of [S124-Q18](#s124-q18-may-a-trace-form-be-
 
 ## S126-Q8: What are substring's index unit and UTF-8 boundary results?
 
-**Closed — user ruling, 2026-12-01:** "The spec is not clear on what a String is. Is it a Unicode or Ascii string? Let's commit to unicode and move all the functions on string to respect unicode. An ascii string will be a (Vec u8) at some time in the future." The user selected the character unit with "scalar values". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+**Closed — user ruling, 2026-12-01:** "The spec is not clear on what a String is. Is it a Unicode or Ascii string? Let's commit to unicode and move all the functions on string to respect unicode. An ascii string will be a (Vec u8) at some time in the future." The user selected the character unit with "scalar values". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/archive/sprint-126.md).
 
 [§3.1](03-types.md#31-primitive-types) defines `String` as Unicode text and requires every string primitive to count and index in Unicode scalar values without splitting one. [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) records that unit for `str-len`, `char-at` and `substring`; `substring` takes a start and length under [S126-Q9](#s126-q9-what-does-substring-return-when-the-clamped-start-exceeds-the-end), and `char-at` retains its empty-string result out of bounds. Matching primitives (`split`, `replace`, `contains?`, `starts-with?` and `ends-with?`) preserve whole scalar values under the same rule; a scalar inside a grapheme cluster is still a whole scalar value.
 
@@ -897,19 +897,19 @@ The future ASCII representation is direction, not a new type requirement. `sprin
 
 ## S126-Q9: What does substring return when the clamped start exceeds the end?
 
-**Closed — reframed by the user's signature change, 2026-12-01:** "perhaps a better signature is (substring x from n) then the empty string is sane for both at and beyond the end"; "do that". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+**Closed — reframed by the user's signature change, 2026-12-01:** "perhaps a better signature is (substring x from n) then the empty string is sane for both at and beyond the end"; "do that". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/archive/sprint-126.md).
 
 [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) records `(substring x from n)` with a length rather than an end index: scalar positions `[from, from + n)` intersected with the string, returning `""` for an empty intersection, including `n <= 0` or `from` at or past the end. This replaces the start/end question rather than selecting one of its former alternatives.
 
 ## S126-Q10: What does split return for an empty separator?
 
-**Closed — user ruling, 2026-12-01:** "1. ["", "a", "", "b", ""] (python) so join+split is identity. 2. ["a" "e"]". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+**Closed — user ruling, 2026-12-01:** "1. ["", "a", "", "b", ""] (python) so join+split is identity. 2. ["a" "e"]". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/archive/sprint-126.md).
 
 [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) records that a non-empty separator preserves every piece, including empty pieces at the ends and between adjacent separators, with `(join sep (split x sep)) = x`. An empty separator returns only the scalar values as one-scalar strings, so `(split "" "")` returns `[]`.
 
 ## S126-Q11: What does replace do with an empty from?
 
-**Closed — user ruling, 2026-12-01:** '3. "a-e" (so (replace old new x) = (join new (split old x)))'. Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+**Closed — user ruling, 2026-12-01:** '3. "a-e" (so (replace old new x) = (join new (split old x)))'. Authority: [Sprint 126, Phase 3 gate decisions](../sprints/archive/sprint-126.md).
 
 In [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented)'s existing argument order, the equation is `(replace x old new) = (join new (split x old))`: `split` takes the input then separator, `join` takes the separator then pieces, and `replace` takes the input, old and new strings. An empty `old` therefore inserts between scalar values only, with no insertion at either end; `(replace "" "" "-")` returns `""`.
 
@@ -927,7 +927,7 @@ The companion documentation instruction was “delete that tracing explanation d
 
 **Closed — user ruling, 2026-11-30:** “If it returns 0 then result will be a segfault which is fine for now.” [§12.7.5](12-runtime.md#1275-error-message-format) permits signal termination after failed allocation without recovery, retaining the zero-cost diagnostic SHOULD. No graceful allocation-failure ending is required.
 
-The authority for these S126 closures is [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+The authority for these S126 closures is [Sprint 126, Phase 3 gate decisions](../sprints/archive/sprint-126.md).
 
 ### S126 lead dispositions (non-normative)
 
@@ -939,7 +939,7 @@ The authority for these S126 closures is [Sprint 126, Phase 3 gate decisions](..
   [§1.4.2](01-lexical.md#142-operator-symbols) and
   [§7.5](07-traits.md#75-operators-as-trait-methods-library-choice) record this. The `+`, `-`, `*` and
   `Num` example in §7.5 illustrates one possible library choice. Authority:
-  [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+  [Sprint 126, Phase 3 gate decisions](../sprints/archive/sprint-126.md).
 - **Library arbitrary-precision integers.** The user's Phase 2 remark is not
   blocked by the absence of carry or high-half multiply primitives: a library
   can choose smaller limbs whose intermediate products fit in `Int` (for
