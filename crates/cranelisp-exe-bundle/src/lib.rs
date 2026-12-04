@@ -22,12 +22,12 @@
 //! `cranelisp-intrinsics` crate directly — backend-emitted-call targets
 //! (alloc, drop, io, ivar, panic, rc, trace, string-internal, vec-internal).
 //!
-//! `trace` rejoined the force-linked set in Sprint 76 (FIXME 0255). The
-//! 2026-06-04 trace ruling (`design/arch/tracing.md` TARGET STATE) retracted
-//! D40's REPL/`--run`-only restriction: `(trace ...)` now works in ALL modes
-//! including `--link`, the 12 trace bodies are ordinary intrinsics published by
-//! `intrinsics_table()`, and backend bakes self-contained display descriptors
-//! that survive `.o` caching. The trace symbols must therefore be present in
+//! `trace` rejoined the force-linked set in Sprint 76 (FIXME 0255): `(trace ...)`
+//! works in ALL modes including `--link` (`design/arch/tracing.md`). The trace
+//! family — begin, GOT swap/restore, enter, the typed param/exit/collect entries
+//! and the trace-value field readers — consists of ordinary intrinsics published by the
+//! intrinsics catalog, and backend bakes self-contained display descriptors that
+//! survive `.o` caching. The trace symbols must therefore be present in
 //! `libcranelisp_exe_bundle.a` like every other intrinsic.
 //!
 //! ## Startup-hook discipline — primitives
@@ -67,10 +67,9 @@ pub use cranelisp_intrinsics::layout;
 pub use cranelisp_intrinsics::panic;
 pub use cranelisp_intrinsics::rc;
 pub use cranelisp_intrinsics::runtime_switches;
-// `cranelisp_intrinsics::trace` re-export RESTORED in S76 (FIXME 0255). The
-// 2026-06-04 trace ruling retracted D40's trace half: `(trace ...)` now works
-// in all modes incl. `--link`, so `libcranelisp_exe_bundle.a` must carry the
-// trace symbols (the 12 `cranelisp_trace_*` bodies + the descriptor formatter).
+// `(trace ...)` works in all modes incl. `--link` (S76, FIXME 0255), so
+// `libcranelisp_exe_bundle.a` must carry the `cranelisp_trace_*` /
+// `cranelisp_collect_trace_*` family.
 pub use cranelisp_intrinsics::heap_string as intrinsics_string;
 pub use cranelisp_intrinsics::trace;
 pub use cranelisp_intrinsics::vec_runtime as intrinsics_vec;
@@ -136,9 +135,10 @@ pub extern "C" fn cranelisp_init_platform(manifest_fn_ptr: i64) {
 mod tests {
     /// The generated per-concrete drop glue that `--link` relocates (S118 W4,
     /// FIXME 0745 / `design/int/result-owner.md` §3.3 + §6 row 7) calls exactly
-    /// two runtime symbols from its body: `runtime/dealloc` (every shape's
-    /// outer free) and `runtime/vec_drop` (the `Vec` shape's rc-gated
-    /// teardown). Both must stay in `libcranelisp_exe_bundle.a`, or a linked
+    /// runtime symbols from its body: `runtime/dealloc` (every shape's outer
+    /// free) and the `Vec` shape's count-zero drop tail — `runtime/vec_drop_scalar`
+    /// for scalar elements, `runtime/vec_drop_counted` (with the element
+    /// releaser) for counted ones. All must stay in `libcranelisp_exe_bundle.a`, or a linked
     /// program whose `main` returns an owning result fails at `ld` time with an
     /// undefined reference from a symbol nothing in Rust names.
     ///
@@ -154,8 +154,17 @@ mod tests {
         // Naming the functions IS the force-link reference; taking their
         // addresses proves the re-exported paths still resolve.
         let dealloc: extern "C" fn(i64) -> i64 = cranelisp_intrinsics::alloc::heap_dealloc;
-        let vec_drop: extern "C" fn(i64, i64) = crate::intrinsics_vec::vec_drop;
+        let vec_drop_scalar: extern "C" fn(i64) = crate::intrinsics_vec::vec_drop_scalar;
+        let vec_drop_counted: extern "C" fn(i64, crate::intrinsics_vec::ElemFn) =
+            crate::intrinsics_vec::vec_drop_counted;
         assert_ne!(dealloc as usize, 0, "runtime/dealloc must be linked");
-        assert_ne!(vec_drop as usize, 0, "runtime/vec_drop must be linked");
+        assert_ne!(
+            vec_drop_scalar as usize, 0,
+            "runtime/vec_drop_scalar must be linked"
+        );
+        assert_ne!(
+            vec_drop_counted as usize, 0,
+            "runtime/vec_drop_counted must be linked"
+        );
     }
 }
