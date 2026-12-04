@@ -73,7 +73,7 @@ directory. One rule covers both the file-target and directory-project cases:
   stem, beside the source. [S106]
 - **Directory-project target** (§0.5.1 rule 3 — `cranelisp --link myproject`, where `myproject/`
   exists and no `myproject.cl` beside it, entry module `user`): the entry module's source is
-  `myproject/user.cl`, so the artifact is `myproject/user` — the stem, beside the source. **Not**
+  `myproject/user.cl`, so the artifact is `myproject/user` — the stem, beside the source. **Not** <!-- doc-check: literal reason="Illustrative project path" -->
   `myproject/myproject`, **not** `./user`. [S106]
 
 On platforms with an executable suffix (Windows), the platform suffix applies:
@@ -133,15 +133,15 @@ every project module transitively reachable from it through that chain. [Tested+
 - Being compiled for the program does not make a module a test module. Test
   modules MUST NOT be found by searching the file system.
 
-**Panic outcome (user ruling, 2026-11-15).** The runner executes tests in one child process, restarting it after a panic to continue with the remaining tests (§16.2). A panic ends the child executing that test; the parent preserves the report and exit-status rules below.
+**Test-child outcomes.** [§16.2](16-test-discovery.md#162-running-tests) governs child execution, failure reporting and continuation when a child ends without a result (S126-Q7).
 
 **Internal child arguments (user ruling, 2026-11-15).** The arguments used to start and resume the test child are internal to the compiler runner and MUST remain undocumented in the user-facing CLI. Their spellings are not part of the public CLI contract. This records the accepted reading of [test-runner design §6.5](../../design/int/test-runner.md#65-the-test-child).
 
 **Report.** The runner's report (§16.2) MUST be written to stdout. [Tested tests/test_runner.rs::test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests]
 
-**Exit status.** The process MUST exit with status 0 when no test failed or
-panicked, including when no test is found, and with status 1 when any test
-failed or panicked. [Tested+Neg tests/test_runner.rs::test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests, tests/test_runner.rs::test_mode_selects_exactly_the_import_chain_fresh_and_cached, tests/test_runner.rs::test_mode_empty_run_reports_no_tests_found_and_exits_zero — 1 with a failure and a panic, 0 when every test passes and when none is found; a panic-only run is unit-pinned at src/session_v4/test_runner/run/tests.rs::report_text_and_exit_code_come_from_the_same_outcomes]
+**Exit status.** The process MUST exit with status 0 when no test failed,
+including when no test is found, and with status 1 when any test failed under
+§16.2, including a child ending without a result. [Tested+Neg tests/test_runner.rs::test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests, tests/test_runner.rs::test_mode_selects_exactly_the_import_chain_fresh_and_cached, tests/test_runner.rs::test_mode_empty_run_reports_no_tests_found_and_exits_zero — 1 with a failure and a panic, 0 when every test passes and when none is found; a panic-only run is unit-pinned at src/session_v4/test_runner/run/tests.rs::report_text_and_exit_code_come_from_the_same_outcomes]
 
 **Warnings** MUST be printed to stderr, including §16.1's warning for a
 mis-typed test. [Tested tests/test_runner.rs::test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests]

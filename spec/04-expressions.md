@@ -341,7 +341,7 @@ When the callee is an arbitrary expression (variable, lambda, function applicati
 (apply-fn inc 5)                ; f is a closure; indirect call
 ```
 
-### 4.6.3 Auto-Currying [S124 — partial / stale names; was Tested+Neg tests/spec_04_expressions::auto_curry_two_param_partial_apply, auto_curry_three_param_partial_apply, auto_curry_higher_order_usage, auto_curry_repl, auto_curry_too_many_args_error, auto_curry_wrong_type_error, tests/spec_04_expressions::auto_curry_passed_to_higher_order_fn, constrained_auto_curry_plus_apply, constrained_auto_curry_minus_int, constrained_auto_curry_make_adder_int, constrained_auto_curry_make_adder_float, auto_curry_lambda_partial_apply, tests/shadowing_scope_lookup::local_closure_auto_curry_non_trait_control_resolves_to_local (evidence delta §14.14, row 22)]
+### 4.6.3 Auto-Currying [S126 — partial: Tested+Neg tests/spec_04_expressions::auto_curry_two_param_partial_apply, tests/spec_04_expressions::auto_curry_three_param_partial_apply, tests/spec_04_expressions::auto_curry_passed_to_higher_order_fn, tests/spec_04_expressions::auto_curry_on_anonymous_lambda_partial_apply_rejected_neg, tests/spec_04_expressions::auto_curry_wrong_type_error_neg, tests/spec_04_expressions::multi_sig_fn_used_as_bare_value_rejected_neg, tests/ownership_fences::curried_partial_and_static_call_of_same_fn_in_one_body_compiles, tests/spec_07_traits::trait_op_plus_single_arg_auto_curries_then_applies, tests/fn_as_value_carrier_loss::trait_operator_partial_app_impl_present_has_got_carrier, tests/spec_04_expressions::make_adder_constrained_auto_curry_monomorphises_for_int, tests/spec_04_expressions::make_adder_constrained_auto_curry_monomorphises_for_float, tests/shadowing_scope_lookup::let_shadowed_trait_operator_auto_curry_resolves_to_local, tests/shadowing_scope_lookup::local_closure_auto_curry_non_trait_control_resolves_to_local — a named function curries at any depth and is refused for an anonymous lambda or a wrong-typed argument; a multi-signature name is refused as a bare value; a trait method defined by the suite's test prelude, `+` and `=`, curries and keeps its constraint until the call site fixes `Int` or `Float`; a local `+` shadowing the trait method curries as the local. The `(- 5)` example and multi-signature arity selection have no cell]
 
 When a function is called with fewer arguments than it declares parameters, the result is a **closure** capturing the applied arguments. This applies to named function references and variables bound to closures — the callee MUST be a variable reference. Anonymous lambda expressions (e.g., `((fn [a b] ...) 1)`) MUST be bound to a variable first.
 
@@ -357,6 +357,7 @@ E |- (f arg1 ... argk) => <closure capturing v1..vk,
 The returned closure, when called with the remaining arguments, produces the same result as if all arguments had been supplied at once:
 
 ```clojure
+; Assume a library defines + as integer addition: (fn [Int Int] Int).
 (defn add [x y] (+ x y))
 (let [add5 (add 5)]            ; auto-curry: returns (fn [y] (+ 5 y))
   (add5 10))                    ; => 15
@@ -374,7 +375,7 @@ Auto-currying works at any depth -- supplying k of n arguments returns a functio
     (g 3)))                     ; => 6
 ```
 
-**Constrained polymorphic functions**: Auto-currying applies to trait-dispatched operators and constrained polymorphic functions. When a trait method such as `+` (which has type `(fn [:Num a a] a)`) is called with one argument, the result is a curried closure whose type retains the trait constraint until a concrete type is known:
+**Constrained polymorphic functions**: Auto-currying applies to trait methods and constrained polymorphic functions. For example, if a library defines `+` as a trait method with type `(fn [:Num a a] a)`, calling it with one argument produces a curried closure whose type retains the trait constraint until a concrete type is known:
 
 ```clojure
 (+ 5)                           ; => #closure : (Fn [Int] Int)
@@ -513,14 +514,10 @@ E |- (match scrutinee [pattern_i body_i ...]) => result
 
 ### 4.8.1 Evaluation Order [Tested tests/spec_06_pattern_matching::pattern_nullary_constructor, tests/spec_06_pattern_matching::nested_match_in_arm_body]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
 1. The scrutinee is evaluated first, producing a value.
 2. Patterns are tested top-to-bottom against the scrutinee value.
 3. The first pattern that matches wins. Its body is evaluated in the current environment extended with any pattern bindings.
-4. If no pattern matches, the program terminates with a runtime panic ("match failed").
+4. Exhaustiveness checking governs admission (§6.5). The generated safety net is addressed in §6.5.3; it has no runtime-panic outcome.
 
 Only the body of the matching arm is evaluated. Bodies of non-matching arms are never executed.
 
@@ -686,10 +683,6 @@ E |- [e1 e2 ... eN] => <Vec [v1, v2, ..., vN]> : (Vec T)
 
 ## 4.11 Evaluation Order Summary [S124 — partial rollup; was Tested (evidence delta §14.14, row 23)]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
 Cranelisp uses **strict (eager) evaluation** throughout. All sub-expressions are fully evaluated before their results are consumed. The evaluation order within each expression form is:
 
 | Form | Evaluation Order |
@@ -713,9 +706,11 @@ Cranelisp uses **strict (eager) evaluation** throughout. All sub-expressions are
 - Lambda bodies are NOT evaluated at creation time -- only when the closure is called.
 - The `Seq` type provides explicit opt-in laziness via thunks (zero-argument closures). This is a library-level construct, not a change to the evaluation model. See [section 12.4.2](12-runtime.md#1242-lazy-sequences).
 
-The left-to-right order shown above for `let` bindings and function arguments is the **observable** evaluation order — it constrains effect sequencing, and a conforming implementation MUST behave as if it holds. Because cranelisp binding values and arguments are pure (effects are sequenced through `IO`/`primitives/bind`, never through raw evaluation), the actual order in which *independent* pure sub-expressions are evaluated is unobservable. Per [§12.4.3](12-runtime.md#1243-lenient-evaluation) (lenient evaluation), an implementation MAY therefore evaluate independent `let` bindings and independent apply-arguments concurrently — exactly because doing so cannot be observed — without weakening this left-to-right guarantee. Concurrent panic reporting follows [§12.4.3](12-runtime.md#1243-lenient-evaluation) (user ruling, 2026-11-15). [S124 — partial; was S92 (evidence delta §14.14, row 24)]
+The left-to-right order shown above for `let` bindings and function arguments is the **observable** evaluation order — it constrains effect sequencing, and a conforming implementation MUST behave as if it holds. Because cranelisp binding values and arguments are pure (effects are sequenced through `IO`/`primitives/bind`, never through raw evaluation), the actual order in which *independent* pure sub-expressions are evaluated is unobservable. Per [§12.4.3](12-runtime.md#1243-lenient-evaluation) (lenient evaluation), an implementation MAY therefore evaluate independent `let` bindings and independent apply-arguments concurrently — exactly because doing so cannot be observed — without weakening this left-to-right guarantee. [S124 — partial; was S92 (evidence delta §14.14, row 24)]
 
-## 4.12 Trace Expression [S124 — partial. Tested+Neg tests/spec_04_expressions::trace_returns_trace_type; §4.12.3 is partial (ACT-1087, ACT-1090 and two rows with no cell), §4.12.5's unrecorded-form clause has no cell, and §4.12.6 is nonconforming by source (ACT-1110)]
+## 4.12 Trace Expression [S126 — partial rollup: §4.12.3 has rows with no cell; see the subsections. Tested+Neg tests/spec_04_expressions::trace_returns_trace_type]
+
+The trace form produces a data structure for library functions to format and present. User code produces the trace and passes it to those functions. A library’s own trace forms serve its own tests and follow the ordinary coverage rule in §4.12.3.
 
 ```clojure
 (trace expr)
@@ -739,7 +734,7 @@ The type of the traced expression is not preserved in the static type -- the `Tr
 
 Evaluation proceeds as follows:
 
-1. The implementation activates instrumentation for function calls reachable from `expr` within the coverage defined by [§4.12.3](#4123-what-is-traced). [Tested tests/trace::trace_records_user_function_calls_in_every_mode]
+1. If no trace is active and the form is not entered inside an unrecorded form on the same thread, it activates instrumentation for function calls reachable from `expr` within the coverage defined by [§4.12.3](#4123-what-is-traced). Otherwise it follows §4.12.5–§4.12.6. [Tested+Neg tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace_unrecorded_forms::s126_trace_nested_lexical_run, tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_q18_run — a form with no active trace records in every mode; inside an active trace, on another thread and inside an unrecorded form it does not]
 2. `expr` MUST be evaluated strictly and sequentially for the whole dynamic
    extent of the trace, including evaluation inside functions called from
    `expr`. The lenient parallel-evaluation permission in
@@ -757,13 +752,13 @@ E |- (trace expr) => TraceCall("::trace::", SNil, root_result,
 
 The expression `expr` is evaluated exactly once. Its value `v` is used only to produce the root trace node's formatted result string -- the value itself is not accessible from the returned `Trace`.
 
-### 4.12.3 What Is Traced [S124 — partial. Tested tests/trace::trace_extern_primitive_appears_as_child (REPL) and the rows below; a first launch through the prelude omits a module's frames (ACT-1087, tests/trace::s124_1087_subject_run_first_launch fails), a form compiled while a dependency of a restored module is still compiling can omit that dependency's frames (ACT-1090, tests/trace::s124_1090_mixed_restore_subject fails in most runs), and the code-pointer and library-search-path rows have no cell]
+### 4.12.3 What Is Traced [S126 — partial. Tested tests/trace::trace_extern_primitive_appears_as_child (REPL), tests/trace::s124_1087_subject_run_first_launch, tests/trace::s126_1087_subject_repl_first_launch, tests/trace::s126_test_runner_drain_records_dependency_frame, tests/trace::s124_1090_mixed_restore_subject, src/worker/tests.rs::covered_set_at_planning::an_unpublished_member_behind_a_restored_member_is_a_gap_until_it_publishes, src/worker/tests.rs::covered_set_at_planning::a_member_publishing_after_the_table_copy_is_a_gap, tests/trace_unrecorded_forms::s126_trace_division_run, tests/trace_unrecorded_forms::s126_trace_division_link, tests/trace_unrecorded_forms::s126_trace_division_repl — a first launch through the prelude records the module's frames, in a `--test` child too, a restored module's rebuilt dependency is recorded end to end, a dependency still compiling when the form is planned is waited for at the module tier, and a traced division is a `primitives/div-i64` frame; and the rows below. The code-pointer and library-search-path rows have no cell]
 
 A trace form MUST record calls into the module containing that form and every module it imports, directly or indirectly, plus the built-in primitives, subject to the function categories and exclusions below. [Tested tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace::s124_1039_w_subject_run, tests/trace::s124_1039_w_subject_link, tests/trace::s124_1039_w_subject_repl, tests/trace::s124_1078_subject_run, tests/trace::s124_1078_subject_link, tests/trace::s124_1088_value_subject_run, tests/trace::s124_1088_value_subject_link, tests/trace::s124_1088_value_subject_repl, tests/trace::s124_1088_partial_subject_run, tests/trace::s124_1088_partial_subject_link, tests/trace::s124_1088_partial_subject_repl — the form's own module and an imported module, cold and from a cached callee, in every mode; a cached object loads under an entry that imports fewer modules; a function of the form's own module taken as a value, whole or partially applied, in the unit that defines it]
 
-A trace form in the entry file or at the REPL prompt MUST cover the whole program, subject to the same function categories and exclusions. [S124 — partial. Tested tests/trace::s124_finished_module_qualified_run, tests/trace::s124_finished_module_qualified_link, tests/trace::s124_finished_module_qualified_repl, tests/trace::s124_finished_module_import_below_run, tests/trace::s124_finished_module_import_above_run — an entry-file form, a module reached only by a qualified name or by an import written below the form, cold and warm; a form at the REPL prompt and a later turn has no cell; a form compiled while a module reached only through a restored module is still compiling can record no call into that module on that launch (ACT-1090, tests/trace::s124_1090_mixed_restore_subject fails)]
+A trace form in the entry file or at the REPL prompt MUST cover the whole program, subject to the same function categories and exclusions. [S124 — partial. Tested tests/trace::s124_finished_module_qualified_run, tests/trace::s124_finished_module_qualified_link, tests/trace::s124_finished_module_qualified_repl, tests/trace::s124_finished_module_import_below_run, tests/trace::s124_finished_module_import_above_run — an entry-file form, a module reached only by a qualified name or by an import written below the form, cold and warm; a form at the REPL prompt and a later turn has no cell; a module reached only through a restored module is recorded when rebuilt (tests/trace::s124_1090_mixed_restore_subject) and, while still compiling at planning, is a gap the form waits for (src/worker/tests.rs::covered_set_at_planning::an_unpublished_member_behind_a_restored_member_is_a_gap_until_it_publishes, src/worker/tests.rs::covered_set_at_planning::a_member_publishing_after_the_table_copy_is_a_gap); no end-to-end cell holds that window open]
 
-A trace form in a library module MUST NOT record calls inside a function passed in by a caller: `(defn profile [f] (trace (f)))` in a library records the library's own calls but not the calls inside the caller's `f`. [Tested+Neg tests/trace::s124_1039_lib_neg_caller_frames_run, tests/trace::s124_1039_lib_neg_caller_frames_link, tests/trace::s124_1039_lib_neg_caller_frames_repl, tests/trace::s124_1086_subject_run, tests/trace::s124_1086_subject_link, tests/trace::s124_1086_subject_repl, tests/trace::s124_1086_helper_run, tests/trace::s124_1086_helper_link, tests/trace::s124_1086_helper_repl — a library function whose parameter type is fixed, the generic spelling written here, and a generic library function that records its own generic helper, cold and warm in every mode]
+A trace form in a library module follows the same coverage rule. Calls reached through a caller-passed function are recorded when they fall within that coverage. [Tested+Neg tests/trace::s124_1039_lib_neg_caller_frames_run, tests/trace::s124_1039_lib_neg_caller_frames_link, tests/trace::s124_1039_lib_neg_caller_frames_repl, tests/trace::s124_1086_subject_run, tests/trace::s124_1086_subject_link, tests/trace::s124_1086_subject_repl, tests/trace::s124_1086_helper_run, tests/trace::s124_1086_helper_link, tests/trace::s124_1086_helper_repl, tests/trace::s126_library_own_function_run, tests/trace::s126_library_own_function_link, tests/trace::s126_library_own_function_repl — a caller-passed function outside the library's coverage is not recorded; the library's own function passed back is, which rejects the removed library rule]
 
 Within this coverage, instrumentation applies to **every named function that is compiled with an entry in the implementation's function indirection table** — that is, any callable holding an indirection-table slot with a real code pointer. [Uncovered S124] This includes:
 
@@ -816,27 +811,15 @@ Per [§5.2.6](05-definitions.md#526-generated-accessors), each named field in th
 
 There is no `trace-nanos` function. The accessor name is `nanos`, matching the field name in the `TraceCall` definition.
 
-### 4.12.5 Nested Trace [S124 — partial. Tested tests/trace::trace_nested_dynamic_raises_runtime_error — a form entered while its thread records. A form entered inside an unrecorded form (S124-Q18) has no cell: no fixture built from user commands makes a form unrecorded]
+### 4.12.5 Nested Trace [Tested+Neg tests/trace_unrecorded_forms::s126_trace_nested_lexical_run, tests/trace_unrecorded_forms::s126_trace_nested_lexical_link, tests/trace_unrecorded_forms::s126_trace_nested_lexical_repl, tests/trace_unrecorded_forms::s126_trace_nested_int_run, tests/trace_unrecorded_forms::s126_trace_nested_int_link, tests/trace_unrecorded_forms::s126_trace_nested_int_repl, tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_foreign_link, tests/trace_unrecorded_forms::s126_trace_foreign_repl, tests/trace_unrecorded_forms::s126_trace_q18_run, tests/trace_unrecorded_forms::s126_trace_q18_link, tests/trace_unrecorded_forms::s126_trace_q18_repl, tests/trace_unrecorded_forms::s126_trace_reenter_subject_run, tests/trace_unrecorded_forms::s126_trace_reenter_subject_link, tests/trace_unrecorded_forms::s126_trace_reenter_subject_repl, tests/trace_unrecorded_forms::s126_trace_reenter_reuse_run, tests/trace_unrecorded_forms::s126_trace_reenter_other_thread_run — a form nested lexically and one reached through a call; a form entered on another thread; a form inside an unrecorded form after the active trace completes; one site entered again while it records. Each reads the outer tree's exact frame counts, so an inner recording or a merged tree fails]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+The first trace form to activate instrumentation remains the active trace until it completes. Any trace form entered while it is active — lexically nested, reached through a function call, or entered on another thread — MUST evaluate its body normally and return an unrecorded trace as defined in §4.12.6. The active trace continues recording; its coverage alone determines which calls are recorded. There is no independent inner recording or merged inner tree.
 
-A `(trace ...)` expression MUST NOT be evaluated while another `(trace ...)` is actively tracing on the same thread. An implementation MUST raise a runtime error when a `(trace ...)` form is entered while that thread is actively recording an enclosing `(trace ...)` body — whether the inner form appears lexically:
+A trace form entered inside an unrecorded form on the same thread MUST itself return an unrecorded trace under §4.12.6, even if the active trace has completed before that inner form is entered.
 
-```clojure
-(trace (trace expr))
-```
+### 4.12.6 Concurrency [Tested+Neg tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_foreign_link, tests/trace_unrecorded_forms::s126_trace_foreign_repl, tests/trace_unrecorded_forms::s126_trace_nested_int_run, tests/trace_unrecorded_forms::s126_trace_nested_string_run, tests/trace_unrecorded_forms::s126_trace_nested_string_link, tests/trace_unrecorded_forms::s126_trace_nested_string_repl, tests/trace_unrecorded_forms::s126_trace_nested_string_balance — the unrecorded root's name, empty parameters and children, and its result as the body's formatted value for an `Int` and a `String`; a form entered on another thread while a trace is active]
 
-or is reached dynamically through a function call (the body calls a function whose own body contains a `(trace ...)` form). In both cases the inner `(trace ...)` raises a runtime error rather than producing a nested or merged trace tree.
-
-A trace form entered inside a form that did not activate instrumentation under §4.12.6 MUST NOT raise an error and MUST itself return an unrecorded trace under §4.12.6.
-
-Concurrent tracing on different threads is governed by [§4.12.6](#4126-concurrency) (at most one thread traces; others return an empty trace) — that case is distinct from same-thread re-entrancy and is not an error. [S76]
-
-### 4.12.6 Concurrency [S124 — nonconforming by source, with no cell: an unrecorded root is named `::skipped::` and its result is empty (ACT-1110). No fixture built from user commands makes a form unrecorded]
-
-Only one trace MAY be active at a time within a program. If multiple threads attempt to trace concurrently, at most one succeeds in activating instrumentation. The others evaluate their expressions normally and return a `Trace` value with no recorded children (an unrecorded trace). Its root is named `::untraced::`. Like a recording root, it has no parameters and its result MUST be the body's value formatted using §12.9; the result MUST NOT be replaced by an empty string merely because the form did not record.
+Only one trace MAY be active at a time within a program. Forms entered while it is active follow §4.12.5 on every thread. An unrecorded trace has a root named `::untraced::`, no parameters and no recorded children. Its result MUST be the body’s value formatted using §12.9; the result MUST NOT be replaced by an empty string merely because the form did not record.
 
 ### 4.12.7 Composability [Tested tests/spec_12_runtime::trace_pattern_match_extracts_name]
 

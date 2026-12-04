@@ -10,7 +10,7 @@ Registered in the `primitives` module. Available in all programs via `(import [p
 |---|---|---|
 | `Int` | Signed 64-bit integer | -2^63 to 2^63 - 1 | [Tested tests/spec_appendix_a_builtins::primitive_add_i64]
 | `Bool` | Boolean | `true`, `false` | [Tested tests/spec_appendix_a_builtins::primitive_not_true]
-| `String` | Immutable UTF-8 string | Heap-allocated byte sequence | [Tested tests/spec_appendix_a_builtins::primitive_str_concat]
+| `String` | Immutable UTF-8 string | Sequence of Unicode scalar values (§3.1) | [Tested tests/spec_appendix_a_builtins::primitive_str_concat, tests/unicode_string_scalars::s126_str_len_2_run]
 | `Float` | IEEE 754 double-precision | 64-bit floating point | [Tested tests/spec_appendix_a_builtins::primitive_add_f64]
 
 ## A.2 Built-in Compound Types [S124 — partial reference inventory; was Tested tests/spec_04_expressions::vec_literal_int, tests/spec_10_io::pure_int_unwraps_inline, tests/spec_09_macros::defmacro_identity_expands (evidence delta §14.14, row 91)]
@@ -37,20 +37,13 @@ Primitive functions are implemented in the host language and registered in the `
 Inline primitives compile to inline Cranelift IR instructions — no function call overhead.
 
 
-> **Superseded primitive contract (2026-11-28):** The `div-i64` signature below awaits the robust-failure rewrite.
-> See [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-
-**Integer arithmetic** — all `(Fn [Int Int] Int)`:
+**Integer arithmetic** — `add-i64`, `sub-i64` and `mul-i64` have type `(Fn [Int Int] Int)` and wrap as defined behavior (§12.7.3):
 
 | Function | Description |
 |---|---|
 | `add-i64` | Add | [Tested tests/spec_appendix_a_builtins::primitive_add_i64]
 | `sub-i64` | Subtract | [Tested tests/spec_appendix_a_builtins::primitive_sub_i64]
 | `mul-i64` | Multiply | [Tested tests/spec_appendix_a_builtins::primitive_mul_i64]
-| `div-i64` | Integer division | [Tested tests/spec_appendix_a_builtins::primitive_div_i64]
-
-**Checked integer quotient (user ruling, 2026-11-15):** `primitives/checked-quot : (Fn [Int Int] (Option Int))`; see [§12.7.3](12-runtime.md#1273-arithmetic-policy) for its normative failure and truncation rules.
-
 **Integer comparison** — all `(Fn [Int Int] Bool)`:
 
 | Function | Description |
@@ -110,6 +103,14 @@ Inline primitives compile to inline Cranelift IR instructions — no function ca
 
 Extern primitives are called via the foreign function interface.
 
+**Integer division**:
+
+| Function | Type | Description |
+|---|---|---|
+| `div-i64` | `(Fn [Int Int] (Option Int))` | Results follow §12.7.2.1 and §12.7.3 | [Tested+Neg tests/spec_appendix_a_builtins::primitive_div_i64, tests/robust_primitive_results::s126_div_direct_run, tests/robust_primitive_results::s126_div_direct_link, tests/robust_primitive_results::s126_div_direct_repl]
+
+`div-i64` is the sole integer-division primitive; its failure and truncation rules are normative in [§12.7.3](12-runtime.md#1273-arithmetic-policy).
+
 **Type conversion**:
 
 | Function | Type | Description |
@@ -121,17 +122,19 @@ Extern primitives are called via the foreign function interface.
 
 **String operations**:
 
+All string primitives use Unicode scalar values as their counting and indexing unit and preserve whole scalar values, as required by [§3.1](03-types.md#31-primitive-types).
+
 | Function | Type | Description |
 |---|---|---|
 | `str-concat` | `(Fn [String String] String)` | Concatenate two strings | [Tested tests/spec_appendix_a_builtins::primitive_str_concat]
-| `str-eq` | `(Fn [String String] Bool)` | String equality (byte-wise) | [Tested tests/spec_appendix_a_builtins::primitive_str_eq_true]
-| `str-len` | `(Fn [String] Int)` | String length in bytes | [Tested tests/spec_appendix_a_builtins::primitive_str_len]
+| `str-eq` | `(Fn [String String] Bool)` | String equality | [Tested tests/spec_appendix_a_builtins::primitive_str_eq_true]
+| `str-len` | `(Fn [String] Int)` | Number of Unicode scalar values | [Tested tests/unicode_string_scalars::s126_str_len_0_run, tests/unicode_string_scalars::s126_str_len_2_run, tests/unicode_string_scalars::s126_str_len_2_link, tests/unicode_string_scalars::s126_str_len_2_repl, tests/unicode_string_scalars::s126_str_len_concat, tests/spec_appendix_a_builtins::primitive_str_len]
 | `parse-int` | `(Fn [String] (Option Int))` | Parse decimal integer; `None` on failure | [Tested tests/spec_appendix_a_builtins::primitive_parse_int_valid]
-| `substring` | `(Fn [String Int Int] String)` | Extract substring from start (inclusive) to end (exclusive); clamps out-of-bounds indices | [Tested+Neg tests/spec_appendix_a_builtins::primitive_substring_basic, tests/spec_appendix_a_builtins::primitive_substring_clamps_end]
-| `char-at` | `(Fn [String Int] String)` | Character at byte index as single-character string; empty string if out of bounds | [Tested+Neg tests/spec_appendix_a_builtins::primitive_char_at_valid, tests/spec_appendix_a_builtins::primitive_char_at_out_of_bounds_empty]
-| `split` | `(Fn [String String] (Vec String))` | Split string by separator | [Tested tests/spec_appendix_a_builtins::primitive_split_produces_parts]
+| `substring` | `(Fn [String Int Int] String)` | `(substring x from n)` returns the Unicode scalar values at positions `[from, from + n)` intersected with the string; an empty intersection, including `n <= 0` or `from` at or past the end, returns `""` | [Tested+Neg tests/unicode_string_scalars::s126_substring_m_row0_run, tests/unicode_string_scalars::s126_substring_m_row0_link, tests/unicode_string_scalars::s126_substring_m_row0_repl, tests/unicode_string_scalars::s126_substring_k, tests/unicode_string_scalars::s126_substring_z, tests/unicode_string_scalars::s126_substring_e0, tests/unicode_string_scalars::s126_substring_ae, tests/substring_no_abort::s126_substring_unicode_run_does_not_abort, tests/spec_appendix_a_builtins::primitive_substring_basic, tests/spec_appendix_a_builtins::primitive_substring_clamps_end — the scalar window and its empty intersections, including `n <= 0` and a start at or past the end]
+| `char-at` | `(Fn [String Int] String)` | Unicode scalar value at the scalar-value index, returned as a one-scalar string; empty string if out of bounds | [Tested+Neg tests/unicode_string_scalars::s126_char_at_m_1_run, tests/unicode_string_scalars::s126_char_at_m_1_link, tests/unicode_string_scalars::s126_char_at_m_1_repl, tests/unicode_string_scalars::s126_char_at_m_neg1_run, tests/unicode_string_scalars::s126_char_at_m_4_run, tests/unicode_string_scalars::s126_char_at_whole_scalar, tests/spec_appendix_a_builtins::primitive_char_at_valid, tests/spec_appendix_a_builtins::primitive_char_at_out_of_bounds_empty]
+| `split` | `(Fn [String String] (Vec String))` | `(split x sep)` splits `x` by `sep`. A non-empty separator keeps every piece, including empty pieces at the ends and between adjacent separators, so `(join sep (split x sep)) = x`. An empty separator returns only the Unicode scalar values, each as a one-scalar string; `(split "" "")` returns `[]` | [Tested+Neg tests/unicode_string_scalars::s126_split_nonempty_property, tests/unicode_string_scalars::s126_split_nonempty_literal, tests/unicode_string_scalars::s126_split_empty_2_run, tests/unicode_string_scalars::s126_split_empty_2_link, tests/unicode_string_scalars::s126_split_empty_2_repl, tests/unicode_string_scalars::s126_split_empty_0_run, tests/unicode_string_scalars::s126_split_empty_nonempty_separator, tests/spec_appendix_a_builtins::primitive_split_produces_parts — the join identity with empty pieces kept, the empty separator by scalar, `(split "" "")`, and the empty string with a non-empty separator as one empty piece]
 | `join` | `(Fn [String (Vec String)] String)` | Join strings with separator | [Tested tests/spec_appendix_a_builtins::primitive_join_reassembles]
-| `replace` | `(Fn [String String String] String)` | Replace all occurrences of `from` with `to` | [Tested+Neg tests/spec_appendix_a_builtins::primitive_replace_multiple, tests/spec_appendix_a_builtins::primitive_replace_missing_needle]
+| `replace` | `(Fn [String String String] String)` | `(replace x old new) = (join new (split x old))`. An empty `old` inserts `new` between Unicode scalar values only, with no insertion at either end; `(replace "" "" "-")` returns `""` | [Tested+Neg tests/unicode_string_scalars::s126_replace_property, tests/unicode_string_scalars::s126_replace_literal0_run, tests/spec_appendix_a_builtins::primitive_replace_multiple, tests/spec_appendix_a_builtins::primitive_replace_missing_needle — the identity with `join` and `split`, and the empty-`old` literals]
 | `trim` | `(Fn [String] String)` | Trim leading and trailing whitespace | [Tested+Neg tests/spec_appendix_a_builtins::primitive_trim_whitespace, tests/spec_appendix_a_builtins::primitive_trim_interior_preserved]
 | `starts-with?` | `(Fn [String String] Bool)` | Test if string starts with prefix | [Tested+Neg tests/spec_appendix_a_builtins::primitive_starts_with_true, tests/spec_appendix_a_builtins::primitive_starts_with_false]
 | `ends-with?` | `(Fn [String String] Bool)` | Test if string ends with suffix | [Tested+Neg tests/spec_appendix_a_builtins::primitive_ends_with_true, tests/spec_appendix_a_builtins::primitive_ends_with_false]
@@ -147,17 +150,14 @@ Extern primitives are called via the foreign function interface.
 
 **Vec operations**:
 
-> **Superseded primitive contract (2026-11-28):** The `vec-get` and `vec-set` signatures and failure behavior below await the robust-failure rewrite.
-> See [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-
 | Function | Type | Description |
 |---|---|---|
-| `vec-get` | `(Fn [(Vec a) Int] a)` | Index (bounds-checked; panics on out-of-bounds) | [Tested tests/spec_appendix_a_builtins::primitive_vec_get_first]
-| `vec-set` | `(Fn [(Vec a) Int a] (Vec a))` | Return new Vec with element at index replaced | [Tested tests/spec_appendix_a_builtins::primitive_vec_set_preserves_len]
+| `vec-get` | `(Fn [(Vec a) Int] (Option a))` | Results follow §12.7.2.1 | [Tested+Neg tests/spec_appendix_a_builtins::primitive_vec_get_first, tests/robust_primitive_results::s126_vget_int_direct_run, tests/robust_primitive_results::s126_vget_int_direct_link, tests/robust_primitive_results::s126_vget_int_direct_repl]
+| `vec-set` | `(Fn [(Vec a) Int a] (Option (Vec a)))` | Results follow §12.7.2.1; pure update (§12.3.3) | [Tested+Neg tests/spec_appendix_a_builtins::primitive_vec_set_preserves_len, tests/robust_primitive_results::s126_vset_none_unique_run, tests/robust_primitive_results::s126_vset_some_pure_run]
 | `vec-push` | `(Fn [(Vec a) a] (Vec a))` | Return new Vec with element appended | [Tested tests/spec_appendix_a_builtins::primitive_vec_push_increases_len]
 | `vec-len` | `(Fn [(Vec a)] Int)` | Number of elements | [Tested tests/spec_04_expressions::vec_literal_int]
 
-`vec-set` and `vec-push` are semantically pure (return new values). The implementation MAY use copy-on-write when the reference count is 1.
+`vec-set` and `vec-push` are semantically pure; `vec-set` wraps a successful updated vector in `Some`. The implementation MAY use copy-on-write when the reference count is 1.
 
 Higher-order Vec operations such as `vec-map` and `vec-reduce` are NOT primitives — they are provided by the standard library (`stdlib/collections/vec.cl` in the reference implementation), built on top of the primitives above. See [Section 11](11-stdlib.md) for the contract a standard library must satisfy.
 
@@ -167,7 +167,7 @@ These are ordinary `primitives`-module entries — **not** special forms. They a
 
 | Function | Type | Description |
 |---|---|---|
-| `discover-tests` | `(Fn [(Vec String)] (Vec (Pair String (Fn [] (Option String)))))` | Discover the eligible tests of the named modules. The argument is a `(Vec String)` of module paths; only the named modules are searched, an empty vector means the session's current module (not the module lexically containing the call), and scope does not extend through imports ([REPL §16.3](../repl/spec/16-test-discovery.md)). The result is the vector itself, not an `IO` action (non-`IO` result, notionally constant introspection; [REPL §16.3](../repl/spec/16-test-discovery.md)), containing one `(Pair name callable)` per eligible test — `name` the fully-qualified `"module/test-name"` as a `String`, `callable` a late-bound fn value of type `(Fn [] (Option String))` that performs a GOT-slot-indirect call to the test (so a redefined test runs its current body). Eligibility requires BOTH the `test-` name prefix AND the exact signature `(Fn [] (Option String))`; a mis-typed `test-*` is excluded silently by this primitive; only the compiler runners warn ([REPL §16.1](../repl/spec/16-test-discovery.md#161-test-function-convention); user ruling, 2026-11-15). **Host-promised extern** (`primitives`-module entry, body supplied by the live session). It is available only in the REPL, not under `--run`, `--link`, `--test` or inside a test child (user ruling, 2026-11-15); its availability by invocation mode, including the rejection of a `--run`, `--link` or `--test` program that references it, is specified by [REPL §16.6](../repl/spec/16-test-discovery.md#166-availability-by-invocation-mode-s122). Calls pass the vector: `(discover-tests [])` for the session's current module, `(discover-tests ["user.math"])` for a named module. The primitive has no no-argument or single-`String` form; the reference standard library's optional `discover-here` macro (`testing.runner`) converts omitted or individual module arguments into the vector ([REPL §16.3](../repl/spec/16-test-discovery.md)). | [Tested+Neg tests/spec_12_runtime::discover_tests_direct_run_stops_at_panicking_test, tests/spec_12_runtime::discover_tests_excludes_mistyped_test_neg, tests/spec_12_runtime::discover_tests_scope_is_current_module_named_modules_only_not_through_imports, tests/spec_12_runtime::discover_tests_neg_no_argument_and_string_forms_are_type_errors, tests/test_runner::batch_modes_neg_refuse_uncalled_discover_tests_reference_with_one_diagnostic, tests/test_runner::batch_modes_accept_import_only_of_discover_tests, tests/test_runner::run_neg_refuses_discover_tests_reference_restored_from_cache, tests/link::link_module_referencing_discover_tests_extern_fails_with_friendly_message — the direct-vector result, pair shape and callables, exact-signature exclusion, empty-vector and named-module scope without import traversal, the FQ name string, the absence of no-argument and single-`String` forms, and REPL-only availability: a compiled reference, including a cache-restored one, is refused under `--run`, `--link` and `--test`, and an import alone is not. The discovery-time warning is not realized for in-language calls, which exclude a mistyped test silently (design/int/test-runner.md §12; ACT-0986)]
+| `discover-tests` | `(Fn [(Vec String)] (Vec (Pair String (Fn [] (Option String)))))` | Discover the eligible tests of the named modules. The argument is a `(Vec String)` of module paths; only the named modules are searched, an empty vector means the session's current module (not the module lexically containing the call), and scope does not extend through imports ([REPL §16.3](../repl/spec/16-test-discovery.md)). The result is the vector itself, not an `IO` action (non-`IO` result, notionally constant introspection; [REPL §16.3](../repl/spec/16-test-discovery.md)), containing one `(Pair name callable)` per eligible test — `name` the fully-qualified `"module/test-name"` as a `String`, `callable` a late-bound fn value of type `(Fn [] (Option String))` that performs a GOT-slot-indirect call to the test (so a redefined test runs its current body). Eligibility requires BOTH the `test-` name prefix AND the exact signature `(Fn [] (Option String))`; a mis-typed `test-*` is excluded silently by this primitive; only the compiler runners warn ([REPL §16.1](../repl/spec/16-test-discovery.md#161-test-function-convention); user ruling, 2026-11-15). **Host-promised extern** (`primitives`-module entry, body supplied by the live session). It is available only in the REPL, not under `--run`, `--link`, `--test` or inside a test child (user ruling, 2026-11-15); its availability by invocation mode, including the rejection of a `--run`, `--link` or `--test` program that references it, is specified by [REPL §16.6](../repl/spec/16-test-discovery.md#166-availability-by-invocation-mode-s122). Calls pass the vector: `(discover-tests [])` for the session's current module, `(discover-tests ["user.math"])` for a named module. The primitive has no no-argument or single-`String` form; the reference standard library's optional `discover-here` macro (`testing.runner`) converts omitted or individual module arguments into the vector ([REPL §16.3](../repl/spec/16-test-discovery.md)). | [Tested+Neg tests/spec_12_runtime::discover_tests_excludes_mistyped_test_neg, tests/spec_12_runtime::discover_tests_scope_is_current_module_named_modules_only_not_through_imports, tests/spec_12_runtime::discover_tests_neg_no_argument_and_string_forms_are_type_errors, tests/test_runner::batch_modes_neg_refuse_uncalled_discover_tests_reference_with_one_diagnostic, tests/test_runner::batch_modes_accept_import_only_of_discover_tests, tests/test_runner::run_neg_refuses_discover_tests_reference_restored_from_cache, tests/link::link_module_referencing_discover_tests_extern_fails_with_friendly_message — the direct-vector result, pair shape and callables, exact-signature exclusion, empty-vector and named-module scope without import traversal, the FQ name string, the absence of no-argument and single-`String` forms, and REPL-only availability: a compiled reference, including a cache-restored one, is refused under `--run`, `--link` and `--test`, and an import alone is not. The discovery-time warning is not realized for in-language calls, which exclude a mistyped test silently (design/int/test-runner.md §12; ACT-0986)]
 
 ## A.4 Special Forms [Tested]
 

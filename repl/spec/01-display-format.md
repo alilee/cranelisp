@@ -222,7 +222,7 @@ Values are runtime results and have no module scope. They are displayed bare.
 
 `Vec` is a compiler-seeded primitive type, so the REPL knows to render it as `[elem1 elem2 ...]`. `List` and `Seq` are illustrative user/library types defined via `deftype`; the REPL renders them through the generic ADT recursive formatter (Type.Constructor + recursive field formatting). For any such ADT containing a thunk, the display requirement is termination: the REPL displays the constructor and field shape without forcing the lazy tail thunk, so an infinite sequence does not hang the prompt.
 
-**A name-bearing reference carries its qualified name; a value that lost its binding shows `#closure` (S109 — 0572).**
+**A name-bearing reference carries its qualified name; a value that lost its binding shows `#closure`.**
 The qualified-name rule applies to a **name-bearing reference expression** — a bare or qualified
 symbol that resolves to a named function, evaluated as a value (e.g. entering `primitives/vec-len`
 or `user/double` bare at the prompt). When the *displayed expression is itself* such a reference, the <!-- doc-check: literal reason="Illustrative language symbols" -->
@@ -234,9 +234,8 @@ identity: a literal `(fn [x] …)`, a captured closure, or a **named function th
 computation and lost its binding** (`(id double)`, `(let [f double] f)` — the value genuinely has no
 recoverable name, so `#closure` is the honest display). The distinction is about the *displayed
 expression*, not the value's origin: a name-bearing reference shows the name; a value that arrived by
-computation shows `#closure`. This is the value-display facet of the 0572 unification — a bare-symbol
-value lookup and a `/search`/`/info` row of the same function agree on the qualified name because they
-render through the one canonical envelope (§1.1). [S124 — partial; was Tested tests/repl_introspection::named_function_value_displays_fq_name_not_closure, tests/repl_introspection::fq_bare_display_parity_with_imported_introspection (evidence delta §14.14, row 9)] [S109]
+computation shows `#closure`. A bare-symbol value lookup and a `/search`/`/info` row of the same
+function agree on its qualified name under §1.1. [S124 — partial; was Tested tests/repl_introspection::named_function_value_displays_fq_name_not_closure, tests/repl_introspection::fq_bare_display_parity_with_imported_introspection (evidence delta §14.14, row 9)] [S109]
 
 > **Aspirational** (not currently required): A future revision MAY render `List` and `Seq` in surface form, as `(list elem1 elem2 ...)` and `(seq elem1 elem2 ...)`. The render never forces a lazy `Seq` tail: it shows the already-evaluated elements and writes `+more` in place of the first unforced tail (`(seq elem1 elem2 ... +more)`), so the `Seq` termination MUST above still holds. `List` and `Seq` are not required built-in types; the language has no render annotation for types to opt in with. No such mechanism exists today, so the generic ADT form is normative. These forms become MUST only once the mechanism ([display protocol](../../design/arch/display-protocol.md)) lands; the obligation is [FIXME 0050](../../design/arch/fixmes/0050-promote-list-seq-pretty-printer-aspirational.md).
 

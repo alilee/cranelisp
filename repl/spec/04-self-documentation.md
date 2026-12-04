@@ -120,23 +120,23 @@ Constructor names under `match:` are unqualified bare names. Trait names under `
 
 #### 4.1.4 Traits (deftrait) [Tested tests/repl_introspection::bare_trait_lookup_includes_defn_section]
 
-Primary line plus related symbols. Classification `deftrait`. Related symbols show method names under `defn:` and implementing types under `impl:`.
+Primary line plus related symbols. Classification `deftrait`. Related symbols show method names under `defn:` and implementing types under `impl:`. The examples illustrate display layout, not required library contents or operator placement.
 
 ```
 user> Display
-:core.str/Display ; deftrait - Format as string
+:user/Display ; deftrait - Format as string
 ; defn:
 ;  show
 ; impl:
 ;  Point
 ;  Bool Float Int List Vec
 
-user> Num
-:num.num/Num ; deftrait - Numeric operations
+user> Combine
+:user/Combine ; deftrait - Combine two values
 ; defn:
-;  + - * /
+;  combine
 ; impl:
-;  Float Int
+;  Point
 ```
 
 Within `impl:`, locally-defined types appear first, then imported types. Method names under `defn:` are unqualified.
@@ -215,9 +215,9 @@ user> str-concat
 The classification word `primitive` (rather than `defn`) is intentional: it distinguishes host-implemented builtins from user-defined functions. The builtin's docstring (sourced from [Appendix A.5](../../spec/appendix-a-builtins.md#a5-docstrings-for-builtins-r1)) follows the classification in the same `; {classification} - {docstring}` dash form per §1.1.
 
 
-#### 4.1.8 Trait Methods (including operators) [Tested tests/repl_introspection::operator_plus_bare_lookup_displays_signature]
+#### 4.1.8 Trait Methods (including operators) [S126 — partial: Tested tests/repl_introspection::operator_plus_bare_lookup_displays_signature, tests/repl_introspection::operator_eq_bare_lookup_displays_signature, tests/repl_introspection::operator_lt_bare_lookup_displays_signature — a bare operator-spelled trait method of the suite's test prelude displays a function type and no error. No cell reads the `Trait.method` name or the `deftrait` classification, and none shows an operator-spelled binding that is not a trait method displaying its own declaration kind]
 
-Trait methods use `Trait.method` dot notation in the name position, fully qualified with the defining module. Classification `deftrait` (methods are declared by `deftrait`).
+Trait methods use `Trait.method` dot notation in the name position, fully qualified with the defining module. Classification `deftrait` (methods are declared by `deftrait`). The operator-spelled names below illustrate bindings declared as trait methods by a library; other bindings with those spellings display according to their own declaration kind.
 
 ```
 user> +
@@ -230,7 +230,7 @@ user> =
 :(Fn [:core.cmp/Eq a :a] primitives/Bool) core.cmp/Eq.= ; deftrait
 ```
 
-This applies to all trait methods, not just operators. The `Trait.method` notation is valid input syntax (per spec §1.4.4), reinforcing discoverability.
+This applies to every trait method, regardless of its spelling. The `Trait.method` notation is valid input syntax (per spec §1.4.4), reinforcing discoverability.
 
 #### 4.1.9 Modules [R4]
 

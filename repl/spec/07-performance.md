@@ -8,7 +8,21 @@ The REPL MUST start and display a prompt within **500ms** on a modern machine (d
 
 ### 7.2 Expression Evaluation [Tested tests/build_confidence::perf_simple_eval_latency_under_2000ms]
 
-Simple expressions (arithmetic, boolean logic, small function calls) MUST evaluate and display within **50ms** of the user pressing Enter. This is the combined compile + eval time. This budget holds regardless of background compilation: the scheduler's priority ladder ranks blocking REPL/typecheck work above non-blocking JIT codegen, so an in-flight prelude or module compile does not starve a trivial REPL submission. The tested latency bound (`tests/build_confidence.rs::perf_simple_eval_latency_under_2000ms`) is the normative guard; a dedicated REPL-priority work level is not required unless a regression pushes trivial-form latency past this budget under worker contention.
+A turn MUST wait for modules still loading before it runs. Turn latency is
+measured from submitting the input to the next prompt, including that wait,
+compilation and evaluation. These cases MUST be measured separately and, in
+release builds, MUST meet the following targets:
+
+- A turn that loads no new module: within **50 ms**.
+- A turn that loads a new module from the object cache: within **100 ms**.
+- A turn that loads a new module from source: within **300 ms**.
+
+Non-normative measurement evidence is recorded in
+[the S126 evidence delta §30.1](../../tests/plan/s126-evidence-delta.md#301-turn-latency-for-the-user-to-set-targets-repl-72). The
+2000 ms test (`tests/build_confidence.rs::perf_simple_eval_latency_under_2000ms`)
+remains a coarse regression guard.
+
+[Tested tests/repl_load_quiescence::s126_declared_child_macro_mem_is_settled_before_code_turn_returns — a code turn runs only after a declared child's load has settled (S126 condition 30)] [S126 — measured, not tested: the three cases are measured in [the S126 evidence delta §30.1](../../tests/plan/s126-evidence-delta.md#301-turn-latency-for-the-user-to-set-targets-repl-72); a cell follows the user's targets]
 
 ### 7.3 Prompt Responsiveness [R4 S10]
 

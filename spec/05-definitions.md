@@ -483,11 +483,10 @@ When the trait head includes its single type constructor parameter, the trait op
 - HKT method parameters do not use bare names for `self`; instead, all parameters have explicit type annotations.
 - **Kind is determined by usage.** A parenthesized head `(deftrait (X a) …)` is the higher-kinded form **only if** its head variable is **applied** (`(a b)`) somewhere in the method signatures. A parenthesized head whose variable is never applied is **malformed**; a conventional (kind-`*`) trait uses the bare-head form `(deftrait X …)` with `self`. See [§7.1](07-traits.md#71-trait-declaration) and [§7.2.1](07-traits.md#721-constructor-variables).
 
-### 5.3.3 Trait Semantics [Tested tests/spec_05_definitions::deftrait_impl_and_dispatch, tests/spec_07_traits::trait_method_no_impl_then_recovery]
+### 5.3.3 Trait Semantics [Tested+Neg tests/spec_05_definitions::deftrait_impl_and_dispatch, tests/spec_07_traits::trait_method_no_impl_then_recovery, tests/spec_07_traits::deftrait_qualified_method_name_rejected_binder_neg, tests/dotted_binder_reject_0702::deftrait_dotted_method_name_rejected_binder_neg — a declared method dispatches to its implementation and is refused at a type with none; a qualified or dotted method name is refused]
 
 - A trait declaration introduces method names into scope. These names cannot be used until at least one implementation is provided. Each method-signature name is a **binder** (§5, *Declaration heads are binders*) — a **bare (unqualified)** symbol; a qualified **or dotted** method name (`(deftrait Foo (fmt/show [x] Int))`, `(deftrait Foo (Foo.show [x] Int))`) is a compile-time error (§5, *Binder positions*). [S113] [S115]
 - Method signatures declare the type contract. Implementations MUST conform to the declared signature.
-- Traits are the mechanism for operator overloading: `+`, `-`, `*`, `/` are methods of the `Num` trait; `=` is a method of `Eq`; `<`, `>`, `<=`, `>=` are methods of `Ord`.
 
 ### 5.3.4 Redefinition [Uncovered S121]
 

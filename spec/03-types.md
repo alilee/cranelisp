@@ -1,4 +1,4 @@
-# 3. Type System [Tested]
+# 3. Type System [S126 — partial rollup; see the subsections]
 
 This section defines the type system of Cranelisp: the set of types, the type inference algorithm, and the rules for type checking programs.
 
@@ -12,10 +12,12 @@ Cranelisp has four primitive types. All are immutable and unboxed at runtime.
 |---|---|---|
 | `Int` | Signed 64-bit integer | -2^63 to 2^63 - 1 |
 | `Bool` | Boolean | `true` or `false` |
-| `String` | Immutable UTF-8 string | Arbitrary Unicode text |
+| `String` | Immutable UTF-8 string | Sequence of Unicode scalar values | [Tested tests/unicode_string_scalars::s126_str_len_2_run, tests/unicode_string_scalars::s126_str_len_2_link, tests/unicode_string_scalars::s126_str_len_2_repl, tests/unicode_string_scalars::s126_scalar_repl_display]
 | `Float` | IEEE 754 double-precision float | 64-bit floating point |
 
 `Int` values use two's complement representation; arithmetic overflow wraps silently. `Float` values follow IEEE 754 semantics including `NaN`, infinities, and signed zero.
+
+`String` is Unicode text. Every string primitive MUST count and index in Unicode scalar values and MUST NOT split a scalar value. A scalar value is the unit of a character here; a displayed grapheme cluster may contain more than one scalar value. [Tested+Neg tests/unicode_string_scalars::s126_str_len_2_run, tests/unicode_string_scalars::s126_char_at_m_1_run, tests/unicode_string_scalars::s126_substring_m_row0_run, tests/unicode_string_scalars::s126_split_empty_2_run, tests/unicode_string_scalars::s126_replace_property, tests/unicode_string_scalars::s126_strings_agree_0, tests/unicode_string_scalars::s126_char_at_whole_scalar, tests/substring_no_abort::s126_substring_unicode_run_does_not_abort — each primitive counts and indexes by scalar value in every mode; the agreement, whole-scalar and no-abort cells reject a split scalar. One displayed grapheme of several scalars: tests/unicode_string_scalars::s126_char_at_k0]
 
 Primitive types follow the same import rules as other names in the `primitives` module (see [§8.9.1](08-modules.md#891-the-primitives-module)). Bare-name references (e.g., `:Int`) MUST come into scope through either prelude re-export or an explicit import (e.g., `(import [primitives [Int Bool Float String]])`); otherwise they are a compile-time "unknown type" error. Fully-qualified references (e.g., `:primitives/Int`) are always available regardless of imports. [S70]
 
@@ -119,11 +121,7 @@ Result(A, B)
 
 `Result` is defined in the `primitives` module and participates in the type system as an ordinary parameterised ADT. It is **not** auto-imported into user scope: user code must import it explicitly (e.g., `(import [primitives [Result Ok Err]])`) or use qualified names (e.g., `primitives/Ok`). `catch-runtime-error` is removed (user ruling, 2026-11-15; §12.7); `Result` remains an ordinary error-value type. Both constructors carry data, so both are heap-allocated.
 
-### 3.2.6 Pair Type [Tested tests/spec_03_types::vec_as_function_return_type]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+### 3.2.6 Pair Type [Tested+Neg tests/spec_03_types::s126_pair_heterogeneous_fields_all_modes, tests/spec_03_types::s126_pair_requires_import_control — fields of two types construct and destructure in order in every mode, and a swap's type and value; an unimported bare `Pair` is refused and constructs after the import]
 
 ```
 Pair(A, B)
@@ -142,7 +140,7 @@ Pair(A, B)
 
 `Pair` is defined in the `primitives` module and participates in the type system as an ordinary parameterised ADT. It is **not** auto-imported: user code must import it explicitly (e.g., `(import [primitives [Pair]])`) or use qualified names (e.g., `primitives/Pair`). It is the element type of the `discover-tests` result `(Vec (Pair String (Fn [] (Option String))))` (see [Appendix A.3](appendix-a-builtins.md#test-discovery-and-error-capture)) — each pair carries a test's fully-qualified name and its late-bound callable.
 
-A test function is any zero-argument function whose name begins with `test-` and whose type is exactly `(Fn [] (Option String))`. `None` indicates pass; `Some(reason)` indicates failure with a human-readable reason. The REPL's test commands and `--test` discover and run tests with the compiler's own runner; in the REPL, a program can also compose discovery and execution from ordinary code over `discover-tests` (a panic ends the process; user ruling, 2026-11-15) (see [Appendix A.3](appendix-a-builtins.md#test-discovery-and-error-capture) and [repl/spec/16-test-discovery.md §16](../repl/spec/16-test-discovery.md#16-test-discovery-and-execution)); there is no dedicated test-result type.
+A test function is any zero-argument function whose name begins with `test-` and whose type is exactly `(Fn [] (Option String))`. `None` indicates pass; `Some(reason)` indicates failure with a human-readable reason. The REPL's test commands and `--test` discover and run tests with the compiler's own runner; in the REPL, a program can also compose discovery and execution from ordinary code over `discover-tests` (see [Appendix A.3](appendix-a-builtins.md#test-discovery-and-error-capture) and [repl/spec/16-test-discovery.md §16](../repl/spec/16-test-discovery.md#16-test-discovery-and-execution)); there is no dedicated test-result type.
 
 ### 3.2.7 Vec Type [Tested crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_applied_builtin_vec_one_arg, crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_applied_builtin_vec_wrong_arity]
 

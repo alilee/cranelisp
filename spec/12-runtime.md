@@ -108,7 +108,7 @@ When a top-level function is used as a value (passed as an argument, stored in a
 
 ## 12.3 Memory Management [Tested]
 
-### 12.3.1 Requirements [S124 — partial: a value the caller owns, passed to a platform function, is never released: tests/spec_10_io::s124_print_balance_literal_run, tests/spec_10_io::s124_print_balance_literal_link, tests/spec_10_io::s124_print_balance_concat_run, tests/spec_10_io::s124_print_balance_concat_link and tests/exemplar_ownership_residue_s116::sudoku_warm_serial_solve_retains_nothing fail (ACT-1018). Tested tests/spec_12_runtime::string_literal_alloc_drop_balanced, tests/shadowed_param_reach_stale_rc_dec::binder_rename_must_not_change_rc_counters, tests/same_form_rebinding::tail_transfer_releases_the_displaced_same_name_binder_run_and_link, tests/par_cont_capture_consuming_use::par_continuation_heap_capture_survives_consuming_uses]
+### 12.3.1 Requirements [S126 — partial: a value the caller owns, passed to a platform function, is freed by the platform crate outside the host allocator's count, so these absolute-balance cells fail without showing a leak (S126 evidence delta §2; the S124 reading "never released" is withdrawn): tests/spec_10_io::s124_print_balance_literal_run, tests/spec_10_io::s124_print_balance_literal_link, tests/spec_10_io::s124_print_balance_concat_run, tests/spec_10_io::s124_print_balance_concat_link and tests/exemplar_ownership_residue_s116::sudoku_warm_serial_solve_retains_nothing fail (ACT-1018). Tested tests/spec_12_runtime::string_literal_alloc_drop_balanced, tests/shadowed_param_reach_stale_rc_dec::binder_rename_must_not_change_rc_counters, tests/same_form_rebinding::tail_transfer_releases_the_displaced_same_name_binder_run_and_link, tests/par_cont_capture_consuming_use::par_continuation_heap_capture_survives_consuming_uses]
 
 A conforming implementation MUST satisfy the following:
 
@@ -131,17 +131,13 @@ The implementation MAY use any memory management strategy:
 - **Region-based allocation**: Group allocations by lifetime.
 - **Hybrid approaches**: Any combination of the above.
 
-### 12.3.3 Vec Copy-on-Write [Tested tests/spec_12_runtime::vec_set_cow_preserves_original]
+### 12.3.3 Vec Copy-on-Write [Tested+Neg tests/robust_primitive_results::s126_vset_some_pure_run, tests/robust_primitive_results::s126_vset_some_pure_link, tests/robust_primitive_results::s126_vset_some_pure_repl, tests/robust_primitive_results::s126_vset_some_unique_value, tests/robust_primitive_results::s126_vset_none_shared_run, tests/robust_primitive_results::s126_vset_shared_none_balance, tests/robust_primitive_results::s126_vset_linear_reuse_and_copy_control, tests/spec_12_runtime::vec_set_cow_preserves_original — a successful update leaves another holder's vector unchanged and a unique one correct; `None` for −1, the length and past it; in-place reuse is invisible and its copying twin is detected]
 
-Vec operations (`vec-set`, `vec-push`) return a new Vec value. The implementation MAY optimize by mutating the backing storage in place when the Vec has a single owner. This is semantically invisible — the caller observes pure functional behavior regardless.
+A successful `primitives/vec-set` returns `Some` of the updated Vec; an index below zero or at least the vector length returns `None`. Its type is `(Fn [(Vec a) Int a] (Option (Vec a)))`. The implementation MAY optimize by mutating the backing storage in place when the Vec has a single owner. This is semantically invisible — the caller observes pure functional behavior regardless.
 
 ## 12.4 Evaluation Order [S124 — rollup / partial; was Tested (evidence delta §14.14, row 78)]
 
-### 12.4.1 Strict Evaluation [S124 — partial / insufficient former witness; was Tested tests/spec_04_expressions::application_chained (evidence delta §14.14, row 79)]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+### 12.4.1 Strict Evaluation [Tested tests/spec_04_expressions::application_chained]
 
 Cranelisp uses **strict (eager) evaluation**. All sub-expressions are fully evaluated before their results are used. Specifically:
 
@@ -150,17 +146,13 @@ Cranelisp uses **strict (eager) evaluation**. All sub-expressions are fully eval
 - Both branches of `if` exist but only the selected branch is evaluated.
 - `match` arms are tested top-to-bottom; only the first matching arm's body is evaluated.
 
-The left-to-right ordering of `let` bindings and function arguments is the **observable** evaluation order: it is the order that constrains effect sequencing, and a conforming implementation MUST *behave as if* it holds. Because cranelisp arguments and binding values are pure — effects are sequenced through `IO`/`primitives/bind` (see [§10.12](10-io.md#1012-automatic-io-scheduling)), never through raw argument or binding evaluation — the order in which *independent* pure sub-expressions are actually evaluated is unobservable. An implementation MAY therefore evaluate them concurrently or out of order under the lenient permission of [§12.4.3](#1243-lenient-evaluation) without weakening this left-to-right guarantee. Concurrent panic reporting follows §12.4.3 (user ruling, 2026-11-15). [S124 — partial; was S92 (evidence delta §14.14, row 80)]
+The left-to-right ordering of `let` bindings and function arguments is the **observable** evaluation order: it is the order that constrains effect sequencing, and a conforming implementation MUST *behave as if* it holds. Because cranelisp arguments and binding values are pure — effects are sequenced through `IO`/`primitives/bind` (see [§10.12](10-io.md#1012-automatic-io-scheduling)), never through raw argument or binding evaluation — the order in which *independent* pure sub-expressions are actually evaluated is unobservable. An implementation MAY therefore evaluate them concurrently or out of order under the lenient permission of [§12.4.3](#1243-lenient-evaluation) without weakening this left-to-right guarantee. [S124 — partial; was S92 (evidence delta §14.14, row 80)]
 
 ### 12.4.2 Lazy Sequences [Tested tests/spec_12_runtime::lazy_stream_take_from_infinite_terminates_with_demanded_element, tests/spec_12_runtime::lazy_stream_construction_does_not_force_tail — S124 re-judgment: retains core lazy-ADT behavior (evidence delta §14.14, row 81)]
 
 User or library ADTs can provide lazy sequences through thunks (zero-argument closures), as the illustrative `Seq` in §4.11 does. The language does not require a `Seq` type. Laziness is explicit and user-controlled — it is NOT a property of the evaluation model itself.
 
-### 12.4.3 Lenient Evaluation [Tested+Neg tests/spec_12_runtime::lenient_no_lenient_env_var_preserves_correctness, tests/spec_12_runtime::apply_arg_single_expensive_preserves_result_parity, tests/spec_12_runtime::apply_arg_panic_exits_run, tests/spec_12_runtime::apply_arg_dual_panic_exits_with_one_report, tests/concurrency_spark::dependent_spark_dependency_panic_exits_run, tests/spec_12_runtime::lenient_binding_panic_not_swallowed_neg, tests/trace::trace_records_every_call_of_spark_admitted_callee, tests/trace::s124_1038_untraced_sparks_control — the panic rule's sparked cells each have a non-panicking twin that spawns (`tests/spec_12_runtime::apply_arg_non_panicking_twins_spawn`, `tests/concurrency_spark::dependent_spark_non_panicking_twin_spawns`); the two-panic cell accepts either message and rejects two reports; the strict-trace exception: a trace declines sparks and records every frame, and its untraced twin spawns — S124 re-judgment: retains clauses with gaps (evidence delta §14.14, row 82)]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+### 12.4.3 Lenient Evaluation [Tested tests/spec_12_runtime::lenient_no_lenient_env_var_preserves_correctness, tests/spec_12_runtime::apply_arg_single_expensive_preserves_result_parity, tests/trace::trace_records_every_call_of_spark_admitted_callee, tests/trace::s124_1038_untraced_sparks_control, tests/spec_12_runtime::apply_arg_non_panicking_twins_spawn, tests/concurrency_spark::dependent_spark_non_panicking_twin_spawns — parity with serial evaluation and the spark arm reached; no cell remains for the retired panic policy, and the failure-value sentence states no observable of its own]
 
 Except within the strict dynamic extent of a trace ([§4.12.2](04-expressions.md#4122-semantics)), an implementation MUST evaluate independent `let` bindings in parallel where a cost heuristic determines it is beneficial, and MAY likewise evaluate independent arguments of a function application in parallel under the same heuristic. This is called **lenient evaluation**. Because all binding expressions in a `let` and all argument expressions in an application are pure (effects are sequenced through `IO`/`primitives/bind`, never through raw binding or argument evaluation — see [§10.12](10-io.md#1012-automatic-io-scheduling)), evaluating independent sub-expressions concurrently produces the same result as sequential left-to-right evaluation — the non-determinism in evaluation order is not observable. The permission is granted precisely *because* it is unobservable: a conforming implementation that evaluates everything sequentially left-to-right also conforms. [S124 — partial / changed permission; was S92 (evidence delta §14.14, row 83)]
 
@@ -168,15 +160,11 @@ A `let` binding is independent if its free variables do not include any name bou
 
 Lenient evaluation is semantically transparent — programs MUST NOT depend on whether any particular binding or argument is parallelized. An implementation MAY provide an opt-out mechanism (e.g., an environment variable) for debugging purposes.
 
-**Panic rule (user ruling, 2026-11-15).** A panic in any binding, argument, worker, structured IO branch or detached strand ends the process under §12.7. It is neither propagated to a join nor recovered. If concurrent computations panic, only the first panic to reach the exit path is reported; which concurrent panic reaches it first is unspecified (user ruling, 2026-11-15).
+Failure values are ordinary results under the error model of §12.7; parallel scheduling does not introduce a runtime-panic category.
 
-Detached execution and cancellation retain their timing and value semantics (§10.12.7–§10.12.9). Cancellation itself is not a panic; a panic that actually occurs is governed by §12.7.
+Detached execution and cancellation retain their timing and value semantics (§10.12.7–§10.12.9).
 
 ### 12.4.4 Structured Control Combinators and Cancellation [Uncovered S122]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
 
 The language provides `primitives/select`, `primitives/sleep` and **structured cancellation** ([§10.12.9](10-io.md#10129-structured-cancellation)). The library derivations `race` and `timeout` illustrate their composition ([§10.12.8](10-io.md#10128-structured-control-combinators--race--select--timeout)). This subsection pins the core operations' **typing** and **runtime semantics**; §10.12.8–§10.12.10 state the user-observable contract.
 
@@ -191,17 +179,17 @@ timeout : forall a.   Int -> IO a -> IO (Option a)
 
 `race`/`select` are homogeneous: the competing branches share one result type `a`, and the combinator returns that `a` (the winner's value). A program that must distinguish *which* branch won encodes the discriminant in `a` (§10.12.8 item 3). `timeout` wraps the result in `Option` to carry the timer-fired outcome (`None`).
 
-**Collection and duration units.** `select` takes a `Vec (IO a)` — the `[..]` literal of §10.12.8 is a `Vec`, not the `Nil`/`Cons` `List` ADT. Durations are plain `Int` **milliseconds**: `sleep : Int -> IO Int` parks for the given number of milliseconds and resumes with `0`, and `timeout`'s deadline is likewise an `Int` count of milliseconds (§10.12.8 "Duration unit"). The language has no dedicated `Duration` type. An **empty** `select` (`(select [])`) has no branch that can win; the runtime MUST raise a runtime panic (§12.7.2) — "select over empty collection" — rather than return a synthesised value, which at a heap-typed `a` would be an unsound null (§10.12.8 "Empty `select`"). The panic ends the process in every mode (§12.7; user ruling, 2026-11-15).
+**Collection and duration units.** `select` takes a `Vec (IO a)` — the `[..]` literal of §10.12.8 is a `Vec`, not the `Nil`/`Cons` `List` ADT. Durations are plain `Int` **milliseconds**: `sleep : Int -> IO Int` parks for the given number of milliseconds and resumes with `0`, and `timeout`'s deadline is likewise an `Int` count of milliseconds (§10.12.8 "Duration unit"). The language has no dedicated `Duration` type. The signature remains `Vec (IO a) -> IO a`. Empty input never completes and remains cancellable by its enclosing context (§10.12.8).
 
 **Construction is pure; the composed effect runs at the trampoline.** Applying a combinator builds an IO value and runs nothing — consistent with the laziness of `IO` everywhere (§10.3). The concurrent composition executes only when the resulting `IO` is sequenced into the program's effect (via `primitives/bind`) and reaches the trampoline, which executes the composition by running the branches concurrently on the same execution substrate as automatic parallel composition (§10.12.5, §10.12.6) and resolving to the winner. The mechanism is implementation-internal and not prescribed (§10.12.5): a conforming implementation maps `race`/`select` onto its substrate's first-completion primitive and the library `timeout` derives its behavior by selecting between a tagged effect and a tagged timer (§10.12.8).
 
 **Cancellation follows the program's effect structure — it is not a user primitive.** There is no `cancel` function and no user-installable cancellation handler. An in-flight effect is cancelled exactly when the cancellation context it executes in is cancelled ([§10.12.9](10-io.md#10129-structured-cancellation)): because its `primitives/select` branch loses or because an enclosing context is cancelled. Library `race` and `timeout` inherit these rules from their `select` composition. This includes every detached strand launched within that context ([§10.12.7](10-io.md#10127-launch-and-continue-detached-effects) item 5), independent of whether the runtime ran a given eligible effect detached, inline or on a worker. Function return and normal completion cancel nothing. The runtime realises cancellation by **dropping the in-flight effect's future**; that drop is what discharges the §10.12.9 obligations:
 
 1. **Resource release on drop.** Dropping a cancelled effect's future MUST release every resource it held: an acquired resource-capacity **permit** (§10.12.4.1) returns to its token pool, and any registered reactor interest (an fd-readiness wait, a timer) is deregistered. This is the runtime obligation underneath §10.12.9 item 1 — a permit freed by cancellation MUST become claimable by an effect parked on that token, and a cancelled effect parked *awaiting* a permit MUST be removed from the pool's wait queue so it cannot strand a later release. Cancellation under volume (a long-running server cancelling per-request work) MUST NOT leak permits or reactor registrations.
-2. **No completion side-effect; no fault.** A dropped effect does not run to its completion side-effect (§10.12.9 item 2) and does not itself raise a runtime panic (§10.12.9 item 3). Side-effects already performed before the drop point are **not** rolled back.
+2. **No completion side-effect; no fault.** A dropped effect does not run to its completion side-effect (§10.12.9 item 2); cancellation is silent at the value level (§10.12.9 item 3). Side-effects already performed before the drop point are **not** rolled back.
 3. **Drop glue runs.** The cancelled computation's live heap values are released through ordinary drop glue (§12.7) as its future is dropped; reference counts are decremented exactly as on normal completion (§10.12.9 item 4).
 
-**Interaction with the sequential-equivalence guarantee.** Cancellation is the **explicit-control** half of the concurrency model, the peer of the detached strand (§10.12.7). It is deliberately **outside** the §12.4.3 structured-join guarantee: a cancelled branch produces no value to join and no completion side-effect, so the set of effects a `race`/`timeout` performs is not the same as running every branch to completion sequentially. This is the program's explicit choice (the whole point of the combinator) and does not weaken the inferred half — the auto-IO scheduling of §10.12.1–§10.12.5 remains observationally identical to sequential execution. Panic termination is governed separately by §12.7 (user ruling, 2026-11-15).
+**Interaction with the sequential-equivalence guarantee.** Cancellation is the **explicit-control** half of the concurrency model, the peer of the detached strand (§10.12.7). It is deliberately **outside** the §12.4.3 structured-join guarantee: a cancelled branch produces no value to join and no completion side-effect, so the set of effects a `race`/`timeout` performs is not the same as running every branch to completion sequentially. This is the program's explicit choice (the whole point of the combinator) and does not weaken the inferred half — the auto-IO scheduling of §10.12.1–§10.12.5 remains observationally identical to sequential execution.
 
 ## 12.5 Tail Call Optimization [Tested+Neg tests/spec_12_runtime.rs::tco_deep_countdown, tests/spec_12_runtime.rs::tco_match_tail_position, tests/spec_12_runtime.rs::tco_accumulator, tests/spec_12_runtime.rs::tco_let_body_tail_position, tests/spec_12_runtime.rs::tco_non_tail_recursion_unchanged — S124 re-judgment: retains selected tails / partial total (evidence delta §14.14, row 85)]
 
@@ -232,13 +220,11 @@ In batch mode, a program MUST define a function named `main` with no parameters 
 
 This rule does not apply under `--test`, which neither requires nor calls `main`; a `main` that is present compiles as an ordinary definition ([REPL §0.2.2](../repl/spec/00-cli-invocation.md#022-test-mode---test-s122)). [S122]
 
-## 12.7 Error Model [Partial — the stack-overflow row, float division by zero and §12.7.7 are untested; see the subsections]
+## 12.7 Error Model [S126 — partial rollup: float division by zero (§12.7.3) has no cell; §12.7.6 and §12.7.8 are statements with no cell; see the subsections]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+Operation failures are represented by values and types. Every primitive offered by the language MUST be robust: an operation's failure MUST NOT crash the process and MUST be reported through its type. Runtime panics are not a language category. Compile-time errors remain distinct (§12.7.1); resource exhaustion and compiler/runtime defects are governed by §12.7.5 and §12.7.8.
 
-Cranelisp distinguishes two error categories: **compile-time errors** (detected before execution) and **runtime panics** (detected during execution). There is no exception mechanism, no user-exposed `try`/`catch`, and no `Result`-based error propagation for runtime faults. Runtime panics **end the process in every mode**, including the REPL (user ruling, 2026-11-15).
+Authority: [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap), user ruling of 2026-11-28; wrapping arithmetic is further settled by the 2026-11-29 ruling recorded in §12.7.3.
 
 ### 12.7.1 Compile-Time Errors [Tested]
 
@@ -252,173 +238,75 @@ The following are compile-time errors:
 
 **User ruling, 2026-11-15.** A call to a symbol left broken by a redefinition MUST be refused at compile time, before the call executes. This does not authorize creating broken symbols where the guarded-publication rules of REPL §18 prohibit them.
 
-### 12.7.2 Runtime Panics [Tested+Neg tests/spec_12_runtime::callee_panic_with_scalar_result_stops_the_calling_loop, tests/spec_12_runtime::callee_panic_message_is_not_replaced_by_callers_later_panic_in_every_mode, tests/spec_09_macros::runtime_error_during_expansion_clean_report, tests/spec_10_io::auto_io_par_branch_panic_exits_neg, tests/test_runner.rs::panicking_test_does_not_end_run_or_repl, tests/spec_12_runtime::removed_catch_runtime_error_is_unbound_in_every_mode, tests/spec_12_runtime::callee_in_range_scalar_result_loop_terminates_control — no caller resumes past a callee's panic; a macro-expansion, `Par`-branch and `--test` child panic each end their process; `catch-runtime-error` is unbound in every mode. Callees, workers, IO and detached strands are evidenced at §12.4.3, §12.7.6, §12.7.8 and §12.7.9]
+### 12.7.2 Runtime Panics [Tested tests/spec_12_runtime::removed_catch_runtime_error_is_unbound_in_every_mode — `catch-runtime-error` is unbound in every mode. The absence of a panic mechanism is held by §12.7.2.1's robust results and §12.7.7]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+The language has no runtime-panic reporting, termination or recovery mechanism. Robust operations return their success or failure as values under §12.7. The former process-ending panic contract does not apply in the REPL, batch execution, linked executables, test children or macro expansion.
 
-**User ruling, 2026-11-15.** A runtime panic MUST report its message and terminate the process. This applies in the REPL, `--run`, `--test` and linked executables, including panics in callees, workers, IO execution, detached strands and macro expansion. The `runtime/panic` intrinsic never returns. No caller resumes with a placeholder value; there is no panic propagation or recovery. `catch-runtime-error` is removed.
+`catch-runtime-error` is not offered.
 
-Programs avoid panics through checked operations returning `Option`; checked integer division is specified in §12.7.3.
+#### 12.7.2.1 Panic Sources [Tested+Neg tests/robust_primitive_results::s126_div_direct_run, tests/robust_primitive_results::s126_div_value_link, tests/robust_primitive_results::s126_div_partial_repl, tests/robust_primitive_results::s126_vget_int_direct_run, tests/robust_primitive_results::s126_vget_string_direct_link, tests/robust_primitive_results::s126_vget_nullary_value_repl, tests/robust_primitive_results::s126_vget_string_some_balance, tests/robust_primitive_results::s126_vget_string_none_balance, tests/robust_primitive_results::s126_vset_none_unique_run, tests/robust_primitive_results::s126_vset_none_shared_link, tests/robust_primitive_results::s126_vset_shared_none_balance, tests/spec_12_runtime::vec_set_in_range_index_writes_without_panic_neg — each interface's `Some` and `None` arms by direct call, value and partial application in every mode, with marginal balance; empty `select`: §10.12.8; stack exhaustion: §12.7.5]
 
-#### 12.7.2.1 Panic Sources [S122 — partial: the stack-overflow row is untested; see the rows]
+The robust primitive interfaces are:
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-The following conditions cause a runtime panic:
-
-| Condition | Message | Notes |
+| Primitive | Type | Result |
 |---|---|---|
-| Non-exhaustive match | `"match failed"` | All match arms tested, none matched [S125 — unreachable: exhaustiveness checking admits no incomplete match once `IO` has no constructors (§10.1), so no accepted program reaches this source; whether the row stands is with `spec`. Its former cells, tests/spec_12_runtime::panic_sources_report_exact_messages_run's IO leg and matched_io_value_has_no_match_panic_control, are retired] |
-| Integer division by zero | `"division by zero"` | `div-i64` with zero divisor [Tested+Neg tests/spec_12_runtime::panic_sources_report_exact_messages_run, tests/spec_12_runtime::integer_div_min_by_one_does_not_panic_control] |
-| Vec index out of bounds | `"vec-get: index out of bounds"` | `vec-get` or `vec-set` with index < 0 or >= length [Tested+Neg tests/spec_12_runtime::vec_get_index_past_length_panics_and_exits, tests/spec_12_runtime::vec_set_negative_index_on_unique_vec_panics, tests/spec_12_runtime::vec_set_index_equal_to_length_on_unique_vec_panics, tests/spec_12_runtime::vec_set_index_past_length_on_shared_vec_panics, tests/spec_12_runtime::vec_set_dynamic_out_of_range_index_panics_in_every_mode, tests/spec_12_runtime::vec_set_in_range_index_writes_without_panic_neg] |
-| Stack overflow | Implementation-defined message | Exhaustion of the call stack (e.g., unbounded recursion without TCO) [S125 — nonconforming, RED tests/spec_12_runtime::s125_stack_exhaustion_run_reports_runtime_panic, tests/spec_12_runtime::s125_stack_exhaustion_repl_reports_runtime_panic_without_resuming, tests/spec_12_runtime::s125_stack_exhaustion_macro_clause_reports_runtime_panic, tests/spec_12_runtime::s125_stack_exhaustion_link_reports_runtime_panic, tests/spec_12_runtime::s125_stack_exhaustion_after_platform_print_reports_runtime_panic: the process aborts on a signal with the Rust runtime's message under `--run`, in the REPL and in a macro clause, and a linked executable dies on `SIGSEGV` with no output; control tests/spec_12_runtime::s125_stack_exhaustion_shallow_control_completes_in_every_mode (S125 evidence delta §29.2)] |
+| `primitives/div-i64` | `(Fn [Int Int] (Option Int))` | `None` for a zero divisor or `Int.MIN / -1`; otherwise `Some` of the quotient truncated toward zero (§12.7.3). |
+| `primitives/vec-get` | `(Fn [(Vec a) Int] (Option a))` | `Some` of the indexed element; `None` for an index below zero or at least the vector length. |
+| `primitives/vec-set` | `(Fn [(Vec a) Int a] (Option (Vec a)))` | `Some` of the updated vector; `None` for an index below zero or at least the vector length. Failure does not return the original vector. The update is pure (§12.3.3). |
 
-#### 12.7.2.2 Conditions That Are NOT Panics
+Empty `select` never completes and remains cancellable (§10.12.8). A generated match safety net is not required (§6.5.3). Stack exhaustion is governed by §12.7.5.
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+#### 12.7.2.2 Conditions That Are NOT Panics [Tested tests/spec_12_runtime::integer_overflow_wraps_silently, tests/spec_appendix_a_builtins::primitive_parse_int_valid]
 
-| Condition | Behavior | Rationale |
-|---|---|---|
-| Integer overflow | Silent wraparound (two's complement) | Specified behavior, not an error. `Int` values are 64-bit two's complement; `add-i64`, `sub-i64`, `mul-i64` wrap on overflow. [Tested tests/spec_12_runtime::integer_overflow_wraps_silently] |
-| Float division by zero | IEEE 754 result (`Inf`, `-Inf`, or `NaN`) | Follows IEEE 754 semantics. NOT a panic. [S18] |
-| `parse-int` with invalid input | Returns `None` | Parsing failure is a normal `Option` result, not an error. [Tested tests/spec_appendix_a_builtins::primitive_parse_int_valid] |
-| IO operation failure | Platform-defined `IO` result | See §12.7.6. |
+Defined arithmetic results and typed failure values follow §12.7.3. Invalid input to `parse-int` returns `None`. Platform-operation results are the platform designer's responsibility (§12.7.6).
 
-### 12.7.3 Arithmetic Policy [Tested+Neg tests/spec_12_runtime::panic_sources_report_exact_messages_run, tests/spec_12_runtime::integer_div_min_by_neg_one_wraps_without_panic, tests/spec_12_runtime::integer_div_value_use_min_by_neg_one_wraps_without_panic, tests/spec_12_runtime::integer_div_min_by_one_does_not_panic_control, tests/spec_12_runtime::integer_div_value_use_min_by_one_does_not_panic_control, tests/spec_12_runtime::checked_quot_returns_option_without_panicking_run, tests/spec_12_runtime::checked_quot_repl_displays_option_int_without_panicking, tests/spec_12_runtime::integer_overflow_wraps_silently — zero division panics; `Int.MIN / -1` wraps to `Int.MIN` in direct and function-value calls in every mode; `checked-quot` gives `None` for both failure cases and truncates toward zero. Modulo is not provided; float rules are untested]
+### 12.7.3 Arithmetic Policy [S126 — partial. Tested+Neg tests/robust_primitive_results::s126_div_direct_run, tests/robust_primitive_results::s126_div_direct_link, tests/robust_primitive_results::s126_div_direct_repl, tests/robust_primitive_results::s126_checked_quot_is_unbound_run, tests/robust_primitive_results::s126_checked_quot_is_unbound_link, tests/robust_primitive_results::s126_checked_quot_is_unbound_repl, tests/spec_12_runtime::integer_overflow_wraps_silently, tests/spec_12_runtime::integer_underflow_wraps_silently — truncation toward zero, `None` for a zero divisor and `Int.MIN / -1`, no `checked-quot`, wrapping addition and subtraction. tests/spec_12_runtime::s126_float_division_zero_ieee_all_modes — float division by zero gives `Inf`, `-Inf` with a negative-zero divisor, and `NaN`, from literals and from parameters, in every mode]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+Primitive operations follow the behavior of the corresponding Cranelift operation (equivalently x86-64), unless it would fault; faulting cases MUST be reported through the result type. This behavior does not vary by target. Additional checks are the caller’s responsibility when required.
 
-Cranelisp uses **wrapping integer arithmetic**; integer division panics on a zero divisor. Checked operations returning `Option` are the panic-avoidance surface (§12.7.2):
+- **Integer addition, subtraction and multiplication** (`add-i64`, `sub-i64`, `mul-i64`) retain type `(Fn [Int Int] Int)` and use two's complement wrapping. Wrapping is defined behavior, not failure (user ruling, 2026-11-29). `Int` is signed 64-bit two's complement (§12.1.1).
+- **Integer division.** `primitives/div-i64 : (Fn [Int Int] (Option Int))` follows §12.7.2.1. Both a zero divisor and `Int.MIN / -1` return `None`; every successful quotient truncates toward zero. There is no `primitives/checked-quot` entry.
+- **Float arithmetic** follows IEEE 754 semantics throughout. Division by zero produces `Inf`, `-Inf` or `NaN` according to the operands.
 
-- **Integer addition, subtraction, multiplication**: Use two's complement wrapping. No overflow detection. This matches the `Int` type definition (signed 64-bit two's complement, §12.1.1). Programs that need overflow detection MUST implement it in user code (e.g., checking operand signs and comparing with the result).
+### 12.7.4 REPL vs Batch Error Behavior [Uncovered S126 — a statement with no observable of its own: the typed-failure model applies in every mode, held by §12.7.2.1's cells in Run, Link and the REPL]
 
-- **Integer division** (`div-i64`; user ruling, 2026-11-15): A divisor of zero causes a runtime panic. Division of `Int.MIN` by `-1` wraps to `Int.MIN` by the same two's complement rule as integer addition, subtraction and multiplication; it does not panic. All other integer divisions truncate toward zero.
+The typed-failure model of §12.7 applies in every execution mode. There is no separate panic outcome for any mode.
 
-- **Checked integer quotient (user ruling, 2026-11-15).** The compiler primitive `primitives/checked-quot` has type `(Fn [Int Int] (Option Int))`. It returns `None` for a zero divisor or `Int.MIN` divided by `-1`, and `Some` of the quotient truncated toward zero otherwise. These failure cases do not panic.
+#### 12.7.4.1 REPL Mode [Uncovered S126 — a statement with no observable of its own: a typed failure displays as any value (REPL §1); §12.7.2.1's REPL cells hold it]
 
-- **Float arithmetic**: Follows IEEE 754 semantics throughout. Division by zero produces `Inf`, `-Inf`, or `NaN` depending on the operands. Float operations NEVER panic.
+A primitive's typed failure is an ordinary result. The REPL displays values under [REPL §1](../repl/spec/01-display-format.md); compiler and command errors follow [REPL §5](../repl/spec/05-error-presentation.md). Exhaustion and defects follow §12.7.5 and §12.7.8.
 
-- **Modulo/remainder**: If provided, follows the same policy as integer division — zero divisor causes a runtime panic.
+#### 12.7.4.2 Batch Mode [Tested tests/spec_12_runtime::clean_program_produces_no_error_in_run_mode — batch and linked execution share the robust contracts, held by §12.7.2.1's Run and Link cells]
 
-### 12.7.4 REPL vs Batch Error Behavior [Tested+Neg — see 12.7.4.1 and 12.7.4.2; the shared exit checker's detection proof is tests/spec_12_runtime::panic_exit_checker_rejects_wrong_reports_and_resumption]
+Batch and linked execution use the same robust primitive contracts as the REPL. Exhaustion and defects follow §12.7.5 and §12.7.8.
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+### 12.7.5 Error Message Format [S126 — partial. Stack exhaustion and failed allocation: Tested+Neg tests/spec_12_runtime::s125_stack_exhaustion_run_reports_stack_exhausted, tests/spec_12_runtime::s125_stack_exhaustion_repl_reports_stack_exhausted, tests/spec_12_runtime::s125_stack_exhaustion_macro_clause_reports_stack_exhausted, tests/spec_12_runtime::s125_stack_exhaustion_link_reports_stack_exhausted, tests/spec_12_runtime::s125_stack_exhaustion_after_platform_print_reports_stack_exhausted, tests/process_resource_failures::s126_allocation_failure_run_names_cause, tests/process_resource_failures::s126_allocation_failure_link_names_cause — one cause line, a signal or non-zero ending, and no report from tests/spec_12_runtime::s125_stack_exhaustion_shallow_control_completes_in_every_mode; aarch64 Linux only (S126 evidence delta §16.4). The deadlock paragraph is not built: ACT-1118]
 
-**User ruling, 2026-11-15.** All execution modes obey §12.7.2.
+On stack exhaustion or failed allocation, the implementation SHOULD emit a one-line diagnostic naming the cause, where the platform permits, at no cost to execution that does not fail. An operating-system out-of-memory kill, such as Linux overcommit followed by `SIGKILL`, is a limit where no diagnostic can be emitted. This is not a runtime panic and does not create a general graceful-crash guarantee.
 
-#### 12.7.4.1 REPL Mode [Tested+Neg tests/spec_12_runtime::vec_get_index_past_length_panics_and_exits, tests/platform_errors::platform_dispatch_fault_exits_repl, tests/panic_streams::prior_repl_result_and_print_precede_panic_on_merged_pipe — the REPL exits non-zero after the report, evaluates no later form and prints no further prompt]
+The diagnostic names the cause on stderr; no exact wording is required. The process may end by signal or non-zero exit status, with no recovery guarantee. The SHOULD applies in whichever execution modes a mechanism meeting the zero-runtime-cost bound reaches; it does not require adding runtime work to cover further modes. For processor exceptions, only mechanisms with zero runtime cost on execution that does not fail are required. Failed allocation may end by signal; a null allocation does not require recovery.
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+When nothing can make progress — no runnable strand, no pending IO and no armed timer — the runtime SHOULD, where the platform permits and at no cost to non-stalled execution, exit with a one-line deadlock diagnostic. Its text names the cause on stderr, and its ending follows the same signal-or-non-zero-status rule.
 
-A runtime panic ends the REPL process after reporting the panic message. The REPL MUST NOT re-prompt or evaluate later input after the panic.
+### 12.7.6 Interaction with IO Model [Uncovered S126 — a statement with no observable. The dispatch-fault cells of tests/platform_errors are a safety fence on process lifecycle §1.8, not evidence for this subsection]
 
-#### 12.7.4.2 Batch Mode [Tested+Neg tests/spec_12_runtime::uncaught_runtime_panic_surfaces_message_and_clean_exit_run, tests/spec_12_runtime::uncaught_runtime_panic_surfaces_message_and_clean_exit_link, tests/spec_12_runtime::runtime_panic_in_io_continuation_surfaces_run, tests/spec_12_runtime::clean_program_produces_no_error_in_run_mode]
+Graceful failure in platform code is the platform designer's responsibility. The pure language assumes it and does not guard against platform failure. A platform's result type carries its own failure policy.
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+The reference implementation's dispatch-fault report is implementation behavior, not a language reporting, exit or recovery requirement.
 
-In batch and linked execution, a runtime panic terminates the process with a non-zero exit code. The implementation MUST print the panic message to stderr before exiting.
+### 12.7.7 No User-Exposed Panic Mechanism [Tested+Neg tests/robust_primitive_results::s126_no_raise_names_run, tests/robust_primitive_results::s126_no_raise_names_link, tests/robust_primitive_results::s126_no_raise_names_repl — `panic`, `error`, `throw` and `raise` are unbound without a prelude in every mode]
 
-### 12.7.5 Error Message Format [Tested+Neg tests/spec_12_runtime::uncaught_panic_report_is_not_a_codegen_error_run, tests/spec_12_runtime::uncaught_panic_report_is_not_a_codegen_error_link_control, tests/spec_12_runtime::vec_get_index_past_length_panics_and_exits, tests/spec_09_macros::runtime_error_during_expansion_clean_report, tests/spec_12_runtime::panic_exit_checker_rejects_wrong_reports_and_resumption — exactly one stderr line, prefixed, in the REPL, `--run`, `--link` and macro expansion, never on stdout and never a codegen error; the located form is accepted, not required]
+There is no `panic`, `error`, `throw` or `raise` special form or function available to user code. Programs signal operation failures through values and types, for example `Option` or `Result` (§3.2), under §12.7.
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
+### 12.7.8 Implementation Requirements [Uncovered S126 — a permission and a future requirement, with no observable]
 
-**User ruling, 2026-11-15.** In every mode, including the REPL and macro expansion, a runtime panic MUST be reported once as plain text on stderr, with this prefix:
+A compiler or runtime defect MAY end the process on its signal, without a language reporting or recovery guarantee. This includes otherwise unspecified hardware traps in compiled macro clauses.
 
-```
-error: runtime panic: <message>
-```
+No unchecked primitives are offered now. Primitives named `unchecked-…`, permitting undefined behavior including a crash to the operating system, are a future requirement for use cases demanding the last few cycles. Selecting them places responsibility on the programmer. A warning on every function from which one is reachable through its calls is a future requirement together with those primitives. Recursion alone does not trigger that future warning.
 
-The `<message>` is the panic source's descriptive string (e.g., `"match failed"`, `"division by zero"`, `"vec-get: index out of bounds"`).
+### 12.7.9 Supervised Detached Strands [Uncovered S126 — a statement of the error model with no observable of its own; draining and cancellation: §10.12.7–§10.12.9]
 
-Implementations SHOULD include source location information (file and line) when available. The format for source-located panics is:
-
-```
-error: runtime panic: <file>:<line>: <message>
-```
-
-### 12.7.6 Interaction with IO Model [Tested+Neg tests/platform_errors::platform_dispatch_fault_exits_repl, tests/platform_errors::dispatch_fault_during_io_surfaces_run, tests/platform_errors::platform_dispatch_error_exits_link, tests/platform_errors::platform_dispatch_non_faulting_controls_finish, tests/spec_10_io::auto_io_par_branch_panic_exits_neg — a dispatch fault ends the process in every mode with one FQ-named, unprefixed line carrying the fault text; a `Par` branch panic ends the process. The `--test` leg is unit-pinned (src/session_v4/test_runner/child/tests.rs::a_status_fail_names_the_final_stderr_line): no eligible test can force a platform effect. The platform-failure SHOULD has no committed evidence — S124 re-judgment: retains report clauses / platform-value gap (evidence delta §14.14, row 87)] [Tested+Neg tests/platform_errors::overlapping_platform_trap_reports_fault_without_signal_death, tests/platform_errors::non_overlapping_platform_trap_reports_fault_control — a hardware trap in platform code is reported as a dispatch fault with a non-signal exit, also when a platform call that began earlier on another thread returns while the trapping call is still inside platform code, `--run`]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-Runtime panics and the IO model (§10) interact as follows:
-
-**Panics during IO trampoline execution**: When a runtime panic occurs during execution of a platform operation, the process ends under §12.7.2 (user ruling, 2026-11-15).
-
-**Platform dispatch faults (user ruling, 2026-11-15).** A fault during dispatch of a platform operation MUST end the process; it is not returned to a runner for recovery. The process MUST report the fault on one stderr line naming the fully qualified platform function and carrying the fault text, then exit with a non-zero status, not by signal. The report MUST NOT begin with `error: runtime panic: `. Connective wording is diagnostic, not fixed by this requirement. This records the [Phase 3 → 4 checkpoint ruling](../sprints/archive/sprint-123.md#user-rulings-at-the-phase-3--4-checkpoint-2026-11-15); the panic-report format of §12.7.5 does not apply to a dispatch fault.
-
-**Platform operation failures**: Platform operations (e.g., file I/O, network) that encounter recoverable errors (file not found, connection refused) SHOULD return an error-indicating value within the IO type rather than panicking. The recommended pattern is to return `IO (Option a)` or a platform-specific error ADT:
-
-```clojure
-;; Platform operation that may fail — returns None on failure
-(defn read-file [path] ...)   ; :: (Fn [String] (IO (Option String)))
-
-;; User code handles the failure case explicitly
-(primitives/bind (read-file "data.txt")
-  (fn [contents]
-    (match contents
-      [(primitives/Some text) (print text)
-       primitives/None (print "file not found")])))
-```
-
-Platform operations MUST NOT panic for expected failure modes (file not found, permission denied, network timeout). Panics from platform code are reserved for **contract violations** (null pointers, corrupted state) that indicate programming errors rather than environmental conditions.
-
-**Panics during parallel IO execution** (§10.12): A panic in any branch ends the process under §12.7.2 (user ruling, 2026-11-15).
-
-### 12.7.7 No User-Exposed Panic Mechanism [S124 — no direct witness; was S18 (evidence delta §14.14, row 88)]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-There is no `panic`, `error`, `throw`, or `raise` special form or function available to user code. User code cannot deliberately trigger a runtime panic. Runtime panics originate only from the conditions listed in §12.7.2.1.
-
-Programs that need to signal error conditions MUST use the type system:
-
-```clojure
-;; Use the compiler-seeded error-value ADTs; no library is needed.
-(import [primitives [Result Ok Err Option Some None String parse-int gt-i64]])
-
-(defn parse-config [:String s]
-  (match (parse-int s)
-    [(Some n) (if (gt-i64 n 0) (Ok n) (Err "must be positive"))
-     None (Err "not a number")]))
-```
-
-Expected failures are represented in values; a runtime panic ends the process (§12.7.2).
-
-### 12.7.8 Implementation Requirements [Tested+Neg tests/spec_12_runtime::callee_bounds_panic_with_string_consumer_is_reported, tests/spec_12_runtime::callee_division_panic_with_string_consumer_is_reported, tests/spec_12_runtime::callee_bounds_panic_with_released_string_result_is_reported, tests/spec_12_runtime::callee_vec_set_bounds_panic_with_vec_consumer_is_reported, tests/spec_12_runtime::callee_bounds_panic_through_forwarding_frame_is_reported, tests/spec_12_runtime::uncaught_callee_panic_with_string_consumer_is_reported_link, tests/spec_12_runtime::callee_in_range_get_with_string_consumer_does_not_panic_neg — a callee's panic ends the process before a heap consumer reads a sentinel, in every mode; no signal death]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-**User ruling, 2026-11-15.** A panic MUST terminate the process after reporting its message, without resuming user code, fabricating a return value, or causing undefined behavior. This applies during heap allocation, closure invocation and IO execution as well as direct calls. The process-exit rule replaces the former JIT recovery boundary and REPL-survival requirements.
-
-### 12.7.9 Supervised Detached Strands [Tested+Neg tests/concurrency_fanout::detached_faulting_effect_exits_the_process, tests/concurrency_fanout_web::web_handler_fault_ends_server_process, tests/concurrency_fanout::launch_and_continue_runs_concurrently_launcher_does_not_await]
-
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-**User ruling, 2026-11-15.** A panic in a detached strand ends the whole process under §12.7.2. There is no supervisor recovery policy that keeps a server alive after a panic. A request handler that must keep the server running uses checked operations and handles their returned values. Cancellation remains distinct from a panic (§10.12.9).
+Detached strands use the same error model as other execution (§12.7). A handler represents expected operation failure through values. Cancellation and normal-completion draining retain their contracts in §10.12.7–§10.12.9; there is no detached-strand runtime-panic outcome.
 
 ## 12.8 Platform ABI [Tested tests/platform_errors::platform_manifest_not_found_carries_dll_path]
 
@@ -430,7 +318,7 @@ Platform DLLs are discovered via the platform DLL search order defined in §8.11
 
 This section defines the **canonical value display format** — the standard string representation of Cranelisp values. This format is used by the REPL for displaying expression results and by the `trace` special form for formatting traced arguments and return values. It is compiler-provided and independent of library `Display` traits and `show` methods; a library chooses its own string-conversion behavior.
 
-### 12.9.1 Format by Type [S125 — nonconforming: a function value displays as `<closure>` and a nested IO value as its node. At the REPL, RED tests/repl_introspection::s124_markers_closure_display, tests/repl_introspection::s124_markers_nested_io_display (ACT-1109, in S125); in trace output the markers are deferred with TR-1 to the built-ins and primitives focus sprint, with no cell (the trace deferral). Tested tests/repl_introspection::display_int_result, tests/spec_10_io.rs::repl_pure_int_result_prints_io_notice_then_payload]
+### 12.9.1 Format by Type [Tested tests/repl_introspection::display_int_result, tests/spec_10_io.rs::repl_pure_int_result_prints_io_notice_then_payload, tests/repl_introspection::s124_markers_closure_display, tests/repl_introspection::s124_markers_nested_io_display, tests/opaque_io::s125_io5_box_display, crates/cranelisp-intrinsics/src/trace_format/tests.rs::descriptor_fn, crates/cranelisp-intrinsics/src/trace_format/tests.rs::descriptor_io, crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs::an_io_value_bakes_the_io_marker — the markers at the REPL; in trace output the marker rows are module evidence, and the composed cell is C-TRACE-MARK (S126 evidence delta, condition 26)]
 
 Each type has a defined display representation:
 

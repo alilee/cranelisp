@@ -260,13 +260,9 @@ selection on these types.
 A type variable constrained by a constructor pattern must resolve compatibly
 with that constructor (§6.4.1); it is not exempt from §6.1.
 
-### 6.5.3 Runtime Safety Net [Tested tests/spec_06_pattern_matching::pattern_non_exhaustive_match_on_adt_neg]
+### 6.5.3 Runtime Safety Net [Uncovered S126 — a permission with no observable: no runtime safety net is required. The compile-time refusal that makes the case unreachable is §6.5.1's: tests/spec_06_pattern_matching::pattern_non_exhaustive_match_on_adt_neg]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-The runtime panic path ("match failed") remains in generated code as a safety net, but SHOULD be unreachable in programs that pass the exhaustiveness check.
+The exhaustiveness requirements of §6.5.1–§6.5.2 remain in force. The implementation is not required to generate a runtime safety net for a no-arm case that compile-time exhaustiveness excludes.
 
 ## 6.6 Limitations [Tested]
 

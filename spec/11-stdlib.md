@@ -104,7 +104,7 @@ The reservation is purely about *which bare names a library promotes to the prel
 - restrict the fully-qualified path — `collections.vec/get`, `collections.pair/first`, `primitives/<name>` are always reachable (§8.9.1, §8.11.4);
 - restrict explicit on-demand import — `(import [collections.vec [count get conj assoc]])` is always available to a user who wants the concrete verbs bare in their own module;
 - mandate that the future trait ever be built — it is a forward-compatibility courtesy, not a language requirement;
-- affect the trait-dispatched operator surface (`+`, `-`, `*`, `/`, `=`, `<`, `>`, `<=`, `>=`, `show`), which is already trait-dispatched (§7.5) and unaffected — those names are bound by the trait, exactly the model the reserved verbs anticipate.
+- prescribe how operator symbols are bound — using them as trait methods is one library choice (§7.5).
 
 ## 11.5 Trace Support [S20]
 

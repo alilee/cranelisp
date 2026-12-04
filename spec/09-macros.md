@@ -635,22 +635,9 @@ reported at the `defmacro` form.
 ;; Error: SCons expects an (SList a) tail, got Int
 ```
 
-### 9.9.4 Runtime Error During Expansion
+### 9.9.4 Runtime Error During Expansion [Tested+Neg tests/robust_primitive_results::s126_macro_division_none_run, tests/robust_primitive_results::s126_macro_division_none_link, tests/robust_primitive_results::s126_macro_division_none_repl — a clause dividing by zero expands through its `None` arm in every mode, and no compile error names a runtime error. The defect and trap sentence is a permission with no cell]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-If a macro function raises a runtime error during expansion (e.g., pattern match failure on an unexpected `Sexp` variant), the implementation MUST report this as a compile-time error at the macro call site.
-
-```clojure
-(defmacro extract-int [x]
-  (match x [(SexpInt n) (SexpInt n)]))
-
-(extract-int "hello")
-;; Error at call site: macro 'extract-int' failed during expansion
-;; (match failure — "hello" is SexpStr, not SexpInt)
-```
+Expansion executes robust primitives under [§12.7](12-runtime.md#127-error-model). Operation failure is a typed value, not a runtime error converted into a compile-time error at the call site. A compiler or runtime defect, including an otherwise unspecified hardware trap in a compiled macro clause, MAY end the compiler process on its signal without a language reporting or recovery guarantee (§12.7.8).
 
 ### 9.9.5 Arity Mismatch
 
@@ -1023,13 +1010,9 @@ Concatenates two strings. Available as a primitive and commonly used in macro he
 (str-concat "foo" "-def")   ; -> "foo-def"
 ```
 
-## 9.12 Bootstrapping Order [Tested+Neg tests/spec_09_macros::macro_persists_across_evals, tests/s76_macro_availability::macro_generates_defmacro_available_to_later_use, tests/s76_macro_availability::generated_macro_checkpoint_is_not_replayed_after_later_dependency_gap_neg]
+## 9.12 Bootstrapping Order [Tested tests/spec_09_macros::macro_persists_across_evals, tests/s76_macro_availability::macro_generates_defmacro_available_to_later_use, tests/s76_macro_availability::generated_macro_checkpoint_is_not_replayed_after_later_dependency_gap_neg — pass 1's checkpoint order; the paragraph on executing clauses: §9.9.4's cells]
 
-> **Superseded failure policy (2026-11-28):** the panic/runtime-error or
-> platform-failure policy below is subject to [S125-Q12](appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap).
-> The older wording is retained pending the next-sprint rewrite.
-
-**User ruling, 2026-11-15.** A runtime panic while executing a macro expansion ends the compiler process under [§12.7](12-runtime.md#127-error-model), including in the REPL and during embedded-agent validation. It is not converted into a recoverable expansion error.
+Execution of macro clauses follows [§9.9.4](#994-runtime-error-during-expansion) and the error model of §12.7, including in the REPL and during embedded-agent validation.
 
 A module is compiled in **three passes**:
 

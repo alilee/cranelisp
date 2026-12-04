@@ -370,9 +370,14 @@ skipped. Answer, verbatim:
 
 > 4 A
 
-[§4.12.5](04-expressions.md#4125-nested-trace) records that exception to
-the same-thread active-tracing error; [§4.12.6](04-expressions.md#4126-concurrency)
-owns the unrecorded root's shape and result.
+**Reaffirmed — user ruling, 2026-12-01:** “keep S124-Q18”. This rule
+stands alongside [S126-Q4](#s126-q4-what-does-a-trace-inside-an-actively-recording-trace-return):
+a trace form entered inside an unrecorded form on the same thread is itself
+unrecorded, even after the active trace has completed.
+[§4.12.2](04-expressions.md#4122-semantics) and
+[§4.12.5](04-expressions.md#4125-nested-trace) record this rule;
+[§4.12.6](04-expressions.md#4126-concurrency) owns the unrecorded root's
+shape and result.
 
 ## S124-Q19: May a pure function return an IO value?
 
@@ -806,13 +811,11 @@ question about otherwise unspecified hardware traps in macro clauses.
 
 ### Superseded text and next-sprint rewrite
 
-This entry governs where the older text conflicts with the ruling. The local
-pointers mark that text as superseded; its requirement prose and coverage tags
-are retained pending the rewrite, not reaffirmed. Recording the ruling does
-not assert that the compiler already implements it.
-
-The rewrite belongs to the next sprint, on an action **to be filed by `sprint`**.
-The sections opened and identified for that work are:
+The ruling is written into the requirement homes below in Sprint 126 Phase 3.
+The interface and edge-case choices are closed in S126-Q1–S126-Q7 below,
+with links to their normative homes. Coverage of changed
+statements is invalidated for QA reassessment; this rewrite makes no
+implementation-conformance claim.
 
 | Home | Required reconciliation |
 |---|---|
@@ -825,13 +828,15 @@ The sections opened and identified for that work are:
 | [§4.11](04-expressions.md#411-evaluation-order-summary), [§12.4.1](12-runtime.md#1241-strict-evaluation), [§12.4.3](12-runtime.md#1243-lenient-evaluation) | Remove the concurrent-panic reporting policy and its references. |
 | [§12.4.4](12-runtime.md#1244-structured-control-combinators-and-cancellation), [§10.12.5](10-io.md#10125-runtime-mechanism), [§10.12.7–§10.12.10](10-io.md#10127-launch-and-continue-detached-effects) | Reconcile empty-`select` failure, detached-strand/process-exit rules, cancellation's panic terminology and server-pattern explanations. The replacement empty-`select` interface is not chosen here. |
 
-**Handoff.** `sprint` files and schedules the next-sprint rewrite and realization
-work, including the future unchecked-primitives/warning requirement as future
-scope. After the approved prose and interfaces are settled, `qa` reassesses
-coverage and `test` follows the affected claims; `arch`/`design` and `dev` own
-realization. REPL requirements and other roles' artifacts need corresponding
-owner review through `sprint`; this dispatch edits only `spec/`. No tests are
-run and no coverage judgment is made here.
+The extended inventory also includes [REPL §5](../repl/spec/05-error-presentation.md),
+[§10](../repl/spec/10-terminal-styling.md) and
+[§16](../repl/spec/16-test-discovery.md). Non-specification consumers are routed
+through `sprint` to their owners.
+
+**Handoff.** S126-Q1–S126-Q7 are recorded below. `arch`/`design` complete
+realization design and `qa` reallocates evidence; `test` follows the
+invalidated claims. Unchecked primitives and their warning remain future
+requirements, outside Sprint 126 implementation scope.
 
 ## S125 leads answered by existing text
 
@@ -845,3 +850,102 @@ or change to requirement prose or coverage annotations.
 | Binary design: top-level `(primitives/pure (primitives/pure 1))` | [REPL §1.2.1](../repl/spec/01-display-format.md#121-io-expression-results) executes the outer action, then displays its returned payload under type `a`. Here that payload is `(primitives/IO primitives/Int)`, displayed as `#io` under [REPL §1.5](../repl/spec/01-display-format.md#15-value-display) and [§12.9.1](12-runtime.md#1291-format-by-type). The output is `Executing IO…` followed by `:(primitives/IO primitives/Int) #io`. It does not recursively execute the returned IO value. A result-owner refusal is an implementation/design mismatch, not an alternative display contract. | `design` on `src/` reconciles the reported result-owner restriction; `qa` allocates evidence. |
 | Binary design: a private dependency index drops macros and consequently cannot index an importer until the dependency is loaded or cached | [REPL §17.19 R10](../repl/spec/17a-agent-language-awareness.md#1719-importable-symbol-search--search--pillar-3) forbids omission merely because a dependency is unloaded or compiling. The expansion allowance and [§17.19.5](../repl/spec/17a-agent-language-awareness.md#17195-robustness--searching-the-library-must-never-crash-the-repl) explicitly retain that limit. An import naming a macro is not itself execution of expansion; dropping that name privately does not authorize session-dependent omission of otherwise indexable ordinary definitions. Actual definitions whose indexing requires expansion remain within the allowance. | `design` on `src/` reconciles the private-index design with R10; complete semantic indexing still waits on ACT-0952, not on this question. |
 | Backend design: unary `pure` has no partial application | [§10.2.3](10-io.md#1023-examples) agrees with [§4.6.3](04-expressions.md#463-auto-currying): fewer supplied arguments produce a residual closure, with no positive minimum on the supplied count. [§2.3.6](02-grammar.md#236-function-application) permits zero supplied arguments. For unary `pure`, `n = 1`, `k = 0`: `(primitives/pure)` is the zero-supplied-argument partial application; `(primitives/pure x)` is full application. A bare function value is a separate use. | `design` on backend/typecheck and `qa` reassess the no-partial-form premise against the general rule; a proposed exclusion of zero-argument currying would require a separate user-approved semantic change. |
+
+## S126-Q1: What are the robust division and vector interfaces?
+
+**Closed — user ruling, 2026-11-29:** “keep names, Option for div and set”; “(c) Option”. The user confirmed `sprint`’s reading that `vec-get` also returns `Option`.
+
+[§12.7.2.1](12-runtime.md#12721-panic-sources) states the three fully qualified names, signatures and results: `div-i64` returns `(Option Int)`, `vec-get` returns `(Option a)`, and `vec-set` returns `(Option (Vec a))`. A successful result is `Some`; division failure or a bad index is `None`. Failed update does not return the original vector. [§12.3.3](12-runtime.md#1233-vec-copy-on-write) retains pure update semantics. [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) reflects the interfaces.
+
+<a id="s126-q2-how-does-robust-division-handle-intmin--1-and-checked-quot"></a>
+
+## S126-Q2: How does robust division handle Int.MIN / -1 and checked-quot?
+
+**Closed — user ruling, 2026-11-29:** “yes”. [§12.7.3](12-runtime.md#1273-arithmetic-policy) records `None` for both `Int.MIN / -1` and a zero divisor, and retires `checked-quot`; `div-i64` is the sole integer-division primitive.
+
+The companion primitive-disposition ruling is also recorded there: “we follow the machine instruction as defined behaviour unless it would fault. the extra check is something the caller can do if actually required.” The user confirmed “yes” to Cranelift-defined behavior (equivalently x86-64), rather than target-dependent host behavior.
+
+## S126-Q3: What does an empty select do?
+
+**Closed — user ruling, 2026-11-29:** “yes, A plus the deadlock diagnostic”. [§10.12.8](10-io.md#10128-structured-control-combinators--race--select--timeout) and [§12.4.4](12-runtime.md#1244-structured-control-combinators-and-cancellation) keep `Vec (IO a) -> IO a`; empty input never completes and remains cancellable by its enclosing context. [§12.7.5](12-runtime.md#1275-error-message-format) records the separate deadlock-diagnostic SHOULD when no runnable strand, pending IO or armed timer can make progress, with no cost to non-stalled execution.
+
+## S126-Q4: What does a trace inside an actively recording trace return?
+
+**Closed — user ruling, 2026-11-30:** “agreed”. [§4.12.5–§4.12.6](04-expressions.md#4125-nested-trace) record that the first trace to activate remains active until it completes. A trace form entered while it is active, lexically, dynamically or on another thread, evaluates its body normally and returns an unrecorded `::untraced::` trace carrying the formatted body value. The active trace’s coverage alone determines what is recorded.
+
+The user's 2026-12-01 reaffirmation of [S124-Q18](#s124-q18-may-a-trace-form-be-entered-inside-a-skipped-form-on-the-same-thread) also applies: entry inside an unrecorded form on the same thread remains unrecorded even after the active trace has completed.
+
+## S126-Q5: Does the generated match safety net remain?
+
+**Closed — user ruling, 2026-11-30:** “take the simplification that the spec now affords” (option A). [§6.5.3](06-pattern-matching.md#653-runtime-safety-net) removes the generated-safety-net requirement and retains compile-time exhaustiveness.
+
+## S126-Q6: What is the exhaustion diagnostic contract?
+
+**Closed — user ruling, 2026-11-30:** “for processor exceptions, only do what's zero cost at runtime”; the user confirmed `sprint`’s reading with “agreed”. [§12.7.5](12-runtime.md#1275-error-message-format) keeps the diagnostic SHOULD within that bound: cause-only text on stderr, signal or non-zero ending without recovery, in whichever modes the zero-cost mechanism reaches. Exact wording and all-mode coverage are not required.
+
+## S126-Q7: How do the test runners handle a child ending without a result?
+
+**Closed — user ruling, 2026-11-30:** “simplify - we don't try to recover from exceptions even in test”; then “agree to keep restart in tests”. [REPL §16.2](../repl/spec/16-test-discovery.md#162-running-tests) records no in-process recovery, the existing `FAILED:` status/signal reasons, live child-stderr relay, and continuation in a fresh child without rerunning completed tests. The REPL parent stays alive. All three runners share the contract. [REPL §16.5](../repl/spec/16-test-discovery.md#165-programmatic-use) points to that runner policy without assigning it to `discover-tests`.
+
+## S126-Q8: What are substring's index unit and UTF-8 boundary results?
+
+**Closed — user ruling, 2026-12-01:** "The spec is not clear on what a String is. Is it a Unicode or Ascii string? Let's commit to unicode and move all the functions on string to respect unicode. An ascii string will be a (Vec u8) at some time in the future." The user selected the character unit with "scalar values". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+
+[§3.1](03-types.md#31-primitive-types) defines `String` as Unicode text and requires every string primitive to count and index in Unicode scalar values without splitting one. [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) records that unit for `str-len`, `char-at` and `substring`; `substring` takes a start and length under [S126-Q9](#s126-q9-what-does-substring-return-when-the-clamped-start-exceeds-the-end), and `char-at` retains its empty-string result out of bounds. Matching primitives (`split`, `replace`, `contains?`, `starts-with?` and `ends-with?`) preserve whole scalar values under the same rule; a scalar inside a grapheme cluster is still a whole scalar value.
+
+The future ASCII representation is direction, not a new type requirement. `sprint` routes implementation and design consequences to their owners, and the cleared coverage annotations to `qa` and `test` for reassessment.
+
+## S126-Q9: What does substring return when the clamped start exceeds the end?
+
+**Closed — reframed by the user's signature change, 2026-12-01:** "perhaps a better signature is (substring x from n) then the empty string is sane for both at and beyond the end"; "do that". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+
+[Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) records `(substring x from n)` with a length rather than an end index: scalar positions `[from, from + n)` intersected with the string, returning `""` for an empty intersection, including `n <= 0` or `from` at or past the end. This replaces the start/end question rather than selecting one of its former alternatives.
+
+## S126-Q10: What does split return for an empty separator?
+
+**Closed — user ruling, 2026-12-01:** "1. ["", "a", "", "b", ""] (python) so join+split is identity. 2. ["a" "e"]". Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+
+[Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented) records that a non-empty separator preserves every piece, including empty pieces at the ends and between adjacent separators, with `(join sep (split x sep)) = x`. An empty separator returns only the scalar values as one-scalar strings, so `(split "" "")` returns `[]`.
+
+## S126-Q11: What does replace do with an empty from?
+
+**Closed — user ruling, 2026-12-01:** '3. "a-e" (so (replace old new x) = (join new (split old x)))'. Authority: [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+
+In [Appendix A.3](appendix-a-builtins.md#a3-primitive-functions-host-implemented)'s existing argument order, the equation is `(replace x old new) = (join new (split x old))`: `split` takes the input then separator, `join` takes the separator then pieces, and `replace` takes the input, old and new strings. An empty `old` therefore inserts between scalar values only, with no insertion at either end; `(replace "" "" "-")` returns `""`.
+
+## S126: Library tracing
+
+**Closed — user ruling, 2026-11-30:** “let's go with (b)” (no delegated tracing). [§4.12](04-expressions.md#412-trace-expression) states the purpose: user trace forms produce data structures for library functions to format and present. A library’s own trace forms serve its tests and follow ordinary coverage. [§4.12.3](04-expressions.md#4123-what-is-traced) removes the special exclusion of calls inside caller-passed functions. The existing function-category rules, including generic specializations, remain.
+
+The companion documentation instruction was “delete that tracing explanation deck, but make sure the tracing standing documentation is simple and accurate.” §4.12 carries the specification part; `arch` owns the architecture document.
+
+## S126: Deadlock diagnostic
+
+**Closed — user ruling, 2026-11-30:** “leave should language and defer to a future sprint”. [§12.7.5](12-runtime.md#1275-error-message-format) retains S126-Q3’s SHOULD. Implementation is carried by [ACT-1118](../sprints/actions/ACT-1118-runtime-deadlock-diagnostic.md); this is an implementation deferral, not removal of the requirement.
+
+## S126: Failed allocation
+
+**Closed — user ruling, 2026-11-30:** “If it returns 0 then result will be a segfault which is fine for now.” [§12.7.5](12-runtime.md#1275-error-message-format) permits signal termination after failed allocation without recovery, retaining the zero-cost diagnostic SHOULD. No graceful allocation-failure ending is required.
+
+The authority for these S126 closures is [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+
+### S126 lead dispositions (non-normative)
+
+- **Operator symbols (N6).** The user's 2026-12-02 follow-up ruling
+  supersedes the earlier claim that operators are trait methods or that
+  traits are the mechanism for operator overloading. Operator symbols are
+  ordinary symbols; their use as trait methods, plain functions or other
+  bindings is entirely a library or developer choice, not a language rule.
+  [§1.4.2](01-lexical.md#142-operator-symbols) and
+  [§7.5](07-traits.md#75-operators-as-trait-methods-library-choice) record this. The `+`, `-`, `*` and
+  `Num` example in §7.5 illustrates one possible library choice. Authority:
+  [Sprint 126, Phase 3 gate decisions](../sprints/SPRINT.md).
+- **Library arbitrary-precision integers.** The user's Phase 2 remark is not
+  blocked by the absence of carry or high-half multiply primitives: a library
+  can choose smaller limbs whose intermediate products fit in `Int` (for
+  example, base 2^15 gives limb products below 2^30) and use comparisons and
+  ordinary arithmetic. No new primitive is logically required
+  merely to express unbounded multi-limb arithmetic. This does not promise a
+  particular performance or library implementation. No additional normative
+  question is opened; a requested performance contract or primitive extension
+  would return to the user.

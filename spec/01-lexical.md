@@ -144,7 +144,7 @@ foo ->        ; TWO tokens — symbol `foo` then the trailing operator `->`
 
 A token whose FIRST character is an operator character is an operator symbol (§1.4.2), never a simple symbol — interior absorption applies only after a `symbol_start` has begun the token.
 
-### 1.4.2 Operator Symbols [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_plus, Tested crates/cranelisp-frontend/src/reader/tests.rs::test_symbol_then_standalone_arrow_not_merged, crates/cranelisp-frontend/src/reader/tests.rs::test_threading_arrow_head_still_standalone]
+### 1.4.2 Operator Symbols [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_plus, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_less_equal, crates/cranelisp-frontend/src/reader/tests.rs::test_operator_run_followed_by_digit_rejects_for_every_entry, crates/cranelisp-frontend/src/reader/tests.rs::test_signed_numbers_and_spaced_operator_runs_unchanged, crates/cranelisp-frontend/src/reader/tests.rs::test_symbol_then_standalone_arrow_not_merged, crates/cranelisp-frontend/src/reader/tests.rs::test_threading_arrow_head_still_standalone, tests/spec_07_traits::s126_operator_global_value_all_ten_spellings_call_own_body, tests/spec_07_traits::s126_operator_global_direct_call_control — an operator run reads as one symbol, a run followed by a digit is refused at the run while a signed number still reads as a number, and a trailing run is standalone; for the note, an operator-spelled global resolves to its own body in call and value position, so the spelling selects no mechanism]
 
 ```ebnf
 operator_symbol = operator_char+ !digit
@@ -163,7 +163,7 @@ An operator run is a *standalone* operator symbol whenever it is not interior to
 **            ; user-defined operator
 ```
 
-Note: Operators are ordinary symbols — they have no special syntactic status. They are trait methods resolved through the same dispatch as any other function.
+Note: Operator symbols are ordinary symbols. Their use as trait methods, plain functions or other bindings is a library or developer choice; their spelling does not select a resolution or dispatch mechanism.
 
 ### 1.4.3 Qualified Symbols [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_qualified_symbol]
 

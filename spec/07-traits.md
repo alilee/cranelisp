@@ -56,8 +56,7 @@ A return type is a type expression: `self` (the implementing type), a named type
 (deftrait Num "Numeric arithmetic operations"
   (+ "Add two values" [a b] self)
   (- "Subtract two values" [a b] self)
-  (* "Multiply two values" [a b] self)
-  (/ "Divide two values" [a b] self))
+  (* "Multiply two values" [a b] self))
 
 (deftrait Eq "Equality comparison"
   (= "Test equality" [a b] Bool))
@@ -122,8 +121,7 @@ A trait MAY declare multiple methods. An implementation of the trait MUST provid
 (deftrait Num "Numeric arithmetic operations"
   (+ "Add two values" [a b] self)
   (- "Subtract two values" [a b] self)
-  (* "Multiply two values" [a b] self)
-  (/ "Divide two values" [a b] self))
+  (* "Multiply two values" [a b] self))
 ```
 
 ### 7.1.5 Default Method Implementations [Tested+Neg tests/trait_method_tail_s116.rs::inferred_default_body_is_the_single_tail_and_dispatches, tests/trait_method_tail_s116.rs::annotated_default_body_is_one_structural_tail, tests/trait_method_tail_s116.rs::deleted_return_type_plus_body_spelling_rejected_neg, tests/trait_method_tail_s116.rs::reimpl_default_body_calls_replaced_sibling — the report of an undefined name at an inheriting `impl`, and not at the declaration or an overriding `impl` (S124-Q15), holds by hand and has no cell yet (T-DEFAULT-UNDEFINED)]
@@ -388,12 +386,6 @@ The simplest form targets a specific concrete type.
 (impl Display Int
   (defn show [x] (int-to-string x)))
 
-(impl Num Int
-  (defn + [x y] (add-i64 x y))
-  (defn - [x y] (sub-i64 x y))
-  (defn * [x y] (mul-i64 x y))
-  (defn / [x y] (div-i64 x y)))
-
 (impl Eq Int
   (defn = [x y] (eq-i64 x y)))
 
@@ -602,48 +594,41 @@ Resolution happens in phases after type inference, in a specific order:
 
 This ordering is critical. Method resolution must accommodate the possibility that some types are not yet concrete during early passes.
 
-## 7.5 Operators as Trait Methods [Tested tests/spec_05_definitions::deftrait_impl_and_dispatch]
+<a id="75-operators-as-trait-methods"></a>
 
-Operator symbols (`+`, `-`, `*`, `/`, `=`, `<`, `>`, `<=`, `>=`) have no special syntactic status. `(+ 1 2)` is parsed as a regular function application `Apply(Var("+"), [1, 2])`. When defined as trait methods by a library, they dispatch like any other method call through the standard trait resolution mechanism.
+## 7.5 Operators as Trait Methods (Library Choice) [Tested+Neg tests/spec_05_definitions::deftrait_impl_and_dispatch, tests/spec_07_traits::operator_plus_int, tests/spec_07_traits::operator_plus_float, tests/spec_07_traits::s126_operator_global_direct_call_control, tests/spec_07_traits::s126_operator_global_value_run_calls_own_body, tests/spec_07_traits::s126_operator_global_value_link_calls_own_body, tests/spec_07_traits::s126_operator_global_value_repl_calls_own_body, tests/spec_07_traits::s126_operator_global_value_all_ten_spellings_call_own_body, tests/spec_07_traits::s126_operator_global_string_value_calls_own_body, tests/spec_07_traits::s126_operator_global_plus_spelling_control — an operator-spelled trait method dispatches per type as any method does; an operator-spelled global resolves to its own body in call and value position, in every mode, for all ten spellings and a `String` signature, and no primitive is substituted. The `Num` example is non-normative and not graded]
 
-**Example:** When a standard library defines these symbols as trait methods, they are resolved at compile time:
+Operator symbols (§1.4.2) are ordinary symbols. The language does not prescribe how a library or developer uses them, whether as trait methods, plain functions or other bindings. `(+ 1 2)` is an ordinary function application whose callee is the binding resolved for `+`. An operator-spelled global resolves like any other global in both call and value positions; its spelling does not cause substitution of a primitive. When defined as a trait method, it dispatches like any other trait method.
+
+**Example (non-normative):** The symbols `+`, `-` and `*` could be methods of a trait `Num`, resolved at compile time:
 
 | Operator | Trait | Signature |
 |---|---|---|
 | `+` | `Num` | `self -> self -> self` |
 | `-` | `Num` | `self -> self -> self` |
 | `*` | `Num` | `self -> self -> self` |
-| `/` | `Num` | `self -> self -> self` |
-| `=` | `Eq` | `self -> self -> Bool` |
-| `<` | `Ord` | `self -> self -> Bool` |
-| `>` | `Ord` | `self -> self -> Bool` |
-| `<=` | `Ord` | `self -> self -> Bool` |
-| `>=` | `Ord` | `self -> self -> Bool` |
 
 ```clojure
 (+ 1 2)       ; → 3    (resolved to +$Int)
 (* 3.0 4.0)   ; → 12.0 (resolved to *$Float)
-(= 1 1)       ; → true (resolved to =$Int)
-(< 3 4)       ; → true (resolved to <$Int)
-(>= 5.0 5.0)  ; → true (resolved to >=$Float)
 ```
 
-An implementation SHOULD compile operator trait methods for `Int` and `Float` to inline machine instructions (integer add, float multiply, etc.) rather than function calls, so that the trait system imposes zero overhead for primitive arithmetic and comparisons.
+## 7.6 Operators as First-Class Values [Tested+Neg tests/spec_07_traits::operator_as_first_class_value, tests/spec_07_traits::s126_operator_global_value_all_ten_spellings_call_own_body, tests/spec_07_traits::s126_operator_global_string_value_calls_own_body — a trait operator bound as a value dispatches; an operator-named global bound as a value calls its own body, never a substituted primitive]
 
-## 7.6 Operators as First-Class Values [Tested tests/spec_07_traits::operator_as_first_class_value]
+Operator symbols follow the first-class value rules of the bindings they name. Trait methods MAY be bound to variables and passed as arguments to higher-order functions, regardless of their spelling.
 
-Trait method names, including operators, are ordinary symbols. They MAY be bound to variables and passed as arguments to higher-order functions.
+For example, if a library defines `+` and `<` as trait methods:
 
 ```clojure
 (let [f +] (f 1 2))           ; → 3
 (let [cmp <] (cmp 3 4))       ; → true
 ```
 
-When an operator (or any trait method) is used as a value rather than called directly, the implementation MUST wrap it in a closure-compatible representation. The resulting closure captures no environment but carries a code pointer to a wrapper function that dispatches to the correct implementation.
+When a trait method is used as a value rather than called directly, the implementation MUST wrap it in a closure-compatible representation. The resulting closure captures no environment but carries a code pointer to a wrapper function that dispatches to the correct implementation.
 
-Note: When used as a value, the operator's type is the fully polymorphic trait method type (e.g., `Num a => a -> a -> a` for `+`). The concrete dispatch type is determined at the point where the closure is actually called.
+Note: When a trait method is used as a value, it retains its fully polymorphic trait method type. For example, if a library defines `+` as a method of `Num` with type `Num a => a -> a -> a`, that is its type in value position. The concrete dispatch type is determined at the point where the closure is actually called.
 
-## 7.7 Standard Library Traits (Non-Normative) [Uncovered S123 — partial: each subsection's `true`-valued examples are asserted on the suite's test prelude; the `-`, `*` and `/` examples of §7.7.1, the `false`-valued examples of §7.7.2 and §7.7.3, and the `Bool` and `String` rows of §7.7.4 have no cell. §7.7.2 to §7.7.4 are cited from this heading: tests/stdlib_trait_impls::stdlib_eq_int_inline_path, tests/stdlib_trait_impls::stdlib_eq_float_inline_path, tests/stdlib_trait_impls::stdlib_ord_int_inline_path, tests/stdlib_trait_impls::stdlib_ord_float_inline_path, tests/stdlib_trait_impls::stdlib_display_int_inline_path, tests/stdlib_trait_impls::stdlib_display_float_inline_path]
+## 7.7 Standard Library Traits (Non-Normative) [Uncovered S123 — partial: each subsection's `true`-valued examples are asserted on the suite's test prelude; §7.7.1's `(* 3.0 4.0)`, the `false`-valued examples of §7.7.2 and §7.7.3, and the `Bool` and `String` rows of §7.7.4 have no cell. §7.7.2 to §7.7.4 are cited from this heading: tests/stdlib_trait_impls::stdlib_eq_int_inline_path, tests/stdlib_trait_impls::stdlib_eq_float_inline_path, tests/stdlib_trait_impls::stdlib_ord_int_inline_path, tests/stdlib_trait_impls::stdlib_ord_float_inline_path, tests/stdlib_trait_impls::stdlib_display_int_inline_path, tests/stdlib_trait_impls::stdlib_display_float_inline_path]
 
 This section is **non-normative**. The traits below (Num, Eq, Ord, Display, Functor) are not language primitives — they are ordinary `deftrait` declarations defined in the standard library's core modules. They appear here as illustrative examples of the trait mechanism defined in §§7.1–7.6. The authoritative home for these definitions is the standard library itself (e.g., `core/numerics`, `core/formats`); the REPL displays them under their stdlib-qualified names (e.g., `core.numerics/+`), not as builtins.
 
@@ -654,9 +639,9 @@ canonical value renderer (§12.9) does not depend on a `Display` implementation.
 The illustrated `Functor` instances are ordinary implementations on ADTs;
 `Seq` uses a thunk field for its tail (§4.11).
 
-### 7.7.1 Num [Uncovered S123 — partial: `+` on `Int` and `Float` tests/stdlib_trait_impls::stdlib_num_int_inline_path, tests/stdlib_trait_impls::stdlib_num_float_inline_path; the `-`, `*` and `/` examples, including truncating `Int` division, have no cell. No overflow behaviour is claimed, so none is graded; the primitives' arithmetic is graded under §12.7.3]
+### 7.7.1 Num [S126 — partial: `+` on `Int` and `Float` on the suite's test prelude, tests/stdlib_trait_impls::stdlib_num_int_inline_path, tests/stdlib_trait_impls::stdlib_num_float_inline_path; `-` and `*` on `Int` on the reference library, through its self-tests run by tests/stdlib_conformance::s124_stdlib_selftests_num (a maintenance check). `-` and `*` on `Float`, including the `(* 3.0 4.0)` example, have no cell. No overflow behaviour is claimed, so none is graded; the primitives' arithmetic is graded under §12.7.3]
 
-Numeric arithmetic operations.
+For example, a library could define `Num` with the methods `+`, `-` and `*`.
 
 **Declaration:**
 
@@ -664,19 +649,20 @@ Numeric arithmetic operations.
 (deftrait Num "Numeric arithmetic operations"
   (+ "Add two values" [a b] self)
   (- "Subtract two values" [a b] self)
-  (* "Multiply two values" [a b] self)
-  (/ "Divide two values" [a b] self))
+  (* "Multiply two values" [a b] self))
 ```
 
-**Typical implementations:** A standard library typically provides `Num` implementations for `Int` and `Float`.
+**Illustrative implementations:** A library could implement this trait for
+`Int` and `Float`. These declarations and implementations are library choices,
+not language requirements (§8.8.3).
 
 **Semantics:**
 
 How a standard library's `Num` implementation for `Int` treats overflow and other arithmetic failures is that library's choice. The language's arithmetic rules govern the primitives; see [§12.7.3](12-runtime.md#1273-arithmetic-policy).
 
-| Type | `+` | `-` | `*` | `/` |
-|---|---|---|---|---|
-| `Float` | IEEE 754 addition | IEEE 754 subtraction | IEEE 754 multiplication | IEEE 754 division |
+| Trait | Type | Operations |
+|---|---|---|
+| `Num` | `Int`, `Float` | `+`, `-`, `*` |
 
 **Example:**
 
@@ -684,8 +670,6 @@ How a standard library's `Num` implementation for `Int` treats overflow and othe
 (+ 1 2)       ; → 3
 (- 10 3)      ; → 7
 (* 3.0 4.0)   ; → 12.0
-(/ 7 2)       ; → 3   (integer division truncates)
-(/ 7.0 2.0)   ; → 3.5
 ```
 
 ### 7.7.2 Eq

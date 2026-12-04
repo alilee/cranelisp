@@ -52,11 +52,16 @@ killed by signal: 9
 
 ### 13.5 No REPL State Interaction [Tested+Neg tests/repl_shell::shell_escape_does_not_disturb_repl_state]
 
-Shell escape is a pure passthrough. The command MUST NOT affect REPL state in any way:
+Shell escape passes the command to a child process. The shell command MUST NOT directly change the parent REPL’s in-memory state:
 - No variables, definitions, or imports are modified.
 - The current module is unchanged.
 - The typechecker, code cache, and compilation state are untouched.
 - Environment variables set by the command do NOT propagate back to the REPL process (the command runs in a child process).
+
+A shell command may change a watched source file. Such a change follows
+[§14.2](14-file-watching.md#142-eager-recompilation): the REPL MUST reload it
+and report the result before the next prompt. That reload can change session
+state or lock the session; it is governed by §14.
 
 ### 13.6 Edge Cases [Tested+Neg tests/repl_shell::shell_escape_neg_empty_command_does_not_error_or_crash]
 

@@ -20,8 +20,8 @@ While the session is locked, a command that evaluates code is refused; the other
 | `/source <name>` | — | Show original source text | 0 | [R4 S10] |
 | `/sexp <name>` | — | Show parsed S-expression | 0 | [R4 S10] |
 | `/ast <name>` | — | Show AST | 0 | [R4 S10] |
-| `/clif <name>` | — | Show Cranelift IR | 0 | [R4 S10] |
-| `/disasm <name>` | — | Show disassembled native code | 0 | [R4 S10] |
+| `/clif <name>` | — | MUST show the current Cranelift IR only for exactly one concrete compiled body, selected by name or type qualifier (§3.10). After a redefinition or recompile, this is the new compile, not a superseded one. | 0 | [Tested+Neg tests/repl_introspection::s126_clif_redefinition_neg_no_superseded_body, tests/repl_introspection::s126_clif_single_definition_control — the new compile after a redefinition] [Tested+Neg tests/trace::s126_clif_current_neg_no_superseded_recompile, tests/trace::s126_clif_current_prelude_control — the running compile after the drain's recompile] [Tested+Neg tests/repl_introspection::s126_intro_per_fn_neg_no_batch_aggregate, tests/repl_introspection::s126_intro_per_fn_single_function_control — one member of a multi-function compile shows only itself] [Tested+Neg tests/repl_introspection::s126_body_selection_overloads_neg_no_implicit_arm, tests/repl_introspection::s126_body_selection_neg_unmatched_and_nonconcrete_types — exactly one concrete body, selected by type qualifier; §3.10 bands the remaining selection rules] |
+| `/disasm <name>` | — | MUST show the current disassembled native code only for exactly one concrete compiled body, selected by name or type qualifier (§3.10). After a redefinition or recompile, this is the new compile, not a superseded one. | 0 | [Tested+Neg tests/trace::s126_disasm_whole_neg_not_truncated_at_inline_literal, tests/trace::s126_disasm_whole_scalar_control — the whole function through inline data (aarch64 only)] [Tested+Neg tests/repl_introspection::s126_intro_per_fn_neg_no_batch_aggregate, tests/repl_introspection::s126_intro_per_fn_single_function_control — one member of a multi-function compile shows only itself] [Tested+Neg tests/repl_introspection::s126_disasm_qualified_neg_no_wrong_scope, tests/repl_introspection::s126_disasm_qualified_bare_and_clif_controls — a module-qualified name (§3.10)]. Limit: no e2e cell runs `/disasm` after a redefinition or recompile; `src/code_facts/tests.rs::a_stale_piece_is_refused_by_every_command` pins that a superseded record is refused rather than read [Tested+Neg tests/repl_introspection::s126_body_selection_overloads_neg_no_implicit_arm, tests/repl_introspection::s126_body_selection_neg_unmatched_and_nonconcrete_types — exactly one concrete body, selected by type qualifier; §3.10 bands the remaining selection rules] [Tested+Neg crates/cranelisp-backend/src/jit/disasm_tests.rs::two_overload_arms_both_disassemble, crates/cranelisp-backend/src/jit/disasm_tests.rs::a_recompiled_arms_old_artifact_is_refused — module, PF-2: each overload arm of one compile disassembles from its own slot; a recompiled arm's superseded artifact is refused while its sibling still disassembles] |
 | `/list [prefix]` | `/l` | List definitions in current module | 0 | [Tested tests/repl_introspection::sig_shows_type_signature] |
 | `/time <expr>` | — | Evaluate with timing breakdown | 0 | [Tested tests/repl_introspection::sig_shows_type_signature] |
 | `/expand <form>` | `/e` | Macro-expand a form | 3 | [R3 S16] |
@@ -256,6 +256,15 @@ owed]
 
 For overloaded functions, all variants MUST be listed. For constrained functions, specializations MUST be shown.
 
+The code-size line MUST report:
+
+- `N bytes` when the size is known; for several concrete bodies, `N` is their total size;
+- `? bytes (restored from the object cache)` when the code was restored from the object cache;
+- `? bytes` when there is a compiled body but its size is otherwise unavailable;
+- no code-size line when there is no compiled body.
+
+[Tested+Neg tests/repl_introspection::s126_intro_per_fn_neg_no_batch_aggregate, tests/repl_introspection::s126_intro_per_fn_single_function_control — `N bytes` is each function's own size, not its compile's] [Tested+Neg src/code_facts/tests.rs::several_bodies_are_refused_and_listed_by_type, src/code_facts/tests.rs::a_stale_piece_is_refused_by_every_command, src/code_facts/tests.rs::a_restored_sibling_does_not_block_a_current_selection, src/code_facts/tests.rs::a_stale_sibling_does_not_block_a_current_selection — unit: the total of several bodies, no line for an uninstantiated template, `? bytes (restored from the object cache)` and `? bytes`]. Limit: no e2e cell reads `/info` on restored code
+
 ### 3.7 `/mem` — Allocation Statistics [Tested]
 
 `/mem` reports the runtime allocation counters maintained by `cranelisp-runtime`: total allocations observed, total deallocations, and bytes currently live. The command has two shapes — a **snapshot** (no argument) and a **delta** (with an expression argument). Both are comment lines (`;`-prefixed), consistent with the self-documentation convention in §1.5.
@@ -401,6 +410,34 @@ commands reject is a broken self-documentation loop.
 | `/info` accepts a module-qualified name | [Tested tests/repl_mod_devloop.rs::info_accepts_fq_module_qualified_name] |
 | `/refs` accepts a module-qualified name (bare form is the control) | [Tested tests/repl_mod_devloop.rs::refs_accepts_fq_module_qualified_name, tests/repl_mod_devloop.rs::refs_bare_name_lists_cross_module_caller_control] |
 | `/sig` on an imported bare name prints the full §3.8 primary line | [Tested tests/repl_mod_devloop.rs::sig_imported_name_shows_full_signature_line] |
+
+**Concrete-body selection for `/clif` and `/disasm`.** Both commands MUST accept
+bare and module-qualified names under the same resolution rules above, including
+with a type qualifier. Without a qualifier, they MUST answer only when the name
+has exactly one concrete compiled body. With several bodies, including overload
+arms or instances of a generic function compiled this session, they MUST refuse
+and list the bodies by type. A type qualifier selects one concrete body:
+
+```lisp
+/clif :(Fn [Int] Int) f
+/disasm :(Fn [Int] Int) f
+/clif :(Fn [Int] Int) m/f
+/disasm :(Fn [Int] Int) m/f
+```
+
+The selected type MUST identify exactly one concrete compiled body; otherwise
+the command MUST refuse rather than choose a body implicitly.
+
+Both commands MUST refuse a macro, explaining that it has no compiled body
+because it expands. Symbols defined by its expansion are inspected by their own
+names. They MUST also refuse a template without a concrete compiled instance,
+a type, or a primitive, with the reason.
+
+Both commands MUST refuse code restored from the object cache, naming the
+object cache and directing the user to `/mod <module>` to recompile it. That
+command MUST recompile the restored module so its bodies can be inspected.
+
+[Tested+Neg tests/repl_introspection::s126_body_selection_overloads_neg_no_implicit_arm, tests/repl_introspection::s126_body_selection_generic_instances_neg_no_arbitrary_instance, tests/repl_introspection::s126_body_selection_imports_neg_no_first_module_winner — several bodies (overload arms, session-compiled generic instances, definitions imported under one spelling) are refused and listed by type with pasteable lines; a bare or module-qualified type qualifier selects the body itself, checked against single-body controls, in both commands] [Tested+Neg tests/repl_introspection::s126_body_selection_neg_unmatched_and_nonconcrete_types, tests/repl_introspection::s126_body_selection_neg_noncompiled_kinds — an unmatched or non-concrete qualifier, a macro, a template with no compiled instance and a primitive are refused with their reasons and no code] [Tested+Neg tests/repl_introspection::s126_body_selection_cache_neg_no_unrecorded_code_then_mod_recompiles — restored code is refused, naming the object cache and `/mod one`, and `/mod` makes it inspectable] [Tested+Neg src/code_facts/tests.rs::several_bodies_are_refused_and_listed_by_type, src/code_facts/tests.rs::a_type_qualifier_selects_exactly_that_body, src/code_facts/tests.rs::a_qualifier_matching_no_body_is_refused, src/code_facts/tests.rs::a_macro_is_refused, src/code_facts/tests.rs::same_typed_definitions_are_refused_and_listed_by_module — unit] [Tested+Neg tests/repl_introspection::s126_own_home_sig_selects_only_local, tests/repl_introspection::s126_own_home_clif_selects_only_local, tests/repl_introspection::s126_own_home_clif_refusal_local_line_pastes, tests/repl_introspection::s126_own_home_disasm_selects_only_local, tests/repl_introspection::s126_own_home_clif_refusal_imported_line_pastes, tests/repl_introspection::s126_own_home_without_import_control — a name qualified with its own module, which also imports the spelling, selects the local body, and each line the bare name's refusal offers pastes to its own body (condition 47)]. Limits: the refusal of a type has no cell; introspection of a self-qualified dotted member (`/sig user/T.MkT` with a local and an imported `T`) selects the local member when probed but has no cell ([S126 evidence §32.3](../../tests/plan/s126-evidence-delta.md#323-the-two-open-edges)) <!-- doc-check: literal reason="Language symbol in module user, not a path" -->
 
 ### 3.11 Code Pretty-Printing — Aligned `let`/`match` Column Layout [S107]
 

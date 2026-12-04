@@ -9,7 +9,7 @@ A new user opening the REPL with no prior knowledge MUST be able to:
 1. See that `/help` is available (mentioned in the startup banner or prompt)
 2. Evaluate a simple expression and see a typed result: `(+ 1 2)` → `:primitives/Int 3`
 3. Define a function and see its inferred type: `(defn id [x] x)` → `:(Fn [a] a) user/id`
-4. Find available operators and functions via `/list`
+4. Find imported operators and functions via `/imports`, and their own definitions via `/list` (§3.3–§3.4)
 5. Get help on any symbol via `/info` or `/sig`
 
 ### 6.2 Startup Banner [Tested tests/repl_lifecycle::boot_shows_banner]

@@ -40,7 +40,7 @@ This subsection is the **single normative authority** for the element → style-
 | R5 | SourceComment | A `;` **source-code comment** in pretty-printed code — a comment the *user wrote in their own source*, surfaced by `/sexp`/`/source`/agent ```lisp blocks. | italic | `3` |
 | R6 | ReplMetadata | A **REPL structured-metadata `;` line or suffix** — the classification comment (`; defn`, `; deftype`, `; deftrait`, `; special form`, `; primitive`, `; impl`), the related-symbol drawer headers and their name bodies (`; match:`, `; defn:`, `; impl:`, and the names beneath), `; doc:` excerpts, the `; warning:` prefix, and lifecycle notes (`; indexing N module(s)…`, `; search index complete.`). These are **not comments in the source-code sense** — they are REPL-emitted structure. | dim | `2` |
 | R7 | ModulePrefix | The **`module/` prefix on a bare fully-qualified symbol NAME** — `collections.vec/` in a `collections.vec/count` name, the module column of a `/search` row. Applies to FQ **names**; it does **NOT** apply inside a type annotation (a `module/` within `:module/Type` is R4 cyan). | dim | `2` |
-| R8 | ErrorKeyword | The `Error:` keyword and equivalents. Fatal runtime panic reports are plain text on stderr under language §12.7.5 (user ruling, 2026-11-15), outside this styling role. | bold red | `1;31` |
+| R8 | ErrorKeyword | The `Error:` keyword and equivalents. [S108] | bold red | `1;31` |
 | R9 | ErrorDetail | The error message body. | red | `31` |
 | R10 | WarnKeyword | The `Warning:` keyword. | bold yellow | `1;33` |
 | R11 | WarnDetail | The warning message body. | yellow | `33` |
@@ -103,7 +103,7 @@ The reset between the R4 cyan type prefix and the value is the space character �
 
 ### 10.5 Batch Mode Output [R4 S22]
 
-Batch mode (`--run`) writes to stdout which is typically not a TTY. Per §10.1, ANSI sequences MUST be suppressed. The `:Type value` format is emitted as plain text. Error messages to stderr MUST also be plain text in batch mode (stderr TTY status is checked independently — if stderr is a TTY but stdout is not, errors MAY be styled on stderr).
+Run mode (`--run`) follows [§0.2](00-cli-invocation.md): it executes `main` through the IO trampoline and uses its result to determine the exit status. It MUST NOT emit the REPL’s `:Type value` result display. Program output passes through its platform. Compiler diagnostics follow §10.1: styling is decided independently for stdout and stderr, and a non-TTY stream carries no ANSI sequences.
 
 ### 10.6 Showcase Player Styling [R4 S22]
 
