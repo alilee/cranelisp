@@ -84,7 +84,7 @@ fn register_platform_effect_symbols<C, L>(
 /// a caller builds is unchanged; only the machine code differs.
 ///
 /// `Jit` holds only this type, and `JITModule` does not implement
-/// [`CodeFinalizer`], so no function reaches `compile_to_module` through a
+/// [`crate::CodeFinalizer`], so no function reaches `compile_to_module` through a
 /// module that compiles near calls
 /// (`design/backend/jit-object-convergence.md` §3).
 pub(crate) struct FarCallModule {
@@ -519,7 +519,7 @@ impl Jit {
     /// Returns the declared FuncIds for use by codegen.
     ///
     /// Delegates to the generic `declare_intrinsics_generic<M>` and projects out
-    /// the 6 convenience FuncIds callers use directly.
+    /// the convenience FuncIds callers use directly.
     pub(crate) fn declare_intrinsics(&mut self) -> Result<IntrinsicIds, CranelispError> {
         let generic_ids = declare_intrinsics_generic(self.module_mut())?;
 
@@ -531,15 +531,9 @@ impl Jit {
             alloc_string: generic_ids
                 .alloc_string
                 .expect("runtime/alloc_string must be declared"),
-            panic: generic_ids
-                .panic
-                .expect("the panic funnel must be declared"),
             vec_new: generic_ids
                 .vec_new
                 .expect("runtime/vec_new must be declared"),
-            vec_drop: generic_ids
-                .vec_drop
-                .expect("runtime/vec_drop must be declared"),
         })
     }
 
@@ -702,9 +696,7 @@ pub(crate) struct IntrinsicIds {
     pub alloc: FuncId,
     pub dealloc: FuncId,
     pub alloc_string: FuncId,
-    pub panic: crate::raise::PanicHandle,
     pub vec_new: FuncId,
-    pub vec_drop: FuncId,
 }
 
 /// FuncIds for all intrinsic functions, populated during declare_intrinsics.
@@ -716,25 +708,36 @@ pub(crate) struct IntrinsicIds {
 /// Internal (`pub(crate)`) — returned from `declare_intrinsics_generic`.
 #[derive(Default)]
 pub(crate) struct IntrinsicFuncIds {
-    /// All intrinsics indexed by JIT symbol name, except the panic funnel,
-    /// which is held only as [`panic`](Self::panic).
+    /// Every callable intrinsic indexed by JIT symbol name. The poll leaf is
+    /// held only as [`poll_leaf`](Self::poll_leaf).
     pub by_name: HashMap<Symbol, FuncId>,
     // Convenience accessors for commonly-used intrinsics (used directly by FnCompiler).
     pub alloc: Option<FuncId>,
     pub dealloc: Option<FuncId>,
     pub alloc_string: Option<FuncId>,
-    pub panic: Option<crate::raise::PanicHandle>,
     pub vec_new: Option<FuncId>,
-    pub vec_drop: Option<FuncId>,
+    pub poll_leaf: Option<crate::intrinsic_call::PollLeaf>,
 }
 
-/// Declare all runtime and primitive intrinsics in a Cranelift module.
+/// The Cranelift parameter or result for one catalog register class. A
+/// `Bool` crosses as an `I8` extended without sign, so the callee reads 0 or
+/// 1 at whatever width its ABI uses.
+fn abi_param(class: cranelisp_intrinsics::catalog::AbiClass) -> AbiParam {
+    use cranelisp_intrinsics::catalog::AbiClass;
+    match class {
+        AbiClass::Word => AbiParam::new(types::I64),
+        AbiClass::Float => AbiParam::new(types::F64),
+        AbiClass::Bool => AbiParam::new(types::I8).uext(),
+    }
+}
+
+/// Declare every catalog entry in a Cranelift module, each with the signature
+/// its row's register classes state. This is the only declaration of a
+/// catalog name: every emitted call takes its id from here
+/// (`design/backend/compile-to-module.md` §18.1).
 ///
 /// For JITModule: these resolve to function pointers registered via JITBuilder::symbol().
 /// For ObjectModule: these become Import symbols resolved by the linker.
-///
-/// This is the unified intrinsic declaration path. Both `Jit::declare_intrinsics`
-/// and the object path's `declare_intrinsic_imports` delegate to this function.
 pub(crate) fn declare_intrinsics_generic<M: Module>(
     module: &mut M,
 ) -> Result<IntrinsicFuncIds, CranelispError> {
@@ -742,12 +745,9 @@ pub(crate) fn declare_intrinsics_generic<M: Module>(
 
     for entry in cranelisp_intrinsics::intrinsics_table() {
         let mut sig = module.make_signature();
-        for _ in 0..entry.param_count {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        if entry.has_return {
-            sig.returns.push(AbiParam::new(types::I64));
-        }
+        sig.params
+            .extend(entry.params.iter().copied().map(abi_param));
+        sig.returns.extend(entry.result.map(abi_param));
 
         let func_id = module
             .declare_function(entry.name, Linkage::Import, &sig)
@@ -756,9 +756,9 @@ pub(crate) fn declare_intrinsics_generic<M: Module>(
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             })?;
 
-        // The panic funnel goes to `raise` and never into the by-name map.
-        if let Some(panic) = crate::raise::claim(entry.name, func_id) {
-            ids.panic = Some(panic);
+        // The poll leaf is an address, never a call target (§18.5).
+        if let Some(leaf) = crate::intrinsic_call::PollLeaf::claim(entry.name, func_id) {
+            ids.poll_leaf = Some(leaf);
             continue;
         }
         ids.by_name.insert(Symbol::from(entry.name), func_id);
@@ -769,7 +769,6 @@ pub(crate) fn declare_intrinsics_generic<M: Module>(
             "runtime/dealloc" => ids.dealloc = Some(func_id),
             "runtime/alloc_string" => ids.alloc_string = Some(func_id),
             "runtime/vec_new" => ids.vec_new = Some(func_id),
-            "runtime/vec_drop" => ids.vec_drop = Some(func_id),
             _ => {}
         }
     }

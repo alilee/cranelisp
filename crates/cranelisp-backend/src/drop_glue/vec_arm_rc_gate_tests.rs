@@ -3,9 +3,9 @@
 //! `design/backend/transitive-drop-glue.md` §10 row 3's negative reads "no field
 //! call on `old_rc > 1`". For every other shape that claim is emitted by
 //! `emit_outer_drop`, which builds the gate itself; the `Vec` arm instead
-//! delegates to `vec_codegen::emit_vec_rc_dec_with_drop`, because
-//! `runtime/vec_drop` is an *unconditional* teardown (per-element decs + data
-//! buffer free + struct dealloc). Calling `vec_drop` directly — which is what
+//! delegates to `vec_codegen::emit_vec_rc_dec_with_drop`, because the Vec
+//! teardown entries are *unconditional* (per-element decs + data buffer free +
+//! struct dealloc). Calling a teardown entry directly — which is what
 //! the S116 foundation's arm did, latent because the arm had no consumer — frees
 //! a SHARED Vec on every release.
 //!
@@ -16,13 +16,12 @@
 //! (`old_rc == 1`) must discharge exactly one element reference.
 //!
 //! **Falsification (RED-first, the W2b 0885 pattern).** Both cells were run
-//! against the broken form — the `GlueShape::Vec` arm restored to a direct
-//! `builder.ins().call(vec_drop_ref, &[value, child_ptr])` with no rc dec and no
-//! `old_rc == 1` branch:
+//! against the broken form — the `GlueShape::Vec` arm calling the Vec teardown
+//! entry directly, with no rc dec and no `old_rc == 1` branch:
 //!
 //! * `a_shared_vec_release_frees_nothing_neg` FAILED —
 //!   `element rc after releasing a SHARED vector: … left: 1, right: 2`: the
-//!   unconditional `vec_drop` walked the elements and freed the buffer + struct
+//!   unconditional teardown walked the elements and freed the buffer + struct
 //!   of a vector still reachable from another owner.
 //! * `the_last_reference_release_discharges_the_element` still PASSED, which is
 //!   the point of keeping it: it is the control that stops the RED being curable
@@ -64,7 +63,6 @@ fn jit_vec_string_glue() -> (crate::jit::Jit, usize) {
         let mut registry = DropGlueRegistry::new(
             module_path.clone(),
             ids.dealloc.expect("runtime/dealloc declared"),
-            ids.vec_drop,
         );
         registry
             .request_if_owning(module, &tables, vec_of_string(), Span::SYNTHETIC)
@@ -102,9 +100,9 @@ unsafe fn set_rc(ptr: i64, value: i64) {
 /// A one-element `(Vec String)` whose element is ALSO referenced from outside
 /// the vector (element rc = 2). Returns `(vec, element)`.
 fn shared_element_vec() -> (i64, i64) {
-    let element = cranelisp_intrinsics::heap_string::heap_alloc_string(b"hi".as_ptr(), 2);
-    let vec = cranelisp_intrinsics::vec_runtime::vec_new(1);
-    let vec = cranelisp_intrinsics::vec_runtime::vec_push_grow(vec, element);
+    let element = crate::test_support::raw_string("hi");
+    let vec = crate::test_support::raw_vec_new(1);
+    let vec = crate::test_support::raw_vec_push(vec, element);
     // The push TRANSFERS the caller's reference into the vector; the second
     // reference is the simulated outside owner whose survival the cells read.
     // SAFETY: `element` is the `heap_alloc_string` allocation minted three lines
@@ -130,7 +128,7 @@ unsafe fn call_glue(address: usize, value: i64) {
 // the canonical glue decrements and stops. No element release, no buffer free,
 // no struct dealloc: another owner is still reachable through the same pointer.
 //
-// This is the cell the unconditional-`vec_drop` arm fails. It is the arm's only
+// This is the cell an unconditional-teardown arm fails. It is the arm's only
 // unsafe direction — the leak direction is loud but survivable; this one hands
 // the surviving owner a freed buffer.
 #[test]
@@ -156,13 +154,13 @@ fn a_shared_vec_release_frees_nothing_neg() {
         // owner's reference (rc raised to 2 in `shared_element_vec`); the release
         // just made took the SHARED path, which by the contract under test touches
         // neither the elements nor the buffer. Reading that rc is the observation
-        // this cell exists to make — against the broken unconditional-`vec_drop`
+        // this cell exists to make — against the broken unconditional-teardown
         // arm it is precisely the freed-out-from-under-the-owner read the module
         // header's falsification run reports.
         unsafe { rc_of(element) },
         2,
         "element rc after releasing a SHARED vector: the `old_rc > 1` path must \
-         not reach the elements. An unconditional `runtime/vec_drop` walks every \
+         not reach the elements. An unconditional teardown walks every \
          element, frees the data buffer and deallocs the struct — out from under \
          the owner still holding the other reference."
     );

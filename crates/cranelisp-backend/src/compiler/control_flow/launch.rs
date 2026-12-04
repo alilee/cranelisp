@@ -443,7 +443,11 @@ mod tests {
          must survive the continuation closure's drop glue (FIXME 0472 — the \
          launched serve loop freed `listener` after one detached iteration)"
         );
-        let s = unsafe { cranelisp_intrinsics::heap_string::read_string_as_str(result_h) };
+        let s = unsafe {
+            cranelisp_intrinsics::heap_string::read_string_as_str(
+                cranelisp_intrinsics::handle::Borrowed::from_abi(&result_h),
+            )
+        };
         assert_eq!(
             s, "hello",
             "captured String must round-trip after the drop glue"

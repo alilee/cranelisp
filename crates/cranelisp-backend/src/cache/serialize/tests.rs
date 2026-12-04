@@ -82,7 +82,7 @@ fn result_context_instances_round_trip_complete_links() {
     // Bump tripwire: the round trip below is version-agnostic, so this literal
     // exists only to make a `CACHE_SCHEMA_VERSION` change re-read this cell.
     // Advance it once the version-log entry for the new epoch is written.
-    assert_eq!(super::super::CACHE_SCHEMA_VERSION, 37);
+    assert_eq!(super::super::CACHE_SCHEMA_VERSION, 42);
     let table = result_context_instances();
     let bytes = serialise_meta(&table, super::super::CACHE_SCHEMA_VERSION).unwrap();
     let loaded = deserialise_meta(
@@ -343,6 +343,26 @@ fn cache_meta_json_is_serialised_symbol_table() {
         !json_str.contains("\"fn_ptr\""),
         "ModuleEntry::Def has no `fn_ptr` field (Sprint 66 Wave 0 amendment); must not appear"
     );
+}
+
+/// A restored table locates a definition at its written form, so the sidecar
+/// must carry each recorded origin through `write_meta` and `load_meta`.
+// spec: design/arch/interfaces.md §Each definition's written origin (row WO-1)
+#[test]
+fn cache_meta_round_trips_written_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_path = dir.path().join("user.meta.json");
+
+    let mut table = SymbolTable::new(ModuleFullPath::from("user"));
+    install(&mut table, "answer", make_def("answer"));
+    let origin = TSpan::new(40, 97);
+    table.record_written_origin(Symbol::from("answer"), origin);
+
+    write_meta(&meta_path, &table, super::super::CACHE_SCHEMA_VERSION).unwrap();
+    let loaded = load_meta(&meta_path).expect("cache load should succeed");
+
+    assert_eq!(loaded.written_origin(&Symbol::from("answer")), Some(origin));
+    assert_eq!(loaded.written_origin(&Symbol::from("absent")), None);
 }
 
 /// G.11 Test 2 (test plan §G.11) — cache_schema_version_mismatch_falls_through

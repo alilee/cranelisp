@@ -250,7 +250,7 @@ where
                 env_ptr,
                 HeapClosure::capture_offset(cap_idx),
             );
-            let forced = inner.emit_extern_call("cranelisp_ivar_force", &[ivar_cap], span)?;
+            let forced = inner.emit_intrinsic_value("cranelisp_ivar_force", &[ivar_cap], span)?;
             inner.bind_capture(dep_name, forced, dep_ty.clone());
         }
 
@@ -420,17 +420,13 @@ fn emit_ivar_dec_into<M: Module>(
     builder.seal_block(free_block);
     builder.ins().fence();
 
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(types::I64));
-    sig.returns.push(AbiParam::new(types::I64));
-    let dealloc_id = module
-        .declare_function("cranelisp_ivar_dealloc", Linkage::Import, &sig)
-        .map_err(|e| CranelispError::CodegenError {
-            message: format!("failed to declare cranelisp_ivar_dealloc: {e}"),
-            location: ErrorLocation::from_span(span),
-        })?;
-    let dealloc_ref = module.declare_func_in_func(dealloc_id, builder.func);
-    builder.ins().call(dealloc_ref, &[ivar_val]);
+    crate::intrinsic_call::emit_intrinsic_call(
+        builder,
+        module,
+        "cranelisp_ivar_dealloc",
+        &[ivar_val],
+        span,
+    )?;
     builder.ins().jump(cont_block, &[]);
 
     builder.switch_to_block(cont_block);

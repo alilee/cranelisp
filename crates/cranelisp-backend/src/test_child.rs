@@ -1,7 +1,5 @@
-//! Child-process cells for emitted code that ends the process.
-//!
-//! A raise ends the process (`design/backend/backend.md` §7), so a cell that
-//! runs a panicking JIT body cannot observe the outcome in its own process. A
+//! Child-process cells for code that ends the process or reads a once-read
+//! codegen gate, which a cell cannot observe or set in its own process. A
 //! parent test re-executes this test binary, selecting one child body by its
 //! libtest name and naming it in [`CHILD_SELECTOR`]. Each child body is an
 //! ordinary test that returns at once unless [`selected`] names it, so the
@@ -11,8 +9,6 @@
 //! Modelled on `cranelisp-intrinsics`' crate-private harness of the same name.
 
 use std::process::Command;
-
-use cranelisp_intrinsics::panic::{PANIC_EXIT_STATUS, PANIC_REPORT_PREFIX};
 
 const CHILD_SELECTOR: &str = "BACKEND_TEST_CHILD";
 
@@ -36,36 +32,6 @@ pub(crate) struct Ending {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
 }
-
-impl Ending {
-    /// Assert the child ended by exactly one language panic reporting
-    /// `message`, and that nothing the child body prints after the raise ran.
-    #[track_caller]
-    pub(crate) fn assert_panicked_with(&self, message: &str, what: &str) {
-        assert_eq!(
-            self.code,
-            Some(PANIC_EXIT_STATUS),
-            "{what}: the panic status, not a signal or success\nstderr:\n{}",
-            self.stderr
-        );
-        let reports: Vec<&str> = self
-            .stderr
-            .lines()
-            .filter(|l| l.starts_with(PANIC_REPORT_PREFIX))
-            .collect();
-        let expected = format!("{PANIC_REPORT_PREFIX}{message}");
-        assert_eq!(reports, [expected.as_str()], "{what}\n{}", self.stderr);
-        assert!(
-            !self.stdout.contains(RESUMED),
-            "{what}: the child resumed after the raise\n{}",
-            self.stdout
-        );
-    }
-}
-
-/// What a child body prints when control returns from the raising call. A
-/// raise that resumes its caller shows as this marker on the child's stdout.
-pub(crate) const RESUMED: &str = "BACKEND_CHILD_RESUMED_AFTER_RAISE";
 
 /// `module_path!()` of the calling test module plus `name`, crate-relative.
 pub(crate) fn child_path(module: &str, name: &str) -> String {

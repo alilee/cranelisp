@@ -97,6 +97,21 @@ where
     )
 }
 
+/// The captured CLIF of `targets`, joined in the order given (never map
+/// order) and separated by a newline, for a test that inspects a whole
+/// batch. Panics when a target has no entry or no captured CLIF.
+pub(crate) fn joined_clif(artifacts: &CompilationArtifacts, targets: &[CallableTarget]) -> String {
+    targets
+        .iter()
+        .map(|target| {
+            artifacts.functions[target]
+                .clif_ir()
+                .unwrap_or_else(|| panic!("{target:?} was compiled without CLIF capture"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Test-only aggregate bridging hand-built `Defn`s through side-map
 /// enrichment to the post-Phase-2 backend API. Carries the fields that
 /// the boundary `CheckResult` will retire in Wave 2 step 4 (slim-down to
@@ -360,7 +375,6 @@ where
         intrinsic_ids
             .dealloc
             .expect("probe: runtime/dealloc declared"),
-        intrinsic_ids.vec_drop,
     );
 
     // A trace form in a probed body covers the fixture's own module.
@@ -398,9 +412,8 @@ where
                 .dealloc
                 .expect("probe: runtime/dealloc declared"),
             alloc_string_func_id: intrinsic_ids.alloc_string,
-            panic: intrinsic_ids.panic,
             vec_new_func_id: intrinsic_ids.vec_new,
-            vec_drop_func_id: intrinsic_ids.vec_drop,
+            poll_leaf: intrinsic_ids.poll_leaf,
         };
         // The frame's partition comes from its binding, as production's does.
         let census = {
@@ -437,7 +450,7 @@ where
             true,
             &mut glue,
         )?;
-        clifs.push(art.clif_ir);
+        clifs.push(art.clif_ir.expect("probe: the body renders its CLIF"));
     }
     Ok(clifs)
 }
@@ -565,6 +578,24 @@ fn fill_typed_maps(
 /// whose +16 offset is a populated `i64` len field).
 pub(crate) fn vec_len_for_test(ptr: i64) -> i64 {
     unsafe { *((ptr as *const u8).add(16) as *const i64) }
+}
+
+/// A fresh empty Vec of capacity `cap`, as the raw word emitted code holds.
+pub(crate) fn raw_vec_new(cap: usize) -> i64 {
+    cranelisp_intrinsics::vec_runtime::vec_new(cap).into_raw()
+}
+
+/// Push `elem` onto the uniquely held `vec`, which the push takes, as
+/// `vec-push-grow` does; returns the resulting Vec's raw word.
+pub(crate) fn raw_vec_push(vec: i64, elem: i64) -> i64 {
+    // SAFETY: the fixture holds `vec`'s one reference, which the push takes.
+    let vec = unsafe { cranelisp_intrinsics::handle::Owned::from_abi(vec) };
+    cranelisp_intrinsics::vec_runtime::vec_push_grow(vec, elem).into_raw()
+}
+
+/// A fresh String holding `text`, as a raw word.
+pub(crate) fn raw_string(text: &str) -> i64 {
+    cranelisp_intrinsics::heap_string::heap_alloc_string(text.as_ptr(), text.len()).into_raw()
 }
 
 /// Test helper: enrich a defn's AST nodes with type and resolution
@@ -838,18 +869,8 @@ pub(crate) fn install_def_entry_inner(
     pattern_ctors: &HashMap<Span, cranelisp_types::FQSymbol>,
     resolved_targets: &HashMap<Span, cranelisp_types::FQSymbol>,
 ) -> usize {
-    use cranelisp_types::{
-        CallableOrigin, MonoDefnVariant, MonoExpr, Realization, Scheme, Visibility,
-    };
     let param_count = defn.params().len();
-    // `param_names` is `Vec<Symbol>`; the fused `params` tuples carry the
-    // optional annotation, so project out the names.
-    let param_names: Vec<Symbol> = defn
-        .variants
-        .first()
-        .map(|v| v.params.iter().map(|(n, _)| n.clone()).collect())
-        .unwrap_or_default();
-    let scheme = Scheme {
+    let scheme = cranelisp_types::Scheme {
         type_vars: vec![],
         constraints: HashMap::new(),
         ty: Type::Fn(
@@ -857,6 +878,43 @@ pub(crate) fn install_def_entry_inner(
             Box::new(Type::Int),
         ),
     };
+    install_def_entry_scheme(
+        table,
+        defn,
+        scheme,
+        expected_slot,
+        pattern_ctors,
+        resolved_targets,
+    )
+}
+
+/// As [`install_def_entry_with_targets`], with the entry's `scheme` stated
+/// rather than all-`Int`.
+pub(crate) fn install_typed_def_entry_with_targets(
+    table: &mut SymbolTable,
+    defn: Defn,
+    scheme: cranelisp_types::Scheme,
+    resolved_targets: &HashMap<Span, cranelisp_types::FQSymbol>,
+) -> usize {
+    install_def_entry_scheme(table, defn, scheme, None, &HashMap::new(), resolved_targets)
+}
+
+fn install_def_entry_scheme(
+    table: &mut SymbolTable,
+    defn: Defn,
+    scheme: cranelisp_types::Scheme,
+    expected_slot: Option<usize>,
+    pattern_ctors: &HashMap<Span, cranelisp_types::FQSymbol>,
+    resolved_targets: &HashMap<Span, cranelisp_types::FQSymbol>,
+) -> usize {
+    use cranelisp_types::{CallableOrigin, MonoDefnVariant, MonoExpr, Realization, Visibility};
+    // `param_names` is `Vec<Symbol>`; the fused `params` tuples carry the
+    // optional annotation, so project out the names.
+    let param_names: Vec<Symbol> = defn
+        .variants
+        .first()
+        .map(|v| v.params.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default();
     // `ast` is `Option<DefnVariant>` post-narrowing — store the single
     // meaningful variant. Concretize the body (test scaffolding for the
     // typecheck mono-population seam — FIXME 0391) so the codegen view builds.
@@ -1592,6 +1650,160 @@ pub(crate) fn insert_inline_vec_query_entry(
     .expect("install inline primitive fixture");
 }
 
+/// The `(Option a)` type in `primitives`.
+pub(crate) fn primitives_option(arg: Type) -> Type {
+    Type::adt(
+        ModuleFullPath::from("primitives"),
+        cranelisp_types::TypeName::from("Option"),
+        vec![arg],
+    )
+}
+
+/// Install `primitives/Option` as the declarations seed it: `None` a bare tag
+/// 0 and `Some` a one-field node of tag 1, each under its canonical member
+/// key.
+pub(crate) fn install_primitives_option(st: &mut SymbolTable) {
+    use cranelisp_types::{FQTypeName, Scheme, TypeDefInfo, TypeName};
+    let type_name = FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Option"));
+    install_type_fixture(
+        st,
+        Symbol::from("Option"),
+        TypeDefInfo {
+            name: type_name.clone(),
+            type_params: vec![Symbol::from("a")],
+            constructors: vec![Symbol::from("None"), Symbol::from("Some")],
+        },
+    );
+    let option_a = primitives_option(Type::Var(0));
+    for (ctor, tag, fields, ty) in [
+        ("None", 0, vec![], option_a.clone()),
+        (
+            "Some",
+            1,
+            vec![Symbol::from("value")],
+            Type::Fn(vec![Type::Var(0)], Box::new(option_a.clone())),
+        ),
+    ] {
+        let field_count = fields.len();
+        st.install_template(
+            cranelisp_types::member_key("Option", ctor),
+            Scheme {
+                type_vars: vec![0],
+                constraints: HashMap::new(),
+                ty,
+            },
+            fields,
+            None,
+            tag as u64,
+            cranelisp_types::CallableOrigin::Ctor {
+                type_name: type_name.clone(),
+                tag,
+                field_count,
+                type_def: None,
+            },
+            cranelisp_types::TemplateBody::Synth(cranelisp_types::SynthSpec::new(DefnVariant {
+                params: vec![],
+                body: Expr::IntLit {
+                    value: tag as i64,
+                    span: Span::SYNTHETIC,
+                    inferred_type: Some(Box::new(Type::Int)),
+                },
+                span: Span::SYNTHETIC,
+            })),
+            cranelisp_types::TemplateKind::Parametric,
+            vec![],
+            Visibility::Public,
+        )
+        .expect("install Option constructor fixture");
+    }
+}
+
+/// Install slotless inline `vec-get` and `vec-set` with their robust schemes
+/// over `(Vec elem)`.
+pub(crate) fn install_robust_vec_primitives(st: &mut SymbolTable, elem: Type) {
+    let vec = Type::adt(
+        ModuleFullPath::from("primitives"),
+        cranelisp_types::TypeName::from("Vec"),
+        vec![elem.clone()],
+    );
+    insert_inline_vec_query_entry(
+        st,
+        "vec-get",
+        &["v", "idx"],
+        Type::Fn(
+            vec![vec.clone(), Type::Int],
+            Box::new(primitives_option(elem.clone())),
+        ),
+    );
+    insert_inline_vec_query_entry(
+        st,
+        "vec-set",
+        &["v", "idx", "val"],
+        Type::Fn(
+            vec![vec.clone(), Type::Int, elem],
+            Box::new(primitives_option(vec)),
+        ),
+    );
+}
+
+/// Tables holding only a `primitives` module with `Option` and the robust
+/// `(Vec Int)` forms: what a static `vec-get` or `vec-set` site reads.
+pub(crate) fn robust_vec_tables() -> DashMap<ModuleFullPath, SymbolTable> {
+    let prims = ModuleFullPath::from("primitives");
+    let mut st = SymbolTable::new(prims.clone());
+    install_primitives_option(&mut st);
+    install_robust_vec_primitives(&mut st, Type::Int);
+    let tables = DashMap::new();
+    tables.insert(prims, st);
+    tables
+}
+
+/// Read an `Option` value a robust form returned: `None` for the bare tag 0,
+/// otherwise the field of a tag-1 node.
+///
+/// SAFETY of the read: a value at or above `NULLARY_TAG_THRESHOLD` must be a
+/// live ADT node.
+pub(crate) fn read_option(value: i64) -> Option<i64> {
+    use cranelisp_intrinsics::alloc::HeapAdt;
+    if (value as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64 {
+        assert_eq!(value, 0, "a bare Option value is the None tag");
+        return None;
+    }
+    let base = value as *const u8;
+    // SAFETY: per the caller's obligation, `value` is a live ADT node.
+    let (tag, field) = unsafe {
+        (
+            *(base.add(HeapAdt::TAG_OFFSET as usize) as *const i64),
+            *(base.add(HeapAdt::field_offset(0) as usize) as *const i64),
+        )
+    };
+    assert_eq!(tag, 1, "an Option node is Some");
+    Some(field)
+}
+
+/// [`read_option`] for a uniquely held result: a `Some` node is freed and its
+/// field's reference passes to the caller.
+pub(crate) fn take_option(value: i64) -> Option<i64> {
+    let field = read_option(value)?;
+    // SAFETY: `read_option` found a live node, which the caller held alone.
+    unsafe { cranelisp_intrinsics::alloc::dealloc(value as *mut u8) };
+    Some(field)
+}
+
+/// The robust result `Option` gives under [`install_primitives_option`]: a
+/// failure tag 0 and a success tag 1, built with `alloc`.
+pub(crate) fn option_result(
+    alloc: cranelift_module::FuncId,
+) -> crate::compiler::vec_codegen::RobustResult {
+    crate::compiler::vec_codegen::RobustResult {
+        sum: crate::compiler::RobustSum {
+            failure_tag: 0,
+            success_tag: 1,
+        },
+        alloc,
+    }
+}
+
 /// Read element `idx` from a Vec base pointer (layout per Decision 11:
 /// `[size@+0 | rc@+8 | len@+16 | cap@+24 | data_ptr@+32]`). Test-only inline
 /// (Decision 0048 backend dep-ban — no `cranelisp-primitives` dep).
@@ -1607,8 +1819,7 @@ pub(crate) fn vec_elem_for_test(ptr: i64, idx: usize) -> i64 {
 /// Shared fixture driver for the vec-query fn-as-value seam: builds a
 /// `primitives` table holding slotless inline Vec-query
 /// entries and a `user` module with the given consumer defn, compiles the
-/// consumer, and runs it end-to-end. Returns the consumer's i64 result; a
-/// runtime panic ends the process.
+/// consumer, and runs it end-to-end. Returns the consumer's i64 result.
 pub(crate) fn run_vec_query_value_consumer(consumer: Defn) -> i64 {
     let user = ModuleFullPath::from("user");
     let prims = ModuleFullPath::from("primitives");
@@ -1629,18 +1840,8 @@ pub(crate) fn run_vec_query_value_consumer(consumer: Defn) -> i64 {
             &["v"],
             Type::Fn(vec![vec_int()], Box::new(Type::Int)),
         );
-        insert_inline_vec_query_entry(
-            &mut pst,
-            "vec-get",
-            &["v", "idx"],
-            Type::Fn(vec![vec_int(), Type::Int], Box::new(Type::Int)),
-        );
-        insert_inline_vec_query_entry(
-            &mut pst,
-            "vec-set",
-            &["v", "idx", "val"],
-            Type::Fn(vec![vec_int(), Type::Int, Type::Int], Box::new(vec_int())),
-        );
+        install_primitives_option(&mut pst);
+        install_robust_vec_primitives(&mut pst, Type::Int);
         insert_inline_vec_query_entry(
             &mut pst,
             "vec-push",
@@ -1788,7 +1989,6 @@ pub(crate) fn probe_glue_registry(
         intrinsic_ids
             .dealloc
             .expect("probe: runtime/dealloc declared"),
-        intrinsic_ids.vec_drop,
     )
 }
 
@@ -1923,37 +2123,4 @@ pub(crate) fn clif_func_ref(clif: &str, id: cranelift_module::FuncId) -> String 
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("no reference to u0:{}\n{clif}", id.as_u32()))
-}
-
-/// Assert that every call to `runtime/panic` (`panic`) in the rendered
-/// function is followed only by the block's `trap` terminator, so no code is
-/// reachable after a raise (`design/backend/backend.md` §7). Returns the
-/// number of raises, which is at least one.
-#[track_caller]
-pub(crate) fn assert_raise_terminates(
-    clif: &str,
-    panic: cranelift_module::FuncId,
-    what: &str,
-) -> usize {
-    let calls: Vec<String> = clif_func_refs(clif, panic)
-        .iter()
-        .map(|r| format!("call {r}("))
-        .collect();
-    let mut raises = 0;
-    for (label, body) in clif_blocks(clif) {
-        for (i, line) in body.iter().enumerate() {
-            if !calls.iter().any(|c| line.contains(c)) {
-                continue;
-            }
-            raises += 1;
-            let rest = &body[i + 1..];
-            assert!(
-                rest.len() == 1 && rest[0].starts_with("trap "),
-                "{what}: {label} continues after its raise; only a trap terminator \
-                 may follow `{line}`\n{clif}"
-            );
-        }
-    }
-    assert!(raises > 0, "{what}: no call to runtime/panic\n{clif}");
-    raises
 }

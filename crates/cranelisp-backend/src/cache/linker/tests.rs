@@ -159,7 +159,7 @@ fn linker_resolves_arm64_got_load_relocations() {
 // regression guard. Cranelift emits `ARM64_RELOC_GOT_LOAD_*` relocations
 // not only against `Linkage::Import` data symbols but also against local
 // `.L*` data labels it synthesises for string-literal constants
-// (e.g. panic messages in trait-method dispatchers). Those local symbols
+// such as string literals. Those local symbols
 // live in the per-object `local_symbols` map — not in `self.defined_symbols`
 // or `self.symbols`. `ensure_got_slot` must accept the pre-resolved address
 // from its caller rather than re-looking-up the symbol by name, so that
@@ -303,4 +303,214 @@ fn loaded_object_does_not_shadow_externally_registered_got_symbol() {
     );
 
     drop(authoritative);
+}
+
+/// The object formats the cache-hit loader reads, each named by a target so
+/// that every leg runs whatever the host's own format is.
+const OBJECT_TARGETS: [(&str, ::object::BinaryFormat); 2] = [
+    ("aarch64-unknown-linux-gnu", ::object::BinaryFormat::Elf),
+    ("aarch64-apple-darwin", ::object::BinaryFormat::MachO),
+];
+
+// spec: design/backend/trace-codegen.md §5.1.1, §5.7 row 11 — the cache-hit
+// loader relocates data: a read-only table of two function addresses, each
+// against a different local function, reads each function's loaded address.
+// The same object's `__cranelisp_got_` atom, which also carries relocations,
+// reads zero over its whole extent after the load, and the writable data on
+// either side of it keeps its bytes. Once per object format.
+#[test]
+fn load_object_relocates_data_and_leaves_the_got_atom_zero() {
+    for (triple, format) in OBJECT_TARGETS {
+        load_object_relocates_data_and_leaves_the_got_atom_zero_for(triple, format);
+    }
+}
+
+fn load_object_relocates_data_and_leaves_the_got_atom_zero_for(
+    triple: &str,
+    format: ::object::BinaryFormat,
+) {
+    use ::object::{Object, ObjectSection, ObjectSymbol};
+    use cranelift::codegen::Context;
+    use cranelift::codegen::ir::{Function, UserFuncName, types};
+    use cranelift::prelude::{AbiParam, FunctionBuilder, FunctionBuilderContext, InstBuilder};
+    use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+
+    const GOT_LEN: usize = 16;
+    const FENCE: [u8; 16] = [0xA5; 16];
+
+    let isa = crate::cache::object::build_isa_for(triple).unwrap();
+    let builder = ObjectBuilder::new(
+        isa,
+        "data_reloc_test",
+        cranelift_module::default_libcall_names(),
+    )
+    .unwrap();
+    let mut module = ObjectModule::new(builder);
+    let mut sig = module.make_signature();
+    sig.returns.push(AbiParam::new(types::I64));
+
+    let define =
+        |module: &mut ObjectModule, id, body: &dyn Fn(&mut ObjectModule, &mut FunctionBuilder)| {
+            let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig.clone());
+            let mut fbc = FunctionBuilderContext::new();
+            let mut fb = FunctionBuilder::new(&mut func, &mut fbc);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.seal_block(entry);
+            body(module, &mut fb);
+            fb.finalize();
+            module
+                .define_function(id, &mut Context::for_function(func))
+                .unwrap();
+        };
+    // Functions with no name, as trace wrappers are: `.Lfn…`, local.
+    let constant = |module: &mut ObjectModule, value: i64| {
+        let id = module.declare_anonymous_function(&sig).unwrap();
+        define(module, id, &|_, fb| {
+            let v = fb.ins().iconst(types::I64, value);
+            fb.ins().return_(&[v]);
+        });
+        id
+    };
+    let seven = constant(&mut module, 7);
+    let eleven = constant(&mut module, 11);
+    let table_of = |module: &mut ObjectModule, id: DataId, len: usize, fns: &[FuncId]| {
+        let mut desc = DataDescription::new();
+        desc.set_align(8);
+        desc.define(vec![0u8; len].into_boxed_slice());
+        for (i, &f) in fns.iter().enumerate() {
+            let fref = module.declare_func_in_data(f, &mut desc);
+            desc.write_function_addr(8 * i as u32, fref);
+        }
+        module.define_data(id, &desc).unwrap();
+    };
+    let table = module.declare_anonymous_data(false, false).unwrap();
+    table_of(&mut module, table, 16, &[seven, eleven]);
+    let getter = module
+        .declare_function("table_address", Linkage::Export, &sig)
+        .unwrap();
+    define(&mut module, getter, &|module, fb| {
+        let gv = module.declare_data_in_func(table, fb.func);
+        let v = fb.ins().global_value(types::I64, gv);
+        fb.ins().return_(&[v]);
+    });
+    // The atom's section, in definition order: a fence, the atom, a fence.
+    let fence = |module: &mut ObjectModule, name: &str| {
+        let id = module
+            .declare_data(name, Linkage::Export, true, false)
+            .unwrap();
+        let mut desc = DataDescription::new();
+        desc.set_align(8);
+        desc.define(FENCE.into());
+        module.define_data(id, &desc).unwrap();
+    };
+    fence(&mut module, "fence_before_got");
+    let got = module
+        .declare_data("__cranelisp_got_t", Linkage::Export, true, false)
+        .unwrap();
+    table_of(&mut module, got, GOT_LEN, &[seven, eleven]);
+    fence(&mut module, "fence_after_got");
+    let bytes = module.finish().emit().unwrap();
+
+    let parsed = ::object::File::parse(&*bytes).unwrap();
+    assert_eq!(parsed.format(), format, "{triple} writes {format:?}");
+    let address_of = |suffix: &str| {
+        let sym = parsed
+            .symbols()
+            .find(|s| s.name().unwrap_or("").ends_with(suffix))
+            .unwrap_or_else(|| panic!("{format:?}: symbol {suffix}"));
+        (sym.section_index().expect("defined"), sym.address())
+    };
+    let (got_section, got_addr) = address_of("__cranelisp_got_t");
+    let (before_section, before_addr) = address_of("fence_before_got");
+    let (after_section, after_addr) = address_of("fence_after_got");
+    assert!(
+        before_section == got_section
+            && after_section == got_section
+            && before_addr + 16 <= got_addr
+            && got_addr + GOT_LEN as u64 <= after_addr,
+        "{format:?}: the fixture brackets the atom in its section"
+    );
+
+    let mut linker = Linker::new().unwrap();
+    linker
+        .load_object("data_reloc_test", &bytes)
+        .unwrap_or_else(|e| panic!("{format:?}: the object loads: {e}"));
+
+    let getter = linker.get_symbol("table_address").unwrap();
+    let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(getter) };
+    let table = getter() as *const usize;
+    for (i, expected) in [7, 11].into_iter().enumerate() {
+        let entry = unsafe { *table.add(i) };
+        assert_ne!(entry, 0, "{format:?}: entry {i}'s relocation is applied");
+        let entry: extern "C" fn() -> i64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(
+            entry(),
+            expected,
+            "{format:?}: entry {i} is its local function's loaded address"
+        );
+    }
+
+    let region = linker
+        .data_regions
+        .iter()
+        .find(|r| r.section == got_section)
+        .expect("the GOT atom's section is mapped");
+    let section_addr = parsed.section_by_index(got_section).unwrap().address();
+    let bytes_at = |addr: u64, len: usize| {
+        let offset = (addr - section_addr) as usize;
+        &region.mmap[offset..offset + len]
+    };
+    let atom = bytes_at(got_addr, GOT_LEN);
+    assert!(
+        atom.iter().all(|&b| b == 0),
+        "{format:?}: the GOT atom is neither relocated nor left holding its bytes: {atom:?}"
+    );
+    for (name, addr) in [("before", before_addr), ("after", after_addr)] {
+        assert_eq!(
+            bytes_at(addr, 16),
+            FENCE,
+            "{format:?}: the datum {name} the atom keeps its bytes"
+        );
+    }
+}
+
+// spec: design/backend/trace-codegen.md §5.1.1 — a data section's relocation
+// of a kind the loader does not implement is a located error naming the
+// section and offset, never skipped; an absolute one is written (control).
+#[test]
+fn a_data_relocation_of_another_kind_is_a_located_error() {
+    let mut mmap = memmap2::MmapMut::map_anon(16).unwrap();
+    let error = apply_data_reloc(
+        &mut mmap,
+        8,
+        0x1234,
+        0,
+        ::object::RelocationFlags::Elf {
+            r_type: elf_aarch64::R_AARCH64_CALL26,
+        },
+        ".data.rel.ro",
+        ".Lfn3",
+    )
+    .expect_err("a branch relocation in data is refused");
+    let message = error.to_string();
+    for part in [".data.rel.ro", "offset 8", ".Lfn3"] {
+        assert!(message.contains(part), "{part} in: {message}");
+    }
+    assert!(mmap.iter().all(|&b| b == 0), "nothing is written");
+
+    apply_data_reloc(
+        &mut mmap,
+        8,
+        0x1234,
+        0,
+        ::object::RelocationFlags::Elf {
+            r_type: elf_aarch64::R_AARCH64_ABS64,
+        },
+        ".data.rel.ro",
+        ".Lfn3",
+    )
+    .expect("an absolute relocation is applied");
+    assert_eq!(mmap[8..16], 0x1234u64.to_le_bytes());
 }

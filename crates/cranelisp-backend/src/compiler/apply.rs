@@ -260,9 +260,12 @@ where
                             // drops what the sequential argument would have
                             // consumed (`compile_spark_thunk`).
                             let thunk_val = this.compile_spark_thunk(&thunk_expr)?;
-                            let ivar_val =
-                                this.emit_extern_call("cranelisp_ivar_create", &[thunk_val], span)?;
-                            this.emit_extern_call("cranelisp_ivar_spark", &[ivar_val], span)?;
+                            let ivar_val = this.emit_intrinsic_value(
+                                "cranelisp_ivar_create",
+                                &[thunk_val],
+                                span,
+                            )?;
+                            this.emit_intrinsic_value("cranelisp_ivar_spark", &[ivar_val], span)?;
                             map.insert(idx, ivar_val);
                         }
 
@@ -563,8 +566,8 @@ where
         //
         // The bare-name → intrinsic-name mapping lost in the W1.5 trace
         // relocation is restored here: rewrite to `cranelisp_trace_<field>`
-        // and route through `compile_extern_call`, which the catalog
-        // resolves identically in JIT (`JITBuilder::symbol`), cache-hit
+        // and call it through its catalog declaration, which resolves
+        // identically in JIT (`JITBuilder::symbol`), cache-hit
         // (`Linker::register_symbol`), and `--link` (archive force-link).
         // Scoped to a Trace-typed receiver (the single arg's inferred type
         // is `primitives/Trace`) so a user `nanos`/`name` field on an
@@ -574,7 +577,7 @@ where
         if let Some(intrinsic) = self.trace_accessor_intrinsic(op_name, args) {
             let arg_vals = self.compile_operands(node)?.values;
             self.in_tail_position = saved_tail;
-            return self.compile_extern_call(intrinsic, &arg_vals, span);
+            return self.emit_intrinsic_value(intrinsic, &arg_vals, span);
         }
 
         if is_extern_primitive(op_name) {
@@ -587,7 +590,8 @@ where
             );
         }
 
-        // Unrecognized builtin: a platform-effect function or a direct-extern.
+        // Not inline: a slot-carried primitive such as `div-i64`, a
+        // platform-effect function, or a direct extern.
         if !primitives_inline::is_known_builtin(op_name) {
             return self.compile_platform_or_direct_extern_call(
                 node,
@@ -753,8 +757,6 @@ where
             op_name,
             &arg_vals,
             span,
-            self.module,
-            self.ctx.panic,
         ) {
             Some(result) => result,
             None => {
@@ -1100,7 +1102,7 @@ where
             return Ok(None);
         };
         let span = arg.span();
-        let forced = self.emit_extern_call("cranelisp_ivar_force", &[ivar_val], span)?;
+        let forced = self.emit_intrinsic_value("cranelisp_ivar_force", &[ivar_val], span)?;
         self.emit_rc_dec_for_ivar(ivar_val, span)?;
         self.emit_spark_consumption(arg)?;
         Ok(Some(forced))
@@ -1601,8 +1603,8 @@ where
     /// RUNTIME SYMBOL, not a GOT platform slot.** A `declare_platform!` poll effect
     /// loads its poll-fn from `__cranelisp_got_platform_<name>` (`emit_got_slot_load`);
     /// `sleep`'s poll-fn is the intrinsics `runtime/sleep_pollfn` (the control
-    /// vocabulary is runtime-hosted, §9 — platforms never see it), so it is resolved
-    /// as a `Linkage::Import` and `func_addr`-baked here (the non-GOT path). Both
+    /// vocabulary is runtime-hosted, §9 — platforms never see it), so its address is
+    /// taken from the catalog's poll-leaf declaration (the non-GOT path). Both
     /// paths converge on the SAME state-closure shape; the trampoline reads the
     /// baked `code_ptr` uniformly (`io.rs::await_poll_node`) and does not care where
     /// it came from.
@@ -1638,31 +1640,11 @@ where
         // `reactor.rs::sleep_pollfn` does `monotonic_nanos() + duration_nanos`).
         let duration_nanos = self.builder.ins().imul_imm(d_ms, 1_000_000);
 
-        // code_ptr = the RUNTIME symbol `runtime/sleep_pollfn`, resolved as a
-        // `Linkage::Import` and `func_addr`-baked (the non-GOT path — Principle 7
-        // keeps the runtime-symbol bake distinct from `emit_got_slot_load`). The
-        // signature MUST match the catalog arity (3 i64 params + i64 return) so the
-        // JIT/`--link` symbol resolution agrees (`catalog.rs` `runtime/sleep_pollfn`).
-        let mut sig = self.module.make_signature();
-        for _ in 0..3 {
-            sig.params.push(AbiParam::new(types::I64)); // state, host, waker
-        }
-        sig.returns.push(AbiParam::new(types::I64)); // Poll
-        let poll_fn_id = self
-            .module
-            .declare_function(
-                "runtime/sleep_pollfn",
-                cranelift_module::Linkage::Import,
-                &sig,
-            )
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare runtime symbol 'runtime/sleep_pollfn': {e}"),
-                location: ErrorLocation::from_span(span),
-            })?;
-        let poll_fn_ref = self
-            .module
-            .declare_func_in_func(poll_fn_id, self.builder.func);
-        let poll_fn = self.builder.ins().func_addr(types::I64, poll_fn_ref);
+        // code_ptr = the catalog's poll leaf, by address (the non-GOT path —
+        // Principle 7 keeps the runtime-symbol bake distinct from
+        // `emit_got_slot_load`).
+        let poll_fn = crate::intrinsic_call::PollLeaf::declared(self.ctx.poll_leaf, span)?
+            .address(&mut self.builder, self.module);
 
         // State-closure: [header | code_ptr | drop_glue=0 | env(0)=result(0) |
         // env(1)=duration_nanos | env(2)=deadline(0)] — 3 env slots (SleepState).
@@ -2302,7 +2284,7 @@ where
                 self.emit_pure_node(operands, first()?, span)
             }
             HostPromisedLowering::TraceAccessor(abi_name) => {
-                self.compile_extern_call(abi_name, operands, span)
+                self.emit_intrinsic_value(abi_name, operands, span)
             }
             HostPromisedLowering::Import => {
                 self.compile_extern_call(fq.symbol.as_ref(), operands, span)
@@ -2399,3 +2381,6 @@ mod io_combinator_tail_tests;
 
 #[cfg(test)]
 mod heap_placement_tests;
+
+#[cfg(test)]
+mod division_slot_tests;

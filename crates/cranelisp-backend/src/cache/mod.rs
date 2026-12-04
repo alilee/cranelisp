@@ -103,9 +103,17 @@ pub mod serialize;
 /// meaning. `BUILD_ID` does not cover this case, because an uncommitted build
 /// stamps its base commit's sha.
 ///
+/// Also bump when a change adds a safety property every emitted frame must
+/// carry, such as stack probes: an older object without it could otherwise
+/// still restore.
+///
+/// Also bump when the intrinsics a cached object imports, or the register
+/// classes it calls them with, change: an older object would bind its calls
+/// to entries that no longer exist or no longer take those arguments.
+///
 /// A bump refuses every older sidecar and its paired object wholesale; there
 /// is no translation path. The reason for each past bump is in Git history.
-pub const CACHE_SCHEMA_VERSION: u32 = 37;
+pub const CACHE_SCHEMA_VERSION: u32 = 42;
 
 /// Compile-time build identifier (Sprint 60 Workstream C).
 ///

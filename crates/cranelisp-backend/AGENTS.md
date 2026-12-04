@@ -43,8 +43,8 @@ Each rule is owned elsewhere; the link is the authority.
   ([binding scope](../../design/backend/binding-scope.md)).
 - **Every codegen gate is byte-identical when off**, and a non-empty golden
   diff from a refactor means the refactor is wrong (backend.md §5).
-- **A raise goes through `raise::emit_raise`**, the only emitter of a
-  `runtime/panic` call (backend.md §7).
+- **Emitted code raises nothing.** A failure is reported through its
+  type; a match's fallthrough block is a bare trap (backend.md §7, §7.4).
 
 ## Gotchas
 
@@ -59,8 +59,13 @@ Each rule is owned elsewhere; the link is the authority.
 - **`got_data_symbol_name` in `compiler/resolution.rs` is a one-line forward**
   to `cranelisp_types::got_data_symbol_name`. Int defines the symbol through the
   types function, so a backend-local change breaks every cross-module call.
-- **Do not call `runtime/vec_drop` directly to release a Vec.** It tears down
+- **Do not call a Vec teardown entry (`runtime/vec_drop_scalar`,
+  `runtime/vec_drop_counted`) directly to release a Vec.** Each tears down
   unconditionally; release goes through `vec_codegen::emit_vec_rc_dec_with_drop`.
+- **Never declare a catalog name.** `jit::declare_intrinsics_generic` declares
+  every intrinsic once with its row's register classes; call one through
+  `intrinsic_call::emit_intrinsic_call`
+  ([compile-to-module §18.1](../../design/backend/compile-to-module.md#181-one-declaration-per-entry)).
 - **A glue body can be built while another function's builder is live**, so
   emission order varies with input. Anything that depends on that order is a
   defect.
@@ -123,7 +128,7 @@ The `compiler` module is crate-private.
 | Literals, match, trace, Vec | `compiler/{literals,match_codegen,trace_codegen,vec_codegen}.rs` |
 | Fixed name-composition schemes | `compiler/resolution.rs` |
 | Control flow | `compiler/control_flow/`: `let_if`, `lambda`, `fn_as_value`, `free_vars`, `capture_rc`, `par_bind`, `launch`, `select`, `sparkability`, `dependent_spark`, `utilization` |
-| Panics | `raise.rs` |
+| Intrinsic calls and the poll leaf's address | `intrinsic_call.rs` |
 | JIT, code handles, GOT observer | `jit.rs`, `code.rs`, `got_observer.rs` |
 | Cache and objects | `cache/{mod,manifest,serialize,object,linker}.rs` |
 | Executables, platform schema, artefacts, errors | `exe.rs`, `schema.rs`, `artefact.rs`, `error.rs` |
@@ -144,6 +149,5 @@ The `compiler` module is crate-private.
 - **A heap-typed parameter must be spelled in the stub's scheme**
   (`insert_user_fn_stub_typed`). The all-`Int` `insert_user_fn_stub` leaves a
   `String` parameter unclassified, so every RC gate silently sits out.
-- **Code that raises, or reads a once-read gate, runs in a child process**
-  through `test_child.rs`; `test_support::assert_raise_terminates` covers the
-  raise case.
+- **Code that traps, or reads a once-read gate, runs in a child process**
+  through `test_child.rs`.

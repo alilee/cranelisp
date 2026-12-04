@@ -14,12 +14,11 @@
 //!    the compiled module's table whose template module is covered. Primitives
 //!    are covered when listed, like any other module.
 //!
-//! 2. **Display-descriptor baking** (`bake_descriptor_blob`). Each traced
+//! 2. **Display-descriptor baking** (`bake_descriptor_blob`). Each described
 //!    param/result type is baked into a self-contained position-independent
 //!    **arena blob** matching the `DisplayDescriptor` ABI owned by
-//!    `cranelisp-intrinsics::trace` (FIXME 0254). The blob replaces the leaked
-//!    `Box<Type>` second arg to `cranelisp_trace_format`; the intrinsic walks it
-//!    with zero symbol-table access. Polymorphic ADT fields are baked at the
+//!    `cranelisp-intrinsics::trace` (FIXME 0254); the runtime walks it with
+//!    zero symbol-table access. Polymorphic ADT fields are baked at the
 //!    call site's type args, each field taking the argument of the declared
 //!    parameter it mentions (`schema::ctor_field_types_at`, shared with the
 //!    platform schema walk).
@@ -35,21 +34,19 @@
 //!    `.o` caching unchanged (`tracing.md` §3.4 "arena blob with offset-relative
 //!    child links").
 //!
-//! # Nested-trace guard — no codegen touch-point
+//! # The form's sequence (`trace-codegen.md` §5)
 //!
-//! Per the landed intrinsics guard design (`crates/cranelisp-intrinsics/src/trace.rs`
-//! crate-doc §"The nested-trace runtime guard"), backend emits NO explicit
-//! `TRACE_BODY_RUNNING` set/clear. The flag is driven entirely from inside the
-//! intrinsic bodies backend already calls: `cranelisp_trace_enter` (the first
-//! wrapper to fire) raises it, `cranelisp_collect_trace` clears it. Backend MUST
-//! honour two constraints, both satisfied below:
-//!   (a) it never clears `TRACE_BODY_RUNNING` itself (it emits no such call);
-//!   (b) it emits `cranelisp_collect_trace` exactly once per `(trace ...)` form,
-//!       as the LAST trace operation (see `compile_trace`).
+//! Every form emits the same sequence, with no branch on whether it records:
+//! `cranelisp_trace_begin` first, whose `TraceForm` result is passed to every
+//! `cranelisp_trace_swap_got` and to the one closing
+//! `cranelisp_collect_trace_<rep>`, emitted last after every restore. The
+//! runtime reads from the form whether it records; a form entered while
+//! another records is unrecorded (`tracing.md` §6). A wrapper hands each
+//! argument and its result to the runtime once, by the entry its static type
+//! selects ([`TraceRep`]).
 //!
-//! The trace externs resolve from `cranelisp_intrinsics::catalog::intrinsics_table()`
-//! in every mode (JIT `JITBuilder::symbol`, cache-hit `Linker::register_symbol`,
-//! `--link` archive resolution) — backend just declares them `Linkage::Import`.
+//! Every trace entry is called through the catalog's one declaration
+//! (`intrinsic_call`); this file declares none.
 //!
 //! # Object-mode relocation discipline — every baked address is a relocation (FIXME 0275)
 //!
@@ -86,39 +83,34 @@
 //!    (only inline primitives `+`, `-`, … remain invisible in all modes).
 //!
 //! 2. **Original callee code ptr** (per traced fn). The wrapper must call the
-//!    ORIGINAL, not the swapped slot (which now points at the wrapper →
-//!    recursion). We do NOT bake `code_ptr`, and we do NOT `func_addr` against a
-//!    per-callee linker symbol (cross-module + primitives have no in-`.o` symbol
-//!    — their ptrs live only in the startup-populated GOT). Instead, uniformly:
-//!    `compile_trace` loads `got_base[slot]` into a per-group **originals**
-//!    buffer BEFORE the swap installs the wrappers (so the slot still holds the
-//!    real fn), and each wrapper loads its original from `originals[i]`. This is
-//!    the late-bound, mode-agnostic, BC §3-invariant-3-consistent choice (the
-//!    GOT slot is the single source of truth for callable addresses) — one
-//!    uniform path for user / stdlib / primitive callees alike.
+//!    ORIGINAL, not the swapped slot (which points at the wrapper). We do NOT
+//!    bake `code_ptr`, and we do NOT `func_addr` against a per-callee linker
+//!    symbol (cross-module and primitive callees have no in-`.o` symbol).
+//!    Each wrapper loads its original from the site's `originals[i]`, which a
+//!    recording form's swap fills from the live table before it installs any
+//!    wrapper (row TR-3). The form's own code loads no slot and stores
+//!    nothing (`trace-codegen.md` §5.1).
 //!
 //! 3. **The slots / wrappers / originals / name buffers.** No leaked `Box`
 //!    (compiling-process heap, garbage in the target). Emitted as data symbols:
-//!    - *slots* — read-only, defined with the compile-time-constant u32 slot
-//!      indices (`emit_ro_data`).
-//!    - *wrappers* — WRITABLE (`emit_zero_data(writable=true)`): the wrapper
-//!      func_addrs are stored at runtime; read by `swap_got`.
-//!    - *originals* — WRITABLE: the pre-swap GOT-slot loads are stored at
-//!      runtime; read by each wrapper.
+//!    - *slots* — read-only u32 slot indices (`emit_ro_data`).
+//!    - *wrappers* — read-only, 8-byte aligned, one function-address
+//!      relocation per wrapper (`emit_wrappers_data`); read by the swap.
+//!    - *originals* — writable, written only by a recording form's swap and
+//!      read by each wrapper after a fence.
 //!    - *function name* — read-only bytes (`emit_ro_data`), referenced by the
 //!      wrapper via `global_value` (passed to `cranelisp_trace_enter`).
 //!
-//!    For all of these, `define` with explicit zero bytes (not
-//!    `define_zeroinit`) keeps the writable buffers in a regular `__DATA`
-//!    section so macOS `ld` does not segfault applying relocations against a
-//!    BSS atom (same rationale as `define_module_got_data`).
+//!    The writable buffer is defined with explicit zero bytes (not
+//!    `define_zeroinit`) so it stays in a regular `__DATA` section; macOS `ld`
+//!    segfaults applying relocations against a BSS atom (same rationale as
+//!    `define_module_got_data`).
 //!
 //! 4. **No mode fork.** Every case above is a uniform relocation; JIT and object
 //!    differ only in how Cranelift lowers `global_value` (movz/movk vs ADRP+ADD)
 //!    and who resolves the symbol (JITModule patch vs `ld`). There is no
 //!    JIT-only / object-only branch in this file.
 
-use cranelift::codegen::ir::{StackSlotData, StackSlotKind};
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Linkage, Module};
 
@@ -129,6 +121,57 @@ use cranelisp_types::{
 use std::collections::BTreeSet;
 
 use super::{FnCompiler, TracedFnInfo};
+use crate::intrinsic_call::emit_intrinsic_call;
+
+/// The entry a value's static type selects in the parameter, exit and collect
+/// families (`trace-codegen.md` §5.2): one selection for all three. Every type
+/// other than `Int`, `Float` and `Bool` is described by a baked descriptor,
+/// including one that is not concrete, whose `TypeVar` descriptor renders the
+/// bare word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceRep {
+    Int,
+    Float,
+    Bool,
+    Described,
+}
+
+/// A family's entries, in [`TraceRep`] order.
+type TraceFamily = [&'static str; 4];
+
+const PARAM_ENTRIES: TraceFamily = [
+    "cranelisp_trace_param_int",
+    "cranelisp_trace_param_float",
+    "cranelisp_trace_param_bool",
+    "cranelisp_trace_param_described",
+];
+const EXIT_ENTRIES: TraceFamily = [
+    "cranelisp_trace_exit_int",
+    "cranelisp_trace_exit_float",
+    "cranelisp_trace_exit_bool",
+    "cranelisp_trace_exit_described",
+];
+const COLLECT_ENTRIES: TraceFamily = [
+    "cranelisp_collect_trace_int",
+    "cranelisp_collect_trace_float",
+    "cranelisp_collect_trace_bool",
+    "cranelisp_collect_trace_described",
+];
+
+impl TraceRep {
+    fn of(ty: &Type) -> TraceRep {
+        match ty {
+            Type::Int => TraceRep::Int,
+            Type::Float => TraceRep::Float,
+            Type::Bool => TraceRep::Bool,
+            _ => TraceRep::Described,
+        }
+    }
+
+    fn entry(self, family: &TraceFamily) -> &'static str {
+        family[self as usize]
+    }
+}
 
 /// Maximum descriptor-tree depth. Recursive/cyclic ADT types (e.g.
 /// `(deftype (List a) Nil (Cons [:a head :(List a) tail]))`) would otherwise
@@ -411,6 +454,12 @@ where
                 blob.set_kind(d, DescriptorKind::TypeVar);
                 Ok(d)
             }
+            Type::ADT(..) if ty.is_io() => {
+                // An IO value renders as a marker: no children, no payload.
+                let d = blob.reserve_desc();
+                blob.set_kind(d, DescriptorKind::Io);
+                Ok(d)
+            }
             Type::ADT(fqtn, type_args) => {
                 // Cycle back-edge: this exact ADT is already being baked higher
                 // on the stack — degrade to TypeVar (bare value) to terminate.
@@ -578,25 +627,36 @@ where
         Ok(root)
     }
 
-    /// Bake the full descriptor set for one traced function: its parameter
-    /// descriptors in order, then its result's, in one read-only data symbol
-    /// (`tracing.md` §3.4: one data symbol per wrapper's descriptor set).
+    /// Bake the descriptors one traced function's described values need —
+    /// parameters in order, then the result — into one read-only data symbol
+    /// (`tracing.md` §3.4). A function whose values are all scalars bakes none.
     fn bake_descriptor_blob(
         &mut self,
         tf: &TracedFnInfo,
         span: Span,
     ) -> Result<DescriptorSet, CranelispError> {
-        let types: Vec<&Type> = tf
+        let values: Vec<&Type> = tf
             .param_types
             .iter()
             .chain(std::iter::once(&tf.result_type))
             .collect();
-        let (data_id, mut roots) = self.bake_descriptor_roots(&types, &tf.key, span)?;
-        let result_root = roots.pop().expect("the result's root is baked last");
+        let is_described = |ty: &&Type| TraceRep::of(ty) == TraceRep::Described;
+        let described: Vec<&Type> = values.iter().copied().filter(is_described).collect();
+        if described.is_empty() {
+            return Ok(DescriptorSet {
+                data_id: None,
+                roots: vec![None; values.len()],
+            });
+        }
+        let (data_id, baked) = self.bake_descriptor_roots(&described, &tf.key, span)?;
+        let mut baked = baked.into_iter();
+        let roots = values
+            .iter()
+            .map(|ty| if is_described(ty) { baked.next() } else { None })
+            .collect();
         Ok(DescriptorSet {
-            data_id,
-            param_roots: roots,
-            result_root,
+            data_id: Some(data_id),
+            roots,
         })
     }
 
@@ -650,22 +710,21 @@ where
         )
     }
 
-    /// Compile a `(trace body)` expression.
+    /// Compile a `(trace body)` expression (`trace-codegen.md` §5.1).
     ///
     /// Returns a `Value` that is a heap pointer to a `Trace` ADT.
     pub(crate) fn compile_trace(
         &mut self,
-        _modules: &[cranelisp_types::Symbol],
         body: &MonoExpr,
         span: Span,
     ) -> Result<Value, CranelispError> {
         let traced = self.discover_traced_fns(span)?;
 
         // Group by defining module (each module has its own GOT table + GOT
-        // data symbol). Grouping by `module_path` rather than the raw
-        // `got_base` i64 lets each group reference its own GOT **data symbol**
-        // for relocation-based addressing (FIXME 0275) — the raw `got_base` is
-        // only a stale compiling-process address and is never emitted.
+        // data symbol), so each group references its own GOT **data symbol**
+        // for relocation-based addressing (FIXME 0275). The `primitives` group
+        // swaps in every mode like any other module: its GOT is an exported
+        // static slab (FIXME 0280).
         let mut got_groups: Vec<(cranelisp_types::ModuleFullPath, Vec<&TracedFnInfo>)> = Vec::new();
         for tf in &traced {
             if let Some(grp) = got_groups.iter_mut().find(|(m, _)| *m == tf.module_path) {
@@ -675,40 +734,16 @@ where
             }
         }
 
-        // No object-mode exception: the `primitives` group swaps in ALL modes
-        // like every other module (FIXME 0280, S76 Wave 3). Pre-0280 the
-        // synthetic `primitives` GOT was a runtime HEAP allocation
-        // (`GotTable::new()`), so `__cranelisp_got_primitives` was not a
-        // link-time symbol and the group was skipped in object mode (the
-        // deleted `is_pic` guard). Per FIXME 0280 the primitives GOT is now
-        // constructed over an EXPORTED static slab
-        // (`cranelisp_primitives::PRIMITIVES_GOT_SLAB`,
-        // `#[unsafe(export_name = "__cranelisp_got_primitives")]`), so the
-        // symbol resolves at `ld` time exactly like `__cranelisp_got_{user}` —
-        // referencing it as `Linkage::Import` is sound in object mode too. The
-        // primitives group therefore stays in `got_groups`, and extern
-        // primitives now appear in `--link` trace trees (only inline primitives
-        // `+`, `-`, … remain structurally invisible in all modes).
+        // The form's first call: every swap and the collect take its result.
+        let form = self.emit_intrinsic_value("cranelisp_trace_begin", &[], span)?;
 
-        // A form whose discovery selects nothing has no group: it runs the same
-        // sequence with no swap and no restore, and imports neither entry.
-        let swap_restore = if got_groups.is_empty() {
-            None
-        } else {
-            Some((
-                self.declare_trace_extern("cranelisp_trace_swap_got", 4, true, span)?,
-                self.declare_trace_extern("cranelisp_trace_restore_got", 2, false, span)?,
-            ))
-        };
-        let collect_id = self.declare_trace_extern("cranelisp_collect_trace", 2, true, span)?;
-
-        // For each GOT group: compile wrappers and emit swap_got call. The saved
-        // value carries the GOT base (a `global_value`, recomputed for restore)
-        // alongside the swap's saved-GOT pointer.
+        // For each GOT group: compile wrappers and emit the swap. The saved
+        // value carries the GOT base (a `global_value`, recomputed for
+        // restore) alongside the swap's saved table. A form whose discovery
+        // selects nothing has no group, and so no swap and no restore.
         let mut swap_results: Vec<(GotGroupRelocs, Value)> = Vec::new();
 
         for (module_path, group) in &got_groups {
-            let (swap_id, _) = swap_restore.expect("a group declares the swap entry");
             let n = group.len();
 
             // --- GOT base: relocation against the module's GOT data symbol ---
@@ -724,85 +759,34 @@ where
                     location: ErrorLocation::from_span(span),
                 })?;
 
-            // --- slots buffer: read-only, known at compile time. Emitted as a
-            // data symbol holding the u32 slot indices (no leak, no absolute). ---
+            // The site's three buffers (trace-codegen.md §5.1). `slots` and
+            // `wrappers` are read-only; `originals` is written only by a
+            // recording form's swap and read by the site's wrappers.
             let mut slots_bytes = Vec::with_capacity(n * 4);
             for tf in group {
                 slots_bytes.extend_from_slice(&(tf.got_slot as u32).to_le_bytes());
             }
             let slots_data_id = self.emit_ro_data(&slots_bytes, 4, "trace slots", span)?;
-
-            // --- wrappers buffer: WRITTEN at runtime (func_addr fill below),
-            // READ by swap_got. Mutable data symbol (no leak, no absolute). ---
-            let wrappers_data_id = self.emit_zero_data(n * 8, 8, true, "trace wrappers", span)?;
-
-            // --- originals buffer: WRITTEN at runtime (the pre-swap GOT-slot
-            // load below), READ by each wrapper to reach the ORIGINAL fn. This
-            // captures the original code pointer from the live GOT *before* the
-            // swap installs the wrappers, so the wrapper reaches the real fn and
-            // not itself — late-bound, mode-agnostic, no baked absolute. ---
             let originals_data_id = self.emit_zero_data(n * 8, 8, true, "trace originals", span)?;
+            let wrapper_ids = group
+                .iter()
+                .enumerate()
+                .map(|(i, tf)| self.compile_trace_wrapper_fn(tf, originals_data_id, i, span))
+                .collect::<Result<Vec<_>, _>>()?;
+            let wrappers_data_id = self.emit_wrappers_data(&wrapper_ids, span)?;
 
-            // Materialise the GOT base once (one global_value → one relocation
-            // in object mode; JIT patches it to the runtime slab base).
             let got_base_val = {
                 let gv = self
                     .module
                     .declare_data_in_func(got_data_id, self.builder.func);
                 self.builder.ins().global_value(types::I64, gv)
             };
+            let [wrappers_base, originals_base] =
+                [wrappers_data_id, originals_data_id].map(|data_id| {
+                    let gv = self.module.declare_data_in_func(data_id, self.builder.func);
+                    self.builder.ins().global_value(types::I64, gv)
+                });
 
-            // Materialise the wrappers + originals buffer base addresses.
-            let wrappers_base = {
-                let gv = self
-                    .module
-                    .declare_data_in_func(wrappers_data_id, self.builder.func);
-                self.builder.ins().global_value(types::I64, gv)
-            };
-            let originals_base = {
-                let gv = self
-                    .module
-                    .declare_data_in_func(originals_data_id, self.builder.func);
-                self.builder.ins().global_value(types::I64, gv)
-            };
-
-            // For each function:
-            //   (a) capture the ORIGINAL code ptr from the live GOT slot into
-            //       the originals buffer (BEFORE the swap),
-            //   (b) compile its wrapper and store the wrapper's func_addr into
-            //       the wrappers buffer, or zero when the original is empty, so
-            //       a slot still unpublished at swap time stays empty and no
-            //       wrapper calls through a null original (trace-codegen.md §1.1).
-            for (i, tf) in group.iter().enumerate() {
-                let buf_off = (i * 8) as i32;
-
-                // (a) original = load(got_base + slot*8); store into originals[i].
-                let slot_addr = self
-                    .builder
-                    .ins()
-                    .iadd_imm(got_base_val, (tf.got_slot * 8) as i64);
-                let orig_ptr =
-                    self.builder
-                        .ins()
-                        .load(types::I64, MemFlags::trusted(), slot_addr, 0);
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), orig_ptr, originals_base, buf_off);
-
-                // (b) compile wrapper (reads originals[i] for the indirect call).
-                let wrapper_id = self.compile_trace_wrapper_fn(tf, originals_data_id, i, span)?;
-                let func_ref = self
-                    .module
-                    .declare_func_in_func(wrapper_id, self.builder.func);
-                let wrapper_ptr_val = self.builder.ins().func_addr(types::I64, func_ref);
-                let empty = self.builder.ins().iconst(types::I64, 0);
-                let installed = self.builder.ins().select(orig_ptr, wrapper_ptr_val, empty);
-                self.builder
-                    .ins()
-                    .store(MemFlags::trusted(), installed, wrappers_base, buf_off);
-            }
-
-            // Emit cranelisp_trace_swap_got(got_base, n_slots, slots_ptr, wrappers_ptr).
             let slots_val = {
                 let gv = self
                     .module
@@ -810,12 +794,18 @@ where
                 self.builder.ins().global_value(types::I64, gv)
             };
             let n_val = self.builder.ins().iconst(types::I64, n as i64);
-            let swap_ref = self.module.declare_func_in_func(swap_id, self.builder.func);
-            let call = self
-                .builder
-                .ins()
-                .call(swap_ref, &[got_base_val, n_val, slots_val, wrappers_base]);
-            let saved_got_val = self.builder.inst_results(call)[0];
+            let saved_got_val = self.emit_intrinsic_value(
+                "cranelisp_trace_swap_got",
+                &[
+                    form,
+                    got_base_val,
+                    n_val,
+                    slots_val,
+                    wrappers_base,
+                    originals_base,
+                ],
+                span,
+            )?;
             swap_results.push((GotGroupRelocs { got_data_id }, saved_got_val));
         }
 
@@ -827,107 +817,46 @@ where
         let body_result = self.compile_expr(body)?;
         self.in_tail_position = saved_tail;
 
-        // Restore GOTs in reverse order (for clean nesting semantics). The GOT
-        // base is recomputed via `global_value` against the same GOT data
-        // symbol — never the stale compiling-process `got_base` (FIXME 0275).
-        if let Some((_, restore_id)) = swap_restore {
-            let restore_ref = self
+        // Restore GOTs in reverse order. The GOT base is recomputed via
+        // `global_value` against the same GOT data symbol — never the stale
+        // compiling-process `got_base` (FIXME 0275).
+        for (relocs, saved_got_val) in swap_results.iter().rev() {
+            let gv = self
                 .module
-                .declare_func_in_func(restore_id, self.builder.func);
-            for (relocs, saved_got_val) in swap_results.iter().rev() {
-                let gv = self
-                    .module
-                    .declare_data_in_func(relocs.got_data_id, self.builder.func);
-                let got_base_val = self.builder.ins().global_value(types::I64, gv);
-                self.builder
-                    .ins()
-                    .call(restore_ref, &[got_base_val, *saved_got_val]);
-            }
+                .declare_data_in_func(relocs.got_data_id, self.builder.func);
+            let got_base_val = self.builder.ins().global_value(types::I64, gv);
+            emit_intrinsic_call(
+                &mut self.builder,
+                self.module,
+                "cranelisp_trace_restore_got",
+                &[got_base_val, *saved_got_val],
+                span,
+            )?;
         }
 
-        // The root's descriptor, for the body's static type (§4.2).
-        let (root_data_id, roots) =
-            self.bake_descriptor_roots(&[&body.ty().to_type()], "the trace root", span)?;
-        let root_desc_ptr = {
+        // The form's one collect, last: it closes the form and borrows the
+        // body's value, described by the body's static type when that is not
+        // a scalar (§4.2).
+        let body_ty = body.ty().to_type();
+        let rep = TraceRep::of(&body_ty);
+        let mut words = vec![form, body_result];
+        if rep == TraceRep::Described {
+            let (root_data_id, roots) =
+                self.bake_descriptor_roots(&[&body_ty], "the trace root", span)?;
             let gv = self
                 .module
                 .declare_data_in_func(root_data_id, self.builder.func);
             let base = self.builder.ins().global_value(types::I64, gv);
-            self.builder.ins().iadd_imm(base, roots[0] as i64)
-        };
+            words.push(self.builder.ins().iadd_imm(base, roots[0] as i64));
+        }
+        let trace_node = self.emit_intrinsic_value(rep.entry(&COLLECT_ENTRIES), &words, span)?;
 
-        // cranelisp_collect_trace(value, descriptor) -> Trace ADT heap ptr,
-        // emitted exactly once and as the form's last trace call: it clears
-        // the nested-trace boundary flag. It borrows the value.
-        let collect_ref = self
-            .module
-            .declare_func_in_func(collect_id, self.builder.func);
-        let collect_call = self
-            .builder
-            .ins()
-            .call(collect_ref, &[body_result, root_desc_ptr]);
-        let trace_node = self.builder.inst_results(collect_call)[0];
-
-        // Every GOT is restored and the guard is clear, so the release's drop
+        // Every GOT is restored and the form is closed, so the release's drop
         // glue is never recorded (§4.3).
         self.emit_release(body_result, body.ty())?;
         Ok(trace_node)
     }
 
-    /// Declare a trace runtime extern function in the module.
-    ///
-    /// `n_params`: number of `i64` parameters.
-    /// `has_return`: whether the function returns an `i64`.
-    ///
-    /// Idempotent: re-declaring with the same signature returns the existing FuncId.
-    /// The named symbol resolves from `cranelisp_intrinsics::catalog::intrinsics_table()`
-    /// in every mode (S76 §4.2).
-    fn declare_trace_extern(
-        &mut self,
-        name: &str,
-        n_params: usize,
-        has_return: bool,
-        span: Span,
-    ) -> Result<FuncId, CranelispError> {
-        let mut sig = self.module.make_signature();
-        for _ in 0..n_params {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        if has_return {
-            sig.returns.push(AbiParam::new(types::I64));
-        }
-        self.module
-            .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare trace extern '{}': {}", name, e),
-                location: ErrorLocation::from_span(span),
-            })
-    }
-
-    /// Compile a thin trace wrapper function for a single traced function.
-    ///
-    /// Wrapper signature: `(arg0: i64, ..., argN-1: i64) -> i64`
-    ///
-    /// Wrapper body:
-    /// ```text
-    /// str_ptr_0 = cranelisp_trace_format(arg0, descriptor_ptr_0)
-    /// ...
-    /// store str_ptrs into stack slot
-    /// cranelisp_trace_enter(name_ptr, name_len, arity, array_ptr)
-    /// orig_result = call_indirect(original_code_ptr, [arg0..argN-1])
-    /// result_str  = cranelisp_trace_format(orig_result, result_descriptor_ptr)
-    /// final       = cranelisp_trace_exit(orig_result, result_str)
-    /// return final
-    /// ```
-    ///
-    /// The original code ptr is embedded as an `iconst` -- calls bypass the GOT and
-    /// call the original implementation directly. Recursive calls inside the original
-    /// go through the (swapped) GOT, naturally building the call tree.
-    ///
-    /// Each `cranelisp_trace_format` descriptor pointer is materialised from the
-    /// wrapper's baked descriptor blob via `global_value` against the blob's data
-    /// symbol — mode-agnostic (JIT patches to a runtime address; object emits one
-    /// relocation per reference). See `bake_descriptor_blob`.
     /// Emit a read-only data symbol with the given bytes + alignment, returning
     /// its `DataId`. Used for compile-time-constant trace buffers (slot index
     /// array, function-name bytes) — mode-agnostic, no leak, no baked absolute.
@@ -961,9 +890,8 @@ where
     }
 
     /// Emit a zero-initialised data symbol of `len` bytes, returning its
-    /// `DataId`. `writable = true` for runtime-filled buffers (the wrappers
-    /// buffer filled by `func_addr` stores; the originals buffer filled by the
-    /// pre-swap GOT-slot loads). `define` with explicit zero bytes (not
+    /// `DataId`. `writable = true` for a runtime-filled buffer (a site's
+    /// originals, filled by the swap). `define` with explicit zero bytes (not
     /// `define_zeroinit`) keeps the symbol in a regular `__DATA` section so
     /// macOS `ld` does not segfault applying the wrapper's relocations against a
     /// BSS atom (same rationale as `define_module_got_data`).
@@ -994,6 +922,40 @@ where
         Ok(data_id)
     }
 
+    /// Emit a site's `wrappers` buffer: read-only, 8-byte aligned data whose
+    /// entry `i` is a function-address relocation against `wrappers[i]`
+    /// (`trace-codegen.md` §5.1).
+    fn emit_wrappers_data(
+        &mut self,
+        wrappers: &[FuncId],
+        span: Span,
+    ) -> Result<cranelift_module::DataId, CranelispError> {
+        let data_id = self
+            .module
+            .declare_anonymous_data(false, false)
+            .map_err(|e| CranelispError::CodegenError {
+                message: format!("failed to declare trace wrappers data: {e}"),
+                location: ErrorLocation::from_span(span),
+            })?;
+        let mut desc = cranelift_module::DataDescription::new();
+        desc.set_align(8);
+        desc.define(vec![0u8; wrappers.len() * 8].into_boxed_slice());
+        for (i, &wrapper) in wrappers.iter().enumerate() {
+            let func_ref = self.module.declare_func_in_data(wrapper, &mut desc);
+            desc.write_function_addr((i * 8) as u32, func_ref);
+        }
+        self.module
+            .define_data(data_id, &desc)
+            .map_err(|e| CranelispError::CodegenError {
+                message: format!("failed to define trace wrappers data: {e}"),
+                location: ErrorLocation::from_span(span),
+            })?;
+        Ok(data_id)
+    }
+
+    /// Compile the trace wrapper that stands in a traced function's GOT slot
+    /// while a recording form is active (`trace-codegen.md` §5.3). Its
+    /// signature is the traced function's.
     fn compile_trace_wrapper_fn(
         &mut self,
         tf: &TracedFnInfo,
@@ -1001,6 +963,65 @@ where
         originals_index: usize,
         span: Span,
     ) -> Result<FuncId, CranelispError> {
+        let sig = self.trace_wrapper_signature(tf);
+        let wrapper_func_id = self.module.declare_anonymous_function(&sig).map_err(|e| {
+            CranelispError::CodegenError {
+                message: format!("failed to declare trace wrapper for '{}': {}", tf.key, e),
+                location: ErrorLocation::from_span(span),
+            }
+        })?;
+        let wrapper_func = self.trace_wrapper_body(
+            tf,
+            wrapper_func_id,
+            originals_data_id,
+            originals_index,
+            span,
+        )?;
+        let mut ctx = cranelift::codegen::Context::for_function(wrapper_func);
+        self.module
+            .define_function(wrapper_func_id, &mut ctx)
+            .map_err(|e| CranelispError::CodegenError {
+                message: format!("failed to define trace wrapper for '{}': {}", tf.key, e),
+                location: ErrorLocation::from_span(span),
+            })?;
+        Ok(wrapper_func_id)
+    }
+
+    /// A wrapper's signature: the traced function's words in and out.
+    fn trace_wrapper_signature(&self, tf: &TracedFnInfo) -> Signature {
+        let mut sig = self.module.make_signature();
+        sig.params
+            .extend((0..tf.arity).map(|_| AbiParam::new(types::I64)));
+        sig.returns.push(AbiParam::new(types::I64));
+        sig
+    }
+
+    /// Build a wrapper's body:
+    ///
+    /// ```text
+    /// cranelisp_trace_enter(name_ptr, name_len)
+    /// per parameter:  cranelisp_trace_param_<rep>(arg[, descriptor])
+    /// fence
+    /// result = call_indirect(load originals[i], args)
+    /// cranelisp_trace_exit_<rep>(result[, descriptor])
+    /// return result
+    /// ```
+    ///
+    /// Each value is handed to the runtime once and the wrapper holds no
+    /// String: the runtime renders only on the recording thread. The
+    /// parameter calls precede the original call, which consumes the
+    /// arguments; the exit call borrows the result before it is returned. The
+    /// original is loaded from the originals buffer, never through the
+    /// swapped slot, so the wrapper does not call itself; a recursive call
+    /// inside the original goes through the swapped GOT and builds the tree.
+    fn trace_wrapper_body(
+        &mut self,
+        tf: &TracedFnInfo,
+        wrapper_func_id: FuncId,
+        originals_data_id: cranelift_module::DataId,
+        originals_index: usize,
+        span: Span,
+    ) -> Result<cranelift::codegen::ir::Function, CranelispError> {
         assert_eq!(
             tf.arity,
             tf.param_types.len(),
@@ -1009,156 +1030,79 @@ where
             tf.arity,
             tf.param_types.len()
         );
-
-        // Bake the descriptor set (param + result) into one read-only data
-        // symbol. Done before building the wrapper IR so the DataId exists.
         let desc_set = self.bake_descriptor_blob(tf, span)?;
-
-        // Wrapper signature: (arg0..argN-1) -> i64.
-        let mut sig = self.module.make_signature();
-        for _ in 0..tf.arity {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        sig.returns.push(AbiParam::new(types::I64));
-
-        let wrapper_func_id = self.module.declare_anonymous_function(&sig).map_err(|e| {
-            CranelispError::CodegenError {
-                message: format!("failed to declare trace wrapper for '{}': {}", tf.key, e),
-                location: ErrorLocation::from_span(span),
-            }
-        })?;
-
-        // Declare trace_enter (4 params), trace_exit (2 params), and trace_format (2 params).
-        let enter_id = self.declare_trace_extern("cranelisp_trace_enter", 4, false, span)?;
-        let exit_id = self.declare_trace_extern("cranelisp_trace_exit", 2, true, span)?;
-        let format_id = self.declare_trace_extern("cranelisp_trace_format", 2, true, span)?;
-
-        // Emit the function-name bytes as a read-only data symbol (mode-agnostic;
-        // no leaked compiling-process pointer — FIXME 0275). The wrapper
-        // references it via `global_value` (one relocation in object mode; JIT
-        // patches the runtime address).
-        let name_len = tf.frame_name.len() as i64;
         let name_data_id = self.emit_ro_data(tf.frame_name.as_bytes(), 1, "trace name", span)?;
+        let sig = self.trace_wrapper_signature(tf);
 
-        // Build and compile the wrapper IR.
-        {
-            let mut wrapper_func = cranelift::codegen::ir::Function::with_name_signature(
-                cranelift::codegen::ir::UserFuncName::user(0, wrapper_func_id.as_u32()),
-                sig.clone(),
-            );
-            let mut wrapper_ctx = FunctionBuilderContext::new();
-            let mut wb = FunctionBuilder::new(&mut wrapper_func, &mut wrapper_ctx);
+        let mut wrapper_func = cranelift::codegen::ir::Function::with_name_signature(
+            cranelift::codegen::ir::UserFuncName::user(0, wrapper_func_id.as_u32()),
+            sig.clone(),
+        );
+        let mut wrapper_ctx = FunctionBuilderContext::new();
+        let mut wb = FunctionBuilder::new(&mut wrapper_func, &mut wrapper_ctx);
+        let entry = wb.create_block();
+        wb.append_block_params_for_function_params(entry);
+        wb.switch_to_block(entry);
+        wb.seal_block(entry);
+        let args: Vec<Value> = wb.block_params(entry).to_vec();
 
-            let entry = wb.create_block();
-            wb.append_block_params_for_function_params(entry);
-            wb.switch_to_block(entry);
-            wb.seal_block(entry);
-
-            let args: Vec<Value> = wb.block_params(entry).to_vec();
-
-            // Declare externs inside the wrapper function.
-            let format_ref = self.module.declare_func_in_func(format_id, wb.func);
-            let enter_ref = self.module.declare_func_in_func(enter_id, wb.func);
-
-            // Materialise the descriptor blob's base address once (one
-            // global_value per wrapper → one relocation in object mode).
-            let blob_gv = self.module.declare_data_in_func(desc_set.data_id, wb.func);
-            let blob_base = wb.ins().global_value(types::I64, blob_gv);
-
-            // Format each parameter using cranelisp_trace_format(val, descriptor_ptr).
-            // descriptor_ptr = blob_base + param_root_offset.
-            let arity = tf.arity;
-            let mut param_str_ptrs: Vec<Value> = Vec::with_capacity(arity);
-            for (i, &root_off) in desc_set.param_roots.iter().enumerate() {
-                let arg_val = args[i];
-                let desc_ptr = wb.ins().iadd_imm(blob_base, root_off as i64);
-                let fmt_call = wb.ins().call(format_ref, &[arg_val, desc_ptr]);
-                param_str_ptrs.push(wb.inst_results(fmt_call)[0]);
+        // The descriptor blob's base, materialised once when any value is
+        // described (one relocation in object mode).
+        let blob_base = desc_set.data_id.map(|data_id| {
+            let gv = self.module.declare_data_in_func(data_id, wb.func);
+            wb.ins().global_value(types::I64, gv)
+        });
+        let words_of = |wb: &mut FunctionBuilder, value: Value, root: Option<usize>| {
+            let mut words = vec![value];
+            if let (Some(base), Some(root)) = (blob_base, root) {
+                words.push(wb.ins().iadd_imm(base, root as i64));
             }
+            words
+        };
 
-            // Store formatted param string pointers in a stack slot (if arity > 0),
-            // then pass the slot address to cranelisp_trace_enter.
-            let (params_count_val, array_ptr_val) = if arity > 0 {
-                let slot = wb.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    (arity * 8) as u32,
-                    3, // 2^3 = 8 byte alignment
-                ));
-                for (i, &str_ptr) in param_str_ptrs.iter().enumerate() {
-                    wb.ins().stack_store(str_ptr, slot, (i * 8) as i32);
-                }
-                let count = wb.ins().iconst(types::I64, arity as i64);
-                let ptr = wb.ins().stack_addr(types::I64, slot, 0i32);
-                (count, ptr)
-            } else {
-                // No params: pass count=0, ptr=null (runtime won't dereference).
-                let count = wb.ins().iconst(types::I64, 0i64);
-                let ptr = wb.ins().iconst(types::I64, 0i64);
-                (count, ptr)
-            };
+        // The name is a relocation against its data symbol, never a baked
+        // compiling-process pointer (FIXME 0275).
+        let name_gv = self.module.declare_data_in_func(name_data_id, wb.func);
+        let name_ptr = wb.ins().global_value(types::I64, name_gv);
+        let name_len = wb.ins().iconst(types::I64, tf.frame_name.len() as i64);
+        emit_intrinsic_call(
+            &mut wb,
+            self.module,
+            "cranelisp_trace_enter",
+            &[name_ptr, name_len],
+            span,
+        )?;
 
-            // cranelisp_trace_enter(name_ptr, name_len, params_count, array_ptr)
-            // name_ptr is a relocation against the name data symbol, NOT a baked
-            // compiling-process pointer (FIXME 0275).
-            let name_gv = self.module.declare_data_in_func(name_data_id, wb.func);
-            let name_ptr_val = wb.ins().global_value(types::I64, name_gv);
-            let name_len_val = wb.ins().iconst(types::I64, name_len);
-            wb.ins().call(
-                enter_ref,
-                &[name_ptr_val, name_len_val, params_count_val, array_ptr_val],
-            );
-
-            // Build call signature for the original function.
-            let mut orig_sig = self.module.make_signature();
-            for _ in 0..tf.arity {
-                orig_sig.params.push(AbiParam::new(types::I64));
-            }
-            orig_sig.returns.push(AbiParam::new(types::I64));
-            let sig_ref = wb.import_signature(orig_sig);
-
-            // Call the ORIGINAL via the code ptr captured in the originals
-            // buffer (FIXME 0275). `compile_trace` loaded `got_base[slot]` into
-            // `originals[originals_index]` BEFORE the swap installed the
-            // wrappers, so this reaches the real fn — not this wrapper — and
-            // bypasses the swapped GOT. The originals base is materialised by a
-            // `global_value` relocation against the originals data symbol
-            // (mode-agnostic), never a baked compiling-process address.
-            let originals_gv = self.module.declare_data_in_func(originals_data_id, wb.func);
-            let originals_base = wb.ins().global_value(types::I64, originals_gv);
-            let code_ptr_val = wb.ins().load(
-                types::I64,
-                MemFlags::trusted(),
-                originals_base,
-                (originals_index * 8) as i32,
-            );
-            let orig_call = wb.ins().call_indirect(sig_ref, code_ptr_val, &args);
-            let orig_result = wb.inst_results(orig_call)[0];
-
-            // Format the result using cranelisp_trace_format(orig_result, result_descriptor_ptr).
-            let format_ref2 = self.module.declare_func_in_func(format_id, wb.func);
-            let result_desc_ptr = wb.ins().iadd_imm(blob_base, desc_set.result_root as i64);
-            let result_fmt_call = wb.ins().call(format_ref2, &[orig_result, result_desc_ptr]);
-            let result_str = wb.inst_results(result_fmt_call)[0];
-
-            // cranelisp_trace_exit(orig_result, result_str) -> final result
-            let exit_ref = self.module.declare_func_in_func(exit_id, wb.func);
-            let exit_call = wb.ins().call(exit_ref, &[orig_result, result_str]);
-            let final_result = wb.inst_results(exit_call)[0];
-
-            wb.ins().return_(&[final_result]);
-            wb.seal_all_blocks();
-            wb.finalize();
-
-            let mut ctx = cranelift::codegen::Context::for_function(wrapper_func);
-            self.module
-                .define_function(wrapper_func_id, &mut ctx)
-                .map_err(|e| CranelispError::CodegenError {
-                    message: format!("failed to define trace wrapper for '{}': {}", tf.key, e),
-                    location: ErrorLocation::from_span(span),
-                })?;
+        for (i, ty) in tf.param_types.iter().enumerate() {
+            let words = words_of(&mut wb, args[i], desc_set.roots[i]);
+            let entry = TraceRep::of(ty).entry(&PARAM_ENTRIES);
+            emit_intrinsic_call(&mut wb, self.module, entry, &words, span)?;
         }
 
-        Ok(wrapper_func_id)
+        let sig_ref = wb.import_signature(sig);
+        let originals_gv = self.module.declare_data_in_func(originals_data_id, wb.func);
+        let originals_base = wb.ins().global_value(types::I64, originals_gv);
+        // Pairs with the swap's release fence: orders this load after the
+        // caller's load of the GOT slot that reached this wrapper, which a
+        // control dependency does not on a weakly ordered target (§5.1).
+        wb.ins().fence();
+        let code_ptr = wb.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            originals_base,
+            (originals_index * 8) as i32,
+        );
+        let original = wb.ins().call_indirect(sig_ref, code_ptr, &args);
+        let result = wb.inst_results(original)[0];
+
+        let words = words_of(&mut wb, result, desc_set.roots[tf.arity]);
+        let entry = TraceRep::of(&tf.result_type).entry(&EXIT_ENTRIES);
+        emit_intrinsic_call(&mut wb, self.module, entry, &words, span)?;
+
+        wb.ins().return_(&[result]);
+        wb.seal_all_blocks();
+        wb.finalize();
+        Ok(wrapper_func)
     }
 } // impl FnCompiler — trace codegen
 
@@ -1169,14 +1113,13 @@ struct GotGroupRelocs {
     got_data_id: cranelift_module::DataId,
 }
 
-/// One traced function's baked descriptor set: a single read-only data symbol
-/// holding the param descriptors (in order) and the result descriptor, plus the
-/// blob-root byte offset of each. The wrapper materialises each descriptor's
-/// address as `blob_base + offset` (one `global_value` per wrapper).
+/// One traced function's baked descriptors: a single read-only data symbol,
+/// absent when no value is described, and the blob-root byte offset of each
+/// described value — parameters in order, then the result; `None` for a
+/// scalar. The wrapper addresses a descriptor as `blob_base + offset`.
 struct DescriptorSet {
-    data_id: cranelift_module::DataId,
-    param_roots: Vec<usize>,
-    result_root: usize,
+    data_id: Option<cranelift_module::DataId>,
+    roots: Vec<Option<usize>>,
 }
 
 #[cfg(test)]

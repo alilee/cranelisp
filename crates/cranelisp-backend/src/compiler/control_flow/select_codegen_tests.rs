@@ -12,6 +12,7 @@
 // are covered e2e.
 
 use crate::jit::Jit;
+use cranelift_module::Module;
 use cranelisp_intrinsics::alloc::HeapAdt;
 use cranelisp_types::{
     Defn, DefnVariant, Expr, FQTypeName, ModuleFullPath, ResolvedCall, Span, Symbol, SymbolTable,
@@ -209,6 +210,11 @@ fn builtin_call(name: &str, args: Vec<Expr>) -> Expr {
 
 /// Compile a probe `defn` whose body is `body` and return its CLIF.
 fn clif_of_body(body: Expr) -> String {
+    clif_and_jit_of_body(body).0
+}
+
+/// The probe's CLIF and the JIT whose module it was compiled into.
+fn clif_and_jit_of_body(body: Expr) -> (String, Jit) {
     // S111 R4 §1.3: probe rides the production per-body seam.
     let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
 
@@ -229,14 +235,15 @@ fn clif_of_body(body: Expr) -> String {
     let module_path = ModuleFullPath::from("user");
     symbol_tables.insert(module_path.clone(), SymbolTable::new(module_path.clone()));
     let no_targets: HashMap<Span, cranelisp_types::FQSymbol> = HashMap::new();
-    crate::test_support::probe_defn_clif(
+    let clif = crate::test_support::probe_defn_clif(
         &defn,
         &[],
         &no_targets,
         &symbol_tables,
         module_path,
         jit.jit_module(),
-    )
+    );
+    (clif, jit)
 }
 
 // spec: io-trampoline.md §16.4 — `(race a b)` bakes the one `IO_TAG_SELECT` (= 6)
@@ -363,6 +370,27 @@ fn sleep_bakes_runtime_symbol_code_ptr_via_func_addr() {
         clif.contains("sleep_pollfn") || clif.contains("u0:"),
         "`sleep`'s func_addr must reference the imported runtime/sleep_pollfn; \
          CLIF:\n{clif}"
+    );
+}
+
+// spec: design/backend/compile-to-module.md §18.5, §18.6 — the `sleep`
+// lowering takes the catalog poll leaf's address from its one declaration,
+// and nothing calls it.
+#[test]
+fn sleep_takes_the_poll_leafs_address_and_never_calls_it() {
+    let (clif, mut jit) = clif_and_jit_of_body(builtin_call("sleep", vec![int_lit(100)]));
+    let leaf = match jit.jit_module().get_name("runtime/sleep_pollfn") {
+        Some(cranelift_module::FuncOrDataId::Func(id)) => id,
+        other => panic!("the poll leaf is declared ({other:?})"),
+    };
+    let leaf_ref = crate::test_support::clif_func_ref(&clif, leaf);
+    assert!(
+        clif.contains(&format!("func_addr.i64 {leaf_ref}")),
+        "the poll node holds the leaf's address\n{clif}"
+    );
+    assert!(
+        !clif.contains(&format!("call {leaf_ref}(")),
+        "no call to the poll leaf\n{clif}"
     );
 }
 

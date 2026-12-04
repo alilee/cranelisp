@@ -331,7 +331,8 @@ fn elem_adapter_clif(guarded: bool) -> String {
 fn mixed_vec_get_clif() -> String {
     let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
     let module = jit.jit_module();
-    let panic_id = crate::raise::PanicHandle::declare_alone(module);
+    let ids = crate::jit::declare_intrinsics_generic(module).expect("declare intrinsics");
+    let result = crate::test_support::option_result(ids.alloc.expect("runtime/alloc"));
 
     let mut ctx = module.make_context();
     ctx.func.signature.params.push(AbiParam::new(types::I64));
@@ -348,7 +349,7 @@ fn mixed_vec_get_clif() -> String {
     let elem = emit_vec_get_core(
         &mut builder,
         module,
-        panic_id,
+        result,
         HeapCategory::Mixed,
         vec_val,
         idx_val,

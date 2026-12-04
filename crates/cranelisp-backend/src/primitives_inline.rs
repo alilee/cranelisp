@@ -18,31 +18,30 @@
 //! site is in the inline table — the inline path is a code-size + dispatch-cost
 //! win, not a correctness requirement.
 //!
-//! Ring 0 primitives covered (the 30 names that participate in inline
-//! substitution):
-//! ```text
-//!   add-i64, sub-i64, mul-i64, div-i64
-//!   add-f64, sub-f64, mul-f64, div-f64
-//!   eq-i64, lt-i64, gt-i64, le-i64, ge-i64, neq-i64
-//!   eq-f64, lt-f64, gt-f64, le-f64, ge-f64, neq-f64
-//!   not, eq-bool, neq-bool
-//!   bit-and, bit-or, bit-xor, bit-not, shl, shr, popcount
-//! ```
+//! The names covered are [`INLINE_PRIMITIVES`]. A shortcut stands only for a
+//! primitive whose result is `Int`, `Float` or `Bool`, because its emission is
+//! one bare word (`design/backend/backend.md` §7.1); `census_tests` measures
+//! the set against the primitives' declarations.
 
 use cranelift::prelude::*;
-use cranelift_module::Module;
 
 use cranelisp_types::{CranelispError, ErrorLocation, Span};
 
-use crate::raise::{self, PanicSource};
+/// Every primitive `try_emit_inline_primitive` lowers inline.
+pub(crate) const INLINE_PRIMITIVES: [&str; 29] = [
+    "add-i64", "sub-i64", "mul-i64", "add-f64", "sub-f64", "mul-f64", "div-f64", "eq-i64",
+    "lt-i64", "gt-i64", "le-i64", "ge-i64", "eq-f64", "lt-f64", "gt-f64", "le-f64", "ge-f64",
+    "not", "eq-bool", "neq-i64", "neq-f64", "neq-bool", "bit-and", "bit-or", "bit-xor", "bit-not",
+    "shl", "shr", "popcount",
+];
 
 /// Try to emit inline Cranelift IR for a Ring 0 primitive call.
 ///
 /// Returns:
 /// - `Some(Ok(value))` — the symbol matched the inline table; `value` is the
 ///   result of the inline emission.
-/// - `Some(Err(_))` — the symbol matched but inline emission failed (e.g.,
-///   arity mismatch, `panic` missing for `div-i64`).
+/// - `Some(Err(_))` — the symbol matched but inline emission failed (an
+///   arity mismatch).
 /// - `None` — the symbol is NOT in the inline table; the caller MUST fall
 ///   through to the standard GOT-indirect call path. This is not an error.
 ///
@@ -60,20 +59,17 @@ use crate::raise::{self, PanicSource};
 ///
 /// Narrowed to `pub(crate)` in S75 W3 — codegen-site inline-substitution
 /// emitter; in-crate callers only (`compiler::apply`, `compiler::control_flow`).
-pub(crate) fn try_emit_inline_primitive<M: Module>(
+pub(crate) fn try_emit_inline_primitive(
     builder: &mut FunctionBuilder,
     name: &str,
     args: &[Value],
     span: Span,
-    module: &mut M,
-    panic: Option<crate::raise::PanicHandle>,
 ) -> Option<Result<Value, CranelispError>> {
     let result = match name {
         // Integer arithmetic
         "add-i64" => emit_binary_int(builder, name, args, span, |b, l, r| b.ins().iadd(l, r)),
         "sub-i64" => emit_binary_int(builder, name, args, span, |b, l, r| b.ins().isub(l, r)),
         "mul-i64" => emit_binary_int(builder, name, args, span, |b, l, r| b.ins().imul(l, r)),
-        "div-i64" => emit_checked_div(builder, name, args, span, module, panic),
 
         // Float arithmetic
         "add-f64" => emit_binary_float(builder, name, args, span, |b, l, r| b.ins().fadd(l, r)),
@@ -108,8 +104,7 @@ pub(crate) fn try_emit_inline_primitive<M: Module>(
 
         // Bitwise integer operations (FIXME 0416, S91). Each maps 1:1 to a
         // Cranelift instruction over i64 (the `Int` representation; no bitcast).
-        // All are total over i64 — no panic guard, `module`/`panic`
-        // unused. Shift counts are masked mod 64 by Cranelift's `ishl`/`sshr`,
+        // All are total over i64. Shift counts are masked mod 64 by Cranelift's `ishl`/`sshr`,
         // so codegen does NOT emit an explicit `band(amt, 63)`.
         "bit-and" => emit_binary_int(builder, name, args, span, |b, l, r| b.ins().band(l, r)),
         "bit-or" => emit_binary_int(builder, name, args, span, |b, l, r| b.ins().bor(l, r)),
@@ -129,53 +124,10 @@ pub(crate) fn try_emit_inline_primitive<M: Module>(
     Some(result)
 }
 
-/// Check if a name is a known inline builtin primitive.
-///
-/// Returns true for names handled by `try_emit_inline_primitive`. Names not
-/// in this set are either extern primitives (Ring 1 `str-concat`, …) or
-/// user-defined fns — both resolved via the standard GOT-indirect path.
-///
-/// Retained as a callable predicate for backend dispatch sites that need to
-/// branch BEFORE calling `try_emit_inline_primitive` (e.g., to choose an arg
-/// compilation strategy — NeverHeap inline operands vs consuming heap externs).
-/// New callers should prefer matching on the `Option` return of
-/// `try_emit_inline_primitive` directly.
-///
-/// Narrowed to `pub(crate)` in S75 W3 — codegen-site predicate; in-crate only.
+/// Whether `name` is in [`INLINE_PRIMITIVES`]: a dispatch site that must
+/// choose its argument strategy before emitting asks here.
 pub(crate) fn is_known_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "add-i64"
-            | "sub-i64"
-            | "mul-i64"
-            | "div-i64"
-            | "add-f64"
-            | "sub-f64"
-            | "mul-f64"
-            | "div-f64"
-            | "eq-i64"
-            | "lt-i64"
-            | "gt-i64"
-            | "le-i64"
-            | "ge-i64"
-            | "eq-f64"
-            | "lt-f64"
-            | "gt-f64"
-            | "le-f64"
-            | "ge-f64"
-            | "not"
-            | "eq-bool"
-            | "neq-i64"
-            | "neq-f64"
-            | "neq-bool"
-            | "bit-and"
-            | "bit-or"
-            | "bit-xor"
-            | "bit-not"
-            | "shl"
-            | "shr"
-            | "popcount"
-    )
+    INLINE_PRIMITIVES.contains(&name)
 }
 
 // --- Binary integer helpers ---
@@ -272,52 +224,6 @@ fn emit_not(
     Ok(builder.ins().bxor(args[0], one))
 }
 
-// --- Checked division ---
-
-/// Emit integer division (spec §12.7.3, `design/backend/backend.md` §7).
-///
-/// A zero divisor raises `"division by zero"`. A `-1` divisor yields the
-/// wrapping negation of the dividend, so `Int.MIN / -1` is `Int.MIN`; that
-/// divisor never reaches `sdiv`, which traps on the `MIN / -1` pair. The `-1`
-/// split is branch-free: the `sdiv` sees `1` in its place and its quotient is
-/// discarded.
-fn emit_checked_div<M: Module>(
-    builder: &mut FunctionBuilder,
-    name: &str,
-    args: &[Value],
-    span: Span,
-    module: &mut M,
-    panic: Option<crate::raise::PanicHandle>,
-) -> Result<Value, CranelispError> {
-    require_args(name, args, 2, span)?;
-
-    let panic = raise::declared(panic, span)?;
-
-    let lhs = args[0];
-    let rhs = args[1];
-
-    let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
-    let divide_block = builder.create_block();
-    let zero_block = builder.create_block();
-    builder
-        .ins()
-        .brif(is_zero, zero_block, &[], divide_block, &[]);
-
-    builder.switch_to_block(zero_block);
-    builder.seal_block(zero_block);
-    raise::emit_raise(builder, module, panic, PanicSource::DivisionByZero, span)?;
-
-    builder.switch_to_block(divide_block);
-    builder.seal_block(divide_block);
-
-    let is_neg1 = builder.ins().icmp_imm(IntCC::Equal, rhs, -1);
-    let one = builder.ins().iconst(types::I64, 1);
-    let divisor = builder.ins().select(is_neg1, one, rhs);
-    let quotient = builder.ins().sdiv(lhs, divisor);
-    let negated = builder.ins().ineg(lhs);
-    Ok(builder.ins().select(is_neg1, negated, quotient))
-}
-
 // Per Decision 43 + FIXME 0185: backend has no trait knowledge. The
 // pre-D43 `primitive_for_trait_method((TraitName, Symbol, TypeName)) ->
 // Option<&'static str>` dispatch table — which mapped `(Num, "+", Int)` →
@@ -357,7 +263,7 @@ fn require_args(
 // (typecheck, per FIXME 0185).
 
 #[cfg(test)]
-mod div_tests;
+mod census_tests;
 
 #[cfg(test)]
 mod tests {
@@ -373,7 +279,7 @@ mod tests {
     use super::*;
     use crate::cache::object::build_isa;
     use cranelift_jit::{JITBuilder, JITModule};
-    use cranelift_module::Linkage;
+    use cranelift_module::{Linkage, Module};
 
     /// Build a fresh, empty JITModule for a one-off test function.
     fn fresh_module() -> JITModule {
@@ -404,16 +310,9 @@ mod tests {
             builder.switch_to_block(block);
             builder.seal_block(block);
             let params: Vec<Value> = builder.block_params(block).to_vec();
-            let result = try_emit_inline_primitive(
-                &mut builder,
-                name,
-                &params,
-                Span::new(0, 0),
-                &mut module,
-                None,
-            )
-            .expect("name in inline table")
-            .expect("inline emission succeeds");
+            let result = try_emit_inline_primitive(&mut builder, name, &params, Span::new(0, 0))
+                .expect("name in inline table")
+                .expect("inline emission succeeds");
             builder.ins().return_(&[result]);
             builder.finalize();
         }
@@ -445,16 +344,9 @@ mod tests {
             builder.switch_to_block(block);
             builder.seal_block(block);
             let params: Vec<Value> = builder.block_params(block).to_vec();
-            let result = try_emit_inline_primitive(
-                &mut builder,
-                name,
-                &params,
-                Span::new(0, 0),
-                &mut module,
-                None,
-            )
-            .expect("name in inline table")
-            .expect("inline emission succeeds");
+            let result = try_emit_inline_primitive(&mut builder, name, &params, Span::new(0, 0))
+                .expect("name in inline table")
+                .expect("inline emission succeeds");
             builder.ins().return_(&[result]);
             builder.finalize();
         }

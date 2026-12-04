@@ -130,15 +130,15 @@ mod rc_probe_tests {
                 "emit_vec_rc_dec_with_drop",
                 true,
                 clif_of(|b, m, p| {
-                    let d = import(m, "runtime/vec_drop", 2);
-                    let no_elem_release = b.ins().iconst(types::I64, 0);
+                    crate::jit::declare_intrinsics_generic(m).expect("declare intrinsics");
                     crate::compiler::vec_codegen::emit_vec_rc_dec_with_drop(
                         b,
                         m,
                         p,
-                        d,
-                        no_elem_release,
-                    );
+                        crate::compiler::vec_codegen::ElementRelease::Scalar,
+                        cranelisp_types::Span::SYNTHETIC,
+                    )
+                    .expect("emit Vec release");
                 }),
             ),
         ]

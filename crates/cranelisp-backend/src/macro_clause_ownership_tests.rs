@@ -348,17 +348,18 @@ fn macro_clause_projection_carries_parameter_authority_and_one_result_owner() {
         true,
     )
     .unwrap();
+    let clif = crate::test_support::joined_clif(&artifacts, std::slice::from_ref(&target));
     assert_eq!(
-        retain_count(&artifacts.clif_ir),
+        retain_count(&clif),
         1,
         "the borrowed-field upgrade is the result's one owner:\n{}",
-        artifacts.clif_ir
+        clif
     );
     assert_eq!(
-        count_release_ops(&artifacts.clif_ir),
+        count_release_ops(&clif),
         1,
         "the all-Owned macro parameter must still be consumed once:\n{}",
-        artifacts.clif_ir
+        clif
     );
 }
 
@@ -381,11 +382,12 @@ fn macro_clause_constructor_result_adds_no_retain_and_consumes_its_parameter() {
         true,
     )
     .unwrap();
-    assert_eq!(retain_count(&artifacts.clif_ir), 0, "{}", artifacts.clif_ir);
+    let clif = crate::test_support::joined_clif(&artifacts, std::slice::from_ref(&target));
+    assert_eq!(retain_count(&clif), 0, "{clif}");
     assert_eq!(
-        count_release_ops(&artifacts.clif_ir),
+        count_release_ops(&clif),
         1,
         "the selected scheme must type the unused argument for cleanup:\n{}",
-        artifacts.clif_ir
+        clif
     );
 }

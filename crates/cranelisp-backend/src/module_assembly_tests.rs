@@ -661,6 +661,142 @@ fn compile_to_module_object_mode_no_got_write() {
     }
 }
 
+// --- Per-function artefacts (compile-to-module §8, §13.1, row PF-1) ---
+
+/// A `user` table holding `defns`, each at the slot of its position.
+fn unit_tables(defns: &[&Defn]) -> DashMap<ModuleFullPath, SymbolTable> {
+    let module = ModuleFullPath::from("user");
+    let mut table = SymbolTable::new(module.clone());
+    for (slot, defn) in defns.iter().enumerate() {
+        install_def_entry_at_slot(&mut table, (*defn).clone(), slot);
+    }
+    let tables = empty_tables();
+    tables.insert(module, table);
+    tables
+}
+
+fn compile_unit<M>(
+    defns: &[&Defn],
+    tables: &DashMap<ModuleFullPath, SymbolTable>,
+    module: &mut M,
+) -> CompilationArtifacts
+where
+    M: cranelift_module::Module + crate::CodeFinalizer,
+{
+    let names: Vec<Symbol> = defns.iter().map(|d| d.name.clone()).collect();
+    compile_names_to_module(ModuleFullPath::from("user"), &names, tables, module, true)
+        .expect("the unit compiles")
+}
+
+fn targets_of(defns: &[&Defn]) -> Vec<CallableTarget> {
+    let names: Vec<Symbol> = defns.iter().map(|d| d.name.clone()).collect();
+    binding_targets(&ModuleFullPath::from("user"), &names)
+}
+
+// spec: design/backend/compile-to-module.md §8.1, §8.2 — test A: two targets
+// compiled in one call give two entries, each holding its own function's CLIF
+// and the size that body has compiled alone.
+#[test]
+fn two_targets_in_one_compile_get_their_own_artifacts() {
+    let small = make_int_defn("small", 7);
+    let big = make_int_defn("big", 0x1234_5678_9abc_def0);
+    let alone = |defn: &Defn| {
+        let tables = unit_tables(&[defn]);
+        let mut jit = Jit::new_with_symbols(&[]).unwrap();
+        let artifacts = compile_unit(&[defn], &tables, jit.jit_module());
+        artifacts.functions[&targets_of(&[defn])[0]].code_size()
+    };
+    let sizes = [alone(&small), alone(&big)];
+    assert_ne!(
+        sizes[0], sizes[1],
+        "precondition: the bodies differ in size"
+    );
+
+    let unit = [&small, &big];
+    let tables = unit_tables(&unit);
+    let mut jit = Jit::new_with_symbols(&[]).unwrap();
+    let artifacts = compile_unit(&unit, &tables, jit.jit_module());
+
+    assert_eq!(artifacts.functions.len(), 2, "{:?}", artifacts.functions);
+    for (target, size) in targets_of(&unit).iter().zip(sizes) {
+        let entry = &artifacts.functions[target];
+        let clif = entry.clif_ir().expect("capture is on");
+        assert_eq!(
+            clif.lines().filter(|l| l.starts_with("function ")).count(),
+            1,
+            "{target:?} holds its own function only:\n{clif}"
+        );
+        assert_eq!(entry.code_size(), size, "{target:?} has its size alone");
+    }
+}
+
+// spec: design/backend/compile-to-module.md §8.2, §9.1.6 — test C, object
+// mode: every target gets its entry, with no address and its code size.
+#[test]
+fn object_mode_gives_every_target_an_entry_without_an_address() {
+    let unit = [&make_int_defn("first", 1), &make_int_defn("second", 2)];
+    let tables = unit_tables(&unit);
+    let mut object = make_object_module();
+    let artifacts = compile_unit(&unit, &tables, &mut object);
+
+    assert_eq!(artifacts.functions.len(), 2, "{:?}", artifacts.functions);
+    for target in targets_of(&unit) {
+        let entry = &artifacts.functions[&target];
+        assert_eq!(entry.jit_address(), None, "{target:?}");
+        assert!(entry.code_size() > 0, "{target:?}");
+    }
+}
+
+// spec: design/backend/compile-to-module.md §8.2, §9.1.3 — test C, JIT mode:
+// each slotted target's recorded address is the value its slot holds.
+#[test]
+fn jit_mode_records_the_address_its_slot_holds() {
+    let unit = [&make_int_defn("first", 1), &make_int_defn("second", 2)];
+    let tables = unit_tables(&unit);
+    let mut jit = Jit::new_with_symbols(&[]).unwrap();
+    let artifacts = compile_unit(&unit, &tables, jit.jit_module());
+
+    let guard = tables.get(&ModuleFullPath::from("user")).unwrap();
+    for (defn, target) in unit.iter().zip(targets_of(&unit)) {
+        let slot = guard
+            .get(defn.name.as_ref())
+            .and_then(|entry| entry.callable_got_slot())
+            .expect("the fixture is slotted");
+        let held = guard.got.load_slot(slot) as usize;
+        assert_ne!(held, 0, "{target:?}'s slot is published");
+        assert_eq!(
+            artifacts.functions[&target].jit_address(),
+            Some(held),
+            "{target:?}"
+        );
+    }
+}
+
+// spec: design/backend/compile-to-module.md §8.1 — test D: a target passed
+// twice declares one label twice, and the second definition fails, so no
+// successful call collapses two targets into one key.
+#[test]
+fn a_target_passed_twice_fails() {
+    let defn = make_int_defn("twice", 2);
+    let tables = unit_tables(&[&defn]);
+    let mut jit = Jit::new_with_symbols(&[]).unwrap();
+    let result = compile_names_to_module(
+        ModuleFullPath::from("user"),
+        &[defn.name.clone(), defn.name.clone()],
+        &tables,
+        jit.jit_module(),
+        true,
+    );
+    match result {
+        Err(CompilationError::CodegenFailed { symbol, .. }) => assert_eq!(symbol, defn.name),
+        Err(other) => panic!("expected the second definition to fail, got {other:?}"),
+        Ok(artifacts) => panic!(
+            "a duplicate target must not compile, got {:?}",
+            artifacts.functions
+        ),
+    }
+}
+
 // --- multi-sig defn tests ---
 //
 // Sprint 56 Wave 1: `build_mangled_name`, `concrete_type_name`, and
@@ -965,14 +1101,15 @@ fn sprint56_compile_to_module_direct_call_writes_got_and_artifacts() {
     )
     .expect("direct compile_to_module should succeed");
 
-    // Always-created introspection artefacts carry CLIF + code size.
+    // The target's artefact carries its CLIF + code size.
+    let answer = &artifacts.functions[&binding_target(&module, &defn.name)];
     assert!(
-        !artifacts.clif_ir.is_empty(),
-        "CompilationArtifacts.clif_ir must capture the compiled function's CLIF"
+        answer.clif_ir().is_some_and(|clif| !clif.is_empty()),
+        "FunctionArtifacts.clif_ir must capture the compiled function's CLIF"
     );
     assert!(
-        artifacts.code_size > 0,
-        "CompilationArtifacts.code_size must be the finalised native code size"
+        answer.code_size() > 0,
+        "FunctionArtifacts.code_size must be the finalised native code size"
     );
 
     // D41 #2: the finalised code pointer is written into the entry's GOT
@@ -1276,7 +1413,9 @@ fn sprint56_compile_to_module_owned_arm_compiles_without_expansion() {
     // Compilation succeeding is the verification; the owned arm's GOT slot is
     // populated without any backend family expansion.
     assert!(
-        !artifacts.clif_ir.is_empty(),
+        artifacts.functions[&target]
+            .clif_ir()
+            .is_some_and(|clif| !clif.is_empty()),
         "variant body must be compiled"
     );
     let guard = tables.get(&module).unwrap();

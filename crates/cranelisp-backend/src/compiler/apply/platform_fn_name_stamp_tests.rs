@@ -137,7 +137,11 @@ fn platform_return_probe(
         true,
     )
     .expect("compile blocking platform-return probe");
-    (artifacts.clif_ir, module, user)
+    let clif = joined_clif(
+        &artifacts,
+        &binding_targets(&user, std::slice::from_ref(&caller.name)),
+    );
+    (clif, module, user)
 }
 
 fn instruction_text(line: &str) -> &str {

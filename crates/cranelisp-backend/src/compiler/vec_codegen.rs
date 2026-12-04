@@ -1,86 +1,99 @@
 // Vec codegen: VecLit compilation and inline vec-get/vec-set/vec-push/vec-len.
 //
 // compile_vec_lit: allocate a Vec via runtime/vec_new, store each element
-// compile_vec_get: bounds-checked element access with RC inc for heap elements
-// compile_vec_set: the guarded COW core for every uniqueness case
+// vec-get: the robust read, a success node holding the duplicated element or
+//   the failure tag (`design/backend/backend.md` §7.2)
+// vec-set: the robust copy-on-write update, the updated Vec in a success node
+//   or the failure tag
 // compile_vec_push: COW inline + extern fallback
 // compile_vec_len: inline load of len field
 //
-// Element inc/dec function generation for Vec copy-path externs.
+// Element retain-adapter generation for the counted copy entries.
 
 use cranelift::prelude::*;
 use cranelift_module::{Linkage, Module};
 
-use cranelisp_types::{ConcreteType, CranelispError, ErrorLocation, HeapHeader, MonoExpr, Span};
+use cranelisp_types::{
+    ConcreteType, CranelispError, ErrorLocation, FQSymbol, HeapHeader, ModuleFullPath, MonoExpr,
+    Span, Symbol,
+};
 
 use crate::heap::{self, HeapCategory, VEC_CAP_OFFSET, VEC_DATA_PTR_OFFSET, VEC_LEN_OFFSET};
 
-use super::FnCompiler;
-use super::control_flow::emit_extern_call_in_wrapper;
+use super::control_flow::emit_adt_construct_into;
+use super::{FnCompiler, RobustSum};
+use crate::intrinsic_call::{emit_intrinsic_call, emit_intrinsic_value};
+
+/// How a Vec teardown releases its elements: the scalar entry, or the counted
+/// entry with the element type's canonical release adapter
+/// (`compile-to-module.md` §18.3). A counted teardown cannot be emitted
+/// without its adapter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ElementRelease {
+    /// The element type owns no heap; `runtime/vec_drop_scalar`.
+    Scalar,
+    /// `runtime/vec_drop_counted` with the element type's release adapter.
+    Counted(cranelift_module::FuncId),
+}
+
+/// How a copy-on-write Vec site treats its elements, chosen once from the
+/// element type's heap category: the scalar copy entries, or the counted
+/// entries with the element type's retain and release adapters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ElementPolicy {
+    Scalar,
+    Counted {
+        retain: cranelift_module::FuncId,
+        release: cranelift_module::FuncId,
+    },
+}
+
+impl ElementPolicy {
+    pub(crate) fn release(self) -> ElementRelease {
+        match self {
+            ElementPolicy::Scalar => ElementRelease::Scalar,
+            ElementPolicy::Counted { release, .. } => ElementRelease::Counted(release),
+        }
+    }
+}
+
+/// How a robust Vec form builds its result: the constructors of the sum its
+/// declaration returns, and the allocator of the success node.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RobustResult {
+    pub sum: RobustSum,
+    pub alloc: cranelift_module::FuncId,
+}
 
 /// Bundled operands for [`emit_vec_set_cow_core`], shared by the static site
 /// and the §12.7 wrapper emission. The new element is an owned value the
-/// vector takes.
+/// vector takes, and the source vector is owned (`uniform-counting.md` §2,
+/// rule U2): the `rc == 1` probe chooses the arm, and the copy arm releases
+/// the source.
 pub(crate) struct VecSetCow {
     pub vec_val: Value,
     pub idx_val: Value,
     pub new_val: Value,
-    /// Per-element-type RC inc fn pointer for the runtime copy helper's
-    /// retained-element incs (iconst 0 for NeverHeap).
-    pub inc_fn_ptr: Value,
-    /// The panic funnel, called by the index guard.
-    pub panic: crate::raise::PanicHandle,
-    pub source: OwnedSource,
+    pub element: ElementPolicy,
+    pub result: RobustResult,
 }
 
-/// The teardown materials for a copy-on-write operation's source, which the
-/// operation always owns (`uniform-counting.md` §2, rule U2). The `rc == 1`
-/// probe chooses the arm: in place, the consumed reference becomes the
-/// result's; otherwise the copy is the result and the source is released.
-pub(crate) struct OwnedSource {
-    pub vec_drop_func_id: cranelift_module::FuncId,
-    /// The element type's canonical release adapter, `None` for an element
-    /// type that owns no heap. It is the one element-release source: the
-    /// teardown callback below and the in-place `vec-set` arm's release of
-    /// the overwritten element both come from it (`uniform-counting.md` §3.4
-    /// item 5).
-    pub elem_release: Option<cranelift_module::FuncId>,
-    /// `elem_release` as the `runtime/vec_drop` callback (`iconst 0` for none).
-    pub elem_dec_fn_ptr: Value,
-}
-
-/// `release` as a `runtime/vec_drop` element callback: its address, or the
-/// ABI's null callback for an element type that owns no heap.
-fn elem_release_fn_ptr<M: Module>(
-    builder: &mut FunctionBuilder,
-    module: &mut M,
-    release: Option<cranelift_module::FuncId>,
-) -> Value {
-    match release {
-        Some(id) => {
-            let func_ref = module.declare_func_in_func(id, builder.func);
-            builder.ins().func_addr(types::I64, func_ref)
-        }
-        None => builder.ins().iconst(types::I64, 0),
+/// The key of the inline primitive `name`, which lives in `primitives`.
+fn primitive_key(name: &str) -> FQSymbol {
+    FQSymbol {
+        module: ModuleFullPath::from("primitives"),
+        symbol: Symbol::from(name),
     }
 }
 
-/// Release a copy-on-write source on the copy arm, AFTER the copy extern has
-/// retained the elements it shares, so a last-reference teardown cannot free
-/// an element the copy still holds.
-fn release_copied_source<M: Module>(
+/// A function's address, as the word an element-function parameter takes.
+fn function_address<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
-    vec_val: Value,
-    source: &OwnedSource,
-) {
-    emit_vec_rc_dec_with_drop(
-        builder,
-        module,
-        vec_val,
-        source.vec_drop_func_id,
-        source.elem_dec_fn_ptr,
-    );
+    id: cranelift_module::FuncId,
+) -> Value {
+    let func_ref = module.declare_func_in_func(id, builder.func);
+    builder.ins().func_addr(types::I64, func_ref)
 }
 
 impl<'a, M: Module, C, L> FnCompiler<'a, M, C, L>
@@ -165,26 +178,25 @@ where
                 len
             }
             "vec-get" => {
-                let panic = crate::raise::declared(self.ctx.panic, span)?;
+                let result = self.robust_result(&primitive_key(name), span)?;
                 let elem_category = self.elem_category(&elem_type, span)?;
                 // The core duplicates the element before the vector is
                 // released, so the element survives a last-reference teardown.
-                let elem = emit_vec_get_core(
+                let got = emit_vec_get_core(
                     &mut self.builder,
                     self.module,
-                    panic,
+                    result,
                     elem_category,
                     vec_val,
                     arg_vals[1],
                     span,
                 )?;
                 self.release_vec(vec_val, &elem_type, span)?;
-                elem
+                got
             }
             "vec-set" => {
-                let panic = crate::raise::declared(self.ctx.panic, span)?;
-                let inc_fn_ptr = self.resolve_elem_inc_fn_ptr(&elem_type, span)?;
-                let source = self.owned_source(&elem_type, span)?;
+                let result = self.robust_result(&primitive_key(name), span)?;
+                let element = self.element_policy(&elem_type, span)?;
                 emit_vec_set_cow_core(
                     &mut self.builder,
                     self.module,
@@ -192,28 +204,45 @@ where
                         vec_val,
                         idx_val: arg_vals[1],
                         new_val: arg_vals[2],
-                        inc_fn_ptr,
-                        panic,
-                        source,
+                        element,
+                        result,
                     },
                     span,
                 )?
             }
             _ => {
-                let inc_fn_ptr = self.resolve_elem_inc_fn_ptr(&elem_type, span)?;
-                let source = self.owned_source(&elem_type, span)?;
+                let element = self.element_policy(&elem_type, span)?;
                 emit_vec_push_cow_core(
                     &mut self.builder,
                     self.module,
                     vec_val,
                     arg_vals[1],
-                    inc_fn_ptr,
-                    source,
+                    element,
                     span,
                 )?
             }
         };
         Ok(Some(result))
+    }
+
+    /// The result constructors and allocator of the robust primitive at
+    /// `primitive`.
+    fn robust_result(
+        &self,
+        primitive: &FQSymbol,
+        span: Span,
+    ) -> Result<RobustResult, CranelispError> {
+        let alloc = self
+            .ctx
+            .alloc_func_id
+            .ok_or_else(|| CranelispError::CodegenError {
+                message: "runtime/alloc not declared (need declare_intrinsics)".into(),
+                location: ErrorLocation::from_span(span),
+            })?;
+        Ok(RobustResult {
+            sum: self.ctx.robust_sum_at(primitive, span)?,
+            alloc,
+        })
     }
 
     /// Release an owned vector through its rc-checked teardown.
@@ -223,34 +252,48 @@ where
         elem_type: &Option<ConcreteType>,
         span: Span,
     ) -> Result<(), CranelispError> {
-        let source = self.owned_source(elem_type, span)?;
-        release_copied_source(&mut self.builder, self.module, vec_val, &source);
-        Ok(())
+        let release = self.element_release(elem_type, span)?;
+        emit_vec_rc_dec_with_drop(&mut self.builder, self.module, vec_val, release, span)
     }
 
-    /// The teardown materials for an owned vector source.
-    fn owned_source(
+    /// The element type's teardown: counted, with its canonical release
+    /// adapter, exactly when the element type owns heap.
+    fn element_release(
         &mut self,
         elem_type: &Option<ConcreteType>,
         span: Span,
-    ) -> Result<OwnedSource, CranelispError> {
-        let vec_drop_func_id = self.vec_drop_id(span)?;
-        let elem_release = self.request_elem_dec_adapter(elem_type, span)?;
-        let elem_dec_fn_ptr = elem_release_fn_ptr(&mut self.builder, self.module, elem_release);
-        Ok(OwnedSource {
-            vec_drop_func_id,
-            elem_release,
-            elem_dec_fn_ptr,
-        })
+    ) -> Result<ElementRelease, CranelispError> {
+        let Some(ty) = elem_type else {
+            return Err(missing_element_type("release", span));
+        };
+        Ok(
+            match self.glue.request_vec_elem_adapter(
+                self.module,
+                self.ctx.symbol_tables,
+                ty,
+                span,
+            )? {
+                None => ElementRelease::Scalar,
+                Some(release) => ElementRelease::Counted(release),
+            },
+        )
     }
 
-    fn vec_drop_id(&self, span: Span) -> Result<cranelift_module::FuncId, CranelispError> {
-        self.ctx
-            .vec_drop_func_id
-            .ok_or_else(|| CranelispError::CodegenError {
-                message: "runtime/vec_drop not declared (need declare_intrinsics)".into(),
-                location: ErrorLocation::from_span(span),
-            })
+    /// The element policy of a copy-on-write site. The retain adapter guards
+    /// a bare nullary tag exactly when the element type's values may be one.
+    fn element_policy(
+        &mut self,
+        elem_type: &Option<ConcreteType>,
+        span: Span,
+    ) -> Result<ElementPolicy, CranelispError> {
+        let category = self.elem_category(elem_type, span)?;
+        Ok(match self.element_release(elem_type, span)? {
+            ElementRelease::Scalar => ElementPolicy::Scalar,
+            ElementRelease::Counted(release) => ElementPolicy::Counted {
+                retain: self.build_elem_inc_fn(matches!(category, HeapCategory::Mixed), span)?,
+                release,
+            },
+        })
     }
 
     // --- Helpers ---
@@ -268,47 +311,6 @@ where
             return Some(args[0].clone());
         }
         None
-    }
-
-    /// Resolve or generate a per-element-type inc function pointer.
-    ///
-    /// Returns iconst(0) for NeverHeap types (runtime skips the call).
-    /// Returns a Cranelift func_addr for AlwaysHeap and Mixed types.
-    fn resolve_elem_inc_fn_ptr(
-        &mut self,
-        elem_type: &Option<ConcreteType>,
-        span: Span,
-    ) -> Result<Value, CranelispError> {
-        let category = self.elem_category(elem_type, span)?;
-        match category {
-            HeapCategory::NeverHeap => Ok(self.builder.ins().iconst(types::I64, 0)),
-            HeapCategory::AlwaysHeap => {
-                let func_id = self.build_elem_inc_fn(false, span)?;
-                let func_ref = self.module.declare_func_in_func(func_id, self.builder.func);
-                Ok(self.builder.ins().func_addr(types::I64, func_ref))
-            }
-            HeapCategory::Mixed => {
-                let func_id = self.build_elem_inc_fn(true, span)?;
-                let func_ref = self.module.declare_func_in_func(func_id, self.builder.func);
-                Ok(self.builder.ins().func_addr(types::I64, func_ref))
-            }
-        }
-    }
-
-    /// The element type's canonical release adapter for `runtime/vec_drop`'s
-    /// `(i64) -> i64` callback ABI, keyed on the types-owned
-    /// `drop_glue_symbol_name` identity; `None` for a non-owning element type.
-    /// The only part that needs `&mut self` before a borrowed builder exists.
-    fn request_elem_dec_adapter(
-        &mut self,
-        elem_type: &Option<ConcreteType>,
-        span: Span,
-    ) -> Result<Option<cranelift_module::FuncId>, CranelispError> {
-        let Some(ty) = elem_type else {
-            return Err(missing_element_type("release", span));
-        };
-        self.glue
-            .request_vec_elem_adapter(self.module, self.ctx.symbol_tables, ty, span)
     }
 
     /// The heap category of the element type, which an element increment
@@ -382,60 +384,6 @@ where
         Ok(func_id)
     }
 
-    /// The [`OwnedSource`] for a COW core emitted into a wrapper/curry body,
-    /// whose params arrive owned (consuming-closure protocol).
-    fn owned_source_into(
-        &mut self,
-        elem_type: &Option<ConcreteType>,
-        builder: &mut FunctionBuilder,
-        span: Span,
-    ) -> Result<OwnedSource, CranelispError> {
-        let vec_drop_func_id = self.vec_drop_id(span)?;
-        let elem_release = self.request_elem_dec_adapter(elem_type, span)?;
-        let elem_dec_fn_ptr = elem_release_fn_ptr(builder, self.module, elem_release);
-        Ok(OwnedSource {
-            vec_drop_func_id,
-            elem_release,
-            elem_dec_fn_ptr,
-        })
-    }
-
-    fn resolve_elem_dec_fn_ptr_into(
-        &mut self,
-        elem_type: &Option<ConcreteType>,
-        builder: &mut FunctionBuilder,
-        span: Span,
-    ) -> Result<Value, CranelispError> {
-        let release = self.request_elem_dec_adapter(elem_type, span)?;
-        Ok(elem_release_fn_ptr(builder, self.module, release))
-    }
-
-    /// Resolve or generate a per-element-type inc function pointer into a
-    /// specific builder (for wrapper-body emission — the mirror of
-    /// `resolve_elem_dec_fn_ptr_into`, and the `_into` sibling of
-    /// `resolve_elem_inc_fn_ptr`, which emits into `self.builder`).
-    fn resolve_elem_inc_fn_ptr_into(
-        &mut self,
-        elem_type: &Option<ConcreteType>,
-        builder: &mut FunctionBuilder,
-        span: Span,
-    ) -> Result<Value, CranelispError> {
-        let category = self.elem_category(elem_type, span)?;
-        match category {
-            HeapCategory::NeverHeap => Ok(builder.ins().iconst(types::I64, 0)),
-            HeapCategory::AlwaysHeap => {
-                let func_id = self.build_elem_inc_fn(false, span)?;
-                let func_ref = self.module.declare_func_in_func(func_id, builder.func);
-                Ok(builder.ins().func_addr(types::I64, func_ref))
-            }
-            HeapCategory::Mixed => {
-                let func_id = self.build_elem_inc_fn(true, span)?;
-                let func_ref = self.module.declare_func_in_func(func_id, builder.func);
-                Ok(builder.ins().func_addr(types::I64, func_ref))
-            }
-        }
-    }
-
     /// Inline-emit a vec-query op (`vec-get` / `vec-set` / `vec-push`) into a
     /// GENERATED WRAPPER body (fn-as-value / auto-curry / trait-method-value —
     /// `control_flow::fn_as_value`). These primitives-table entries are
@@ -448,11 +396,14 @@ where
     /// Every wrapper param arrives OWNED (consuming closure protocol), the same
     /// as at a static site, so the emission is the static lowering's:
     ///
-    /// - `vec-get` — bounds check, element load and duplicate, then the
-    ///   rc-checked release of the consumed Vec.
+    /// - `vec-get` — the robust read, then the rc-checked release of the
+    ///   consumed Vec.
     /// - `vec-len` — length load, then the same release.
     /// - `vec-set` / `vec-push` — the element transfers into the Vec and the
     ///   source is owned, so the shared cores' `rc == 1` probe decides.
+    ///
+    /// `primitive` is the key of the inline entry; its declaration gives the
+    /// result constructors of `vec-get` and `vec-set`.
     ///
     /// `elem_type` is the per-site element type plumbed from the value-use
     /// site's concrete `Fn` type (or from the applied Vec argument on the
@@ -461,40 +412,27 @@ where
     pub(crate) fn emit_vec_query_into(
         &mut self,
         builder: &mut FunctionBuilder,
-        name: &str,
+        primitive: &FQSymbol,
         params: &[Value],
         elem_type: &Option<ConcreteType>,
         span: Span,
     ) -> Result<Value, CranelispError> {
+        let name = primitive.symbol.as_ref();
         match (name, params.len()) {
             ("vec-len", 1) => {
-                let vec_drop_id =
-                    self.ctx
-                        .vec_drop_func_id
-                        .ok_or_else(|| CranelispError::CodegenError {
-                            message: "runtime/vec_drop not declared".into(),
-                            location: ErrorLocation::from_span(span),
-                        })?;
-                let dec_fn_ptr = self.resolve_elem_dec_fn_ptr_into(elem_type, builder, span)?;
+                let release = self.element_release(elem_type, span)?;
                 let len = heap::heap_load(builder, params[0], VEC_LEN_OFFSET);
-                emit_vec_rc_dec_with_drop(builder, self.module, params[0], vec_drop_id, dec_fn_ptr);
+                emit_vec_rc_dec_with_drop(builder, self.module, params[0], release, span)?;
                 Ok(len)
             }
             ("vec-get", 2) => {
-                let panic = crate::raise::declared(self.ctx.panic, span)?;
-                let vec_drop_id =
-                    self.ctx
-                        .vec_drop_func_id
-                        .ok_or_else(|| CranelispError::CodegenError {
-                            message: "runtime/vec_drop not declared".into(),
-                            location: ErrorLocation::from_span(span),
-                        })?;
-                let dec_fn_ptr = self.resolve_elem_dec_fn_ptr_into(elem_type, builder, span)?;
+                let result = self.robust_result(primitive, span)?;
+                let release = self.element_release(elem_type, span)?;
                 let elem_category = self.elem_category(elem_type, span)?;
-                let elem = emit_vec_get_core(
+                let got = emit_vec_get_core(
                     builder,
                     self.module,
-                    panic,
+                    result,
                     elem_category,
                     params[0],
                     params[1],
@@ -503,17 +441,15 @@ where
                 // Release the consumed (owned) Vec — rc-checked, and AFTER the
                 // element inc inside the core, so the element survives a
                 // last-reference Vec teardown.
-                emit_vec_rc_dec_with_drop(builder, self.module, params[0], vec_drop_id, dec_fn_ptr);
-                Ok(elem)
+                emit_vec_rc_dec_with_drop(builder, self.module, params[0], release, span)?;
+                Ok(got)
             }
             ("vec-set", 3) => {
-                let panic = crate::raise::declared(self.ctx.panic, span)?;
-                let inc_fn_ptr = self.resolve_elem_inc_fn_ptr_into(elem_type, builder, span)?;
+                let result = self.robust_result(primitive, span)?;
                 // Wrapper / curry body: params arrive OWNED (consuming-closure
-                // protocol), so the copy branch must release the source Vec's
-                // owned reference (§13.3 Ruling 2 — the FIXME-0474 cure). The
-                // vec-get arm's release above is the precedent.
-                let source = self.owned_source_into(elem_type, builder, span)?;
+                // protocol), so the copy branch releases the source Vec's owned
+                // reference (§13.3 Ruling 2 — the FIXME-0474 cure).
+                let element = self.element_policy(elem_type, span)?;
                 emit_vec_set_cow_core(
                     builder,
                     self.module,
@@ -521,27 +457,17 @@ where
                         vec_val: params[0],
                         idx_val: params[1],
                         new_val: params[2],
-                        inc_fn_ptr,
-                        panic,
-                        source,
+                        element,
+                        result,
                     },
                     span,
                 )
             }
             ("vec-push", 2) => {
-                let inc_fn_ptr = self.resolve_elem_inc_fn_ptr_into(elem_type, builder, span)?;
                 // Wrapper / curry body: params arrive owned — release the source
                 // on the copy branch (§13.3 Ruling 2).
-                let source = self.owned_source_into(elem_type, builder, span)?;
-                emit_vec_push_cow_core(
-                    builder,
-                    self.module,
-                    params[0],
-                    params[1],
-                    inc_fn_ptr,
-                    source,
-                    span,
-                )
+                let element = self.element_policy(elem_type, span)?;
+                emit_vec_push_cow_core(builder, self.module, params[0], params[1], element, span)
             }
             _ => Err(CranelispError::CodegenError {
                 message: format!(
@@ -570,18 +496,12 @@ fn missing_element_type(operation: &str, span: Span) -> CranelispError {
     }
 }
 
-/// The one Vec index guard (`design/backend/backend.md` §7). Loads the length;
-/// an index below zero or not below the length raises the spec §12.7.2.1 panic.
-/// Leaves the builder in the in-range block, so everything the caller emits
-/// next is dominated by the comparison.
-fn emit_vec_index_guard<M: Module>(
-    builder: &mut FunctionBuilder,
-    module: &mut M,
-    panic: crate::raise::PanicHandle,
-    vec_val: Value,
-    idx_val: Value,
-    span: Span,
-) -> Result<(), CranelispError> {
+/// The one Vec index guard (`design/backend/backend.md` §7.2). Loads the
+/// length and branches an index below zero or not below the length to the
+/// returned out-of-range block, which is sealed and empty. Leaves the builder
+/// in the in-range block, so everything the caller emits next is dominated by
+/// the comparison.
+fn emit_vec_index_guard(builder: &mut FunctionBuilder, vec_val: Value, idx_val: Value) -> Block {
     let len = heap::heap_load(builder, vec_val, VEC_LEN_OFFSET);
     let zero = builder.ins().iconst(types::I64, 0);
     let neg_check = builder.ins().icmp(IntCC::SignedLessThan, idx_val, zero);
@@ -590,62 +510,51 @@ fn emit_vec_index_guard<M: Module>(
         .icmp(IntCC::SignedGreaterThanOrEqual, idx_val, len);
     let out_of_bounds = builder.ins().bor(neg_check, bounds_check);
 
-    let ok_block = builder.create_block();
-    let panic_block = builder.create_block();
+    let in_range = builder.create_block();
+    let out_of_range = builder.create_block();
     builder
         .ins()
-        .brif(out_of_bounds, panic_block, &[], ok_block, &[]);
+        .brif(out_of_bounds, out_of_range, &[], in_range, &[]);
+    builder.seal_block(out_of_range);
 
-    builder.switch_to_block(panic_block);
-    builder.seal_block(panic_block);
-    crate::raise::emit_raise(
-        builder,
-        module,
-        panic,
-        crate::raise::PanicSource::VecIndexOutOfBounds,
-        span,
-    )?;
-
-    builder.switch_to_block(ok_block);
-    builder.seal_block(ok_block);
-    Ok(())
+    builder.switch_to_block(in_range);
+    builder.seal_block(in_range);
+    out_of_range
 }
 
-/// Shared emission core for `vec-get`: the index guard, element load and
-/// element RC inc per `elem_category`.
+/// Shared emission core for the robust `vec-get`: in range, the element is
+/// loaded, duplicated per `elem_category` and moved into a fresh success
+/// node; out of range, the failure tag. The arms join, and the builder is
+/// left after the join.
 ///
 /// Builder-parameterized (the `emit_adt_construct_into` precedent) so ONE body
-/// serves both the statically-resolved inline site (`compile_vec_get`, over
+/// serves both the statically-resolved inline site (`compile_vec_op`, over
 /// `self.builder`) and the §12.7 fn-as-value / auto-curry wrapper bodies
 /// (`emit_vec_query_into`), which build in a separate Cranelift context.
-/// Consuming the Vec (the temporary/owned release) is the CALLER's decision —
-/// not emitted here.
+/// Consuming the Vec is the CALLER's, after the join.
 pub(crate) fn emit_vec_get_core<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
-    panic: crate::raise::PanicHandle,
+    result: RobustResult,
     elem_category: HeapCategory,
     vec_val: Value,
     idx_val: Value,
     span: Span,
 ) -> Result<Value, CranelispError> {
-    emit_vec_index_guard(builder, module, panic, vec_val, idx_val, span)?;
+    let out_of_range = emit_vec_index_guard(builder, vec_val, idx_val);
+    let join = builder.create_block();
+    builder.append_block_param(join, types::I64);
 
-    // Load data_ptr.
     let data_ptr = heap::heap_load(builder, vec_val, VEC_DATA_PTR_OFFSET);
-
-    // Compute element address: data_ptr + idx * 8.
     let eight = builder.ins().iconst(types::I64, 8);
     let byte_offset = builder.ins().imul(idx_val, eight);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);
-
-    // Load element value.
     let elem = builder
         .ins()
         .load(types::I64, MemFlags::trusted(), elem_addr, 0);
 
-    // The projected element is duplicated: the result owns it independently of
-    // the vector, which its reader then releases.
+    // The node owns its own reference to the element, independent of the
+    // vector, which its reader then releases.
     match elem_category {
         HeapCategory::AlwaysHeap => {
             heap::emit_rc_inc(builder, module, elem);
@@ -655,18 +564,54 @@ pub(crate) fn emit_vec_get_core<M: Module>(
         }
         HeapCategory::NeverHeap => {}
     }
+    let success = emit_adt_construct_into(
+        builder,
+        module,
+        result.alloc,
+        result.sum.success_tag,
+        &[elem],
+        span,
+    )?;
+    builder.ins().jump(join, &[success]);
 
-    Ok(elem)
+    builder.switch_to_block(out_of_range);
+    let failure = emit_failure(builder, module, result, span)?;
+    builder.ins().jump(join, &[failure]);
+
+    builder.switch_to_block(join);
+    builder.seal_block(join);
+    Ok(builder.block_params(join)[0])
 }
 
-/// The only lowering of `vec-set`: the index guard, then the `rc == 1` probe.
-/// The in-place arm releases the old element, stores the new one and returns
-/// the same Vec; the copy arm calls `vec-set-copy`, which increments only the
-/// retained elements, then releases the source. `vec-set-copy` has no
-/// out-of-range behaviour to rely on, so the guard must dominate its call.
+/// The failure value of a robust form: its sum's bare failure tag.
+fn emit_failure<M: Module>(
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+    result: RobustResult,
+    span: Span,
+) -> Result<Value, CranelispError> {
+    emit_adt_construct_into(
+        builder,
+        module,
+        result.alloc,
+        result.sum.failure_tag,
+        &[],
+        span,
+    )
+}
+
+/// The only lowering of `vec-set`: the index guard, then, in range, the
+/// `rc == 1` probe. The in-place arm releases the old element, stores the new
+/// one and keeps the same Vec; the copy arm calls the element policy's copy
+/// entry, which retains only the elements it keeps, then releases the source.
+/// The updated Vec moves into a fresh success node. Out of range, the source
+/// and the new element are released and the result is the failure tag. The
+/// copy entries have no out-of-range behaviour to rely on, so the guard must
+/// dominate their call.
 ///
 /// Builder-parameterized for the static site and the §12.7 wrapper emission.
-/// The new element is owned, so both arms store it without an increment.
+/// The new element is owned, so both in-range arms store it without an
+/// increment.
 pub(crate) fn emit_vec_set_cow_core<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
@@ -677,12 +622,13 @@ pub(crate) fn emit_vec_set_cow_core<M: Module>(
         vec_val,
         idx_val,
         new_val,
-        inc_fn_ptr,
-        panic,
-        source,
+        element,
+        result,
     } = op;
 
-    emit_vec_index_guard(builder, module, panic, vec_val, idx_val, span)?;
+    let out_of_range = emit_vec_index_guard(builder, vec_val, idx_val);
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
 
     let in_place = |builder: &mut FunctionBuilder, module: &mut M| {
         emit_vec_set_in_place(
@@ -691,17 +637,27 @@ pub(crate) fn emit_vec_set_cow_core<M: Module>(
             vec_val,
             idx_val,
             new_val,
-            source.elem_release,
+            element.release(),
         )
     };
-    let copy = |builder: &mut FunctionBuilder, module: &mut M| {
-        emit_extern_call_in_wrapper(
+    let copy = |builder: &mut FunctionBuilder, module: &mut M| match element {
+        ElementPolicy::Scalar => emit_intrinsic_value(
             builder,
             module,
-            "vec-set-copy",
-            &[vec_val, idx_val, new_val, inc_fn_ptr],
+            "vec-set-copy-scalar",
+            &[vec_val, idx_val, new_val],
             span,
-        )
+        ),
+        ElementPolicy::Counted { retain, .. } => {
+            let retain = function_address(builder, module, retain);
+            emit_intrinsic_value(
+                builder,
+                module,
+                "vec-set-copy-counted",
+                &[vec_val, idx_val, new_val, retain],
+                span,
+            )
+        }
     };
 
     let rc = heap::heap_load(builder, vec_val, HeapHeader::RC_OFFSET);
@@ -728,12 +684,47 @@ pub(crate) fn emit_vec_set_cow_core<M: Module>(
     // reuse MISS. Gated on `CRANELISP_RC_STATS` (off ⇒ no emitted IR).
     heap::emit_rc_stat_call_gated(builder, module, "runtime/reuse_miss");
     let copy_result = copy(builder, module)?;
-    release_copied_source(builder, module, vec_val, &source);
+    // The source is released AFTER the copy retained the elements it shares,
+    // so a last-reference teardown cannot free an element the copy holds.
+    emit_vec_rc_dec_with_drop(builder, module, vec_val, element.release(), span)?;
     builder.ins().jump(merge_block, &[copy_result]);
 
     builder.switch_to_block(merge_block);
     builder.seal_block(merge_block);
-    Ok(builder.block_params(merge_block)[0])
+    let updated = builder.block_params(merge_block)[0];
+    let success = emit_adt_construct_into(
+        builder,
+        module,
+        result.alloc,
+        result.sum.success_tag,
+        &[updated],
+        span,
+    )?;
+    builder.ins().jump(done, &[success]);
+
+    builder.switch_to_block(out_of_range);
+    emit_vec_rc_dec_with_drop(builder, module, vec_val, element.release(), span)?;
+    emit_element_release(builder, module, element.release(), new_val);
+    let failure = emit_failure(builder, module, result, span)?;
+    builder.ins().jump(done, &[failure]);
+
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    Ok(builder.block_params(done)[0])
+}
+
+/// Release one element through its type's canonical release adapter; a scalar
+/// element needs none.
+fn emit_element_release<M: Module>(
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+    elem_release: ElementRelease,
+    value: Value,
+) {
+    if let ElementRelease::Counted(release) = elem_release {
+        let release_ref = module.declare_func_in_func(release, builder.func);
+        builder.ins().call(release_ref, &[value]);
+    }
 }
 
 /// The `vec-set` in-place arm: release the old element through its type's
@@ -744,7 +735,7 @@ fn emit_vec_set_in_place<M: Module>(
     vec_val: Value,
     idx_val: Value,
     new_val: Value,
-    elem_release: Option<cranelift_module::FuncId>,
+    elem_release: ElementRelease,
 ) {
     // Increment-II reuse tally (§6.5): the in-place arm reuses the owned buffer
     // (a reuse HIT, taken only when the caller's runtime `rc == 1` probe
@@ -761,10 +752,7 @@ fn emit_vec_set_in_place<M: Module>(
         .ins()
         .load(types::I64, MemFlags::trusted(), elem_addr, 0);
 
-    if let Some(release) = elem_release {
-        let release_ref = module.declare_func_in_func(release, builder.func);
-        builder.ins().call(release_ref, &[old_elem]);
-    }
+    emit_element_release(builder, module, elem_release, old_elem);
 
     builder
         .ins()
@@ -772,7 +760,7 @@ fn emit_vec_set_in_place<M: Module>(
 }
 
 /// Shared emission core for the `vec-push` COW path: rc==1 → len<cap fast
-/// store / `vec-push-grow` extern; rc>1 → `vec-push-copy` extern.
+/// store / `vec-push-grow`; rc>1 → the element policy's push-copy entry.
 ///
 /// Builder-parameterized single source (Principle 7) for the static site and
 /// the §12.7 wrapper emission. The source and the new element are owned.
@@ -781,8 +769,7 @@ pub(crate) fn emit_vec_push_cow_core<M: Module>(
     module: &mut M,
     vec_val: Value,
     new_val: Value,
-    inc_fn_ptr: Value,
-    source: OwnedSource,
+    element: ElementPolicy,
     span: Span,
 ) -> Result<Value, CranelispError> {
     // The runtime `rc == 1` probe is the uniqueness check (rule U2).
@@ -841,23 +828,35 @@ pub(crate) fn emit_vec_push_cow_core<M: Module>(
     builder.switch_to_block(grow_block);
     builder.seal_block(grow_block);
     let grow_result =
-        emit_extern_call_in_wrapper(builder, module, "vec-push-grow", &[vec_val, new_val], span)?;
+        emit_intrinsic_value(builder, module, "vec-push-grow", &[vec_val, new_val], span)?;
     builder.ins().jump(merge_block, &[grow_result]);
 
-    // Copy path: call vec-push-copy extern.
+    // Copy path: the element policy's push-copy entry.
     builder.switch_to_block(copy_block);
     builder.seal_block(copy_block);
     // Increment-II reuse tally (§6.5): the copy arm cannot reuse (rc>1) — a
     // reuse MISS. Gated on `CRANELISP_RC_STATS` (off ⇒ no emitted IR).
     heap::emit_rc_stat_call_gated(builder, module, "runtime/reuse_miss");
-    let copy_result = emit_extern_call_in_wrapper(
-        builder,
-        module,
-        "vec-push-copy",
-        &[vec_val, new_val, inc_fn_ptr],
-        span,
-    )?;
-    release_copied_source(builder, module, vec_val, &source);
+    let copy_result = match element {
+        ElementPolicy::Scalar => emit_intrinsic_value(
+            builder,
+            module,
+            "vec-push-copy-scalar",
+            &[vec_val, new_val],
+            span,
+        )?,
+        ElementPolicy::Counted { retain, .. } => {
+            let retain = function_address(builder, module, retain);
+            emit_intrinsic_value(
+                builder,
+                module,
+                "vec-push-copy-counted",
+                &[vec_val, new_val, retain],
+                span,
+            )?
+        }
+    };
+    emit_vec_rc_dec_with_drop(builder, module, vec_val, element.release(), span)?;
     builder.ins().jump(merge_block, &[copy_result]);
 
     // Merge.
@@ -871,20 +870,22 @@ pub(crate) fn emit_vec_push_cow_core<M: Module>(
 /// Unlike `heap::emit_rc_dec` (which calls `runtime/dealloc` on the Vec struct,
 /// leaking the data buffer and element refs), this emits:
 ///
-///     old_rc = atomic_rmw(Sub, vec + RC_OFFSET, 1, Release)
-///     if old_rc == 1:
-///         fence(Acquire)
-///         vec_drop(vec, elem_dec_fn_ptr)   // dec each element + free data buffer + dealloc
+/// ```text
+/// old_rc = atomic_rmw(Sub, vec + RC_OFFSET, 1, Release)
+/// if old_rc == 1:
+///     fence(Acquire)
+///     runtime/vec_drop_scalar(vec)            // a scalar element, or
+///     runtime/vec_drop_counted(vec, release)  // each element released
+/// ```
 ///
-/// `elem_dec_fn_ptr` is an i64 Value — either `func_addr` of a per-element
-/// dec function (for AlwaysHeap/Mixed elements) or iconst(0) (for NeverHeap).
+/// The teardown entries are unconditional, so they sit behind the rc gate.
 pub(crate) fn emit_vec_rc_dec_with_drop<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
     vec_val: Value,
-    vec_drop_func_id: cranelift_module::FuncId,
-    elem_dec_fn_ptr: Value,
-) {
+    release: ElementRelease,
+    span: Span,
+) -> Result<(), CranelispError> {
     use cranelift_codegen::ir::AtomicRmwOp;
 
     let cont_block = builder.create_block();
@@ -919,25 +920,37 @@ pub(crate) fn emit_vec_rc_dec_with_drop<M: Module>(
         )
     };
 
-    // Branch: if old_rc == 1 (last reference), call vec_drop.
+    // Branch: if old_rc == 1 (last reference), tear the vector down.
     let cmp = builder.ins().icmp(IntCC::Equal, old_rc, one);
     let drop_block = builder.create_block();
     builder.ins().brif(cmp, drop_block, &[], cont_block, &[]);
 
-    // Drop path: Acquire fence, then vec_drop(vec, elem_dec_fn_ptr).
+    // Drop path: Acquire fence, then the teardown entry.
     builder.switch_to_block(drop_block);
     builder.seal_block(drop_block);
     builder.ins().fence();
 
-    let vec_drop_ref = module.declare_func_in_func(vec_drop_func_id, builder.func);
-    builder
-        .ins()
-        .call(vec_drop_ref, &[vec_val, elem_dec_fn_ptr]);
+    match release {
+        ElementRelease::Scalar => {
+            emit_intrinsic_call(builder, module, "runtime/vec_drop_scalar", &[vec_val], span)?;
+        }
+        ElementRelease::Counted(release) => {
+            let release = function_address(builder, module, release);
+            emit_intrinsic_call(
+                builder,
+                module,
+                "runtime/vec_drop_counted",
+                &[vec_val, release],
+                span,
+            )?;
+        }
+    }
 
     builder.ins().jump(cont_block, &[]);
 
     builder.switch_to_block(cont_block);
     builder.seal_block(cont_block);
+    Ok(())
 }
 
 /// Emit the complete `(val: i64) -> i64` Vec element-retain adapter body.
@@ -968,3 +981,9 @@ mod guard_convergence_tests;
 
 #[cfg(test)]
 mod index_guard_tests;
+
+#[cfg(test)]
+mod entry_selection_tests;
+
+#[cfg(test)]
+mod robust_tests;

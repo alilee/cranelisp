@@ -228,16 +228,20 @@ fn platform_effect_dispatch_stamps_fn_name_on_bare_import_var_apply_path() {
         true, // capture_clif
     )
     .expect("compile caller calling a bare-imported platform effect");
+    let clif = joined_clif(
+        &artifacts,
+        &binding_targets(&user, std::slice::from_ref(&caller.name)),
+    );
 
     // The emitted CLIF for `caller` must store into field-3 at +40. The store
     // is the fn-name stamp; its absence is the FIXME-0337 `<unknown>` bug.
     let store_at_field3 = format!("+{field3_off}");
     assert!(
-        artifacts.clif_ir.contains("store") && artifacts.clif_ir.contains(&store_at_field3),
+        clif.contains("store") && clif.contains(&store_at_field3),
         "bare-import platform-effect dispatch (resolved_call: None) MUST stamp \
          the fn-name into the Effect node's field-3 (store at {store_at_field3}); \
          the var-apply path was missing the stamp (FIXME 0337). CLIF:\n{}",
-        artifacts.clif_ir,
+        clif,
     );
 }
 
@@ -306,18 +310,19 @@ fn non_platform_effect_dispatch_does_not_stamp_field3() {
         true,
     )
     .expect("compile caller calling a plain user fn");
-    let has_io_tag_load = artifacts
-        .clif_ir
+    let clif = joined_clif(
+        &artifacts,
+        &binding_targets(&user, std::slice::from_ref(&caller.name)),
+    );
+    let has_io_tag_load = clif
         .lines()
         .any(|line| line.contains("load.i64") && line.contains("+16"));
 
     assert!(
-        !artifacts.clif_ir.contains(&store_at_field3)
-            && !artifacts.clif_ir.contains(&store_at_pure_glue)
-            && !has_io_tag_load,
+        !clif.contains(&store_at_field3) && !clif.contains(&store_at_pure_glue) && !has_io_tag_load,
         "a non-platform-effect GOT-indirect dispatch MUST NOT emit the IO tag \
          load or either stamp ({store_at_field3}, {store_at_pure_glue}); only \
          PlatformEffect entries enter the adoption block. CLIF:\n{}",
-        artifacts.clif_ir,
+        clif,
     );
 }

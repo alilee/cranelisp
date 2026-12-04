@@ -381,12 +381,7 @@ where
                 scrutinee, arms, ..
             } => self.compile_match(expr, scrutinee, arms),
             MonoExpr::VecLit { span, .. } => self.compile_vec_lit(expr, *span),
-            MonoExpr::Trace {
-                modules,
-                body,
-                span,
-                ..
-            } => self.compile_trace(modules, body, *span),
+            MonoExpr::Trace { body, span, .. } => self.compile_trace(body, *span),
             MonoExpr::ParBind {
                 bindings,
                 body,

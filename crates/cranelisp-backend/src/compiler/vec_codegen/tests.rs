@@ -35,7 +35,7 @@ fn test_compile_empty_vec_literal() {
     assert_eq!(vec_len_for_test(ptr), 0);
 
     // Clean up.
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: 04-expressions §4.10 — Vec literal with integer elements
@@ -82,7 +82,7 @@ fn test_compile_vec_literal_with_ints() {
         assert_eq!(*data_ptr.add(2), 30);
     }
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: 04-expressions §4.10 — single-element Vec literal
@@ -114,7 +114,7 @@ fn test_compile_vec_literal_single_element() {
         assert_eq!(*data_ptr, 42);
     }
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: 04-expressions §4.10 — Vec literal with boolean elements
@@ -150,7 +150,7 @@ fn test_compile_vec_literal_with_bool_elements() {
         assert_eq!(*data_ptr.add(1), 0); // false
     }
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: appendix-a-builtins §A.3 — vec-len inline primitive codegen
@@ -302,9 +302,9 @@ fn test_compile_vec_get_inline() {
         display: None,
     };
 
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert!(result.is_ok(), "vec-get should compile: {result:?}");
-    assert_eq!(result.unwrap(), 20);
+    assert_eq!(take_option(result.unwrap()), Some(20));
 }
 
 // spec: appendix-a-builtins §A.3 — vec-get index 0 boundary
@@ -383,9 +383,9 @@ fn test_compile_vec_get_first_element() {
         display: None,
     };
 
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert!(result.is_ok(), "vec-get index 0 should work: {result:?}");
-    assert_eq!(result.unwrap(), 100);
+    assert_eq!(take_option(result.unwrap()), Some(100));
 }
 
 // spec: appendix-a-builtins §A.3 — vec-get last index boundary
@@ -469,9 +469,9 @@ fn test_compile_vec_get_last_element() {
         display: None,
     };
 
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert!(result.is_ok(), "vec-get last index should work: {result:?}");
-    assert_eq!(result.unwrap(), 3);
+    assert_eq!(take_option(result.unwrap()), Some(3));
 }
 
 // spec: 12-runtime §12.3.3 — vec-set copy-on-write path codegen
@@ -479,23 +479,15 @@ fn test_compile_vec_get_last_element() {
 fn test_compile_vec_set_copy_path() {
     use cranelisp_types::ResolvedCall;
 
-    // (let [v [10 20 30]] (vec-len (vec-set v 1 99)))
-    // Since v is used twice (vec-set and vec-len), vec-set takes the copy path.
+    // (let [v [10 20 30]] (vec-set v 1 99))
     let vec_span = Span::new(300, 310);
     let set_span = Span::new(320, 340);
-    let len_span = Span::new(315, 345);
 
     let mut method_resolutions = HashMap::new();
     method_resolutions.insert(
         set_span,
         ResolvedCall::BuiltinFn {
             name: Symbol::from("vec-set"),
-        },
-    );
-    method_resolutions.insert(
-        len_span,
-        ResolvedCall::BuiltinFn {
-            name: Symbol::from("vec-len"),
         },
     );
 
@@ -526,41 +518,30 @@ fn test_compile_vec_set_copy_path() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
-                name: Symbol::from("vec-len"),
-                span: Span::new(316, 323),
+                name: Symbol::from("vec-set"),
+                span: Span::new(321, 328),
                 resolved_call: None,
                 inferred_type: None,
             }),
-            args: vec![Expr::Apply {
-                callee: Box::new(Expr::Var {
-                    name: Symbol::from("vec-set"),
-                    span: Span::new(321, 328),
+            args: vec![
+                Expr::Var {
+                    name: Symbol::from("v"),
+                    span: Span::new(329, 330),
                     resolved_call: None,
                     inferred_type: None,
-                }),
-                args: vec![
-                    Expr::Var {
-                        name: Symbol::from("v"),
-                        span: Span::new(329, 330),
-                        resolved_call: None,
-                        inferred_type: None,
-                    },
-                    Expr::IntLit {
-                        value: 1,
-                        span: Span::new(331, 332),
-                        inferred_type: None,
-                    },
-                    Expr::IntLit {
-                        value: 99,
-                        span: Span::new(333, 335),
-                        inferred_type: None,
-                    },
-                ],
-                span: set_span,
-                resolved_call: None,
-                inferred_type: None,
-            }],
-            span: len_span,
+                },
+                Expr::IntLit {
+                    value: 1,
+                    span: Span::new(331, 332),
+                    inferred_type: None,
+                },
+                Expr::IntLit {
+                    value: 99,
+                    span: Span::new(333, 335),
+                    inferred_type: None,
+                },
+            ],
+            span: set_span,
             resolved_call: None,
             inferred_type: None,
         }),
@@ -577,17 +558,19 @@ fn test_compile_vec_set_copy_path() {
         expr_types: HashMap::from([
             (vec_span, vec_int_type()),
             (Span::new(329, 330), vec_int_type()),
-            (set_span, vec_int_type()),
+            (set_span, primitives_option(vec_int_type())),
         ]),
         default_method_defns: Vec::new(),
         warnings: Vec::new(),
         display: None,
     };
 
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert!(result.is_ok(), "vec-set should compile: {result:?}");
-    // vec-set returns a new Vec with same length.
-    assert_eq!(result.unwrap(), 3);
+    // vec-set returns Some of the updated Vec, its length kept.
+    let updated = take_option(result.unwrap()).expect("in range is Some");
+    assert_eq!(vec_len_for_test(updated), 3);
+    assert_eq!(vec_elem_for_test(updated, 1), 99);
 }
 
 // spec: 12-runtime §12.3.3 — vec-push copy-on-write path codegen
@@ -842,7 +825,7 @@ fn test_compile_vec_literal_with_computed_elements() {
         assert_eq!(*data_ptr.add(2), 10);
     }
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: 05-definitions §5.1, 04-expressions §4.10 — Vec literal as function return value
@@ -889,7 +872,7 @@ fn test_compile_vec_in_function_defn() {
     assert!(ptr > 1024, "expected heap pointer, got {ptr}");
     assert_eq!(vec_len_for_test(ptr), 3);
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: appendix-a-builtins §A.3 — vec-get returns correct element value
@@ -974,9 +957,9 @@ fn test_compile_vec_get_verify_value() {
         display: None,
     };
 
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert!(result.is_ok(), "vec-get value should compile: {result:?}");
-    assert_eq!(result.unwrap(), 300);
+    assert_eq!(take_option(result.unwrap()), Some(300));
 }
 
 // spec: 12-runtime §12.3.3 — vec-push on temporary Vec (COW in-place path)
@@ -1068,10 +1051,9 @@ fn test_compile_vec_push_on_temp() {
 fn test_compile_vec_set_on_temp() {
     use cranelisp_types::ResolvedCall;
 
-    // (vec-len (vec-set [10 20 30] 0 99))
+    // (vec-set [10 20 30] 0 99)
     let vec_span = Span::new(1000, 1010);
     let set_span = Span::new(1015, 1035);
-    let len_span = Span::new(1010, 1040);
 
     let mut method_resolutions = HashMap::new();
     method_resolutions.insert(
@@ -1080,65 +1062,48 @@ fn test_compile_vec_set_on_temp() {
             name: Symbol::from("vec-set"),
         },
     );
-    method_resolutions.insert(
-        len_span,
-        ResolvedCall::BuiltinFn {
-            name: Symbol::from("vec-len"),
-        },
-    );
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
-            name: Symbol::from("vec-len"),
-            span: Span::new(1011, 1018),
+            name: Symbol::from("vec-set"),
+            span: Span::new(1016, 1023),
             resolved_call: None,
             inferred_type: None,
         }),
-        args: vec![Expr::Apply {
-            callee: Box::new(Expr::Var {
-                name: Symbol::from("vec-set"),
-                span: Span::new(1016, 1023),
-                resolved_call: None,
+        args: vec![
+            Expr::VecLit {
+                elements: vec![
+                    Expr::IntLit {
+                        value: 10,
+                        span: Span::new(1001, 1003),
+                        inferred_type: None,
+                    },
+                    Expr::IntLit {
+                        value: 20,
+                        span: Span::new(1004, 1006),
+                        inferred_type: None,
+                    },
+                    Expr::IntLit {
+                        value: 30,
+                        span: Span::new(1007, 1009),
+                        inferred_type: None,
+                    },
+                ],
+                span: vec_span,
                 inferred_type: None,
-            }),
-            args: vec![
-                Expr::VecLit {
-                    elements: vec![
-                        Expr::IntLit {
-                            value: 10,
-                            span: Span::new(1001, 1003),
-                            inferred_type: None,
-                        },
-                        Expr::IntLit {
-                            value: 20,
-                            span: Span::new(1004, 1006),
-                            inferred_type: None,
-                        },
-                        Expr::IntLit {
-                            value: 30,
-                            span: Span::new(1007, 1009),
-                            inferred_type: None,
-                        },
-                    ],
-                    span: vec_span,
-                    inferred_type: None,
-                },
-                Expr::IntLit {
-                    value: 0,
-                    span: Span::new(1024, 1025),
-                    inferred_type: None,
-                },
-                Expr::IntLit {
-                    value: 99,
-                    span: Span::new(1026, 1028),
-                    inferred_type: None,
-                },
-            ],
-            span: set_span,
-            resolved_call: None,
-            inferred_type: None,
-        }],
-        span: len_span,
+            },
+            Expr::IntLit {
+                value: 0,
+                span: Span::new(1024, 1025),
+                inferred_type: None,
+            },
+            Expr::IntLit {
+                value: 99,
+                span: Span::new(1026, 1028),
+                inferred_type: None,
+            },
+        ],
+        span: set_span,
         resolved_call: None,
         inferred_type: None,
     };
@@ -1149,27 +1114,29 @@ fn test_compile_vec_set_on_temp() {
         pattern_ctors: HashMap::new(),
         constrained_fn_names: HashSet::new(),
         mono_defns: Vec::new(),
-        expr_types: HashMap::from([(vec_span, vec_int_type()), (set_span, vec_int_type())]),
+        expr_types: HashMap::from([
+            (vec_span, vec_int_type()),
+            (set_span, primitives_option(vec_int_type())),
+        ]),
         default_method_defns: Vec::new(),
         warnings: Vec::new(),
         display: None,
     };
 
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert!(result.is_ok(), "vec-set on temp should compile: {result:?}");
-    assert_eq!(result.unwrap(), 3);
+    let updated = take_option(result.unwrap()).expect("in range is Some");
+    assert_eq!(vec_len_for_test(updated), 3);
+    assert_eq!(vec_elem_for_test(updated, 0), 99);
 }
 
-// ===== Vec-COW value-correctness and RC-balance kernels. The existing
-// `test_compile_vec_set_{copy_path,on_temp}` tests prove vec-set COMPILES and
-// RUNS but assert only the result LENGTH (=3). These guards add the material
-// value and lifecycle angles:
+// ===== Vec-COW value-correctness and RC-balance kernels:
 // (a) the COPY path leaves the ORIGINAL vec untouched
 // (b) a set preserves OTHER positions' values
 // (c) RC balance — a vec lifecycle returns live bytes to baseline
 // These run at the backend unit layer via `test_compile_and_run` (full
-// codegen + JIT execute), reading element VALUES via vec-get — the durable
-// value-level guards the length-only tests lack. Coverage retention follows
+// codegen + JIT execute) and read the `Option` a robust form returns in the
+// test. Coverage retention follows
 // `tests/plan/PLAN.md` §Coverage preservation and evidence navigation. =====
 
 /// Build `(vec-get <vec_expr> idx)` against a fresh span. Helper for the
@@ -1308,32 +1275,20 @@ fn vec_set_copy_path_preserves_original() {
         warnings: Vec::new(),
         display: None,
     };
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
     assert_eq!(
-        result.expect("vec-set copy-path program compiles+runs"),
-        20,
+        take_option(result.expect("vec-set copy-path program compiles+runs")),
+        Some(20),
         "vec-set on a non-last-use vec MUST copy — the original vec's \
          index-1 value must remain 20 (COW preserves the original)"
     );
 }
 
 // spec: spec/12-runtime.md §12.7.2.1 — the static copy-only site (the source is
-//       read after the set) panics out of range, ending the process, instead of
-//       returning an unchanged copy (ACT-1037).
+//       read after the set) yields `None` out of range, and the source is
+//       still readable (ACT-1037's site, now a failure value).
 #[test]
-fn vec_set_copy_path_panics_out_of_range() {
-    let child =
-        crate::test_child::child_path(module_path!(), "child_runs_copy_only_vec_set_out_of_range");
-    crate::test_child::run(&child, &[])
-        .assert_panicked_with("vec-get: index out of bounds", "copy-only vec-set");
-}
-
-// Child body for `vec_set_copy_path_panics_out_of_range`.
-#[test]
-fn child_runs_copy_only_vec_set_out_of_range() {
-    if !crate::test_child::selected("child_runs_copy_only_vec_set_out_of_range") {
-        return;
-    }
+fn vec_set_copy_path_is_none_out_of_range() {
     use cranelisp_types::ResolvedCall;
     let mut res = HashMap::new();
     let set_span = Span::new(2010, 2030);
@@ -1343,7 +1298,7 @@ fn child_runs_copy_only_vec_set_out_of_range() {
             name: Symbol::from("vec-set"),
         },
     );
-    // (let [v [10 20 30]] (let [_ (vec-set v 3 99)] (vec-get v 1)))
+    // (let [v [10 20 30]] (let [r (vec-set v 3 99)] (let [_ (vec-get v 1)] r)))
     let set_expr = Expr::Apply {
         callee: Box::new(Expr::Var {
             name: Symbol::from("vec-set"),
@@ -1387,27 +1342,35 @@ fn child_runs_copy_only_vec_set_out_of_range() {
     let expr = Expr::Let {
         bindings: vec![(Symbol::from("v"), vec_lit(&[10, 20, 30], 2001))],
         body: Box::new(Expr::Let {
-            bindings: vec![(Symbol::from("_unused"), set_expr)],
-            body: Box::new(read_original),
-            span: Span::new(2005, 2061),
+            bindings: vec![(Symbol::from("r"), set_expr)],
+            body: Box::new(Expr::Let {
+                bindings: vec![(Symbol::from("_read"), read_original)],
+                body: Box::new(Expr::Var {
+                    name: Symbol::from("r"),
+                    span: Span::new(2070, 2071),
+                    resolved_call: None,
+                    inferred_type: None,
+                }),
+                span: Span::new(2061, 2072),
+                inferred_type: None,
+            }),
+            span: Span::new(2005, 2073),
             inferred_type: None,
         }),
-        span: Span::new(2000, 2062),
+        span: Span::new(2000, 2074),
         inferred_type: None,
     };
     let check = TestCheckResult {
         method_resolutions: res,
-        resolved_targets: HashMap::new(),
-        pattern_ctors: HashMap::new(),
-        constrained_fn_names: HashSet::new(),
-        mono_defns: Vec::new(),
-        expr_types: HashMap::new(),
-        default_method_defns: Vec::new(),
-        warnings: Vec::new(),
-        display: None,
+        expr_types: HashMap::from([(set_span, primitives_option(vec_int_type()))]),
+        ..empty_check()
     };
-    test_compile_and_run(&expr, &check, &empty_tables()).expect("compiles");
-    println!("{}", crate::test_child::RESUMED);
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables()).expect("compiles");
+    assert_eq!(
+        take_option(result),
+        None,
+        "index 3 of three elements is None"
+    );
 }
 
 // spec: spec/12-runtime.md §12.3.3 — a vec-set preserves the values at
@@ -1427,7 +1390,7 @@ fn vec_set_preserves_other_elements() {
         },
     );
 
-    // (vec-get (vec-set [10 20 30] 0 99) 2)  →  30 (index 2 untouched)
+    // (vec-set [10 20 30] 0 99)  →  Some [99 20 30] (index 2 untouched)
     let set_expr = Expr::Apply {
         callee: Box::new(Expr::Var {
             name: Symbol::from("vec-set"),
@@ -1452,21 +1415,23 @@ fn vec_set_preserves_other_elements() {
         resolved_call: None,
         inferred_type: None,
     };
-    let expr = vec_get(set_expr, 2, Span::new(2140, 2160), &mut res);
+    let expr = set_expr;
     let check = TestCheckResult {
         method_resolutions: res,
         resolved_targets: HashMap::new(),
         pattern_ctors: HashMap::new(),
         constrained_fn_names: HashSet::new(),
         mono_defns: Vec::new(),
-        expr_types: HashMap::from([(set_span, vec_int_type())]),
+        expr_types: HashMap::from([(set_span, primitives_option(vec_int_type()))]),
         default_method_defns: Vec::new(),
         warnings: Vec::new(),
         display: None,
     };
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
+    let updated = take_option(result.expect("vec-set preserves-other program compiles+runs"))
+        .expect("in range is Some");
     assert_eq!(
-        result.expect("vec-set preserves-other program compiles+runs"),
+        vec_elem_for_test(updated, 2),
         30,
         "vec-set at index 0 MUST leave index 2 holding the original 30"
     );
@@ -1486,22 +1451,16 @@ fn vec_lifecycle_is_rc_balanced() {
     let allocs_before = cranelisp_intrinsics::alloc_count();
     let deallocs_before = cranelisp_intrinsics::dealloc_count();
 
-    // (vec-len (vec-set [10 20 30] 0 99))  — temp vec → COW path; the
-    // whole temporary lifecycle (literal alloc, COW copy if any, drop)
-    // must balance. We read length so the result is a scalar.
+    // (vec-set [10 20 30] 0 99)  — temp vec → COW path; the whole
+    // temporary lifecycle (literal alloc, COW copy if any, the Some node,
+    // drop) must balance once the test takes the node apart and drops the
+    // vector.
     let mut res = HashMap::new();
     let set_span = Span::new(2210, 2230);
-    let len_span = Span::new(2240, 2260);
     res.insert(
         set_span,
         ResolvedCall::BuiltinFn {
             name: Symbol::from("vec-set"),
-        },
-    );
-    res.insert(
-        len_span,
-        ResolvedCall::BuiltinFn {
-            name: Symbol::from("vec-len"),
         },
     );
     let set_expr = Expr::Apply {
@@ -1528,31 +1487,22 @@ fn vec_lifecycle_is_rc_balanced() {
         resolved_call: None,
         inferred_type: None,
     };
-    let expr = Expr::Apply {
-        callee: Box::new(Expr::Var {
-            name: Symbol::from("vec-len"),
-            span: Span::new(2241, 2248),
-            resolved_call: None,
-            inferred_type: None,
-        }),
-        args: vec![set_expr],
-        span: len_span,
-        resolved_call: None,
-        inferred_type: None,
-    };
+    let expr = set_expr;
     let check = TestCheckResult {
         method_resolutions: res,
         resolved_targets: HashMap::new(),
         pattern_ctors: HashMap::new(),
         constrained_fn_names: HashSet::new(),
         mono_defns: Vec::new(),
-        expr_types: HashMap::from([(set_span, vec_int_type())]),
+        expr_types: HashMap::from([(set_span, primitives_option(vec_int_type()))]),
         default_method_defns: Vec::new(),
         warnings: Vec::new(),
         display: None,
     };
-    let result = test_compile_and_run(&expr, &check, &empty_tables());
-    assert_eq!(result.expect("rc-balance program runs"), 3);
+    let result = test_compile_and_run(&expr, &check, &robust_vec_tables());
+    let updated = take_option(result.expect("rc-balance program runs")).expect("in range is Some");
+    assert_eq!(vec_len_for_test(updated), 3);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(updated);
 
     let allocs = cranelisp_intrinsics::alloc_count() - allocs_before;
     let deallocs = cranelisp_intrinsics::dealloc_count() - deallocs_before;
@@ -1588,7 +1538,7 @@ fn test_compile_vec_literal_interactive_mode() {
     assert!(ptr > 1024);
     assert_eq!(vec_len_for_test(ptr), 1);
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }
 
 // spec: appendix-a-builtins §A.3 — vec-len on empty Vec returns 0
@@ -1833,10 +1783,10 @@ fn test_compile_nested_vec_literals() {
     unsafe {
         let base = outer_ptr as *const u8;
         let data = *(base.add(32) as *const *const i64);
-        cranelisp_intrinsics::vec_runtime::vec_drop(*data, 0);
-        cranelisp_intrinsics::vec_runtime::vec_drop(*data.add(1), 0);
+        cranelisp_intrinsics::vec_runtime::vec_drop_scalar(*data);
+        cranelisp_intrinsics::vec_runtime::vec_drop_scalar(*data.add(1));
     }
-    cranelisp_intrinsics::vec_runtime::vec_drop(outer_ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(outer_ptr);
 }
 
 // spec: 04-expressions §4.10 — large Vec literal (10 elements)
@@ -1871,5 +1821,5 @@ fn test_compile_vec_large_literal() {
         }
     }
 
-    cranelisp_intrinsics::vec_runtime::vec_drop(ptr, 0);
+    cranelisp_intrinsics::vec_runtime::vec_drop_scalar(ptr);
 }

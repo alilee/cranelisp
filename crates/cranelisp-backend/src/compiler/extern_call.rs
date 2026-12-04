@@ -1,22 +1,14 @@
-//! The single arity-generic extern-call helper (audit F5, HIGH-3 dedup).
+//! A call to an intrinsics catalog entry from the body under compilation.
 //!
-//! Replaces the former `emit_extern_call_1`/`_2`/`_3`/`_4` arity ladder
-//! (control_flow IVar plumbing used `_1`; vec_codegen used `_2`/`_3`/`_4`).
-//! One slice-based method `emit_extern_call(name, &[Value], span)` declares the
-//! `extern "C"` import with one `i64` param per arg + an `i64` return, emits the
-//! call into `self.builder`, and returns the single result value. This closes
-//! the "do not add `emit_extern_call_5`" trap the ladder invited.
-//!
-//! Distinct from `control_flow::fn_as_value::emit_extern_call_in_wrapper`, a
-//! free fn that emits into a *borrowed* `&mut FunctionBuilder` for auto-curry
-//! wrapper bodies (it cannot take `&mut self` because it runs while a wrapper
-//! function — not `self.builder` — is under construction). That variant is
-//! already slice-based and is left in place.
+//! The catalog entry is declared once, by the declaration loop, with its row's
+//! register classes; this method reads that declaration
+//! (`intrinsic_call::emit_intrinsic_value`). Extern primitives are not catalog
+//! entries and keep `compile_extern_call`.
 
 use cranelift::prelude::*;
-use cranelift_module::{Linkage, Module};
+use cranelift_module::Module;
 
-use cranelisp_types::{CranelispError, ErrorLocation, Span};
+use cranelisp_types::{CranelispError, Span};
 
 use super::FnCompiler;
 
@@ -25,32 +17,22 @@ where
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    /// Emit a call to an extern "C" function taking `args.len()` i64 arguments
-    /// and returning i64. Declares/imports the extern, builds the call into
-    /// `self.builder`, and returns the single result value.
-    pub(crate) fn emit_extern_call(
+    /// Call the intrinsic `name`, which returns a result, with language
+    /// `words` converted to its declared classes; returns the result as
+    /// declared.
+    pub(crate) fn emit_intrinsic_value(
         &mut self,
         name: &str,
-        args: &[Value],
+        words: &[Value],
         span: Span,
     ) -> Result<Value, CranelispError> {
-        let mut sig = self.module.make_signature();
-        for _ in args {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        sig.returns.push(AbiParam::new(types::I64));
-
-        let func_id = self
-            .module
-            .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare extern function '{name}': {e}"),
-                location: ErrorLocation::from_span(span),
-            })?;
-
-        let local_func = self.module.declare_func_in_func(func_id, self.builder.func);
-        let call = self.builder.ins().call(local_func, args);
-        Ok(self.builder.inst_results(call)[0])
+        crate::intrinsic_call::emit_intrinsic_value(
+            &mut self.builder,
+            self.module,
+            name,
+            words,
+            span,
+        )
     }
 }
 
@@ -80,7 +62,7 @@ mod tests {
     // scan no longer runs).
     // Pre-Decision-0048 the path was direct extern via `compile_extern_call`;
     // that path is now reserved for non-module backend-emitted-call targets
-    // (intrinsics — `vec-set-copy`, `runtime/alloc`, etc.). Primitives reach
+    // (intrinsics — `vec-set-copy-scalar`, `runtime/alloc`, etc.). Primitives reach
     // the JIT via GOT-indirect uniformly with user-defined functions.
     //
     // Test setup: seed a `primitives` module with a `sconcat` entry that

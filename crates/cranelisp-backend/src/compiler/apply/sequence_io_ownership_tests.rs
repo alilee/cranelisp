@@ -450,7 +450,10 @@ fn sequence_io_recursive_bind_keeps_the_matched_io_owned_until_release() {
     let entry_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(entry_ptr) };
     let generated_io = entry_fn();
     assert_eq!(
-        cranelisp_intrinsics::io::cranelisp_run_io(generated_io),
+        // SAFETY: the entry returned an owned IO tree, which the run consumes.
+        cranelisp_intrinsics::io::cranelisp_run_io(unsafe {
+            cranelisp_intrinsics::handle::Owned::from_abi(generated_io)
+        }),
         0,
         "the generated Bind must remain valid until the original List owner is released"
     );

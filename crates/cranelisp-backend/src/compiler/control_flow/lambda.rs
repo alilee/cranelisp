@@ -592,7 +592,11 @@ mod tests {
 
         // Readable round-trip: the contents survived the environment's
         // release.
-        let s = unsafe { cranelisp_intrinsics::heap_string::read_string_as_str(ptr) };
+        let s = unsafe {
+            cranelisp_intrinsics::heap_string::read_string_as_str(
+                cranelisp_intrinsics::handle::Borrowed::from_abi(&ptr),
+            )
+        };
         assert_eq!(s, "hello", "captured string must round-trip");
 
         // The test owns the returned reference as the receiver of the

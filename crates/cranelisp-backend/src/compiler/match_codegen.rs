@@ -1,6 +1,6 @@
 // Match expression codegen.
 //
-// compile_match, compile_constructor_pattern, emit_match_panic
+// compile_match, compile_constructor_pattern
 //
 // Ring 1: supports data constructors with field bindings and
 // mixed nullary/data ADT discrimination.
@@ -17,6 +17,12 @@ use cranelisp_intrinsics::alloc::HeapAdt;
 
 use super::ownership_plan::Intro;
 use super::{FnCompiler, MatchContext};
+
+/// The trap that ends a match's fallthrough block. Compile-time
+/// exhaustiveness makes the block unreachable for an accepted program;
+/// reaching it is a defect, which ends the process on its signal
+/// (`design/backend/backend.md` §7.4; spec §6.5.3, §12.7.8).
+const MATCH_FALLTHROUGH: TrapCode = TrapCode::unwrap_user(1);
 
 impl<'a, M: Module, C, L> FnCompiler<'a, M, C, L>
 where
@@ -44,7 +50,7 @@ where
         let merge_block = self.builder.create_block();
         self.builder.append_block_param(merge_block, types::I64);
 
-        let panic_block = self.builder.create_block();
+        let fallthrough_block = self.builder.create_block();
 
         let mut arm_blocks: Vec<Block> = Vec::new();
         for _ in arms {
@@ -52,7 +58,7 @@ where
         }
 
         if arms.is_empty() {
-            self.builder.ins().jump(panic_block, &[]);
+            self.builder.ins().jump(fallthrough_block, &[]);
         } else {
             self.builder.ins().jump(arm_blocks[0], &[]);
         }
@@ -61,7 +67,7 @@ where
             let next_block = if i + 1 < arms.len() {
                 arm_blocks[i + 1]
             } else {
-                panic_block
+                fallthrough_block
             };
 
             self.builder.switch_to_block(arm_blocks[i]);
@@ -120,11 +126,11 @@ where
             }
         }
 
-        // Panic block: non-exhaustive match. A panic ends the process, so it
+        // Every arm's test failed. The trap ends the process, so the block
         // owes no release.
-        self.builder.switch_to_block(panic_block);
-        self.builder.seal_block(panic_block);
-        self.emit_match_panic()?;
+        self.builder.switch_to_block(fallthrough_block);
+        self.builder.seal_block(fallthrough_block);
+        self.builder.ins().trap(MATCH_FALLTHROUGH);
 
         self.builder.switch_to_block(merge_block);
         self.builder.seal_block(merge_block);
@@ -391,20 +397,10 @@ where
             })
             .collect()
     }
-
-    /// Raise `"match failed"`: every arm's test failed.
-    fn emit_match_panic(&mut self) -> Result<(), CranelispError> {
-        let span = Span::new(0, 0);
-        let panic = crate::raise::declared(self.ctx.panic, span)?;
-        crate::raise::emit_raise(
-            &mut self.builder,
-            self.module,
-            panic,
-            crate::raise::PanicSource::MatchFailed,
-            span,
-        )
-    }
 }
+
+#[cfg(test)]
+mod fallthrough_trap_tests;
 
 #[cfg(test)]
 mod synthetic_scrutinee_tests;

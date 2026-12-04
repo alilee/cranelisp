@@ -74,10 +74,11 @@ fn render(combinator: IoCombinator, path: Path) -> String {
     .clif
 }
 
-/// One probe body's CLIF and the names of the functions its module declares.
+/// One probe body's CLIF and the functions its module declares.
 struct Probe {
     clif: String,
     declared: Vec<String>,
+    ids: std::collections::HashMap<String, cranelift_module::FuncId>,
 }
 
 /// Render `probe(p0, p1, …)` whose body applies the `BuiltinFn` carrier `name`
@@ -89,11 +90,33 @@ fn render_call(
     result_ty: ConcreteType,
     lowering: Option<HostPromisedLowering>,
 ) -> Probe {
+    let (probe, result) = render_in(name, types, result_ty, lowering, true);
+    result.expect("wrapper lowering");
+    probe
+}
+
+/// As [`render_call`], in a module whose catalog is declared only when
+/// `catalog_declared`, returning the lowering's outcome beside the probe.
+/// Undeclared, the compiler's intrinsic handles come from a second module and
+/// must go unused.
+fn render_in(
+    name: &str,
+    types: Vec<ConcreteType>,
+    result_ty: ConcreteType,
+    lowering: Option<HostPromisedLowering>,
+    catalog_declared: bool,
+) -> (Probe, Result<(), cranelisp_types::CranelispError>) {
     let user = ModuleFullPath::from("user");
     let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
     tables.insert(user.clone(), SymbolTable::new(user.clone()));
     let mut jit = crate::jit::Jit::new_with_symbols(&[]).expect("JIT construction");
-    let ids = crate::jit::declare_intrinsics_generic(jit.jit_module()).expect("intrinsics");
+    let mut handles = crate::jit::Jit::new_with_symbols(&[]).expect("JIT construction");
+    let ids = crate::jit::declare_intrinsics_generic(if catalog_declared {
+        jit.jit_module()
+    } else {
+        handles.jit_module()
+    })
+    .expect("intrinsics");
     let func_ids = std::collections::HashMap::new();
     let func_arities = std::collections::HashMap::new();
     let ctx = CompileContext {
@@ -106,9 +129,8 @@ fn render_call(
         alloc_func_id: ids.alloc,
         dealloc_func_id: ids.dealloc.expect("dealloc"),
         alloc_string_func_id: ids.alloc_string,
-        panic: ids.panic,
         vec_new_func_id: ids.vec_new,
-        vec_drop_func_id: ids.vec_drop,
+        poll_leaf: ids.poll_leaf,
     };
     let mut glue = crate::test_support::probe_glue_registry(user.clone(), &ids);
 
@@ -187,25 +209,31 @@ fn render_call(
                     .bind_binder(Intro::Param(i), p, *v, ty.clone())
                     .expect("bind parameter");
             }
-            compiler.compile_expr(&call).expect("direct call")
+            Ok(compiler.compile_expr(&call).expect("direct call"))
         }
-        Some(lowering) => compiler
-            .lower_host_promised(lowering, &target, &types, &values, Span::new(1, 2))
-            .expect("wrapper lowering"),
+        Some(lowering) => {
+            compiler.lower_host_promised(lowering, &target, &types, &values, Span::new(1, 2))
+        }
     };
-    compiler.builder.ins().return_(&[result]);
+    let outcome = result.map(|value| {
+        compiler.builder.ins().return_(&[value]);
+    });
     compiler.builder.seal_all_blocks();
-    compiler.builder.finalize();
-    let declared = jit
+    if outcome.is_ok() {
+        compiler.builder.finalize();
+    }
+    let functions: Vec<(String, cranelift_module::FuncId)> = jit
         .jit_module()
         .declarations()
         .get_functions()
-        .filter_map(|(_, decl)| decl.name.clone())
+        .filter_map(|(id, decl)| decl.name.clone().map(|name| (name, id)))
         .collect();
-    Probe {
+    let probe = Probe {
         clif: func.display().to_string(),
-        declared,
-    }
+        declared: functions.iter().map(|(name, _)| name.clone()).collect(),
+        ids: functions.into_iter().collect(),
+    };
+    (probe, outcome)
 }
 
 // spec: design/backend/compile-to-module.md §12.1 "One lowering per primitive"
@@ -301,5 +329,54 @@ fn pure_direct_and_wrapper_emit_one_pure_node_with_typed_glue() {
         !direct.clif.contains("iconst.i64 1\n"),
         "construction never stamps Claimed(1):\n{}",
         direct.clif
+    );
+}
+
+/// `primitives/Trace`.
+fn trace_adt() -> ConcreteType {
+    primitives_adt("Trace", vec![])
+}
+
+// spec: design/backend/trace-codegen.md §5.4, §5.7 row 14 — a `Trace` field
+// accessor calls the catalog's declaration of its entry and declares nothing:
+// in a module whose catalog is declared it calls `cranelisp_trace_nanos`; in
+// one whose catalog is not, the lowering is the located missing-declaration
+// error and the module gains no `cranelisp_trace_nanos`.
+#[test]
+fn a_trace_accessor_calls_the_catalog_declaration() {
+    let lowering = || Some(HostPromisedLowering::TraceAccessor("cranelisp_trace_nanos"));
+    let (probe, outcome) = render_in(
+        "nanos",
+        vec![trace_adt()],
+        ConcreteType::Int,
+        lowering(),
+        true,
+    );
+    outcome.expect("the accessor lowers");
+    let nanos = probe.ids["cranelisp_trace_nanos"];
+    let refs = crate::test_support::clif_func_refs(&probe.clif, nanos);
+    assert!(
+        refs.iter()
+            .any(|r| probe.clif.contains(&format!("call {r}(v0)"))),
+        "the accessor calls the declared entry on its operand\n{}",
+        probe.clif
+    );
+
+    let (probe, outcome) = render_in(
+        "nanos",
+        vec![trace_adt()],
+        ConcreteType::Int,
+        lowering(),
+        false,
+    );
+    let error = outcome.expect_err("no declaration, no call").to_string();
+    assert!(
+        error.contains("'cranelisp_trace_nanos' is not declared"),
+        "the located missing-declaration error: {error}"
+    );
+    assert!(
+        !probe.declared.iter().any(|n| n == "cranelisp_trace_nanos"),
+        "the accessor path declares nothing: {:?}",
+        probe.declared
     );
 }

@@ -1,9 +1,9 @@
 use super::*;
-use cranelisp_intrinsics::handle::Owned;
-use cranelisp_intrinsics::heap_string::{alloc_string, read_string_as_str};
+use crate::test_support::{raw_string, raw_vec_new, raw_vec_push};
+use cranelisp_intrinsics::handle::{Borrowed, Owned};
+use cranelisp_intrinsics::heap_string::read_string_as_str;
 use cranelisp_intrinsics::trace::{
-    consume_trace_call, cranelisp_collect_trace, cranelisp_trace_format,
-    cranelisp_trace_restore_got, cranelisp_trace_swap_got,
+    DisplayDescriptor, consume_trace_call, cranelisp_collect_trace_described, cranelisp_trace_begin,
 };
 use cranelisp_types::{
     CallableArmDraft, CallableOrigin, ConcreteType, DefnVariant, Expr, ModuleFullPath,
@@ -17,35 +17,23 @@ use std::collections::{BTreeSet, HashMap};
 //
 // These build descriptor blobs with the SAME `DescriptorBlob` primitives the
 // production bakers (`bake_descriptor` / `bake_vec` / `bake_adt`) use, then
-// exercise the intrinsics-owned `cranelisp_trace_format` against them. A pass
-// proves the arena encoding backend emits is read correctly by the formatter
-// — the cross-crate ABI is in agreement (FIXME 0254 + 0255).
+// render them through the intrinsics' described collect. A pass proves the
+// arena encoding backend emits is read correctly by the formatter — the
+// cross-crate ABI is in agreement (FIXME 0254 + 0255).
 
-/// Run `cranelisp_trace_format` on a baked blob root and read back the result.
-///
-/// The formatter renders only on the thread that records a trace (packet row
-/// D8), so the call holds the trace role, taken and released through the
-/// entries a trace form calls: a swap of a GOT buffer this test owns with no
-/// slot wrapped, then restore and collect over an `Int` root it owns.
+/// Render `value` by the blob's descriptor at `root`: a form taken with the
+/// public begin entry, wrapping no slot, and closed by the described collect,
+/// whose root result is the rendering.
 fn fmt(value: i64, blob: &DescriptorBlob, root: usize) -> String {
-    let mut got = vec![0i64; cranelisp_types::GOT_TABLE_SIZE];
-    let got_base = got.as_mut_ptr() as i64;
-    let no_slots = std::ptr::NonNull::<u32>::dangling().as_ptr() as i64;
-    let no_wrappers = std::ptr::NonNull::<i64>::dangling().as_ptr() as i64;
-    let saved = cranelisp_trace_swap_got(got_base, 0, no_slots, no_wrappers);
-    let ptr = unsafe { blob.buf.as_ptr().add(root) } as i64;
-    let s_heap = cranelisp_trace_format(value, ptr);
-    assert_ne!(
-        s_heap, 0,
-        "the recording thread receives a formatted String"
-    );
-    let rendered = unsafe { read_string_as_str(s_heap) }.to_string();
-    cranelisp_trace_restore_got(got_base, saved);
-    let mut root = DescriptorBlob::new();
-    let int = root.reserve_desc();
-    root.set_kind(int, DescriptorKind::Int);
-    let root_ptr = unsafe { root.buf.as_ptr().add(int) } as i64;
-    consume_trace_call(unsafe { Owned::from_abi(cranelisp_collect_trace(0, root_ptr)) });
+    let descriptor = std::ptr::NonNull::new(blob.buf[root..].as_ptr() as *mut DisplayDescriptor)
+        .expect("a blob record");
+    let form = cranelisp_trace_begin();
+    // SAFETY: `value` is a live value of the descriptor's type, held by the
+    // caller across the call.
+    let node =
+        cranelisp_collect_trace_described(form, unsafe { Borrowed::from_abi(&value) }, descriptor);
+    let rendered = node_result(node.raw_for_read());
+    consume_trace_call(node);
     rendered
 }
 
@@ -70,7 +58,7 @@ fn bake_bool_float_string_descriptors_round_trip() {
     assert_eq!(fmt(1, &b, bd), "true");
     assert_eq!(fmt(0, &b, bd), "false");
     assert_eq!(fmt(1.0_f64.to_bits() as i64, &b, fd), "1.0");
-    let heap = alloc_string(b"hi") as i64;
+    let heap = raw_string("hi");
     assert_eq!(fmt(heap, &b, sd), "\"hi\"");
 }
 
@@ -84,10 +72,7 @@ fn bake_vec_of_int_descriptor_round_trips() {
     b.set_kind(child, DescriptorKind::Int);
     b.set_self_rel(root + OFF_CHILD0, child);
 
-    let v = cranelisp_intrinsics::vec_runtime::vec_new(3);
-    let v = cranelisp_intrinsics::vec_runtime::vec_push_grow(v, 10);
-    let v = cranelisp_intrinsics::vec_runtime::vec_push_grow(v, 20);
-    let v = cranelisp_intrinsics::vec_runtime::vec_push_grow(v, 30);
+    let v = [10, 20, 30].into_iter().fold(raw_vec_new(3), raw_vec_push);
     assert_eq!(fmt(v, &b, root), "[10 20 30]");
 }
 
@@ -175,9 +160,7 @@ fn bake_nested_adt_round_trips() {
     b.set_self_rel(root + OFF_NAME, type_name);
     b.set_self_rel(root + OFF_CTORS, ctab);
 
-    let v = cranelisp_intrinsics::vec_runtime::vec_new(2);
-    let v = cranelisp_intrinsics::vec_runtime::vec_push_grow(v, 1);
-    let v = cranelisp_intrinsics::vec_runtime::vec_push_grow(v, 2);
+    let v = [1, 2].into_iter().fold(raw_vec_new(2), raw_vec_push);
     let some_val = alloc_adt_for_test(1, &[v]);
     assert_eq!(fmt(some_val, &b, root), "(Option.Some [1 2])");
 }
@@ -835,9 +818,8 @@ fn ctor_meta_at_keyed_read_hits_real_def_and_misses_are_loud() {
         alloc_func_id: iid.alloc,
         dealloc_func_id: iid.dealloc.unwrap(),
         alloc_string_func_id: iid.alloc_string,
-        panic: iid.panic,
         vec_new_func_id: iid.vec_new,
-        vec_drop_func_id: iid.vec_drop,
+        poll_leaf: iid.poll_leaf,
     };
 
     // HIT: the storage key of the data ctor resolves to its `Def` — 2 fields,
@@ -892,9 +874,8 @@ fn with_bake_compiler<R>(
         alloc_func_id: intrinsic_ids.alloc,
         dealloc_func_id: intrinsic_ids.dealloc.unwrap(),
         alloc_string_func_id: intrinsic_ids.alloc_string,
-        panic: intrinsic_ids.panic,
         vec_new_func_id: intrinsic_ids.vec_new,
-        vec_drop_func_id: intrinsic_ids.vec_drop,
+        poll_leaf: intrinsic_ids.poll_leaf,
     };
 
     let mut sig = jit.jit_module().make_signature();
@@ -1053,7 +1034,6 @@ fn trace_form_spark_site_emits_the_create_gate() {
         inferred_type: Some(Box::new(Type::Int)),
     };
     let body = Expr::Trace {
-        modules: vec![],
         body: Box::new(Expr::Let {
             bindings: vec![(Symbol::from("a"), call(1)), (Symbol::from("b"), call(3))],
             body: Box::new(Expr::IntLit {
@@ -1116,7 +1096,7 @@ fn trace_form_spark_site_emits_the_create_gate() {
     );
 }
 
-/// The rendered CLIF of each function in an aggregated `clif_ir`, in order.
+/// The rendered CLIF of each function in a joined CLIF text, in order.
 fn split_functions(clif_ir: &str) -> Vec<String> {
     let mut functions: Vec<String> = Vec::new();
     for line in clif_ir.lines() {
@@ -1143,7 +1123,6 @@ fn two_targets_with_two_sets_in_one_batch_swap_different_modules() {
         variants: vec![DefnVariant {
             params: vec![],
             body: Expr::Trace {
-                modules: vec![],
                 body: Box::new(Expr::IntLit {
                     value: 0,
                     span: Span::SYNTHETIC,
@@ -1200,9 +1179,18 @@ fn two_targets_with_two_sets_in_one_batch_swap_different_modules() {
     )
     .expect("both targets compile");
 
-    let wrappers = |clif: &str| clif.matches(" = func_addr.i64 ").count();
-    let functions = split_functions(&artifacts.clif_ir);
-    assert_eq!(functions.len(), 2, "{}", artifacts.clif_ir);
+    let swap = entry_id(&mut jit, "cranelisp_trace_swap_got");
+    let wrappers = |clif: &str| {
+        let calls = calls_to(clif, swap);
+        assert_eq!(calls.len(), 1, "one group per target\n{clif}");
+        let n = definition_of(clif, &call_args(&calls[0].1)[2]);
+        n.strip_prefix("iconst.i64 ")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("the swap's count is a constant: {n}\n{clif}"))
+    };
+    let clif = crate::test_support::joined_clif(&artifacts, &[first.clone(), second.clone()]);
+    let functions = split_functions(&clif);
+    assert_eq!(functions.len(), 2, "{clif}");
     assert_eq!(
         wrappers(&functions[0]),
         1,
@@ -1292,9 +1280,44 @@ fn compile_trace_probe(
     String,
     DashMap<ModuleFullPath, SymbolTable>,
 ) {
+    let tables = trace_unit_tables(&[(defn("probe", &[], trace_of(body)), None)]);
+    let mut jit = crate::jit::Jit::new(&tables).expect("JIT construction");
+    let artifacts = compile_trace_unit(&tables, &["probe"], covers, jit.jit_module());
+    let begin = entry_id(&mut jit, "cranelisp_trace_begin");
+    let user = ModuleFullPath::from("user");
+    let unit: Vec<_> = ["ident", "probe"]
+        .map(|name| crate::test_support::binding_target(&user, &Symbol::from(name)))
+        .into();
+    let clif = crate::test_support::joined_clif(&artifacts, &unit);
+    let probe_clif = split_functions(&clif)
+        .into_iter()
+        .find(|f| !calls_to(f, begin).is_empty())
+        .unwrap_or_else(|| panic!("no function begins a form\n{clif}"));
+    (jit, probe_clif, tables)
+}
+
+/// `(trace body)`.
+fn trace_of(body: Expr) -> Expr {
+    Expr::Trace {
+        body: Box::new(body),
+        span: Span::new(0, 30),
+        inferred_type: Some(Box::new(Type::Int)),
+    }
+}
+
+/// The names `trace_unit_tables` carries calls to.
+const UNIT_CALLEES: [&str; 4] = ["ident", "f", "s2", "probe"];
+
+/// The tables of a unit in `user` holding `(defn ident [x] x)`, the type
+/// `Named` and `defns`, each typed by its function type or else all-`Int`,
+/// whose calls to [`UNIT_CALLEES`] go through their slots, beside a
+/// `primitives` table declaring `Trace`.
+fn trace_unit_tables(
+    defns: &[(cranelisp_types::Defn, Option<Type>)],
+) -> DashMap<ModuleFullPath, SymbolTable> {
     use crate::test_support::{
-        binding_target, call_carriers, install_ctor_fixture, install_def_entry,
-        install_def_entry_with_targets, install_type_fixture,
+        call_carriers, install_ctor_fixture, install_def_entry, install_def_entry_with_targets,
+        install_type_fixture, install_typed_def_entry_with_targets,
     };
     let user = ModuleFullPath::from("user");
     let ident = defn(
@@ -1307,14 +1330,6 @@ fn compile_trace_probe(
             inferred_type: Some(Box::new(Type::Int)),
         },
     );
-    let probe_body = Expr::Trace {
-        modules: vec![],
-        body: Box::new(body),
-        span: Span::new(0, 30),
-        inferred_type: Some(Box::new(Type::Int)),
-    };
-    let carriers = call_carriers(&probe_body, &user, &["ident"]);
-    let probe = defn("probe", &[], probe_body);
 
     let mut table = SymbolTable::new(user.clone());
     install_type_fixture(
@@ -1338,43 +1353,68 @@ fn compile_trace_probe(
         None,
         None,
     );
-    install_def_entry(&mut table, ident.clone());
-    install_def_entry_with_targets(&mut table, probe.clone(), &carriers);
+    install_def_entry(&mut table, ident);
+    for (d, ty) in defns {
+        let carriers = call_carriers(&d.variants[0].body, &user, &UNIT_CALLEES);
+        match ty {
+            Some(ty) => {
+                let scheme = Scheme {
+                    type_vars: vec![],
+                    constraints: HashMap::new(),
+                    ty: ty.clone(),
+                };
+                install_typed_def_entry_with_targets(&mut table, d.clone(), scheme, &carriers);
+            }
+            None => {
+                install_def_entry_with_targets(&mut table, d.clone(), &carriers);
+            }
+        }
+    }
     let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
-    tables.insert(user.clone(), table);
-
-    let probe_target = binding_target(&user, &probe.name);
-    let ident_target = binding_target(&user, &ident.name);
-    let covered = modules(covers);
-    let mut jit = crate::jit::Jit::new(&tables).expect("JIT construction");
-    let artifacts = crate::compile_to_module(
-        user,
-        &[
-            crate::CodegenTarget::new(&probe_target, &covered),
-            crate::CodegenTarget::new(&ident_target, &covered),
-        ],
-        &tables,
-        jit.jit_module(),
-        true,
-    )
-    .expect("the trace probe compiles");
-    let collect = collect_id(&mut jit);
-    let probe_clif = split_functions(&artifacts.clif_ir)
-        .into_iter()
-        .find(|f| {
-            crate::test_support::clif_func_refs(f, collect)
-                .iter()
-                .any(|r| f.contains(&format!("call {r}(")))
-        })
-        .unwrap_or_else(|| panic!("no function calls the collect entry\n{}", artifacts.clif_ir));
-    (jit, probe_clif, tables)
+    tables.insert(user, table);
+    tables.insert(ModuleFullPath::from("primitives"), trace_type_table());
+    tables
 }
 
-fn collect_id(jit: &mut crate::jit::Jit) -> cranelift_module::FuncId {
-    match jit.jit_module().get_name("cranelisp_collect_trace") {
+/// Compile `ident` and the defns `names` of `trace_unit_tables`' unit into
+/// `module`, each form covering `covers`.
+fn compile_trace_unit<M: Module + crate::CodeFinalizer>(
+    tables: &DashMap<ModuleFullPath, SymbolTable>,
+    names: &[&str],
+    covers: &[&str],
+    module: &mut M,
+) -> crate::CompilationArtifacts {
+    let user = ModuleFullPath::from("user");
+    let targets: Vec<_> = std::iter::once("ident")
+        .chain(names.iter().copied())
+        .map(|name| crate::test_support::binding_target(&user, &Symbol::from(name)))
+        .collect();
+    let covered = modules(covers);
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|t| crate::CodegenTarget::new(t, &covered))
+        .collect();
+    crate::compile_to_module(user, &targets, tables, module, true).expect("the trace unit compiles")
+}
+
+/// The catalog declaration of the trace entry `name`.
+fn entry_id(jit: &mut crate::jit::Jit, name: &str) -> cranelift_module::FuncId {
+    match jit.jit_module().get_name(name) {
         Some(cranelift_module::FuncOrDataId::Func(id)) => id,
-        other => panic!("the collect entry is not declared ({other:?})"),
+        other => panic!("{name} is not declared ({other:?})"),
     }
+}
+
+/// The value the form's begin call defines.
+fn form_value(clif: &str, jit: &mut crate::jit::Jit) -> String {
+    let begin = entry_id(jit, "cranelisp_trace_begin");
+    let calls = calls_to(clif, begin);
+    assert_eq!(calls.len(), 1, "one begin per form\n{clif}");
+    calls[0]
+        .1
+        .split_once(" = ")
+        .map(|(lhs, _)| lhs.to_string())
+        .unwrap_or_else(|| panic!("begin defines the form: {}\n{clif}", calls[0].1))
 }
 
 /// The trimmed lines of `clif` that call `id`, with their line indices.
@@ -1410,12 +1450,32 @@ fn definition_of<'c>(clif: &'c str, value: &str) -> &'c str {
         .unwrap_or_else(|| panic!("{value} is not defined\n{clif}"))
 }
 
-/// Assert that `collect`'s single call passes two arguments, the first
-/// `expected_value` and the second a descriptor data symbol's address plus an
-/// offset; return the call's line index.
-fn assert_collect_passes(
+/// Assert that `collect`'s single call passes the form and `expected_value`,
+/// and no descriptor: the scalar collect. Return the call's line index.
+fn assert_scalar_collect_passes(
     clif: &str,
     collect: cranelift_module::FuncId,
+    form: &str,
+    expected_value: &str,
+) -> usize {
+    let calls = calls_to(clif, collect);
+    assert_eq!(calls.len(), 1, "one collect call\n{clif}");
+    let (at, line) = &calls[0];
+    assert_eq!(
+        call_args(line),
+        [form, expected_value],
+        "the collect takes the form and the body's value: {line}\n{clif}"
+    );
+    *at
+}
+
+/// Assert that `collect`'s single call passes the form, `expected_value` and
+/// a descriptor data symbol's address plus an offset; return the call's line
+/// index.
+fn assert_described_collect_passes(
+    clif: &str,
+    collect: cranelift_module::FuncId,
+    form: &str,
     expected_value: &str,
 ) -> usize {
     let calls = calls_to(clif, collect);
@@ -1424,14 +1484,15 @@ fn assert_collect_passes(
     let args = call_args(line);
     assert_eq!(
         args.len(),
-        2,
-        "the collect call has two arguments: {line}\n{clif}"
+        3,
+        "the described collect has three arguments: {line}\n{clif}"
     );
+    assert_eq!(args[0], form, "the first is the form\n{clif}");
     assert_eq!(
-        args[0], expected_value,
-        "the first is the body's value\n{clif}"
+        args[1], expected_value,
+        "the second is the body's value\n{clif}"
     );
-    let descriptor = definition_of(clif, &args[1]);
+    let descriptor = definition_of(clif, &args[2]);
     let base = descriptor
         .strip_prefix("iadd_imm ")
         .and_then(|rest| rest.split(',').next())
@@ -1447,13 +1508,14 @@ fn assert_collect_passes(
     *at
 }
 
-// spec: design/backend/trace-codegen.md §4.1, §4.5 row 1 — the swap path
-// passes the body's value and its descriptor to the collect call, after the
+// spec: design/backend/trace-codegen.md §4.1, §4.5 row 1, §5.1 — the swap
+// path passes the form and the body's value to the collect call, after the
 // last restore.
 #[test]
-fn trace_root_swap_path_passes_the_value_and_its_descriptor() {
+fn trace_root_swap_path_passes_the_form_and_the_value() {
     let (mut jit, clif, _tables) = compile_trace_probe(ident_42(), &["user"]);
-    let collect = collect_id(&mut jit);
+    let collect = entry_id(&mut jit, "cranelisp_collect_trace_int");
+    let form = form_value(&clif, &mut jit);
     let body_value = clif
         .lines()
         .map(str::trim)
@@ -1462,11 +1524,8 @@ fn trace_root_swap_path_passes_the_value_and_its_descriptor() {
             rhs.starts_with("call_indirect").then_some(lhs)
         })
         .unwrap_or_else(|| panic!("the body calls ident through its slot\n{clif}"));
-    let at = assert_collect_passes(&clif, collect, body_value);
-    let restore = match jit.jit_module().get_name("cranelisp_trace_restore_got") {
-        Some(cranelift_module::FuncOrDataId::Func(id)) => id,
-        other => panic!("the swap path declares restore ({other:?})\n{clif}"),
-    };
+    let at = assert_scalar_collect_passes(&clif, collect, &form, body_value);
+    let restore = entry_id(&mut jit, "cranelisp_trace_restore_got");
     let last_restore = calls_to(&clif, restore)
         .last()
         .map(|(i, _)| *i)
@@ -1477,13 +1536,14 @@ fn trace_root_swap_path_passes_the_value_and_its_descriptor() {
     );
 }
 
-// spec: design/backend/trace-codegen.md §4.1, §4.5 row 2 — a form whose
-// covered set selects nothing emits no swap and no restore, and the same
-// two-argument collect call.
+// spec: design/backend/trace-codegen.md §4.1, §5.1, §5.7 row 2 — a form
+// whose covered set selects nothing emits begin and the collect, no swap and
+// no restore, and the collect is given the form.
 #[test]
 fn trace_root_no_swap_path_is_the_same_tail() {
     let (mut jit, clif, _tables) = compile_trace_probe(int_lit(42), &[]);
-    let collect = collect_id(&mut jit);
+    let collect = entry_id(&mut jit, "cranelisp_collect_trace_int");
+    let form = form_value(&clif, &mut jit);
     for absent in ["cranelisp_trace_swap_got", "cranelisp_trace_restore_got"] {
         if let Some(cranelift_module::FuncOrDataId::Func(id)) = jit.jit_module().get_name(absent) {
             assert!(
@@ -1500,7 +1560,7 @@ fn trace_root_no_swap_path_is_the_same_tail() {
             (rhs == "iconst.i64 42").then_some(lhs)
         })
         .unwrap_or_else(|| panic!("the body's 42\n{clif}"));
-    assert_collect_passes(&clif, collect, value);
+    assert_scalar_collect_passes(&clif, collect, &form, value);
 }
 
 // spec: design/backend/trace-codegen.md §4.3, §4.5 row 3 — a heap-typed
@@ -1509,14 +1569,14 @@ fn trace_root_no_swap_path_is_the_same_tail() {
 #[test]
 fn trace_root_release_follows_the_collect_call() {
     let (mut jit, clif, _tables) = compile_trace_probe(named_hi(), &["user"]);
-    let collect = collect_id(&mut jit);
+    let collect = entry_id(&mut jit, "cranelisp_collect_trace_described");
+    let form = form_value(&clif, &mut jit);
     let calls = calls_to(&clif, collect);
     assert_eq!(calls.len(), 1, "one collect call\n{clif}");
     let (at, line) = &calls[0];
     let args = call_args(line);
-    let value = args
-        .first()
-        .unwrap_or_else(|| panic!("the collect call passes the body's value: {line}\n{clif}"));
+    let value = &args[1];
+    assert_described_collect_passes(&clif, collect, &form, value);
     let lines: Vec<&str> = clif.lines().map(str::trim).collect();
     let uses = |line: &str| {
         line.split(|c: char| !c.is_alphanumeric())
@@ -1556,7 +1616,16 @@ fn adt_field(node: i64, index: usize) -> i64 {
 
 /// `(TraceCall name params result children nanos)`: the result string.
 fn node_result(node: i64) -> String {
-    unsafe { read_string_as_str(adt_field(node, 2)) }.to_string()
+    let result = adt_field(node, 2);
+    // SAFETY: a TraceCall's result field is a String the node holds.
+    unsafe { read_string_as_str(Borrowed::from_abi(&result)) }.to_string()
+}
+
+/// `(TraceCall name params result children nanos)`: the name string.
+fn node_name(node: i64) -> String {
+    let name = adt_field(node, 0);
+    // SAFETY: a TraceCall's name field is a String the node holds.
+    unsafe { read_string_as_str(Borrowed::from_abi(&name)) }.to_string()
 }
 
 // spec: spec/04-expressions.md §4.12.2; design/backend/trace-codegen.md §4.5
@@ -1603,4 +1672,741 @@ fn trace_root_release_balances_an_owning_value() {
         cranelisp_intrinsics::dealloc_count() - deallocs,
         "every allocation of the form is released"
     );
+}
+
+// ── The S126 sequence (trace-codegen.md §5) ───────────────────────────────
+
+fn trace_type() -> cranelisp_types::FQTypeName {
+    cranelisp_types::FQTypeName::new(
+        ModuleFullPath::from("primitives"),
+        cranelisp_types::TypeName::from("Trace"),
+    )
+}
+
+/// A `primitives` table declaring `Trace` with its one constructor, so a
+/// `Trace`-typed value has a descriptor and drop glue. The `params` and
+/// `children` lists are declared `Int`: an unrecorded root's lists are both
+/// the empty list, a bare tag that renders as its word and owns no heap.
+fn trace_type_table() -> SymbolTable {
+    use crate::test_support::{install_ctor_fixture, install_type_fixture};
+    let mut table = SymbolTable::new(ModuleFullPath::from("primitives"));
+    install_type_fixture(
+        &mut table,
+        Symbol::from("Trace"),
+        cranelisp_types::TypeDefInfo {
+            name: trace_type(),
+            type_params: vec![],
+            constructors: vec![Symbol::from("TraceCall")],
+        },
+    );
+    let fields = vec![Type::String, Type::Int, Type::String, Type::Int, Type::Int];
+    install_ctor_fixture(
+        &mut table,
+        Symbol::from("TraceCall"),
+        fn_scheme(fields, Type::ADT(trace_type(), vec![])),
+        ["tname", "tparams", "tresult", "tchildren", "tnanos"]
+            .into_iter()
+            .map(Symbol::from)
+            .collect(),
+        trace_type(),
+        0,
+        5,
+        None,
+        None,
+        None,
+    );
+    table
+}
+
+// spec: design/backend/trace-codegen.md §5.1, §5.7 row 1 — begin is the
+// form's first call, before any load, and its result is an argument of every
+// swap and of the collect.
+#[test]
+fn begin_is_first_and_every_swap_and_the_collect_take_the_form() {
+    let (mut jit, clif, _tables) = compile_trace_probe(ident_42(), &["user"]);
+    let form = form_value(&clif, &mut jit);
+    let lines: Vec<&str> = clif.lines().map(str::trim).collect();
+    let begin = entry_id(&mut jit, "cranelisp_trace_begin");
+    let (begin_at, _) = calls_to(&clif, begin)[0].clone();
+    let first_call = lines
+        .iter()
+        .position(|l| l.contains("call "))
+        .expect("the form calls");
+    assert_eq!(first_call, begin_at, "begin is the first call\n{clif}");
+    let first_load = lines
+        .iter()
+        .position(|l| l.contains("load.i64"))
+        .expect("the body loads ident's slot");
+    assert!(begin_at < first_load, "begin precedes every load\n{clif}");
+    let swap = entry_id(&mut jit, "cranelisp_trace_swap_got");
+    let swaps = calls_to(&clif, swap);
+    assert!(!swaps.is_empty(), "the covered form swaps\n{clif}");
+    for (_, line) in &swaps {
+        assert_eq!(call_args(line)[0], form, "the swap takes the form: {line}");
+    }
+    let collect = entry_id(&mut jit, "cranelisp_collect_trace_int");
+    assert_eq!(call_args(&calls_to(&clif, collect)[0].1)[0], form);
+}
+
+/// One traced function `lib/f` over `params` to `result`.
+fn traced_fn(params: Vec<Type>, result: Type) -> TracedFnInfo {
+    TracedFnInfo {
+        key: "lib/f".to_string(),
+        frame_name: "lib/f".to_string(),
+        module_path: ModuleFullPath::from("lib"),
+        got_slot: 0,
+        arity: params.len(),
+        param_types: params,
+        result_type: result,
+    }
+}
+
+/// The rendered CLIF of `tf`'s wrapper, and the declared ids of `names`.
+fn wrapper_clif(tf: &TracedFnInfo, names: &[&str]) -> (String, Vec<cranelift_module::FuncId>) {
+    let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+    tables.insert(
+        ModuleFullPath::from("user"),
+        SymbolTable::new(ModuleFullPath::from("user")),
+    );
+    with_bake_compiler(&tables, |compiler| {
+        let sig = compiler.trace_wrapper_signature(tf);
+        let id = compiler.module.declare_anonymous_function(&sig).unwrap();
+        let originals = compiler
+            .emit_zero_data(8, 8, true, "trace originals", Span::SYNTHETIC)
+            .unwrap();
+        let func = compiler
+            .trace_wrapper_body(tf, id, originals, 0, Span::SYNTHETIC)
+            .expect("the wrapper builds");
+        let ids = names
+            .iter()
+            .map(|name| match compiler.module.get_name(name) {
+                Some(cranelift_module::FuncOrDataId::Func(id)) => id,
+                other => panic!("{name} is not declared ({other:?})"),
+            })
+            .collect();
+        (func.display().to_string(), ids)
+    })
+}
+
+// spec: design/backend/trace-codegen.md §5.2, §5.3, §5.7 row 3 — the static
+// type selects each parameter's entry, in order; a `Float` argument is its
+// bits and a `Bool` argument a comparison; the exit is the result's entry,
+// after the original call.
+#[test]
+fn a_wrapper_selects_each_entry_by_static_type() {
+    let tf = traced_fn(
+        vec![Type::Int, Type::Float, Type::Bool, Type::String],
+        Type::Int,
+    );
+    let names = [
+        "cranelisp_trace_enter",
+        "cranelisp_trace_param_int",
+        "cranelisp_trace_param_float",
+        "cranelisp_trace_param_bool",
+        "cranelisp_trace_param_described",
+        "cranelisp_trace_exit_int",
+    ];
+    let (clif, ids) = wrapper_clif(&tf, &names);
+    let at: Vec<usize> = ids
+        .iter()
+        .zip(names)
+        .map(|(&id, name)| {
+            let calls = calls_to(&clif, id);
+            assert_eq!(calls.len(), 1, "one call to {name}\n{clif}");
+            calls[0].0
+        })
+        .collect();
+    assert!(
+        at.windows(2).all(|w| w[0] < w[1]),
+        "enter, the parameters in order, then exit\n{clif}"
+    );
+    let original = clif
+        .lines()
+        .map(str::trim)
+        .position(|l| l.contains("call_indirect"))
+        .expect("the original call");
+    assert!(
+        at[4] < original && original < at[5],
+        "parameters, original, exit\n{clif}"
+    );
+    let arg = |i: usize| call_args(&calls_to(&clif, ids[i])[0].1);
+    assert_eq!(arg(1), ["v0"], "the Int word itself");
+    assert!(
+        definition_of(&clif, &arg(2)[0]).starts_with("bitcast.f64 v1"),
+        "{clif}"
+    );
+    assert!(
+        definition_of(&clif, &arg(3)[0]).starts_with("icmp_imm ne v2, 0"),
+        "{clif}"
+    );
+    assert!(!clif.contains("ireduce"), "never a truncation\n{clif}");
+    let described = arg(4);
+    assert_eq!(described[0], "v3", "the String word, borrowed");
+    assert!(
+        definition_of(&clif, &described[1]).starts_with("iadd_imm"),
+        "its descriptor\n{clif}"
+    );
+}
+
+// spec: design/backend/trace-codegen.md §5.3, §5.7 row 3 (NEGATIVE) — a
+// wrapper whose values are all scalars bakes no descriptor and passes none:
+// its only data references are its name and the originals buffer.
+#[test]
+fn an_all_scalar_wrapper_bakes_no_descriptor_neg() {
+    let (scalar, _) = wrapper_clif(&traced_fn(vec![Type::Int, Type::Bool], Type::Float), &[]);
+    assert_eq!(scalar.matches("global_value.i64").count(), 2, "{scalar}");
+    let (described, _) = wrapper_clif(&traced_fn(vec![Type::Int], Type::String), &[]);
+    assert_eq!(
+        described.matches("global_value.i64").count(),
+        3,
+        "control\n{described}"
+    );
+}
+
+/// The kind of the descriptor baked for `ty`.
+fn baked_kind(tables: &DashMap<ModuleFullPath, SymbolTable>, ty: &Type) -> i32 {
+    with_bake_compiler(tables, |compiler| {
+        let mut blob = DescriptorBlob::new();
+        let mut memo = BakeMemo::new();
+        let root = compiler
+            .bake_descriptor(&mut blob, &mut memo, ty, 0, Span::SYNTHETIC)
+            .expect("bake");
+        i32::from_le_bytes(
+            blob.buf[root + OFF_KIND..root + OFF_KIND + 4]
+                .try_into()
+                .unwrap(),
+        )
+    })
+}
+
+// spec: design/backend/trace-codegen.md §5.5, §5.7 row 4 — an `IO` value
+// bakes the `Io` marker; an ADT keeps `Adt` (control).
+#[test]
+fn an_io_value_bakes_the_io_marker() {
+    let (tables, intlist) = recursive_intlist_tables();
+    let io = Type::ADT(
+        cranelisp_types::FQTypeName::new(
+            ModuleFullPath::from("primitives"),
+            cranelisp_types::TypeName::from("IO"),
+        ),
+        vec![Type::Int],
+    );
+    assert_eq!(baked_kind(&tables, &io), DescriptorKind::Io as i32);
+    assert_eq!(baked_kind(&tables, &intlist), DescriptorKind::Adt as i32);
+}
+
+// spec: design/backend/trace-codegen.md §5.1, §5.7 row 5 — the root's result
+// reaches the runtime through the collect its type selects: a `Bool` body's
+// collect takes a comparison and renders `true`.
+#[test]
+fn a_bool_body_takes_the_bool_collect() {
+    let body = Expr::BoolLit {
+        value: true,
+        span: Span::new(1, 5),
+        inferred_type: Some(Box::new(Type::Bool)),
+    };
+    let (mut jit, clif, _tables) = compile_trace_probe(body, &["user"]);
+    let collect = entry_id(&mut jit, "cranelisp_collect_trace_bool");
+    let args = call_args(&calls_to(&clif, collect)[0].1);
+    assert!(
+        definition_of(&clif, &args[1]).starts_with("icmp_imm ne"),
+        "{clif}"
+    );
+    let root = run_probe(&mut jit);
+    assert_eq!(node_result(root), "true");
+    consume_trace_call(unsafe { Owned::from_abi(root) });
+}
+
+// spec: design/backend/trace-codegen.md §5.7 row 6; design/arch/tracing.md §6
+// — `(trace (trace (ident 42)))`: the outer form records and its child is
+// the inner form's call; the inner form's own root is unrecorded.
+#[test]
+fn a_nested_form_is_unrecorded_inside_a_recording_one() {
+    let inner = Expr::Trace {
+        body: Box::new(ident_42()),
+        span: Span::new(40, 60),
+        inferred_type: Some(Box::new(Type::ADT(trace_type(), vec![]))),
+    };
+    let (mut jit, _clif, _tables) = compile_trace_probe(inner, &["user"]);
+    let root = run_probe(&mut jit);
+    assert_eq!(node_name(root), "::trace::", "the outer form records");
+    let child = adt_field(adt_field(root, 3), 0);
+    assert_eq!(
+        node_name(child),
+        "user/ident",
+        "the inner form's call is recorded"
+    );
+    assert_eq!(node_result(child), "42");
+    assert!(
+        node_result(root).contains("\"::untraced::\""),
+        "the outer result displays the inner, unrecorded root: {}",
+        node_result(root)
+    );
+    consume_trace_call(unsafe { Owned::from_abi(root) });
+}
+
+// ── Row TR-3: the swap owns the site's buffers (trace-codegen.md §5.1) ──────
+
+fn trace_ty() -> Type {
+    Type::ADT(trace_type(), vec![])
+}
+
+fn var(name: &str, ty: Type) -> Expr {
+    Expr::Var {
+        name: Symbol::from(name),
+        span: Span::SYNTHETIC,
+        resolved_call: None,
+        inferred_type: Some(Box::new(ty)),
+    }
+}
+
+/// A call of `callee`, of function type `callee_ty`, at `span`; a primitive
+/// carries its `BuiltinFn` resolution.
+fn call(callee: &str, callee_ty: Type, args: Vec<Expr>, span: Span) -> Expr {
+    let Type::Fn(_, result) = &callee_ty else {
+        panic!("a callee has a function type")
+    };
+    let builtin = !UNIT_CALLEES.contains(&callee);
+    Expr::Apply {
+        inferred_type: Some(result.clone()),
+        callee: Box::new(Expr::Var {
+            name: Symbol::from(callee),
+            span: Span::new(span.start + 1, span.start + 2),
+            resolved_call: None,
+            inferred_type: Some(Box::new(callee_ty)),
+        }),
+        args,
+        span,
+        resolved_call: builtin.then(|| {
+            Box::new(cranelisp_types::ResolvedCall::BuiltinFn {
+                name: Symbol::from(callee),
+            })
+        }),
+    }
+}
+
+/// `(defn f [n] (trace (if (= n 0) 42 (let [ignored (f (- n 1))] 42))))`,
+/// typed `(Fn [Int] Trace)` (§5.1's example).
+fn reentering_f() -> (cranelisp_types::Defn, Option<Type>) {
+    let f_ty = Type::Fn(vec![Type::Int], Box::new(trace_ty()));
+    let int2 = |result: Type| Type::Fn(vec![Type::Int, Type::Int], Box::new(result));
+    let cond = call(
+        "eq-i64",
+        int2(Type::Bool),
+        vec![var("n", Type::Int), int_lit(0)],
+        Span::new(100, 110),
+    );
+    let pred = call(
+        "sub-i64",
+        int2(Type::Int),
+        vec![var("n", Type::Int), int_lit(1)],
+        Span::new(120, 130),
+    );
+    let recur = call("f", f_ty.clone(), vec![pred], Span::new(140, 150));
+    let body = Expr::If {
+        cond: Box::new(cond),
+        then_branch: Box::new(int_lit(42)),
+        else_branch: Box::new(Expr::Let {
+            bindings: vec![(Symbol::from("ignored"), recur)],
+            body: Box::new(int_lit(42)),
+            span: Span::new(135, 160),
+            inferred_type: Some(Box::new(Type::Int)),
+        }),
+        span: Span::new(90, 170),
+        inferred_type: Some(Box::new(Type::Int)),
+    };
+    let form = Expr::Trace {
+        body: Box::new(body),
+        span: Span::new(80, 180),
+        inferred_type: Some(Box::new(trace_ty())),
+    };
+    (defn("f", &["n"], form), Some(f_ty))
+}
+
+/// Whether a list word is the empty list, a bare tag.
+fn is_nil(list: i64) -> bool {
+    (list as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64
+}
+
+/// The one child of a `TraceCall`.
+fn only_child(node: i64) -> i64 {
+    let children = adt_field(node, 3);
+    assert!(!is_nil(children), "{} has a child", node_name(node));
+    assert!(
+        is_nil(adt_field(children, 1)),
+        "{} has one child",
+        node_name(node)
+    );
+    adt_field(children, 0)
+}
+
+/// What a child body prints once every assertion has held.
+const CHILD_HELD: &str = "TRACE_CHILD_ASSERTIONS_HELD";
+
+/// Run the child body `name` of this module and assert it held: it exits
+/// normally after printing [`CHILD_HELD`], rather than faulting.
+fn assert_child_holds(name: &str, what: &str) {
+    let path = crate::test_child::child_path(module_path!(), name);
+    let ending = crate::test_child::run(&path, &[]);
+    assert!(
+        ending.code == Some(0) && ending.stdout.contains(CHILD_HELD),
+        "{what}: the child ended {:?}\nstdout:\n{}\nstderr:\n{}",
+        ending.code,
+        ending.stdout,
+        ending.stderr
+    );
+}
+
+// Child body of row 7: `f(2)` re-enters its own site while it records.
+#[test]
+fn child_reenters_one_site_while_it_records() {
+    if !crate::test_child::selected("child_reenters_one_site_while_it_records") {
+        return;
+    }
+    let tables = trace_unit_tables(&[reentering_f()]);
+    let mut jit = crate::jit::Jit::new(&tables).expect("JIT construction");
+    compile_trace_unit(&tables, &["f"], &["user"], jit.jit_module());
+    let ptr = jit
+        .get_ptr_by_name(&Symbol::from("f"), 1)
+        .expect("f is finalized");
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+    let root = f(2);
+    assert_eq!(node_name(root), "::trace::", "f(2)'s form records");
+    assert_eq!(node_result(root), "42");
+    let f1 = only_child(root);
+    assert_eq!(node_name(f1), "user/f", "the root's child is f(1)");
+    assert!(
+        node_result(f1).contains("::untraced::"),
+        "f(1)'s form is unrecorded: {}",
+        node_result(f1)
+    );
+    let f0 = only_child(f1);
+    assert_eq!(node_name(f0), "user/f", "beneath it, f(0)");
+    assert!(node_result(f0).contains("::untraced::"));
+    assert!(is_nil(adt_field(f0, 3)), "f(0) calls nothing");
+    consume_trace_call(unsafe { Owned::from_abi(root) });
+    println!("{CHILD_HELD}");
+}
+
+// spec: spec/04-expressions.md §4.12.5; design/backend/trace-codegen.md §5.1,
+// §5.7 row 7 — a site re-entered while it records: `f(2)` returns its tree,
+// holding `f(1)` and beneath it `f(0)`, whose own forms are unrecorded. An
+// unrecorded form that wrote the site's originals would make the wrapper call
+// itself until the stack faulted, so the row runs in a child.
+#[test]
+fn a_site_reentered_while_it_records_calls_its_body() {
+    assert_child_holds(
+        "child_reenters_one_site_while_it_records",
+        "same-site re-entry",
+    );
+}
+
+// spec: design/backend/trace-codegen.md §5.1, §5.7 row 8 — a form that does
+// not record leaves another site's buffers usable: site S2 entered inside a
+// recording at S1, both covering `ident`, then S2 recording alone holds each
+// call once, so S2's wrapper did not call S1's.
+#[test]
+fn an_unrecorded_form_leaves_another_sites_buffers_usable() {
+    let s2_ty = Type::Fn(vec![], Box::new(trace_ty()));
+    let s2 = defn(
+        "s2",
+        &[],
+        Expr::Trace {
+            body: Box::new(ident_42()),
+            span: Span::new(200, 230),
+            inferred_type: Some(Box::new(trace_ty())),
+        },
+    );
+    let probe = defn(
+        "probe",
+        &[],
+        Expr::Trace {
+            body: Box::new(call("s2", s2_ty.clone(), vec![], Span::new(300, 310))),
+            span: Span::new(290, 320),
+            inferred_type: Some(Box::new(trace_ty())),
+        },
+    );
+    let tables = trace_unit_tables(&[(s2, Some(s2_ty.clone())), (probe, Some(s2_ty))]);
+    let mut jit = crate::jit::Jit::new(&tables).expect("JIT construction");
+    compile_trace_unit(&tables, &["s2", "probe"], &["user"], jit.jit_module());
+
+    let root = run_probe(&mut jit);
+    let s2_frame = only_child(root);
+    assert_eq!(node_name(s2_frame), "user/s2", "S1 records the call of s2");
+    assert_eq!(node_name(only_child(s2_frame)), "user/ident");
+    consume_trace_call(unsafe { Owned::from_abi(root) });
+
+    let ptr = jit
+        .get_ptr_by_name(&Symbol::from("s2"), 0)
+        .expect("s2 is finalized");
+    let s2_alone: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+    let root = s2_alone();
+    assert_eq!(node_name(root), "::trace::", "S2 records alone");
+    let ident = only_child(root);
+    assert_eq!(node_name(ident), "user/ident");
+    assert!(
+        is_nil(adt_field(ident, 3)),
+        "ident's call is recorded once, not through a second wrapper"
+    );
+    consume_trace_call(unsafe { Owned::from_abi(root) });
+}
+
+/// Whether `line` mentions the CLIF entity `token` (`v3`, `gv1`, …).
+fn mentions(line: &str, token: &str) -> bool {
+    line.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == token)
+}
+
+// spec: design/backend/trace-codegen.md §5.1, §5.7 row 9 — the form loads no
+// slot and stores nothing: its swap takes the site's `wrappers` and
+// `originals` as its fifth and sixth arguments, as global values of two data
+// symbols, and refers to `originals` nowhere else.
+#[test]
+fn a_form_loads_no_slot_and_writes_neither_buffer() {
+    let (mut jit, clif, _tables) = compile_trace_probe(int_lit(42), &["user"]);
+    let lines: Vec<&str> = clif.lines().map(str::trim).collect();
+    for line in &lines {
+        assert!(
+            !line.starts_with("store") && !line.contains(" = load") && !line.contains("func_addr"),
+            "the form emits no store, load or wrapper address: {line}\n{clif}"
+        );
+    }
+    let swap = entry_id(&mut jit, "cranelisp_trace_swap_got");
+    let swaps = calls_to(&clif, swap);
+    assert_eq!(swaps.len(), 1, "one covered group\n{clif}");
+    let args = call_args(&swaps[0].1);
+    assert_eq!(args.len(), 6, "the swap takes six words\n{clif}");
+    let symbol_of = |value: &str| {
+        let gv = definition_of(&clif, value)
+            .strip_prefix("global_value.i64 ")
+            .unwrap_or_else(|| panic!("{value} is a global value\n{clif}"))
+            .to_string();
+        assert!(
+            definition_of(&clif, &gv).starts_with("symbol "),
+            "{gv} is a data symbol\n{clif}"
+        );
+        gv
+    };
+    let wrappers = symbol_of(&args[4]);
+    let originals = symbol_of(&args[5]);
+    assert_ne!(wrappers, originals, "two buffers\n{clif}");
+    let uses = |token: &str| lines.iter().filter(|l| mentions(l, token)).count();
+    assert_eq!(
+        uses(&originals),
+        2,
+        "originals is declared and materialised once\n{clif}"
+    );
+    assert_eq!(
+        uses(&args[5]),
+        2,
+        "its address is defined and passed to the swap only\n{clif}"
+    );
+}
+
+// spec: design/backend/trace-codegen.md §5.1, §5.1.1, §5.7 row 10 — compiled
+// to an object, a form's `wrappers` is read-only data with relocations,
+// 8-byte aligned, holding one absolute relocation per entry against that
+// entry's wrapper; writable data other than the GOT atom, `originals`
+// among it, carries no relocation. Once per object format: a relocation
+// belongs to the datum that starts nearest below it, since Mach-O records
+// no symbol size, and entries are matched by offset, since Mach-O lists a
+// section's relocations in descending order.
+#[test]
+fn wrappers_are_relocated_read_only_data() {
+    for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        wrappers_are_relocated_read_only_data_for(triple);
+    }
+}
+
+fn wrappers_are_relocated_read_only_data_for(triple: &str) {
+    use ::object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, SymbolKind};
+    let tables = trace_unit_tables(&[(defn("probe", &[], trace_of(int_lit(42))), None)]);
+    let isa = crate::cache::object::build_isa_for(triple).expect("isa");
+    let builder = cranelift_object::ObjectBuilder::new(
+        isa,
+        "user",
+        cranelift_module::default_libcall_names(),
+    )
+    .expect("object builder");
+    let mut module = cranelift_object::ObjectModule::new(builder);
+    compile_trace_unit(&tables, &["probe"], &["user"], &mut module);
+    let bytes = module.finish().emit().expect("emit");
+    let obj = ::object::File::parse(&*bytes).expect("parse");
+    let format = obj.format();
+
+    // Each data symbol's relocations: those at or above its start and below
+    // the next data symbol's start in its section.
+    let data: Vec<_> = obj
+        .symbols()
+        .filter(|s| s.kind() == SymbolKind::Data && s.section_index().is_some())
+        .collect();
+    let owner_of = |index, at: u64| {
+        data.iter()
+            .filter(|s| s.section_index() == Some(index) && s.address() <= at)
+            .max_by_key(|s| s.address())
+            .map(|s| s.index())
+    };
+
+    let wrappers_sections = [".data.rel.ro", "__const"];
+    let mut relocated = Vec::new();
+    let mut writable_bare = 0;
+    for sym in &data {
+        let name = sym.name().unwrap_or("");
+        if name.contains("__cranelisp_got_") {
+            continue;
+        }
+        let index = sym.section_index().expect("defined");
+        let section = obj.section_by_index(index).expect("section");
+        let start = sym.address();
+        let mut relocs: HashMap<u64, ::object::Relocation> = HashMap::new();
+        for (at, reloc) in section.relocations() {
+            let at = section.address() + at;
+            if owner_of(index, at) == Some(sym.index()) {
+                assert!(
+                    relocs.insert(at, reloc).is_none(),
+                    "{format:?}: one relocation at {at:#x}"
+                );
+            }
+        }
+        let section_name = section.name().unwrap_or("");
+        if relocs.is_empty() {
+            if section_name == ".data" || section_name == "__data" {
+                writable_bare += 1;
+            }
+            continue;
+        }
+        assert!(
+            wrappers_sections.contains(&section_name),
+            "{format:?}: relocated data {name} is in a read-only-with-relocations section, \
+             not {section_name}"
+        );
+        assert_eq!(start % 8, 0, "{format:?}: {name} is 8-byte aligned");
+        for i in 0..relocs.len() {
+            let reloc = relocs.get(&(start + 8 * i as u64)).unwrap_or_else(|| {
+                panic!(
+                    "{format:?}: entry {i} of {name} is relocated at its offset; \
+                     relocations at {:?}",
+                    relocs.keys().collect::<Vec<_>>()
+                )
+            });
+            match reloc.flags() {
+                RelocationFlags::Elf { r_type } => {
+                    assert_eq!(r_type, 257, "{format:?}: R_AARCH64_ABS64")
+                }
+                RelocationFlags::MachO {
+                    r_type, r_length, ..
+                } => assert_eq!((r_type, r_length), (0, 3), "ARM64_RELOC_UNSIGNED"),
+                other => panic!("unexpected relocation {other:?}"),
+            }
+            let ::object::RelocationTarget::Symbol(target) = reloc.target() else {
+                panic!("{format:?}: entry {i} targets a symbol");
+            };
+            let target = obj.symbol_by_index(target).expect("target");
+            assert_eq!(
+                target.kind(),
+                SymbolKind::Text,
+                "{format:?}: entry {i} is a function"
+            );
+            assert!(
+                target.name().unwrap_or("").contains(".Lfn"),
+                "{format:?}: entry {i} is an anonymous wrapper, not a named body: {:?}",
+                target.name()
+            );
+        }
+        relocated.push(name.to_string());
+    }
+    assert_eq!(
+        relocated.len(),
+        1,
+        "{format:?}: one wrappers buffer: {relocated:?}"
+    );
+    assert!(writable_bare >= 1, "{format:?}: originals is writable data");
+}
+
+// spec: design/backend/trace-codegen.md §5.1, §5.3, §5.7 row 13 — a wrapper
+// emits a fence immediately before its load of `originals[i]`, and loads
+// nothing before the fence.
+#[test]
+fn a_wrapper_fences_before_loading_its_original() {
+    let (clif, _) = wrapper_clif(&traced_fn(vec![Type::Int], Type::String), &[]);
+    let lines: Vec<&str> = clif.lines().map(str::trim).collect();
+    let loads: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains(" = load"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(loads.len(), 1, "the original is the one load\n{clif}");
+    let fence = lines
+        .iter()
+        .position(|l| *l == "fence")
+        .unwrap_or_else(|| panic!("the wrapper fences\n{clif}"));
+    assert_eq!(
+        fence + 1,
+        loads[0],
+        "the fence immediately precedes the load\n{clif}"
+    );
+}
+
+// Child body of row 12: a form restored from its object records.
+#[test]
+fn child_runs_a_cache_restored_form() {
+    if !crate::test_child::selected("child_runs_a_cache_restored_form") {
+        return;
+    }
+    let tables = trace_unit_tables(&[(defn("probe", &[], trace_of(ident_42())), None)]);
+    let isa = crate::cache::object::build_isa(true).expect("isa");
+    let builder = cranelift_object::ObjectBuilder::new(
+        isa,
+        "user",
+        cranelift_module::default_libcall_names(),
+    )
+    .expect("object builder");
+    let mut module = cranelift_object::ObjectModule::new(builder);
+    compile_trace_unit(&tables, &["probe"], &["user"], &mut module);
+    let bytes = module.finish().emit().expect("emit");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let object_path = dir.path().join("user.o");
+    std::fs::write(&object_path, &bytes).expect("write the object");
+
+    let user = ModuleFullPath::from("user");
+    let (_, table) = tables.remove(&user).expect("the user table");
+    let got = table.got.clone();
+    let ident_slot = table
+        .all_symbols()
+        .find(|(name, _)| name.as_ref() == "ident")
+        .and_then(|(_, entry)| entry.callable_got_slot())
+        .expect("ident claims a slot");
+    let cached = crate::cache::CachedModule {
+        symbol_table: table,
+        meta_path: dir.path().join("user.meta.json"),
+        object_path,
+        has_object: true,
+    };
+    let mut linker = crate::cache::linker::Linker::new().expect("linker");
+    for entry in cranelisp_intrinsics::intrinsics_table() {
+        linker.register_symbol(entry.name, entry.ptr);
+    }
+    linker.register_symbol("__cranelisp_got_user", got.base_ptr());
+    let addrs = crate::cache::load_cached_object(&mut linker, &cached).expect("the form restores");
+    let target = |name: &str| crate::test_support::binding_target(&user, &Symbol::from(name));
+    got.store_slot(ident_slot, addrs[&target("ident")]);
+    let probe: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addrs[&target("probe")]) };
+    let root = probe();
+    assert_eq!(node_name(root), "::trace::");
+    assert_eq!(node_result(root), "42", "the body's value");
+    let child = only_child(root);
+    assert_eq!(node_name(child), "user/ident", "the callee's frame");
+    assert_eq!(node_result(child), "42");
+    consume_trace_call(unsafe { Owned::from_abi(root) });
+    println!("{CHILD_HELD}");
+}
+
+// spec: design/backend/trace-codegen.md §5.1.1, §5.7 row 12 — a form compiled
+// to an object and restored through `load_cached_object` records its callee's
+// frame and returns the body's value. Unrelocated, its `wrappers` would read
+// zero and the swap would install null, so the row runs in a child.
+#[test]
+fn a_cache_restored_form_records() {
+    assert_child_holds("child_runs_a_cache_restored_form", "cache-restored form");
 }

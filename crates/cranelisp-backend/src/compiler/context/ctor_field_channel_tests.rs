@@ -207,9 +207,8 @@ fn read(
         alloc_func_id: None,
         dealloc_func_id: FuncId::from_u32(0),
         alloc_string_func_id: None,
-        panic: None,
         vec_new_func_id: None,
-        vec_drop_func_id: None,
+        poll_leaf: None,
     };
     let key = FQSymbol {
         module: user(),
@@ -521,9 +520,8 @@ fn a_type_with_a_short_constructor_has_no_constructor_metadata_neg() {
         alloc_func_id: None,
         dealloc_func_id: FuncId::from_u32(0),
         alloc_string_func_id: None,
-        panic: None,
         vec_new_func_id: None,
-        vec_drop_func_id: None,
+        poll_leaf: None,
     };
     let type_def = ctx.lookup_type_def(&fqtn("Sh")).expect("Sh");
     let err = ctx
@@ -558,9 +556,8 @@ fn a_short_declaration_builds_no_constructor_record_neg() {
         alloc_func_id: None,
         dealloc_func_id: FuncId::from_u32(0),
         alloc_string_func_id: None,
-        panic: None,
         vec_new_func_id: None,
-        vec_drop_func_id: None,
+        poll_leaf: None,
     };
     assert!(ctx.ctor_meta_at(&mk_sh()).is_err());
     let full = FQSymbol {

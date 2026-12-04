@@ -10,9 +10,7 @@
 //   - `sparkability` — lenient-eval decision pass
 //   - `capture_rc`   — the single-source capture-RC-inc helper
 //
-// This hub keeps only the cross-submodule bridge re-exports. (The former
-// `emit_extern_call_1` IVar-plumbing helper was folded into the arity-generic
-// `compiler::extern_call::emit_extern_call` — audit F5 dedup.)
+// This hub keeps only the cross-submodule bridge re-exports.
 
 // The sub-modules reach `FnCompiler` via `super::FnCompiler` (children resolve a
 // parent's private `use` items); keep the hub as that single resolution point.
@@ -40,9 +38,7 @@ mod utilization;
 pub(crate) use capture_rc::{
     CaptureRelease, CaptureReleaseKind, emit_capture_dec_into, emit_capture_inc_into,
 };
-// The borrowed-builder extern-call helper — reached by `compiler::vec_codegen`
-// (the vec-query COW emission cores) through this hub.
-pub(crate) use fn_as_value::emit_extern_call_in_wrapper;
+pub(crate) use fn_as_value::emit_adt_construct_into;
 pub(crate) use free_vars::find_free_vars;
 // `find_sparkable_args` + `LENIENT_DISABLED` are reached by `compiler::apply`
 // (the apply-argument lenient pre-pass, lenient-eval.md §4.4) through this hub —

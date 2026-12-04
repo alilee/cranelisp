@@ -123,14 +123,19 @@ struct ExecutableRegion {
     size: usize,
 }
 
-/// An mmap'd region that holds read-write data (constants, string literals).
+/// An mmap'd region that holds one data section of a loaded object.
 struct DataRegion {
-    #[allow(dead_code)]
     mmap: memmap2::MmapMut,
     #[allow(dead_code)]
     base: usize,
     #[allow(dead_code)]
     size: usize,
+    /// The section this region copies, in the object that was loading when
+    /// the region was mapped.
+    section: object::SectionIndex,
+    /// The `(offset, size)` of each `__cranelisp_got_` atom in the section:
+    /// zeroed at load, and never relocated.
+    got_ranges: Vec<(usize, usize)>,
 }
 
 impl Linker {
@@ -227,9 +232,7 @@ impl Linker {
         module_name: &str,
         bytes: &[u8],
     ) -> Result<(), CranelispError> {
-        use object::{
-            Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SymbolKind,
-        };
+        use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, SymbolKind};
 
         let obj = object::File::parse(bytes).map_err(|e| CranelispError::CodegenError {
             message: format!("failed to parse object file: {e}"),
@@ -272,6 +275,7 @@ impl Linker {
         // These must be loaded before relocation resolution so text-section
         // relocations that reference data symbols can be resolved.
         let mut local_symbols: HashMap<String, usize> = HashMap::new();
+        let first_data_region = self.data_regions.len();
         self.load_data_sections(&obj, &mut local_symbols)?;
 
         // Collect defined text symbols. sym.address() is a virtual address in the
@@ -329,39 +333,14 @@ impl Linker {
             }
         }
 
+        // A wrapper a `wrappers` buffer points at is a local text symbol, so
+        // data relocations follow the text symbols' registration.
+        self.relocate_data_sections(&obj, first_data_region, &local_symbols)?;
+
         // Resolve relocations
         for (offset, reloc) in text_section.relocations() {
-            let target_name = match reloc.target() {
-                RelocationTarget::Symbol(sym_idx) => {
-                    let sym =
-                        obj.symbol_by_index(sym_idx)
-                            .map_err(|e| CranelispError::CodegenError {
-                                message: format!("bad relocation symbol: {e}"),
-                                location: ErrorLocation::from_span(Span::SYNTHETIC),
-                            })?;
-                    let raw_name = sym.name().map_err(|e| CranelispError::CodegenError {
-                        message: format!("bad symbol name: {e}"),
-                        location: ErrorLocation::from_span(Span::SYNTHETIC),
-                    })?;
-                    canonical_symbol_name(obj_format, raw_name).to_string()
-                }
-                _ => {
-                    return Err(CranelispError::CodegenError {
-                        message: "unsupported relocation target".to_string(),
-                        location: ErrorLocation::from_span(Span::SYNTHETIC),
-                    });
-                }
-            };
-
-            let raw_target_addr = local_symbols
-                .get(&target_name)
-                .or_else(|| self.defined_symbols.get(&target_name))
-                .or_else(|| self.symbols.get(&target_name))
-                .copied()
-                .ok_or_else(|| CranelispError::CodegenError {
-                    message: format!("unresolved symbol: {target_name}"),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                })?;
+            let target_name = relocation_target_name(&obj, &reloc)?;
+            let raw_target_addr = self.resolve_target(&local_symbols, &target_name)?;
 
             let patch_addr = base_addr + offset as usize;
             let addend = reloc.addend();
@@ -546,9 +525,9 @@ impl Linker {
                         // exports this data symbol for `--link` compat, but at
                         // in-process load time we rely on `self.symbols` (the
                         // SymbolTable GOT) being the sole resolver.
-                        let sym_size = sym.size() as usize;
-                        if sym_size > 0 {
-                            got_ranges_to_zero.push((offset, sym_size));
+                        let size = data_symbol_size(obj, section, &sym)?;
+                        if size > 0 {
+                            got_ranges_to_zero.push((offset, size));
                         }
                         continue;
                     } else {
@@ -581,10 +560,173 @@ impl Linker {
                 mmap: data_mmap,
                 base: data_base,
                 size: section_data.len(),
+                section: section_index,
+                got_ranges: got_ranges_to_zero,
             });
         }
 
         Ok(())
+    }
+
+    /// Apply the absolute relocations of each data section this object
+    /// mapped from `self.data_regions[first_region..]`, resolving targets
+    /// through the text loop's chain. A relocation inside a
+    /// `__cranelisp_got_` atom is skipped: at cache hit the GOT is the
+    /// `SymbolTable`'s slab, and the atom stays zero.
+    fn relocate_data_sections(
+        &mut self,
+        obj: &object::File<'_>,
+        first_region: usize,
+        local_symbols: &HashMap<String, usize>,
+    ) -> Result<(), CranelispError> {
+        use object::{Object, ObjectSection};
+        for region_index in first_region..self.data_regions.len() {
+            let section_index = self.data_regions[region_index].section;
+            let section = obj
+                .section_by_index(section_index)
+                .map_err(|e| codegen_error(format!("bad data section: {e}")))?;
+            let section_name = section.name().unwrap_or("<unnamed>");
+            for (offset, reloc) in section.relocations() {
+                let offset = offset as usize;
+                let region = &self.data_regions[region_index];
+                if region
+                    .got_ranges
+                    .iter()
+                    .any(|&(start, size)| (start..start + size).contains(&offset))
+                {
+                    continue;
+                }
+                let target_name = relocation_target_name(obj, &reloc)?;
+                let target_addr = self.resolve_target(local_symbols, &target_name)?;
+                let region = &mut self.data_regions[region_index];
+                apply_data_reloc(
+                    &mut region.mmap,
+                    offset,
+                    target_addr,
+                    reloc.addend(),
+                    reloc.flags(),
+                    section_name,
+                    &target_name,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A relocation target's address: the object's local symbols, then its
+    /// defined symbols, then the registered symbols.
+    fn resolve_target(
+        &self,
+        local_symbols: &HashMap<String, usize>,
+        target_name: &str,
+    ) -> Result<usize, CranelispError> {
+        local_symbols
+            .get(target_name)
+            .or_else(|| self.defined_symbols.get(target_name))
+            .or_else(|| self.symbols.get(target_name))
+            .copied()
+            .ok_or_else(|| codegen_error(format!("unresolved symbol: {target_name}")))
+    }
+}
+
+/// The byte length of a data symbol defined in `section`, by the parsed
+/// object's format. ELF records each symbol's size. Mach-O records none
+/// (`object` reports 0), so the atom runs to the section's next symbol
+/// address above its own, or to the section's end when it is the last.
+fn data_symbol_size(
+    obj: &object::File<'_>,
+    section: &object::Section<'_, '_>,
+    sym: &object::Symbol<'_, '_>,
+) -> Result<usize, CranelispError> {
+    use object::{BinaryFormat, Object, ObjectSection, ObjectSymbol};
+    match obj.format() {
+        BinaryFormat::Elf => Ok(sym.size() as usize),
+        BinaryFormat::MachO => {
+            let end = obj
+                .symbols()
+                .filter(|s| s.section_index() == Some(section.index()))
+                .map(|s| s.address())
+                .filter(|&address| address > sym.address())
+                .min()
+                .unwrap_or(section.address() + section.size());
+            Ok((end - sym.address()) as usize)
+        }
+        format => Err(codegen_error(format!(
+            "no data symbol extent for a {format:?} object"
+        ))),
+    }
+}
+
+/// The canonical name of the symbol a relocation targets.
+fn relocation_target_name(
+    obj: &object::File<'_>,
+    reloc: &object::Relocation,
+) -> Result<String, CranelispError> {
+    use object::{Object, ObjectSymbol, RelocationTarget};
+    let RelocationTarget::Symbol(sym_idx) = reloc.target() else {
+        return Err(codegen_error("unsupported relocation target".to_string()));
+    };
+    let sym = obj
+        .symbol_by_index(sym_idx)
+        .map_err(|e| codegen_error(format!("bad relocation symbol: {e}")))?;
+    let raw_name = sym
+        .name()
+        .map_err(|e| codegen_error(format!("bad symbol name: {e}")))?;
+    Ok(canonical_symbol_name(obj.format(), raw_name).to_string())
+}
+
+/// Apply one data-section relocation. Only an absolute 64-bit address
+/// (`R_AARCH64_ABS64`, `ARM64_RELOC_UNSIGNED` of length 3) is admitted; any
+/// other kind is an error naming where it sits, never skipped.
+fn apply_data_reloc(
+    mmap: &mut memmap2::MmapMut,
+    offset: usize,
+    target_addr: usize,
+    addend: i64,
+    flags: object::RelocationFlags,
+    section_name: &str,
+    target_name: &str,
+) -> Result<(), CranelispError> {
+    use object::RelocationFlags;
+    // An absolute relocation ignores the patch address.
+    let patch_addr = 0;
+    match flags {
+        RelocationFlags::Elf {
+            r_type: elf_aarch64::R_AARCH64_ABS64,
+        } => apply_elf_aarch64_reloc(
+            mmap,
+            offset,
+            patch_addr,
+            target_addr,
+            addend,
+            elf_aarch64::R_AARCH64_ABS64,
+            target_name,
+        ),
+        RelocationFlags::MachO {
+            r_type: macho_arm64::ARM64_RELOC_UNSIGNED,
+            r_length: 3,
+            ..
+        } => apply_macho_arm64_reloc(
+            mmap,
+            offset,
+            patch_addr,
+            target_addr,
+            addend,
+            macho_arm64::ARM64_RELOC_UNSIGNED,
+            3,
+            target_name,
+        ),
+        flags => Err(codegen_error(format!(
+            "unsupported relocation {flags:?} at offset {offset} of data section \
+             '{section_name}' against '{target_name}'"
+        ))),
+    }
+}
+
+fn codegen_error(message: String) -> CranelispError {
+    CranelispError::CodegenError {
+        message,
+        location: ErrorLocation::from_span(Span::SYNTHETIC),
     }
 }
 

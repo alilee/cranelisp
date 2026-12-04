@@ -217,17 +217,7 @@ pub(crate) fn emit_rc_dec_check_gated<M: Module>(
     ptr: Value,
 ) {
     if rc_dec_check_enabled() {
-        let mut sig = module.make_signature();
-        sig.params.push(AbiParam::new(types::I64));
-        sig.returns.push(AbiParam::new(types::I64));
-        if let Ok(check_id) = module.declare_function(
-            "runtime/rc_dec_check",
-            cranelift_module::Linkage::Import,
-            &sig,
-        ) {
-            let check_ref = module.declare_func_in_func(check_id, builder.func);
-            builder.ins().call(check_ref, &[ptr]);
-        }
+        emit_gated_intrinsic_call(builder, module, "runtime/rc_dec_check", &[ptr]);
     }
 }
 
@@ -273,15 +263,28 @@ pub(crate) fn emit_rc_stat_call_gated<M: Module>(
 }
 
 /// Emit a call to a zero-arg `runtime/rc_stat_*` tally helper (S99 stats gate).
-/// Resolved by symbol name (`Linkage::Import`) against the intrinsics catalog, so
-/// it is mode-safe (JIT + object/link) and adds no public API. Emitted only when
-/// [`rc_stats_codegen_enabled`] is true.
+/// Emitted only when [`rc_stats_codegen_enabled`] is true.
 fn emit_rc_stat_call<M: Module>(builder: &mut FunctionBuilder, module: &mut M, symbol: &str) {
-    let mut sig = module.make_signature();
-    sig.returns.push(AbiParam::new(types::I64));
-    if let Ok(id) = module.declare_function(symbol, cranelift_module::Linkage::Import, &sig) {
-        let stat_ref = module.declare_func_in_func(id, builder.func);
-        builder.ins().call(stat_ref, &[]);
+    emit_gated_intrinsic_call(builder, module, symbol, &[]);
+}
+
+/// Call a gated diagnostic intrinsic through its catalog declaration. Every
+/// compile declares the catalog before emitting a body, so a miss is a
+/// compiler defect, not a program's error.
+fn emit_gated_intrinsic_call<M: Module>(
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+    name: &str,
+    words: &[Value],
+) {
+    if let Err(e) = crate::intrinsic_call::emit_intrinsic_call(
+        builder,
+        module,
+        name,
+        words,
+        cranelisp_types::Span::SYNTHETIC,
+    ) {
+        panic!("invariant: a gated diagnostic call follows the catalog declaration: {e:?}");
     }
 }
 

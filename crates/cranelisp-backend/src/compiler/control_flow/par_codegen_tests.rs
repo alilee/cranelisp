@@ -934,3 +934,52 @@ fn non_launch_program_emits_no_launch_node() {
         "a non-launch program must NOT emit an IO_TAG_LAUNCH=5 node; CLIF:\n{clif}"
     );
 }
+
+// spec: design/backend/compile-to-module.md §18.4, §18.6 — the create-gate
+// branches on `cranelisp_spark_budget_try_reserve`'s truth value directly: the
+// brif's condition is the call's `I8` result, with no extension and no
+// truncation between them.
+#[test]
+fn the_create_gate_branches_on_the_reserve_truth_value() {
+    // SAFETY: single-threaded test entry, before the SPARK_ADMIT LazyLock is read.
+    unsafe { std::env::set_var("CRANELISP_SPARK_ADMIT", "syntactic") };
+    let body = Expr::Let {
+        bindings: vec![
+            (Symbol::from("a"), probe_call(Span::new(1, 2))),
+            (
+                Symbol::from("b"),
+                add_i64(
+                    var_ref("a", Span::new(3, 4)),
+                    var_ref("a", Span::new(5, 6)),
+                    Span::new(3, 6),
+                ),
+            ),
+        ],
+        body: Box::new(int_lit(0)),
+        span: Span::SYNTHETIC,
+        inferred_type: Some(Box::new(Type::Int)),
+    };
+    let clif = clif_of_body(body);
+    let brif = clif
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("brif "))
+        .unwrap_or_else(|| panic!("the gate branches\n{clif}"));
+    let condition = brif
+        .strip_prefix("brif ")
+        .and_then(|rest| rest.split(',').next())
+        .expect("a condition");
+    let definition = clif
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix(&format!("{condition} = ")))
+        .unwrap_or_else(|| panic!("{condition} is defined\n{clif}"));
+    assert!(
+        definition.starts_with("call "),
+        "the condition is the reserve call's result, unconverted: {definition}\n{clif}"
+    );
+    assert!(
+        !clif.contains("ireduce") && !clif.contains("uextend.i64"),
+        "{clif}"
+    );
+}

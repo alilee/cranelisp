@@ -68,8 +68,8 @@ fn vec_len_as_value_wrapper_releases_heap_elements() {
 // It proves the corrected `compile_var` dispatch: a *data* constructor
 // referenced as a value (`(let [f Some] (f 3))`) is no longer special-cased;
 // it falls through to `is_known_function` → `compile_fn_as_value` over the
-// got-slotted constructor `Def` — the SAME GOT/fn-as-value mechanism
-// `compile_operator_as_value` uses for primitives (§2.6.1, Decision 48).
+// got-slotted constructor `Def` — the SAME GOT/fn-as-value mechanism every
+// named function takes (§2.6.1, Decision 48).
 //
 // Two-stage `make_def_entry_slot` pattern (§2.6.6):
 //   Stage 1 — got-slot + compile the constructor `Def` (its `Expr::ConstrADT`
@@ -355,16 +355,16 @@ fn value_position_plus_float_dispatches_add_f64_not_add_i64() {
 }
 
 // spec: 07-traits §7.6 — value-position trait method resolved to a TraitMethod
-// (mangled impl) emits a dispatch-wrapper that calls the *mangled name*, NOT
-// the hard-coded operator primitive. We assert this WITHOUT a GOT slot for
-// the impl (which is the int-binary's concern; the four e2e tests cover the
-// run side after the int slice): the wrapper's `emit_wrapper_call` resolves
-// the mangled name `Eq.=$String` and — because no slot is registered in this
-// minimal table — fails with an error naming `Eq.=$String`. That error is
-// proof-positive that `compile_var` took the resolved-call branch and tried
-// to dispatch to the typecheck-chosen impl, rather than silently emitting
-// the hard-coded `eq-i64` (`operator_primitive_name`) which would have
-// compiled "successfully" to the WRONG impl (Symptom B).
+// (mangled impl) emits a dispatch-wrapper that calls the *mangled name*, never
+// a primitive chosen by the `=` spelling (backend.md §7.5). We assert this
+// WITHOUT a GOT slot for the impl (which is the int-binary's concern; the four
+// e2e tests cover the run side after the int slice): the wrapper's
+// `emit_wrapper_call` resolves the mangled name `Eq.=$String` and — because no
+// slot is registered in this minimal table — fails with an error naming
+// `Eq.=$String`. That error is proof-positive that `compile_var` took the
+// resolved-call branch and tried to dispatch to the typecheck-chosen impl,
+// rather than emitting `eq-i64`, which would compile "successfully" to the
+// WRONG impl (Symptom B).
 #[test]
 fn value_position_eq_string_dispatches_to_mangled_impl_not_eq_i64() {
     let module = ModuleFullPath::from("user");
@@ -447,7 +447,11 @@ fn vec_get_as_value_wrapper_inline_emits_and_returns_element() {
         cranelisp_types::TypeName::from("Vec"),
         vec![Type::Int],
     );
-    let prim_ty = Type::Fn(vec![vec_int.clone(), Type::Int], Box::new(Type::Int));
+    let result_ty = primitives_option(Type::Int);
+    let prim_ty = Type::Fn(
+        vec![vec_int.clone(), Type::Int],
+        Box::new(result_ty.clone()),
+    );
     let consumer = vec_query_value_consumer(
         "vec-get",
         prim_ty,
@@ -459,9 +463,12 @@ fn vec_get_as_value_wrapper_inline_emits_and_returns_element() {
                 inferred_type: Some(Box::new(Type::Int)),
             },
         ],
-        Type::Int,
+        result_ty,
     );
-    assert_eq!(run_vec_query_value_consumer(consumer), 20);
+    assert_eq!(
+        take_option(run_vec_query_value_consumer(consumer)),
+        Some(20)
+    );
 }
 
 // spec: design/backend/ownership-codegen.md §12.7 — `vec-set` as a VALUE: the
@@ -475,9 +482,10 @@ fn vec_set_as_value_wrapper_inline_emits_and_updates_element() {
         cranelisp_types::TypeName::from("Vec"),
         vec![Type::Int],
     );
+    let result_ty = primitives_option(vec_int.clone());
     let prim_ty = Type::Fn(
         vec![vec_int.clone(), Type::Int, Type::Int],
-        Box::new(vec_int.clone()),
+        Box::new(result_ty.clone()),
     );
     let consumer = vec_query_value_consumer(
         "vec-set",
@@ -495,10 +503,9 @@ fn vec_set_as_value_wrapper_inline_emits_and_updates_element() {
                 inferred_type: Some(Box::new(Type::Int)),
             },
         ],
-        vec_int,
+        result_ty,
     );
-    let vec_ptr = run_vec_query_value_consumer(consumer);
-    assert!(vec_ptr != 0, "vec-set-as-value must return a Vec pointer");
+    let vec_ptr = take_option(run_vec_query_value_consumer(consumer)).expect("in range is Some");
     assert_eq!(vec_len_for_test(vec_ptr), 3, "length preserved");
     assert_eq!(vec_elem_for_test(vec_ptr, 1), 99, "element 1 updated");
     assert_eq!(vec_elem_for_test(vec_ptr, 0), 10, "element 0 retained");
@@ -511,9 +518,10 @@ fn vec_set_value_consumer(idx: i64) -> Defn {
         cranelisp_types::TypeName::from("Vec"),
         vec![Type::Int],
     );
+    let result_ty = primitives_option(vec_int.clone());
     let prim_ty = Type::Fn(
         vec![vec_int.clone(), Type::Int, Type::Int],
-        Box::new(vec_int.clone()),
+        Box::new(result_ty.clone()),
     );
     vec_query_value_consumer(
         "vec-set",
@@ -531,39 +539,29 @@ fn vec_set_value_consumer(idx: i64) -> Defn {
                 inferred_type: Some(Box::new(Type::Int)),
             },
         ],
-        vec_int,
+        result_ty,
     )
 }
 
-// Child body: run the value-position `vec-set` consumer at index `IDX`.
+// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` as a VALUE is `None` out of
+// range: the wrapper body reaches the same guarded core as a static site.
 #[test]
-fn child_runs_vec_set_value_consumer() {
-    if !crate::test_child::selected("child_runs_vec_set_value_consumer") {
-        return;
-    }
-    run_vec_query_value_consumer(vec_set_value_consumer(crate::test_child::arg("IDX")));
-    println!("{}", crate::test_child::RESUMED);
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` as a VALUE panics out of range,
-// ending the process: the wrapper body reaches the same guarded core as a
-// static site (ACT-1037).
-#[test]
-fn vec_set_as_value_wrapper_panics_out_of_range() {
-    let child = crate::test_child::child_path(module_path!(), "child_runs_vec_set_value_consumer");
+fn vec_set_as_value_wrapper_is_none_out_of_range() {
     for idx in [-1i64, 3, 100_000_000] {
-        crate::test_child::run(&child, &[("IDX", idx.to_string())]).assert_panicked_with(
-            "vec-get: index out of bounds",
-            &format!("value-position vec-set at index {idx}"),
+        assert_eq!(
+            take_option(run_vec_query_value_consumer(vec_set_value_consumer(idx))),
+            None,
+            "value-position vec-set at index {idx}"
         );
     }
 }
 
 // spec: spec/12-runtime.md §12.7.2.1 (NEGATIVE) — the last in-range index is
-// written without a panic.
+// written: the result is `Some`.
 #[test]
 fn vec_set_as_value_wrapper_writes_last_index_neg() {
-    let vec_ptr = run_vec_query_value_consumer(vec_set_value_consumer(2));
+    let vec_ptr = take_option(run_vec_query_value_consumer(vec_set_value_consumer(2)))
+        .expect("in range is Some");
     assert_eq!(vec_len_for_test(vec_ptr), 3, "length preserved");
     assert_eq!(vec_elem_for_test(vec_ptr, 2), 99, "last element updated");
 }
@@ -614,8 +612,12 @@ fn vec_get_curried_partial_wrapper_inline_emits_and_applies() {
         cranelisp_types::TypeName::from("Vec"),
         vec![Type::Int],
     );
-    let get_ty = Type::Fn(vec![vec_int.clone(), Type::Int], Box::new(Type::Int));
-    let curried_ty = Type::Fn(vec![Type::Int], Box::new(Type::Int));
+    let result_ty = primitives_option(Type::Int);
+    let get_ty = Type::Fn(
+        vec![vec_int.clone(), Type::Int],
+        Box::new(result_ty.clone()),
+    );
+    let curried_ty = Type::Fn(vec![Type::Int], Box::new(result_ty.clone()));
 
     // (defn use1 [] (let [g (vec-get [10 20 30])] (g 1)))
     let body = Expr::Let {
@@ -655,10 +657,10 @@ fn vec_get_curried_partial_wrapper_inline_emits_and_applies() {
             }],
             span: Span::new(49, 54),
             resolved_call: None,
-            inferred_type: Some(Box::new(Type::Int)),
+            inferred_type: Some(Box::new(result_ty.clone())),
         }),
         span: Span::new(5, 55),
-        inferred_type: Some(Box::new(Type::Int)),
+        inferred_type: Some(Box::new(result_ty)),
     };
     let consumer = Defn {
         name: Symbol::from("use-vec-query"),
@@ -671,5 +673,8 @@ fn vec_get_curried_partial_wrapper_inline_emits_and_applies() {
         visibility: Visibility::Public,
         span: Span::new(0, 56),
     };
-    assert_eq!(run_vec_query_value_consumer(consumer), 20);
+    assert_eq!(
+        take_option(run_vec_query_value_consumer(consumer)),
+        Some(20)
+    );
 }

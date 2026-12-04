@@ -104,6 +104,18 @@ impl CtorMeta {
     }
 }
 
+/// The two constructors of the sum a robust inline primitive returns
+/// (`design/backend/backend.md` §7.2), read from the primitive's own
+/// declaration: a bare tag that reports failure and a one-field node that
+/// carries the success value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RobustSum {
+    /// The failure constructor's tag, which is its whole value.
+    pub failure_tag: usize,
+    /// The success constructor's tag.
+    pub success_tag: usize,
+}
+
 /// Shared immutable context for compilation, bundling references that
 /// are threaded through from `compile_body` to all expression compilers.
 ///
@@ -155,12 +167,10 @@ where
     pub dealloc_func_id: FuncId,
     /// FuncId for runtime/alloc_string. None in Ring 0 (no strings).
     pub alloc_string_func_id: Option<FuncId>,
-    /// The declared panic funnel. A panic site with `None` is a located codegen error (backend.md §7).
-    pub panic: Option<crate::raise::PanicHandle>,
     /// FuncId for runtime/vec_new. None in Ring 0 (no Vecs).
     pub vec_new_func_id: Option<FuncId>,
-    /// FuncId for runtime/vec_drop. None in Ring 0 (no Vecs).
-    pub vec_drop_func_id: Option<FuncId>,
+    /// The declared poll leaf, whose address `sleep` stores in its poll node.
+    pub poll_leaf: Option<crate::intrinsic_call::PollLeaf>,
 }
 
 // Manual Clone impl so neither `C: Clone` nor `L: Clone` is required —
@@ -183,9 +193,8 @@ where
             alloc_func_id: self.alloc_func_id,
             dealloc_func_id: self.dealloc_func_id,
             alloc_string_func_id: self.alloc_string_func_id,
-            panic: self.panic,
             vec_new_func_id: self.vec_new_func_id,
-            vec_drop_func_id: self.vec_drop_func_id,
+            poll_leaf: self.poll_leaf,
         }
     }
 }
@@ -285,6 +294,53 @@ where
         Some((fq.module.clone(), entry.clone()))
     }
 
+    /// The result sum of the inline primitive stored at `primitive`: one keyed
+    /// fetch of its declaration, whose scheme's result names the sum, whose
+    /// constructors come from [`Self::constructor_metas`]. Any other shape is
+    /// a keying error located at the call `span`.
+    pub(crate) fn robust_sum_at(
+        &self,
+        primitive: &FQSymbol,
+        span: Span,
+    ) -> Result<RobustSum, CranelispError> {
+        let refuse = |detail: String| {
+            keying_drift_at(span, format!("robust primitive '{primitive}' {detail}"))
+        };
+        let (_, entry) = self
+            .entry_at(primitive)
+            .ok_or_else(|| refuse("has no declaration".into()))?;
+        let callable = entry
+            .callable()
+            .ok_or_else(|| refuse("is not declared as a callable".into()))?;
+        let Type::Fn(_, result) = &callable.arm.scheme.ty else {
+            return Err(refuse("is not declared with a function type".into()));
+        };
+        let Type::ADT(sum, _) = result.as_ref() else {
+            return Err(refuse(format!("returns {result:?}, which is not a sum")));
+        };
+        let type_def = self
+            .lookup_type_def(sum)
+            .ok_or_else(|| refuse(format!("returns '{sum}', which has no type definition")))?;
+        let metas = self.constructor_metas(&type_def, span)?;
+        let tag_with = |fields: usize| {
+            let mut found = metas.iter().filter(|m| m.fields.len() == fields);
+            match (found.next(), found.next()) {
+                (Some(meta), None) => Some(meta.tag),
+                _ => None,
+            }
+        };
+        match (metas.len(), tag_with(0), tag_with(1)) {
+            (2, Some(failure_tag), Some(success_tag)) => Ok(RobustSum {
+                failure_tag,
+                success_tag,
+            }),
+            _ => Err(refuse(format!(
+                "returns '{sum}', which is not one bare failure constructor and one \
+                 single-field success constructor"
+            ))),
+        }
+    }
+
     /// Reject an expansion-only macro clause carried into ordinary expression
     /// codegen. The caller has already selected `fq`; this is a checked keyed
     /// read of that exact storage identity, never another resolution pass.
@@ -316,7 +372,7 @@ where
     // replacing the value-site reach of a `resolution.rs` resolver. ===
 
     /// S12 (fn-as-value gate) / kind arm: `true` iff `fq` fetches a dispatchable
-    /// call target ([`ModuleEntry::is_callable_target`] — slot-dispatched OR
+    /// call target ([`Binding::is_callable_target`](cranelisp_types::Binding::is_callable_target) — slot-dispatched OR
     /// inline-dispatched). Replaces the `resolve_is_callable_target` value-site
     /// reach (`is_known_function`).
     pub(crate) fn is_callable_target_at(&self, fq: &FQSymbol) -> bool {

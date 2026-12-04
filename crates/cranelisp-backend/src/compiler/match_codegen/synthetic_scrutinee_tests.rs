@@ -147,7 +147,7 @@ fn product_with_accessor(
 
 fn accessor_clif(tables: &DashMap<ModuleFullPath, SymbolTable>, target: &CallableTarget) -> String {
     let mut jit = Jit::new(tables).unwrap();
-    compile_to_module(
+    let artifacts = compile_to_module(
         user(),
         &crate::test_support::targets_covering(
             std::slice::from_ref(target),
@@ -157,8 +157,8 @@ fn accessor_clif(tables: &DashMap<ModuleFullPath, SymbolTable>, target: &Callabl
         jit.jit_module(),
         true,
     )
-    .expect("compile accessor")
-    .clif_ir
+    .expect("compile accessor");
+    joined_clif(&artifacts, std::slice::from_ref(target))
 }
 
 fn retain_count(clif: &str) -> usize {

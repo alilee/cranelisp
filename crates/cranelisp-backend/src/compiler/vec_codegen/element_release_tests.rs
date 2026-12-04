@@ -1,3 +1,4 @@
+use super::{ElementPolicy, ElementRelease};
 use crate::compiler::{CompileContext, FnCompiler};
 use crate::jit::FarCallModule;
 use crate::test_support::{empty_tables, probe_glue_registry};
@@ -24,9 +25,8 @@ fn with_compiler(probe: impl FnOnce(&mut FnCompiler<'_, FarCallModule>)) {
         alloc_func_id: ids.alloc,
         dealloc_func_id: ids.dealloc.unwrap(),
         alloc_string_func_id: ids.alloc_string,
-        panic: ids.panic,
         vec_new_func_id: ids.vec_new,
-        vec_drop_func_id: ids.vec_drop,
+        poll_leaf: ids.poll_leaf,
     };
     let mut func = cranelift::codegen::ir::Function::with_name_signature(
         cranelift::codegen::ir::UserFuncName::user(0, 0),
@@ -60,49 +60,59 @@ fn expect_located_refusal(error: CranelispError, span: Span) {
 
 // spec: design/backend/non-concrete-release-contract.md §7.4 — absence is not a scalar type.
 #[test]
-fn element_release_requires_type_but_accepts_scalar_without_adapter() {
+fn element_release_requires_type_and_is_scalar_without_heap() {
     with_compiler(|compiler| {
         let span = Span::new(117, 129);
-        assert_eq!(
+        assert!(matches!(
             compiler
-                .request_elem_dec_adapter(&Some(ConcreteType::Int), span)
+                .element_release(&Some(ConcreteType::Int), span)
                 .unwrap(),
-            None
-        );
-        let error = compiler.request_elem_dec_adapter(&None, span).unwrap_err();
+            ElementRelease::Scalar
+        ));
+        assert!(matches!(
+            compiler
+                .element_release(&Some(ConcreteType::String), span)
+                .unwrap(),
+            ElementRelease::Counted(_)
+        ));
+        let error = compiler.element_release(&None, span).unwrap_err();
         expect_located_refusal(error, span);
     });
 }
 
-// spec: design/backend/non-concrete-release-contract.md §7.4 step 2, §9 — the
-// element increment pointer: a heap element resolves its increment function, a
-// scalar element needs none, and a missing element type is a located refusal
-// where it was once assumed to own no heap.
+// spec: design/backend/compile-to-module.md §18.3 — the element category
+// chooses the policy: a heap element is counted with its retain and release
+// adapters, a scalar element is scalar and builds no adapter, and a missing
+// element type is a located refusal where it was once assumed to own no heap.
 #[test]
-fn element_increment_requires_type_and_resolves_by_category() {
+fn element_policy_requires_type_and_follows_the_category() {
     with_compiler(|compiler| {
         let span = Span::new(40, 52);
-        compiler
-            .resolve_elem_inc_fn_ptr(&Some(ConcreteType::String), span)
-            .expect("a heap element resolves its increment");
-        assert!(
-            compiler
-                .module
-                .get_name("runtime/vec_elem_inc_heap")
-                .is_some(),
-            "a heap element's increment function is declared"
+        let ElementPolicy::Counted { retain, .. } = compiler
+            .element_policy(&Some(ConcreteType::String), span)
+            .expect("a heap element is counted")
+        else {
+            panic!("a String element takes the counted policy");
+        };
+        assert_eq!(
+            compiler.module.get_name("runtime/vec_elem_inc_heap"),
+            Some(cranelift_module::FuncOrDataId::Func(retain)),
+            "a heap element's retain adapter is the unguarded increment"
         );
-        compiler
-            .resolve_elem_inc_fn_ptr(&Some(ConcreteType::Int), span)
-            .expect("a scalar element needs no increment");
+        assert!(matches!(
+            compiler
+                .element_policy(&Some(ConcreteType::Int), span)
+                .expect("a scalar element"),
+            ElementPolicy::Scalar
+        ));
         assert!(
             compiler
                 .module
                 .get_name("runtime/vec_elem_inc_mixed")
                 .is_none(),
-            "a scalar element declares no increment function"
+            "a scalar element builds no retain adapter"
         );
-        let error = compiler.resolve_elem_inc_fn_ptr(&None, span).unwrap_err();
+        let error = compiler.element_policy(&None, span).unwrap_err();
         expect_located_refusal(error, span);
     });
 }

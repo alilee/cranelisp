@@ -1,46 +1,32 @@
-//! ACT-1037 — the one Vec index guard on every `vec-set` lowering
-//! (`design/backend/s122-closure.md` §9.3, `backend.md` §7).
+//! The robust `vec-set` core (`design/backend/backend.md` §7.2, §7.8) and the
+//! one Vec index guard it shares with `vec-get`.
 //!
 //! Each probe is a real JIT function over the production runtime: the guard
-//! and the `vec-set` core, called on a Vec the test
-//! builds with the intrinsics' own constructors. An out-of-range index must
-//! raise the spec §12.7.2.1 panic before any element load, element release,
-//! uniqueness probe or `vec-set-copy` call. The raise ends the process, so the
-//! out-of-range cells run the probe in a child (`crate::test_child`).
+//! and the `vec-set` core, called on a Vec the test builds with the
+//! intrinsics' own constructors, with `Option`'s constructors as the
+//! declarations seed them. In range the updated Vec is moved into a `Some`
+//! node; out of range the source and the new element are released and the
+//! result is the `None` tag, before any element load, element release,
+//! uniqueness probe or copy-entry call.
 
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Linkage, Module};
 
-use cranelisp_intrinsics::vec_runtime::{vec_new, vec_push_grow};
+use crate::test_support::{raw_vec_new as vec_new, raw_vec_push as vec_push_grow};
 use cranelisp_types::{
     ConcreteType, FQTypeName, HeapHeader, ModuleFullPath, Span, SymbolTable, TypeName,
 };
 use dashmap::DashMap;
 
-use super::{
-    OwnedSource, VecSetCow, elem_release_fn_ptr, emit_vec_get_core, emit_vec_set_cow_core,
-};
+use super::{ElementPolicy, VecSetCow, emit_vec_get_core, emit_vec_set_cow_core};
 use crate::jit::{Jit, declare_intrinsics_generic};
-use crate::test_child;
-use crate::test_support::{assert_raise_terminates, clif_blocks, clif_func_ref};
+use crate::test_support::{clif_blocks, clif_func_ref, option_result, take_option};
 use crate::test_support::{vec_elem_for_test, vec_len_for_test};
-
-/// The spec §12.7.2.1 message.
-const BOUNDS_MESSAGE: &str = "vec-get: index out of bounds";
 
 /// Negative, equal to the length of a three-element Vec, and far past it.
 const OUT_OF_RANGE: [i64; 3] = [-1, 3, 100_000_000];
 
-/// The `vec-set` lowering: the source is always owned and the dynamic rc
-/// probe chooses in place or copy (`uniform-counting.md` §2, rule U2).
-#[derive(Clone, Copy, Debug)]
-enum Case {
-    Dynamic,
-}
-
-const CASES: [Case; 1] = [Case::Dynamic];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Elem {
     Int,
     String,
@@ -65,27 +51,37 @@ struct Probe {
     jit: Jit,
     func: FuncId,
     clif: String,
-    panic: FuncId,
+    /// The catalog's `vec-set-copy-*` entries, for locating their calls.
+    copy_entries: Vec<FuncId>,
 }
 
-/// Build and finalize `probe(vec, idx, val) -> Vec`: the `vec-set` lowering
-/// for `case` over an owned source. Elements are scalars (`Int`),
+/// Build and finalize `probe(vec, idx, val) -> (Option (Vec elem))`: the
+/// `vec-set` lowering over an owned source. Elements are scalars (`Int`),
 /// always-heap (`String`) or owning (`(Vec String)`), each released through
-/// the registry's canonical adapter; a heap element's retained copies are
-/// never incremented because the probes that use it never take the copy arm.
-fn build_probe(case: Case, elem: Elem) -> Probe {
+/// the registry's canonical adapter and retained by a guarded increment.
+fn build_probe(elem: Elem) -> Probe {
     let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
     let module = jit.jit_module();
     let ids = declare_intrinsics_generic(module).expect("declare intrinsics");
-    let panic = ids.panic.expect("runtime/panic");
-    let vec_drop = ids.vec_drop.expect("runtime/vec_drop");
+    let result = option_result(ids.alloc.expect("runtime/alloc"));
+    let copy_entries = ["vec-set-copy-scalar", "vec-set-copy-counted"]
+        .iter()
+        .map(|name| ids.by_name[&cranelisp_types::Symbol::from(*name)])
+        .collect();
     let module_path = ModuleFullPath::from("user");
     let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
     tables.insert(module_path.clone(), SymbolTable::new(module_path.clone()));
     let mut registry = crate::test_support::probe_glue_registry(module_path, &ids);
-    let elem_release = registry
+    let element = match registry
         .request_vec_elem_adapter(module, &tables, &elem.concrete(), Span::SYNTHETIC)
-        .expect("element release adapter");
+        .expect("element release adapter")
+    {
+        None => ElementPolicy::Scalar,
+        Some(release) => ElementPolicy::Counted {
+            retain: define_retain(module),
+            release,
+        },
+    };
 
     let mut sig = module.make_signature();
     for _ in 0..3 {
@@ -107,29 +103,20 @@ fn build_probe(case: Case, elem: Elem) -> Probe {
         builder.seal_block(entry);
         let params = builder.block_params(entry).to_vec();
         let (vec_val, idx_val, new_val) = (params[0], params[1], params[2]);
-        let inc_fn_ptr = builder.ins().iconst(types::I64, 0);
-        let elem_dec_fn_ptr = elem_release_fn_ptr(&mut builder, module, elem_release);
-        let Case::Dynamic = case;
-        let source = OwnedSource {
-            vec_drop_func_id: vec_drop,
-            elem_release,
-            elem_dec_fn_ptr,
-        };
-        let result = emit_vec_set_cow_core(
+        let set = emit_vec_set_cow_core(
             &mut builder,
             module,
             VecSetCow {
                 vec_val,
                 idx_val,
                 new_val,
-                inc_fn_ptr,
-                panic,
-                source,
+                element,
+                result,
             },
             Span::SYNTHETIC,
         )
         .expect("emit vec-set lowering");
-        builder.ins().return_(&[result]);
+        builder.ins().return_(&[set]);
         builder.seal_all_blocks();
         builder.finalize();
     }
@@ -144,13 +131,40 @@ fn build_probe(case: Case, elem: Elem) -> Probe {
         jit,
         func,
         clif,
-        panic: panic.func_id(),
+        copy_entries,
     }
 }
 
+/// A guarded element increment `(i64) -> i64`, the counted copy entry's
+/// retain function.
+fn define_retain<M: Module>(module: &mut M) -> FuncId {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let id = module
+        .declare_function("index_guard_probe_retain", Linkage::Local, &sig)
+        .expect("declare retain");
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let mut fctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let value = builder.block_params(entry)[0];
+        crate::heap::emit_rc_inc_guarded(&mut builder, module, value);
+        builder.ins().return_(&[value]);
+        builder.finalize();
+    }
+    module.define_function(id, &mut ctx).expect("define retain");
+    module.clear_context(&mut ctx);
+    id
+}
+
 impl Probe {
-    /// Call the probe. An out-of-range index ends the process.
-    fn call(&mut self, vec: i64, idx: i64, val: i64) -> i64 {
+    fn call(&self, vec: i64, idx: i64, val: i64) -> i64 {
         let code = self.jit.get_finalized_ptr(self.func);
         let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(code) };
         f(vec, idx, val)
@@ -162,7 +176,7 @@ fn int_vec(elems: &[i64]) -> i64 {
 }
 
 fn string(text: &str) -> i64 {
-    cranelisp_intrinsics::heap_string::alloc_string(text.as_bytes()) as i64
+    crate::test_support::raw_string(text)
 }
 
 /// Read a heap value's reference count (`HeapHeader::RC_OFFSET`).
@@ -178,116 +192,98 @@ fn string_vec(elems: &[&str]) -> i64 {
         .fold(vec_new(0), |v, e| vec_push_grow(v, string(e)))
 }
 
-/// A fresh `[10 20 30]`, shared when `shared` asks for the copy arm.
-fn source_for(shared: bool) -> i64 {
-    let v = int_vec(&[10, 20, 30]);
-    if shared {
-        cranelisp_intrinsics::rc::rc_inc(v);
-    }
-    v
+/// Allocations minus deallocations made by `run`.
+fn net_allocations(run: impl FnOnce()) -> isize {
+    let allocs = cranelisp_intrinsics::alloc_count();
+    let deallocs = cranelisp_intrinsics::dealloc_count();
+    run();
+    (cranelisp_intrinsics::alloc_count() - allocs) as isize
+        - (cranelisp_intrinsics::dealloc_count() - deallocs) as isize
 }
 
-const CHILD: &str = "child_calls_probe";
-
-// Child body: call the probe for `CASE` (an index into `CASES`), `ELEM`
-// (0 Int, 1 String), `SHARED` and `IDX`.
+// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` out of range yields `None`
+// and consumes both owned arguments: a uniquely held `(Vec Int)` is torn down,
+// at a negative index, at index = length and far past it.
 #[test]
-fn child_calls_probe() {
-    if !test_child::selected(CHILD) {
-        return;
-    }
-    let case = CASES[test_child::arg::<usize>("CASE")];
-    let idx: i64 = test_child::arg("IDX");
-    let mut probe = if test_child::arg::<usize>("ELEM") == 0 {
-        build_probe(case, Elem::Int)
-    } else {
-        build_probe(case, Elem::String)
-    };
-    if test_child::arg::<usize>("ELEM") == 0 {
-        probe.call(source_for(test_child::arg("SHARED")), idx, 99);
-    } else {
-        probe.call(string_vec(&["a", "b", "c"]), idx, string("z"));
-    }
-    println!("{}", test_child::RESUMED);
-}
-
-/// Run the probe in a child at every out-of-range index and assert each run
-/// ends by the bounds panic.
-fn assert_panics_out_of_range(case: usize, elem: usize, shared: bool, what: &str) {
-    let path = test_child::child_path(module_path!(), CHILD);
+fn vec_set_out_of_range_is_none_and_releases_the_vector() {
+    let probe = build_probe(Elem::Int);
     for idx in OUT_OF_RANGE {
-        let env = [
-            ("CASE", case.to_string()),
-            ("ELEM", elem.to_string()),
-            ("SHARED", shared.to_string()),
-            ("IDX", idx.to_string()),
-        ];
-        test_child::run(&path, &env)
-            .assert_panicked_with(BOUNDS_MESSAGE, &format!("{what} at index {idx}"));
+        let net = net_allocations(|| {
+            let result = probe.call(int_vec(&[10, 20, 30]), idx, 99);
+            assert_eq!(take_option(result), None, "index {idx}");
+        });
+        assert_eq!(net, 0, "index {idx}: the vector is released");
     }
 }
 
-// spec: spec/12-runtime.md §12.7.2.1 — the `vec-set` lowering panics on a negative index, on index = length and far past it.
+// spec: spec/12-runtime.md §12.7.2.1 — out of range with counted elements,
+// the vector's teardown releases its elements and the new element is released
+// through its type's canonical release; the run balances.
 #[test]
-fn every_vec_set_case_panics_out_of_range() {
-    for (i, case) in CASES.iter().enumerate() {
-        assert_panics_out_of_range(i, 0, false, &format!("{case:?}"));
+fn vec_set_out_of_range_releases_both_owned_arguments_with_a_counted_element() {
+    for elem in [Elem::String, Elem::StringVec] {
+        let probe = build_probe(elem);
+        for idx in OUT_OF_RANGE {
+            let net = net_allocations(|| {
+                let (source, new) = match elem {
+                    Elem::String => (string_vec(&["a", "b", "c"]), string("z")),
+                    _ => (
+                        vec_push_grow(vec_new(0), string_vec(&["a"])),
+                        string_vec(&["z"]),
+                    ),
+                };
+                assert_eq!(take_option(probe.call(source, idx, new)), None);
+            });
+            assert_eq!(net, 0, "{elem:?} at index {idx}: both arguments released");
+        }
     }
 }
 
-// spec: spec/12-runtime.md §12.7.2.1 (NEGATIVE) — the child harness tells a
-// raise from a return: the same child at an in-range index exits 0, reports no
-// panic and prints the resumed marker.
+// spec: spec/12-runtime.md §12.7.2.1 (NEGATIVE) — out of range, a shared
+// source loses only the reference the call consumed: the other owner's vector
+// is unchanged and still live.
 #[test]
-fn in_range_child_resumes_without_a_report_neg() {
-    let path = test_child::child_path(module_path!(), CHILD);
-    let env = [
-        ("CASE", "0".to_string()),
-        ("ELEM", "0".to_string()),
-        ("SHARED", "false".to_string()),
-        ("IDX", "2".to_string()),
-    ];
-    let end = test_child::run(&path, &env);
-    assert_eq!(end.code, Some(0), "{}", end.stderr);
-    assert!(end.stdout.contains(test_child::RESUMED), "{}", end.stdout);
-    assert!(
-        !end.stderr
-            .contains(cranelisp_intrinsics::panic::PANIC_REPORT_PREFIX),
-        "{}",
-        end.stderr
+fn vec_set_out_of_range_on_a_shared_source_leaves_it_unchanged_neg() {
+    let probe = build_probe(Elem::Int);
+    let source = int_vec(&[10, 20, 30]);
+    cranelisp_intrinsics::rc::rc_inc(source);
+    assert_eq!(take_option(probe.call(source, 3, 99)), None);
+    // SAFETY: `source` is live on the test's reference.
+    assert_eq!(unsafe { rc_of(source) }, 1, "one reference consumed");
+    assert_eq!(vec_len_for_test(source), 3);
+    assert_eq!(vec_elem_for_test(source, 2), 30);
+}
+
+// spec: design/backend/backend.md §7.2, §7.3 — in range at count 1 the update
+// is in place: the `Some` node holds the source vector itself, written.
+#[test]
+fn vec_set_at_count_one_updates_in_place() {
+    let probe = build_probe(Elem::Int);
+    let source = int_vec(&[10, 20, 30]);
+    let updated = take_option(probe.call(source, 2, 99)).expect("in range is Some");
+    assert_eq!(updated, source, "a uniquely held source is reused");
+    assert_eq!(vec_elem_for_test(updated, 2), 99, "element written");
+    assert_eq!(vec_elem_for_test(updated, 0), 10, "element kept");
+}
+
+// spec: design/backend/backend.md §7.2 (NEGATIVE) — in range at count 2 the
+// update copies: the `Some` node holds a new vector and the original keeps its
+// elements and its other reference.
+#[test]
+fn vec_set_at_count_two_copies_and_keeps_the_original_neg() {
+    let probe = build_probe(Elem::Int);
+    let source = int_vec(&[10, 20, 30]);
+    cranelisp_intrinsics::rc::rc_inc(source);
+    let updated = take_option(probe.call(source, 1, 99)).expect("in range is Some");
+    assert_ne!(updated, source, "a shared source is copied");
+    assert_eq!(vec_elem_for_test(updated, 1), 99);
+    assert_eq!(
+        vec_elem_for_test(source, 1),
+        20,
+        "the original is unchanged"
     );
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — the dynamic case panics on its copy arm
-// too: a shared source reaches `vec-set-copy` only in range.
-#[test]
-fn dynamic_vec_set_on_a_shared_source_panics_out_of_range() {
-    assert_panics_out_of_range(0, 0, true, "dynamic, shared");
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 (NEGATIVE) — an in-range index is not a
-// panic source in any case: the result holds the new element and keeps the
-// others.
-#[test]
-fn every_vec_set_case_writes_in_range_without_panic_neg() {
-    for (case, shared) in [(Case::Dynamic, false), (Case::Dynamic, true)] {
-        let mut probe = build_probe(case, Elem::Int);
-        let result = probe.call(source_for(shared), 2, 99);
-        assert_eq!(vec_len_for_test(result), 3, "{case:?}: length kept");
-        assert_eq!(
-            vec_elem_for_test(result, 2),
-            99,
-            "{case:?}: element written"
-        );
-        assert_eq!(vec_elem_for_test(result, 0), 10, "{case:?}: element kept");
-    }
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — heap elements: the in-place arm's
-// old-element release is the unsafe step, so the guard must precede it.
-#[test]
-fn in_place_vec_set_on_string_elements_panics_out_of_range() {
-    assert_panics_out_of_range(0, 1, false, "Dynamic, String elements");
+    // SAFETY: `source` is live on the test's reference.
+    assert_eq!(unsafe { rc_of(source) }, 1, "the copy released its source");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1 (NEGATIVE) — an in-range String write
@@ -295,30 +291,21 @@ fn in_place_vec_set_on_string_elements_panics_out_of_range() {
 // elements' counts alone.
 #[test]
 fn in_place_vec_set_on_string_elements_writes_in_range_neg() {
-    for case in CASES {
-        let mut probe = build_probe(case, Elem::String);
-        let source = string_vec(&["a", "b", "c"]);
-        let (kept, old) = (vec_elem_for_test(source, 0), vec_elem_for_test(source, 1));
-        // The test's own reference keeps the old element live, so its release
-        // shows as a count of one rather than a free.
-        cranelisp_intrinsics::rc::rc_inc(old);
-        let new = string("z");
-        let result = probe.call(source, 1, new);
-        assert_eq!(
-            vec_elem_for_test(result, 1),
-            new,
-            "{case:?}: new String stored"
-        );
-        // SAFETY: `old` is live on the test's reference; `kept` and `new` are
-        // held by `result`.
-        let (old_rc, kept_rc, new_rc) = unsafe { (rc_of(old), rc_of(kept), rc_of(new)) };
-        assert_eq!(old_rc, 1, "{case:?}: old String released exactly once");
-        assert_eq!(kept_rc, 1, "{case:?}: untouched element keeps its count");
-        assert_eq!(
-            new_rc, 1,
-            "{case:?}: new String's reference moves in unretained"
-        );
-    }
+    let probe = build_probe(Elem::String);
+    let source = string_vec(&["a", "b", "c"]);
+    let (kept, old) = (vec_elem_for_test(source, 0), vec_elem_for_test(source, 1));
+    // The test's own reference keeps the old element live, so its release
+    // shows as a count of one rather than a free.
+    cranelisp_intrinsics::rc::rc_inc(old);
+    let new = string("z");
+    let result = take_option(probe.call(source, 1, new)).expect("in range is Some");
+    assert_eq!(vec_elem_for_test(result, 1), new, "new String stored");
+    // SAFETY: `old` is live on the test's reference; `kept` and `new` are
+    // held by `result`.
+    let (old_rc, kept_rc, new_rc) = unsafe { (rc_of(old), rc_of(kept), rc_of(new)) };
+    assert_eq!(old_rc, 1, "old String released exactly once");
+    assert_eq!(kept_rc, 1, "untouched element keeps its count");
+    assert_eq!(new_rc, 1, "new String's reference moves in unretained");
 }
 
 /// A one-element `(Vec String)` holding a fresh String. Returns `(vec, string)`.
@@ -334,13 +321,13 @@ fn one_string_vec(text: &str) -> (i64, i64) {
 // stranded its String, which this cell observed as "old" left at count 2.
 #[test]
 fn in_place_vec_set_releases_an_owning_old_element_through_its_glue() {
-    let mut probe = build_probe(Case::Dynamic, Elem::StringVec);
+    let probe = build_probe(Elem::StringVec);
     let (old_inner, old_string) = one_string_vec("old");
     let source = vec_push_grow(vec_new(0), old_inner);
     // The test's own reference keeps "old" observable after the teardown.
     cranelisp_intrinsics::rc::rc_inc(old_string);
     let (new_inner, _) = one_string_vec("new");
-    let result = probe.call(source, 0, new_inner);
+    let result = take_option(probe.call(source, 0, new_inner)).expect("in range is Some");
     assert_eq!(result, source, "a uniquely held source updates in place");
     assert_eq!(
         vec_elem_for_test(result, 0),
@@ -360,13 +347,13 @@ fn in_place_vec_set_releases_an_owning_old_element_through_its_glue() {
 // contents keep their count and the element stays live for its other owner.
 #[test]
 fn in_place_vec_set_keeps_a_shared_old_element_live_neg() {
-    let mut probe = build_probe(Case::Dynamic, Elem::StringVec);
+    let probe = build_probe(Elem::StringVec);
     let (old_inner, old_string) = one_string_vec("old");
     let source = vec_push_grow(vec_new(0), old_inner);
     // A second owner of the old inner Vec.
     cranelisp_intrinsics::rc::rc_inc(old_inner);
     let (new_inner, _) = one_string_vec("new");
-    probe.call(source, 0, new_inner);
+    take_option(probe.call(source, 0, new_inner)).expect("in range is Some");
     // SAFETY: `old_inner` is live on the second owner's reference, and it
     // holds `old_string`.
     let (inner_rc, string_rc) = unsafe { (rc_of(old_inner), rc_of(old_string)) };
@@ -380,10 +367,11 @@ fn in_place_vec_set_keeps_a_shared_old_element_live_neg() {
 // ---------------------------------------------------------------------------
 
 /// Assert the guard shape: the entry block loads the length, compares the
-/// index below zero and at or above it, and branches to a block that raises.
-/// The entry block performs no call and no store, so the element write and
-/// every helper call sit behind the guard.
-fn assert_guard_opens(clif: &str, panic: FuncId, what: &str) {
+/// index below zero and at or above it, and branches. The entry block
+/// performs no call and no store, so the element write and every helper call
+/// sit behind the guard. The out-of-range arm reaches no copy entry.
+fn assert_guard_opens(probe: &Probe, what: &str) {
+    let clif = &probe.clif;
     let blocks = clif_blocks(clif);
     let (_, entry) = &blocks[0];
     let has = |needle: &str| entry.iter().any(|l| l.contains(needle));
@@ -404,27 +392,32 @@ fn assert_guard_opens(clif: &str, panic: FuncId, what: &str) {
         .and_then(|rest| rest.split(", ").nth(1))
         .map(|t| t.split('(').next().unwrap_or(t).to_string())
         .unwrap_or_else(|| panic!("{what}: the entry block must end in the guard's brif\n{clif}"));
-    let panic_ref = clif_func_ref(clif, panic);
-    let (_, panic_block) = blocks
+    let (_, out_of_range) = blocks
         .iter()
         .find(|(label, _)| *label == taken)
         .expect("taken block");
-    assert!(
-        panic_block
-            .iter()
-            .any(|l| l.contains(&format!("call {panic_ref}("))),
-        "{what}: the guard's taken arm must call runtime/panic\n{clif}"
-    );
-    assert_raise_terminates(clif, panic, what);
+    for &copy in &probe.copy_entries {
+        let Some(copy_ref) = crate::test_support::clif_func_refs(clif, copy)
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        assert!(
+            !out_of_range
+                .iter()
+                .any(|l| l.contains(&format!("call {copy_ref}("))),
+            "{what}: the out-of-range arm must not reach a copy entry\n{clif}"
+        );
+    }
 }
 
-// spec: design/backend/backend.md §7 "One Vec index guard" — the guard
-// precedes the element store and the `vec-set-copy` call.
+// spec: design/backend/backend.md §7.2 — the guard precedes the element store
+// and the copy-entry call, for scalar and counted elements.
 #[test]
-fn guard_opens_every_vec_set_case() {
-    for case in CASES {
-        let probe = build_probe(case, Elem::String);
-        assert_guard_opens(&probe.clif, probe.panic, &format!("{case:?}"));
+fn guard_opens_every_vec_set_lowering() {
+    for elem in [Elem::Int, Elem::String] {
+        assert_guard_opens(&build_probe(elem), &format!("{elem:?}"));
     }
 }
 
@@ -432,30 +425,27 @@ fn guard_opens_every_vec_set_case() {
 // the rc probe and both arms: in place at count 1, a copy call otherwise.
 #[test]
 fn the_vec_set_lowering_probes_and_keeps_both_arms() {
-    let probe = build_probe(Case::Dynamic, Elem::Int);
-    let panic_call = format!("call {}(", clif_func_ref(&probe.clif, probe.panic));
-    let helper_calls = probe
-        .clif
-        .lines()
-        .filter(|l| l.contains("call ") && !l.contains(&panic_call))
-        .count();
+    let probe = build_probe(Elem::Int);
+    let copy_ref = clif_func_ref(&probe.clif, probe.copy_entries[0]);
     assert!(
-        probe.clif.contains("icmp eq") && probe.clif.contains("store.") && helper_calls >= 1,
+        probe.clif.contains("icmp eq")
+            && probe.clif.contains("store.")
+            && probe.clif.contains(&format!("call {copy_ref}(")),
         "{}",
         probe.clif
     );
 }
 
 // ---------------------------------------------------------------------------
-// vec-get: the extraction leaves its emission unchanged.
+// vec-get: the robust read's emission.
 // ---------------------------------------------------------------------------
 
-/// `vec-get` over String elements in a module that declares only
-/// `runtime/panic`, so the rendered function references stay stable.
+/// `vec-get` over String elements, rendered without finalizing.
 fn vec_get_clif() -> String {
     let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
     let module = jit.jit_module();
-    let panic = crate::raise::PanicHandle::declare_alone(module);
+    let ids = declare_intrinsics_generic(module).expect("declare intrinsics");
+    let result = option_result(ids.alloc.expect("runtime/alloc"));
     let mut ctx = module.make_context();
     ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.params.push(AbiParam::new(types::I64));
@@ -470,29 +460,27 @@ fn vec_get_clif() -> String {
         builder.block_params(entry)[0],
         builder.block_params(entry)[1],
     );
-    let elem = emit_vec_get_core(
+    let got = emit_vec_get_core(
         &mut builder,
         module,
-        panic,
+        result,
         crate::heap::HeapCategory::AlwaysHeap,
         vec_val,
         idx_val,
         Span::SYNTHETIC,
     )
     .expect("emit vec-get");
-    builder.ins().return_(&[elem]);
+    builder.ins().return_(&[got]);
     builder.finalize();
     ctx.func.display().to_string()
 }
 
-/// A whole-function byte pin of `vec_get_clif()`, first taken from the tree
-/// before ACT-1037 shared the guard with `vec-set`. It covers more than the
-/// guard: the element load and the element retain are pinned too, so any
-/// intended change to `vec-get` emission re-baselines it. Last re-baselined
-/// when the raise became a call and a trap (S123).
+/// A whole-function byte pin of `vec_get_clif()`. It covers the guard, the
+/// element load and retain, the `Some` node's construction and the `None`
+/// tag, so any intended change to `vec-get` emission re-baselines it. Last
+/// re-baselined when the read became robust (S126).
 const VEC_GET_CLIF: &str = r#"function u0:0(i64, i64) -> i64 system_v {
-    gv0 = symbol colocated userextname0
-    sig0 = (i64, i64) system_v
+    sig0 = (i64) -> i64 system_v
     fn0 = u0:0 sig0
 
 block0(v0: i64, v1: i64):
@@ -503,28 +491,35 @@ block0(v0: i64, v1: i64):
     v6 = bor v4, v5
     brif v6, block2, block1
 
-block2:
-    v7 = global_value.i64 gv0
-    v8 = iconst.i64 28
-    call fn0(v7, v8)  ; v8 = 28
-    trap user1
-
 block1:
-    v9 = load.i64 notrap aligned v0+32
-    v10 = iconst.i64 8
-    v11 = imul.i64 v1, v10  ; v10 = 8
-    v12 = iadd v9, v11
-    v13 = load.i64 notrap aligned v12
-    v14 = iadd_imm v13, 8
-    v15 = iconst.i64 1
-    v16 = atomic_rmw.i64 add v14, v15  ; v15 = 1
-    return v13
+    v8 = load.i64 notrap aligned v0+32
+    v9 = iconst.i64 8
+    v10 = imul.i64 v1, v9  ; v9 = 8
+    v11 = iadd v8, v10
+    v12 = load.i64 notrap aligned v11
+    v13 = iadd_imm v12, 8
+    v14 = iconst.i64 1
+    v15 = atomic_rmw.i64 add v13, v14  ; v14 = 1
+    v16 = iconst.i64 16
+    v17 = call fn0(v16)  ; v16 = 16
+    v18 = iconst.i64 1
+    store notrap aligned v18, v17+16  ; v18 = 1
+    store notrap aligned v12, v17+24
+    jump block3(v17)
+
+block2:
+    v19 = iconst.i64 0
+    jump block3(v19)  ; v19 = 0
+
+block3(v7: i64):
+    return v7
 }
 "#;
 
-// spec: design/backend/s122-closure.md §9.2 (NEGATIVE) — sharing the guard
-// leaves vec-get's emitted instructions byte-identical.
+// spec: design/backend/backend.md §7.2 — the guard branches out of range to
+// the failure tag; in range, the element is duplicated and moved into a
+// success node; both arms join. No panic is called.
 #[test]
-fn vec_get_emission_is_unchanged_by_the_shared_guard_neg() {
+fn vec_get_emission_is_pinned() {
     assert_eq!(vec_get_clif(), VEC_GET_CLIF);
 }

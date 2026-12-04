@@ -13,6 +13,7 @@ use cranelisp_types::{
     member_key,
 };
 
+use crate::compiler::vec_codegen::ElementRelease;
 use crate::heap::{self, HeapCategory};
 use cranelisp_intrinsics::alloc::HeapAdt;
 
@@ -49,20 +50,14 @@ struct RegistryEntry {
 pub(crate) struct DropGlueRegistry {
     module_path: ModuleFullPath,
     dealloc_id: FuncId,
-    vec_drop_id: Option<FuncId>,
     entries: HashMap<ConcreteType, RegistryEntry>,
 }
 
 impl DropGlueRegistry {
-    pub(crate) fn new(
-        module_path: ModuleFullPath,
-        dealloc_id: FuncId,
-        vec_drop_id: Option<FuncId>,
-    ) -> Self {
+    pub(crate) fn new(module_path: ModuleFullPath, dealloc_id: FuncId) -> Self {
         Self {
             module_path,
             dealloc_id,
-            vec_drop_id,
             entries: HashMap::new(),
         }
     }
@@ -93,9 +88,9 @@ impl DropGlueRegistry {
         self.request(module, symbol_tables, ty, span).map(Some)
     }
 
-    /// The `(i64) -> i64` adapter over canonical glue for `elem`, for the
-    /// established `runtime/vec_drop` per-element callback ABI. `None` when the
-    /// element type owns nothing heap (the ABI's null callback).
+    /// The `(i64) -> i64` adapter over canonical glue for `elem`, the element
+    /// function `runtime/vec_drop_counted` takes. `None` when the element type
+    /// owns nothing heap, whose Vec takes the scalar teardown.
     ///
     /// This is the ONE per-element release identity (S118 slice S6): it
     /// replaces `vec_codegen::build_elem_dec_fn`, which minted a second
@@ -181,13 +176,14 @@ impl DropGlueRegistry {
                 child_ids.insert(child, id);
             }
         }
-        let vec_elem_callback = match &shape {
-            GlueShape::Vec(elem) => child_ids
-                .get(elem)
-                .copied()
-                .map(|id| self.define_vec_elem_adapter(module, elem, id, span))
-                .transpose()?,
-            _ => None,
+        let vec_elem_release = match &shape {
+            GlueShape::Vec(elem) => match child_ids.get(elem).copied() {
+                Some(id) => {
+                    ElementRelease::Counted(self.define_vec_elem_adapter(module, elem, id, span)?)
+                }
+                None => ElementRelease::Scalar,
+            },
+            _ => ElementRelease::Scalar,
         };
 
         let func_id = self.entries[&ty].func_id;
@@ -203,32 +199,20 @@ impl DropGlueRegistry {
 
         match shape {
             GlueShape::Vec(_) => {
-                let vec_drop = self.vec_drop_id.ok_or_else(|| {
-                    error(
-                        span,
-                        "runtime/vec_drop is required for Vec drop glue".into(),
-                    )
-                })?;
-                let child_ptr = if let Some(id) = vec_elem_callback {
-                    let rf = module.declare_func_in_func(id, builder.func);
-                    builder.ins().func_addr(types::I64, rf)
-                } else {
-                    builder.ins().iconst(types::I64, 0)
-                };
                 // §1/§4: element discharge happens ONLY in the `old_rc == 1`
                 // branch, exactly as `emit_outer_drop` does for the other
-                // shapes. `runtime/vec_drop` is an unconditional teardown
-                // (element decs + data-buffer free + dealloc), so it MUST sit
-                // behind the rc gate — calling it directly would free a shared
+                // shapes. The Vec teardown entries are unconditional (element
+                // releases + data-buffer free + dealloc), so they MUST sit
+                // behind the rc gate — calling one directly would free a shared
                 // Vec on every release. One body for that gate, shared with the
                 // pre-existing Vec release seams (Principle 7).
                 crate::compiler::vec_codegen::emit_vec_rc_dec_with_drop(
                     &mut builder,
                     module,
                     value,
-                    vec_drop,
-                    child_ptr,
-                );
+                    vec_elem_release,
+                    span,
+                )?;
             }
             // D8 (S118 slice S4) — a closure's free path already has exactly
             // one owner: `rc_emission::emit_closure_dec_into`. The registry's
@@ -346,7 +330,7 @@ impl DropGlueRegistry {
                 self.emit_adt_fields(module, builder, value, ctors, child_ids)?
             }
             // Both handled before `emit_outer_drop`: `Vec` by the rc-gated
-            // `vec_drop` seam, `Closure` by `emit_closure_dec_into` (D8).
+            // Vec teardown seam, `Closure` by `emit_closure_dec_into` (D8).
             GlueShape::Closure | GlueShape::Vec(_) | GlueShape::Io => unreachable!(),
         }
         let dealloc = module.declare_func_in_func(self.dealloc_id, builder.func);
@@ -396,18 +380,13 @@ impl DropGlueRegistry {
         builder.seal_block(free);
         builder.ins().fence();
 
-        let mut sig = module.make_signature();
-        sig.params.push(AbiParam::new(types::I64));
-        let free_io = module
-            .declare_function("runtime/free_io_node", Linkage::Import, &sig)
-            .map_err(|e| {
-                error(
-                    span,
-                    format!("failed to declare runtime/free_io_node for IO drop glue: {e}"),
-                )
-            })?;
-        let free_io = module.declare_func_in_func(free_io, builder.func);
-        builder.ins().call(free_io, &[value]);
+        crate::intrinsic_call::emit_intrinsic_call(
+            builder,
+            module,
+            "runtime/free_io_node",
+            &[value],
+            span,
+        )?;
         builder.ins().jump(done, &[]);
         builder.switch_to_block(done);
         builder.seal_block(done);
@@ -864,7 +843,7 @@ mod tests {
 
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc, None);
+        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc);
         for root in [
             ConcreteType::ADT(list_name, vec![]),
             ConcreteType::ADT(a_name, vec![]),
@@ -928,7 +907,7 @@ mod tests {
         tables.insert(module_path.clone(), table);
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let registry = DropGlueRegistry::new(module_path, dealloc);
         let shapes = registry
             .ctor_shapes(
                 &tables,
@@ -1006,7 +985,7 @@ mod tests {
         tables.insert(module_path.clone(), SymbolTable::new(module_path.clone()));
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let registry = DropGlueRegistry::new(module_path, dealloc);
 
         let vec_of_string = adt("primitives", "Vec", vec![ConcreteType::String]);
         assert!(matches!(
@@ -1045,7 +1024,7 @@ mod tests {
         let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let registry = DropGlueRegistry::new(module_path, dealloc);
 
         let io_string = adt("primitives", "IO", vec![ConcreteType::String]);
         assert!(matches!(
@@ -1065,8 +1044,8 @@ mod tests {
         let module_path = ModuleFullPath::from("user");
         let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
         let mut module = object_module();
-        let dealloc = declare_dealloc(&mut module);
-        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc, None);
+        let ids = crate::jit::declare_intrinsics_generic(&mut module).unwrap();
+        let mut registry = DropGlueRegistry::new(module_path.clone(), ids.dealloc.unwrap());
         let io_string = adt("primitives", "IO", vec![ConcreteType::String]);
         let io_int = adt("primitives", "IO", vec![ConcreteType::Int]);
 
@@ -1147,7 +1126,7 @@ mod tests {
         let dealloc = module
             .declare_function("runtime/dealloc", Linkage::Import, &dealloc_sig)
             .unwrap();
-        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc, None);
+        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc);
         registry
             .request_if_owning(module, &tables, ConcreteType::String, Span::SYNTHETIC)
             .unwrap();
@@ -1215,7 +1194,7 @@ mod tests {
         tables.insert(module_path.clone(), table);
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let registry = DropGlueRegistry::new(module_path, dealloc);
         let err = registry
             .ctor_shapes(&tables, &fq, &[ConcreteType::Int], Span::SYNTHETIC)
             .unwrap_err();
@@ -1250,7 +1229,7 @@ mod tests {
         tables.insert(module_path.clone(), table);
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let registry = DropGlueRegistry::new(module_path, dealloc);
         let shapes = registry
             .ctor_shapes(
                 &tables,
@@ -1297,7 +1276,7 @@ mod tests {
         tables.insert(module_path.clone(), table);
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let registry = DropGlueRegistry::new(module_path, dealloc);
         let err = registry
             .ctor_shapes(
                 &tables,
@@ -1334,7 +1313,7 @@ mod tests {
 
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc, None);
+        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc);
         let ty = ConcreteType::ADT(boxed, vec![]);
 
         let first = registry
@@ -1395,7 +1374,7 @@ mod tests {
             ];
             let mut module = object_module();
             let dealloc = declare_dealloc(&mut module);
-            let mut registry = DropGlueRegistry::new(module_path, dealloc, None);
+            let mut registry = DropGlueRegistry::new(module_path, dealloc);
             for i in order {
                 registry
                     .request_if_owning(&mut module, &tables, roots[*i].clone(), Span::SYNTHETIC)
@@ -1426,7 +1405,7 @@ mod tests {
         tables.insert(module_path.clone(), SymbolTable::new(module_path.clone()));
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc, None);
+        let mut registry = DropGlueRegistry::new(module_path.clone(), dealloc);
         registry
             .request_if_owning(&mut module, &tables, ConcreteType::String, Span::SYNTHETIC)
             .unwrap();
@@ -1451,14 +1430,10 @@ mod tests {
         let module_path = ModuleFullPath::from("user");
         let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
         tables.insert(module_path.clone(), SymbolTable::new(module_path.clone()));
-        let registry = DropGlueRegistry::new(
-            module_path,
-            {
-                let mut module = object_module();
-                declare_dealloc(&mut module)
-            },
-            None,
-        );
+        let registry = DropGlueRegistry::new(module_path, {
+            let mut module = object_module();
+            declare_dealloc(&mut module)
+        });
         let err = registry
             .shape(&tables, &ConcreteType::Int, Span::SYNTHETIC)
             .unwrap_err();
@@ -1479,7 +1454,7 @@ mod tests {
         tables.insert(module_path.clone(), SymbolTable::new(module_path.clone()));
         let mut module = object_module();
         let dealloc = declare_dealloc(&mut module);
-        let mut registry = DropGlueRegistry::new(module_path, dealloc, None);
+        let mut registry = DropGlueRegistry::new(module_path, dealloc);
 
         for malformed in [
             adt("primitives", "Vec", vec![]),

@@ -213,10 +213,12 @@ where
             };
 
             // Call cranelisp_ivar_create(thunk_ptr) -> ivar_ptr
-            let ivar_val = self.emit_extern_call("cranelisp_ivar_create", &[thunk_val], span)?;
+            let ivar_val =
+                self.emit_intrinsic_value("cranelisp_ivar_create", &[thunk_val], span)?;
 
             // Call cranelisp_ivar_spark(ivar_ptr)
-            let _spark_result = self.emit_extern_call("cranelisp_ivar_spark", &[ivar_val], span)?;
+            let _spark_result =
+                self.emit_intrinsic_value("cranelisp_ivar_spark", &[ivar_val], span)?;
 
             ivar_map.insert(idx, (ivar_val, val_expr.ty().clone()));
         }
@@ -228,7 +230,8 @@ where
         for (i, (name, val_expr)) in bindings.iter().enumerate() {
             let val = if sparkable_set.contains(&i) {
                 let (ivar_val, _) = ivar_map[&i];
-                let forced = self.emit_extern_call("cranelisp_ivar_force", &[ivar_val], span)?;
+                let forced =
+                    self.emit_intrinsic_value("cranelisp_ivar_force", &[ivar_val], span)?;
                 // Dec the IVar (main thread's reference); the spark task also dec's.
                 self.emit_rc_dec_for_ivar(ivar_val, span)?;
                 self.emit_spark_consumption(val_expr)?;
@@ -288,7 +291,7 @@ where
         // granted = call cranelisp_spark_budget_try_reserve(n)  (1 = lenient, 0 = direct)
         let n_val = self.builder.ins().iconst(types::I64, n as i64);
         let granted =
-            self.emit_extern_call("cranelisp_spark_budget_try_reserve", &[n_val], span)?;
+            self.emit_intrinsic_value("cranelisp_spark_budget_try_reserve", &[n_val], span)?;
 
         let lenient_block = self.builder.create_block();
         let direct_block = self.builder.create_block();
@@ -397,7 +400,8 @@ where
         // (consistent with Decision 13).
         self.builder.ins().fence();
 
-        let _dealloc_result = self.emit_extern_call("cranelisp_ivar_dealloc", &[ivar_val], span)?;
+        let _dealloc_result =
+            self.emit_intrinsic_value("cranelisp_ivar_dealloc", &[ivar_val], span)?;
         self.builder.ins().jump(cont_block, &[]);
 
         // Continue.

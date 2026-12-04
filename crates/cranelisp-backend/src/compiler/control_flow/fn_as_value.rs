@@ -98,10 +98,11 @@ pub(crate) fn forwarding_template_args<M: Module>(
 /// Borrowed-builder form of `FnCompiler::emit_adt_construct` (apply.rs): emit an
 /// ADT construction (`alloc` + tag + field stores) onto an arbitrary `builder`,
 /// used to inline-construct a data constructor inside a generated wrapper body
-/// (which builds in a separate Cranelift context, not `self.builder`). Single
+/// (which builds in a separate Cranelift context, not `self.builder`) and the
+/// result node of a robust Vec form (`vec_codegen`). Single
 /// source of the construction shape — RC-identical: fields arrive owned and are
 /// stored with no inc, exactly as `emit_adt_construct`.
-fn emit_adt_construct_into<M: Module>(
+pub(crate) fn emit_adt_construct_into<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
     alloc_id: cranelift_module::FuncId,
@@ -139,7 +140,7 @@ where
     /// Check if a name is a known top-level function (eligible for wrapping).
     ///
     /// S110 W2 (S12): the resolver gate (`resolve_is_callable_target`) is replaced
-    /// by a keyed [`CompileContext::is_callable_target_at`] read off the Var's
+    /// by a keyed [`crate::compiler::CompileContext::is_callable_target_at`] read off the Var's
     /// carrier, plus the current-unit `func_ids` fast-path (a local map, not a
     /// resolver). `is_callable_target` (FIXME 0476) covers both slot-dispatched
     /// callables AND inline-dispatched vec-query primitives (`PrimitiveBody::
@@ -277,10 +278,7 @@ where
     /// resolved the value-position `Expr::Var` to a concrete target
     /// (`BuiltinFn { name }` for primitive-implemented methods like `str-eq` /
     /// `add-f64` / `eq-i64` / `int-to-string`, or `TraitMethod { mangled_name }`
-    /// otherwise). Backend just emits a call to that name. This **replaces** the
-    /// hard-coded-Int `compile_operator_as_value` path (which unconditionally
-    /// dispatched `=`→`eq-i64`, `+`→`add-i64` regardless of operand type — the
-    /// source of Symptom B: String `=`→`false`, Float `+`→`inf.0`).
+    /// otherwise). Backend just emits a call to that name.
     ///
     /// `arity` is the param count of the Var's `inferred_type`
     /// (`Type::Fn(params, _)`), supplied by the caller (`compile_var`).
@@ -528,8 +526,11 @@ where
         target_fq: Option<&FQSymbol>,
     ) -> Result<Value, CranelispError> {
         // A target in this unit, including a user ADT constructor's compiled
-        // body (`(let [f Box] (f 7))`), is called through its own slot.
-        if let Some(&slot) = self.ctx.unit_slots.get(target_name) {
+        // body (`(let [f Box] (f 7))`), is called through its own slot. The
+        // carrier's module decides whether the target is in this unit: a
+        // `primitives/div-i64` is not the unit's own `div-i64` (Principle 24).
+        let in_unit = target_fq.is_none_or(|fq| fq.module == self.ctx.current_module);
+        if in_unit && let Some(&slot) = self.ctx.unit_slots.get(target_name) {
             let module_path = self.ctx.current_module.clone();
             return self.emit_got_slot_call(builder, &module_path, slot, user_params, span);
         }
@@ -578,7 +579,7 @@ where
             && self.ctx.is_inline_primitive_at(fq)
         {
             let elem = vec_elem.cloned();
-            return self.emit_vec_query_into(builder, fq.symbol.as_ref(), user_params, &elem, span);
+            return self.emit_vec_query_into(builder, fq, user_params, &elem, span);
         }
 
         // Otherwise: GOT-indirect call via __cranelisp_got_{module} data sym.
@@ -715,13 +716,7 @@ where
                     };
                     if self.ctx.is_inline_primitive_at(&vq_fq) {
                         let elem = vec_elem.cloned();
-                        return self.emit_vec_query_into(
-                            builder,
-                            jit_name.as_ref(),
-                            all_args,
-                            &elem,
-                            span,
-                        );
+                        return self.emit_vec_query_into(builder, &vq_fq, all_args, &elem, span);
                     }
                     // Named builtin resolved by the typechecker.
                     if crate::compiler::apply::is_extern_primitive(jit_name) {
@@ -733,36 +728,27 @@ where
                             span,
                         );
                     }
-                    if primitives_inline::is_known_builtin(jit_name) {
-                        match primitives_inline::try_emit_inline_primitive(
+                    if let Some(result) = primitives_inline::try_emit_inline_primitive(
+                        builder, jit_name, all_args, span,
+                    ) {
+                        return result;
+                    }
+                    // A slot-carried primitive, such as `div-i64`, is called
+                    // through its `{primitives, jit_name}` slot.
+                    let sym = Symbol::from(jit_name.as_ref());
+                    let prim_fq = FQSymbol {
+                        module: ModuleFullPath::from("primitives"),
+                        symbol: sym.clone(),
+                    };
+                    if self.ctx.got_entry_at(&prim_fq).is_some() {
+                        return self.emit_wrapper_call(
                             builder,
-                            jit_name,
+                            &sym,
                             all_args,
                             span,
-                            self.module,
-                            self.ctx.panic,
-                        ) {
-                            Some(result) => return result,
-                            None => {
-                                // Drift between is_known_builtin and the inline
-                                // table — fall through to a GOT-indirect call
-                                // against the primitive's `{primitives, jit_name}`
-                                // slot (S10 keyed read).
-                                let sym = Symbol::from(jit_name.as_ref());
-                                let prim_fq = FQSymbol {
-                                    module: ModuleFullPath::from("primitives"),
-                                    symbol: sym.clone(),
-                                };
-                                return self.emit_wrapper_call(
-                                    builder,
-                                    &sym,
-                                    all_args,
-                                    span,
-                                    vec_elem,
-                                    Some(&prim_fq),
-                                );
-                            }
-                        }
+                            vec_elem,
+                            Some(&prim_fq),
+                        );
                     }
                     // No rule claims the name. A host-promised target was
                     // lowered before this call (§12.1 rule 4), so a by-name
@@ -1184,13 +1170,11 @@ where
     }
 }
 
-/// Emit an extern function call inside a wrapper function body.
-/// Used by auto-curry wrappers to call extern primitives like `str-eq`, and by
-/// the vec-query COW emission cores (`vec_codegen`) for the
-/// `vec-set-copy`/`vec-push-copy`/`vec-push-grow` runtime externs when emitting
-/// into a borrowed builder (wrapper bodies build in a separate Cranelift
-/// context, so `FnCompiler::emit_extern_call` over `self.builder` cannot serve).
-pub(crate) fn emit_extern_call_in_wrapper(
+/// Emit a call to an extern primitive like `str-eq` inside an auto-curry
+/// wrapper body, which builds in its own Cranelift context. Extern primitives
+/// are not intrinsics catalog entries; an intrinsic call goes through
+/// `intrinsic_call::emit_intrinsic_call`.
+fn emit_extern_call_in_wrapper(
     builder: &mut FunctionBuilder,
     module: &mut dyn Module,
     name: &str,

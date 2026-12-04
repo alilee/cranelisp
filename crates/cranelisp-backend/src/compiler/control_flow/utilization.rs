@@ -353,7 +353,7 @@ where
     /// (`design/backend/lenient-eval.md` §2.8.2) — the `worth` predicate the
     /// `find_sparkable_*_with` cores call in `CRANELISP_SPARK_ADMIT=mstatic`.
     ///
-    /// Admits iff [`classify_spark_callee`] resolves the candidate to a callee in
+    /// Admits iff [`Self::classify_spark_callee`] resolves the candidate to a callee in
     /// a recursive SCC (incl. direct self-recursion) that is **not** in tail
     /// position — [`mstatic_admits`]. A non-`Apply`, a computed (non-`Var`)
     /// callee, or an unresolved/unloaded callee classifies as `None` ⇒
@@ -638,9 +638,8 @@ mod tests {
             alloc_func_id: intrinsic_ids.alloc,
             dealloc_func_id: intrinsic_ids.dealloc.unwrap(),
             alloc_string_func_id: intrinsic_ids.alloc_string,
-            panic: intrinsic_ids.panic,
             vec_new_func_id: intrinsic_ids.vec_new,
-            vec_drop_func_id: intrinsic_ids.vec_drop,
+            poll_leaf: intrinsic_ids.poll_leaf,
         };
 
         let mut sig = jit.jit_module().make_signature();

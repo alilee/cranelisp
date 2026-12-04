@@ -232,13 +232,17 @@ pub struct cranelisp_backend::CodegenTarget<'a>
 impl<'a> cranelisp_backend::CodegenTarget<'a>
 pub fn cranelisp_backend::CodegenTarget<'a>::new(&'a cranelisp_types::lifecycle::CallableTarget, &'a alloc::collections::btree::set::BTreeSet<cranelisp_types::newtype::ModuleFullPath>) -> Self
 #[non_exhaustive] pub struct cranelisp_backend::CompilationArtifacts
-pub cranelisp_backend::CompilationArtifacts::clif_ir: alloc::string::String
-pub cranelisp_backend::CompilationArtifacts::code_size: usize
 pub cranelisp_backend::CompilationArtifacts::compile_duration: core::time::Duration
 pub cranelisp_backend::CompilationArtifacts::drop_glues: std::collections::hash::map::HashMap<cranelisp_types::concrete::ConcreteType, cranelisp_backend::DropGlueArtifact>
+pub cranelisp_backend::CompilationArtifacts::functions: std::collections::hash::map::HashMap<cranelisp_types::lifecycle::CallableTarget, cranelisp_backend::FunctionArtifacts>
 #[non_exhaustive] pub struct cranelisp_backend::DropGlueArtifact
 pub cranelisp_backend::DropGlueArtifact::jit_address: core::option::Option<usize>
 pub cranelisp_backend::DropGlueArtifact::symbol: cranelisp_types::newtype::LinkerSymbol
+pub struct cranelisp_backend::FunctionArtifacts
+impl cranelisp_backend::FunctionArtifacts
+pub fn cranelisp_backend::FunctionArtifacts::clif_ir(&self) -> core::option::Option<&str>
+pub fn cranelisp_backend::FunctionArtifacts::code_size(&self) -> usize
+pub fn cranelisp_backend::FunctionArtifacts::jit_address(&self) -> core::option::Option<usize>
 pub trait cranelisp_backend::CodeFinalizer
 pub fn cranelisp_backend::CodeFinalizer::define_module_got_data(&mut self, &str, usize, &[(usize, cranelift_module::module::FuncId)]) -> core::result::Result<(), cranelisp_types::error::CranelispError>
 pub fn cranelisp_backend::CodeFinalizer::finalize_for_code_read(&mut self) -> core::result::Result<(), cranelisp_types::error::CranelispError>
@@ -249,4 +253,4 @@ pub fn cranelift_object::backend::ObjectModule::finalize_for_code_read(&mut self
 pub fn cranelift_object::backend::ObjectModule::try_get_finalized_function(&self, cranelift_module::module::FuncId) -> core::option::Option<*const u8>
 pub fn cranelisp_backend::build_isa(bool) -> core::result::Result<alloc::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, cranelisp_types::error::CranelispError>
 pub fn cranelisp_backend::compile_to_module<M, C, L>(cranelisp_types::newtype::ModuleFullPath, &[cranelisp_backend::CodegenTarget<'_>], &dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>, &mut M, bool) -> core::result::Result<cranelisp_backend::CompilationArtifacts, cranelisp_backend::error::CompilationError> where M: cranelift_module::module::Module + cranelisp_backend::CodeFinalizer, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
-pub fn cranelisp_backend::produce_disasm<C, L>(&cranelisp_types::newtype::FQSymbol, usize, &dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>) -> core::result::Result<alloc::string::String, cranelisp_backend::error::CompilationError> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
+pub fn cranelisp_backend::produce_disasm<C, L>(&cranelisp_backend::FunctionArtifacts, &dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>) -> core::result::Result<alloc::string::String, cranelisp_backend::error::CompilationError> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore

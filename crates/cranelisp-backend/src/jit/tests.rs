@@ -761,8 +761,8 @@ fn define_symbol_settles_host_promised_import() {
 
 // spec: design/arch/bounded-contexts.md §4b invariant 11 — `declare_intrinsics_generic`
 // reads `cranelisp_intrinsics::intrinsics_table()`, declaring one FuncId per
-// catalog record. Every record but the panic funnel lands in the by-name map;
-// the funnel is held only as `raise`'s handle (backend.md §7).
+// catalog record. Every record but the poll leaf lands in the by-name map; the
+// poll leaf is held only as its address handle (compile-to-module.md §18.5).
 #[test]
 fn declare_intrinsics_generic_covers_the_catalog() {
     let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
@@ -770,12 +770,13 @@ fn declare_intrinsics_generic_covers_the_catalog() {
     let ids = declare_intrinsics_generic(module).expect("declare");
 
     let catalog = cranelisp_intrinsics::intrinsics_table();
+    let held_apart = ["runtime/sleep_pollfn"];
     assert_eq!(
         ids.by_name.len(),
-        catalog.len() - 1,
-        "one declared FuncId per intrinsics_table() record but the panic funnel",
+        catalog.len() - held_apart.len(),
+        "one declared FuncId per intrinsics_table() record but those held apart",
     );
-    for entry in catalog.iter().filter(|e| e.name != "runtime/panic") {
+    for entry in catalog.iter().filter(|e| !held_apart.contains(&e.name)) {
         assert!(
             ids.by_name.contains_key(&Symbol::from(entry.name)),
             "intrinsic '{}' must be declared",
@@ -786,9 +787,8 @@ fn declare_intrinsics_generic_covers_the_catalog() {
     assert!(ids.alloc.is_some(), "runtime/alloc accessor");
     assert!(ids.dealloc.is_some(), "runtime/dealloc accessor");
     assert!(ids.alloc_string.is_some(), "runtime/alloc_string accessor");
-    assert!(ids.panic.is_some(), "runtime/panic accessor");
     assert!(ids.vec_new.is_some(), "runtime/vec_new accessor");
-    assert!(ids.vec_drop.is_some(), "runtime/vec_drop accessor");
+    assert!(ids.poll_leaf.is_some(), "the poll leaf is held apart");
 }
 
 // ── Decision 31 reclaim regression guards ──────────────────────────────

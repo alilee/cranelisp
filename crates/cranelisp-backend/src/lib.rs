@@ -24,10 +24,9 @@
 //!   (`obj_module.finish().emit()`); see the §"Object file contract" notes in
 //!   this source and the [`CodeFinalizer`] trait.
 //! - [`produce_disasm`] — on-demand machine-code disassembly (REPL `/disasm`).
-//!   The caller supplies `code_size` (it received it in [`CompilationArtifacts`]);
-//!   backend never re-derives it. Factored out of the always-created path
-//!   because disassembly is far more expensive than the CLIF capture
-//!   [`CompilationArtifacts`] carries unconditionally.
+//!   The caller passes back the [`FunctionArtifacts`] it received for that
+//!   function; the backend persists no size. Factored out of the compile
+//!   because disassembly is far more expensive than CLIF capture.
 //! - [`build_isa`] — the single ISA construction point (re-exported from
 //!   `cache::object::build_isa`).
 //!
@@ -155,9 +154,9 @@ mod drop_glue;
 pub mod exe;
 pub mod got_observer;
 pub mod heap;
+mod intrinsic_call;
 pub mod jit;
 pub(crate) mod primitives_inline;
-mod raise;
 
 // Platform-interface schema generator (platform-interface.md §5.5/§6.0; BC §3
 // "the platform-interface codegen role"). The single generator with multiple
@@ -326,54 +325,75 @@ fn write_clif_dump(
     writeln!(out, "; === end CLIF {module_path}::{symbol} ===")
 }
 
-/// Per-symbol codegen byproducts captured during `compile_to_module`.
-///
-/// Crate-internal lower-level record produced inside the per-symbol compile
-/// loop (`compile_defn_in_module`). Aggregated into the public
-/// `CompilationArtifacts` for the boundary return. Disassembly is **not**
-/// captured here — it flows through the on-demand `produce_disasm` free
-/// function instead (the always-created path carries only the cheap CLIF +
-/// code-size byproducts; per the S70 Phase B amendment to Decision 41).
-pub(crate) struct FunctionArtifacts {
-    /// Human-readable CLIF dump of the compiled function. Same text rendered
-    /// by `/clif`.
-    pub clif_ir: String,
-    /// Size in bytes of the compiled machine code.
-    pub code_size: u32,
+/// One body's facts from phase 5, before finalisation. It has no address, so
+/// no artefact exists in a "JIT mode, not yet finalised" state
+/// (compile-to-module §8.2).
+pub(crate) struct BodyArtifacts {
+    pub func_id: FuncId,
+    /// Rendered when the caller captures CLIF or the dump matches this body.
+    pub clif_ir: Option<String>,
+    pub code_size: usize,
 }
 
-/// Always-created introspection artefacts returned by value from
-/// `compile_to_module` (S70 Phase B amendment to Decision 41; FIXME 0221).
+/// Introspection byproducts returned by value from [`compile_to_module`].
 ///
-/// Backend writes each compiled symbol's fn pointer directly into its GOT
-/// slot via `symbol_table.got().store_slot(slot, ptr)` (D41 #2) and returns
-/// these introspection byproducts by value. The caller composes its
-/// `Introspection` struct (REPL/trace mode → retain) or drops the artefact
-/// (production batch). Backend never names int's `Introspection` (no DAG
-/// inversion).
-///
-/// Every field is a free byproduct of the normal codegen flow (CLIF capture,
-/// finalize-reported code size, wall-clock duration). The expensive
-/// disassembly path is factored out into the separate on-demand
-/// `produce_disasm` free function.
-///
-/// **Aggregation.** `compile_to_module` compiles the `names` it is given —
-/// one symbol per call in JIT mode (per-symbol JIT cardinality, Decision 41),
-/// the full module's defined symbols in object mode. The fields aggregate
-/// across the compiled set: `clif_ir` is the concatenation of each function's
-/// CLIF dump, `code_size` is the summed native code size, `compile_duration`
-/// is the wall-clock span of the whole `compile_to_module` call.
+/// The caller keeps them while introspection is live or drops them; the
+/// backend never names the caller's record. Disassembly is not an artefact:
+/// [`produce_disasm`] derives it on demand.
 #[non_exhaustive]
 pub struct CompilationArtifacts {
-    /// CLIF IR text. Concatenation of each compiled function's CLIF dump.
-    pub clif_ir: String,
-    /// Native code size in bytes, summed across the compiled set.
-    pub code_size: usize,
+    /// On `Ok`, exactly one entry for each target passed, keyed by that
+    /// target. Drop glue is not a target and is in `drop_glues`. Nothing is
+    /// joined or summed across targets.
+    pub functions: HashMap<CallableTarget, FunctionArtifacts>,
     /// Wall-clock duration of the codegen step (parse-IR → finalized code).
     pub compile_duration: std::time::Duration,
     /// Canonical, module-qualified release functions emitted for concrete
     /// owning result types. Runtime addresses are present only in JIT mode.
     pub drop_glues: HashMap<ConcreteType, DropGlueArtifact>,
+}
+
+/// What one compile produced for one target.
+///
+/// Only the backend creates or changes an artifact: [`compile_to_module`]
+/// builds each one from a real finalised function, and callers can only read
+/// and clone it. Every artifact a caller holds therefore pairs the address and
+/// size of the one compile that produced it, which [`produce_disasm`]'s
+/// `# Safety` note relies on.
+///
+/// ```compile_fail,E0616
+/// fn widen(code: &mut cranelisp_backend::FunctionArtifacts) {
+///     code.code_size = usize::MAX;
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct FunctionArtifacts {
+    /// The key this artefact is published under; only [`produce_disasm`]
+    /// reads it.
+    target: CallableTarget,
+    clif_ir: Option<String>,
+    code_size: usize,
+    jit_address: Option<usize>,
+}
+
+impl FunctionArtifacts {
+    /// The function's CLIF text; `Some` exactly when the call captured CLIF.
+    pub fn clif_ir(&self) -> Option<&str> {
+        self.clif_ir.as_deref()
+    }
+
+    /// This function's native code alone, in bytes, including the constants
+    /// Cranelift places after it.
+    pub fn code_size(&self) -> usize {
+        self.code_size
+    }
+
+    /// Where finalisation put this function; `Some` exactly in JIT mode.
+    /// A record of this compile, not the address the name runs: that is the
+    /// target's GOT slot.
+    pub fn jit_address(&self) -> Option<usize> {
+        self.jit_address
+    }
 }
 
 /// A canonical type-directed drop function emitted into this compilation.
@@ -584,15 +604,11 @@ impl CodeFinalizer for cranelift_object::ObjectModule {
 /// This is the ONLY compilation entry point in the backend crate.
 /// See design/backend/compile-to-module.md §2 (PRESCRIPTIVE).
 ///
-/// The `capture_clif` flag (FIXME 0325) controls whether the CLIF-IR text
-/// (`format!("{}", func.display())`) is rendered into the returned
-/// `CompilationArtifacts.clif_ir`. The int layer sets it `true` only when
-/// introspection is live (REPL/trace mode); in `--run`/`--link` batch it is
-/// `false` and the CLIF-text allocation is skipped — the rendered string is
-/// dropped unread there. The `CRANELISP_CODEGEN_DUMP` stderr dump path is
-/// independent of this flag: it has its own per-symbol env-var trigger and
-/// renders the CLIF for matching symbols regardless of `capture_clif`. The
-/// `code_size` byproduct flows back unconditionally.
+/// On `Ok`, [`CompilationArtifacts::functions`] holds exactly one entry for
+/// each target passed, keyed by that target. `capture_clif` selects whether
+/// each entry's [`FunctionArtifacts::clif_ir`] is `Some`. The
+/// `CRANELISP_CODEGEN_DUMP` stderr dump has its own trigger; a body rendered
+/// only for the dump still gets `None`.
 ///
 /// Each [`CodegenTarget`] carries the covered set of a `(trace …)` form in
 /// its body; a form reads that set and no other.
@@ -755,7 +771,6 @@ where
                 message: "runtime/dealloc is required for drop-glue emission".into(),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             })?,
-        intrinsic_ids.vec_drop,
     );
     // D6: the result-root pre-request stays a proactive superset of consumer
     // demand (ruling 9 / FIXME 0745). Only `finish()` moved — it now runs after
@@ -783,9 +798,8 @@ where
         .map(|d| (d.name.clone(), d.params().len()))
         .collect();
 
-    // Step 3 (§3.1): compile each function body (Pass 2), aggregating the
-    // introspection byproducts (`clif_ir`, `code_size`).
-    let (clif_ir_agg, code_size_agg) = compile_module_bodies::<M, C, L>(
+    // Step 3 (§3.1): compile each function body (Pass 2), one record per body.
+    let bodies = compile_module_bodies::<M, C, L>(
         module,
         &module_path,
         symbol_tables,
@@ -824,19 +838,20 @@ where
 
     let drop_glues = project_drop_glues(module, glue_ids);
 
-    // Step 5 (§3.1): per-symbol finalized-ptr → GOT-slot direct-write + GotEvent.
-    write_finalized_got_slots::<M, C, L>(
+    // Step 5 (§3.1): per-target finalized-ptr → GOT-slot direct-write +
+    // GotEvent, and the target's artefact from the same read.
+    let functions = publish_finalized_functions::<M, C, L>(
         module,
         &module_path,
         symbol_tables,
+        targets,
         &defns,
-        &func_ids,
+        bodies,
         &unit_slots,
     );
 
     Ok(CompilationArtifacts {
-        clif_ir: clif_ir_agg,
-        code_size: code_size_agg,
+        functions,
         compile_duration: compile_start.elapsed(),
         drop_glues,
     })
@@ -1044,9 +1059,9 @@ fn declare_module_functions<M: Module>(
 }
 
 /// Step 3 (S111 R5 §3.1): compile each function body (Pass 2), building the
-/// per-body `CompileContext` and aggregating `(clif_ir, code_size)`. Owns the
-/// once-per-invocation `CRANELISP_CODEGEN_DUMP` env read. Pure extraction —
-/// byte-identical (env value is process-stable, phase order unchanged).
+/// per-body `CompileContext`, and return one record per body in `defns`
+/// order. A record carries CLIF only when the caller captures it. Owns the
+/// once-per-invocation `CRANELISP_CODEGEN_DUMP` env read.
 #[allow(clippy::too_many_arguments)]
 fn compile_module_bodies<M, C, L>(
     module: &mut M,
@@ -1063,7 +1078,7 @@ fn compile_module_bodies<M, C, L>(
     intrinsic_ids: &crate::jit::IntrinsicFuncIds,
     capture_clif: bool,
     glue: &mut drop_glue::DropGlueRegistry,
-) -> Result<(String, usize), CompilationError>
+) -> Result<Vec<BodyArtifacts>, CompilationError>
 where
     M: Module,
     C: cranelisp_types::CodeStore,
@@ -1073,13 +1088,7 @@ where
     // All defns are compiled uniformly — mangled multi-sig variants and mono
     // specialisations are ordinary entries in `names` after Wave 0.
     let mut func_ctx = FunctionBuilderContext::new();
-    // Aggregate introspection byproducts across the compiled set into the
-    // value-returned `CompilationArtifacts` (S70 Phase B amendment to D41).
-    // `clif_ir` concatenates each function's dump; `code_size` sums the
-    // native code sizes. The expensive `disasm` per-fn capture is discarded
-    // here — it is re-derived on demand by `produce_disasm`.
-    let mut clif_ir_agg = String::new();
-    let mut code_size_agg: usize = 0;
+    let mut records = Vec::with_capacity(defns.len());
 
     // Read CLIF dump filter once per compile_to_module invocation — the env
     // var value is stable for the process lifetime and this loop may iterate
@@ -1102,9 +1111,8 @@ where
                 )
             }),
             alloc_string_func_id: intrinsic_ids.alloc_string,
-            panic: intrinsic_ids.panic,
             vec_new_func_id: intrinsic_ids.vec_new,
-            vec_drop_func_id: intrinsic_ids.vec_drop,
+            poll_leaf: intrinsic_ids.poll_leaf,
         };
         // FIXME 0325: render the CLIF-IR text only when it will be consumed —
         // either the caller wants it captured into `CompilationArtifacts`
@@ -1119,7 +1127,7 @@ where
             defn.name.as_ref(),
         );
         let render_clif = capture_clif || dump_this;
-        let art = compile_defn_in_module(
+        let mut art = compile_defn_in_module(
             defn,
             body,
             &param_types[index],
@@ -1132,26 +1140,22 @@ where
             glue,
         )
         .map_err(|error| attribute_body_codegen_error(module_path, defn, error))?;
-        if dump_this {
+        if dump_this && let Some(clif_ir) = &art.clif_ir {
             // Write directly to stderr; ignore I/O errors (stderr failure is
             // not worth poisoning a codegen result over).
             let _ = write_clif_dump(
                 &mut std::io::stderr(),
                 module_path.as_ref(),
                 defn.name.as_ref(),
-                &art.clif_ir,
+                clif_ir,
             );
         }
-        if capture_clif {
-            if !clif_ir_agg.is_empty() {
-                clif_ir_agg.push('\n');
-            }
-            clif_ir_agg.push_str(&art.clif_ir);
+        if !capture_clif {
+            art.clif_ir = None;
         }
-        code_size_agg += art.code_size as usize;
-        // `art.disasm` deliberately dropped — on-demand via `produce_disasm`.
+        records.push(art);
     }
-    Ok((clif_ir_agg, code_size_agg))
+    Ok(records)
 }
 
 fn attribute_body_codegen_error(
@@ -1248,43 +1252,46 @@ where
     module.define_module_got_data(&got_name, slot_count, &slot_funcs)
 }
 
-/// Step 5 (S111 R5 §3.1 / D41 #2 — per-symbol GOT slot direct-write): for each
-/// compiled symbol, read its finalised code pointer and write it directly into
-/// the entry's GOT slot via `symbol_table.got().store_slot(slot, ptr)` (the ONE
-/// production slab write — the CS-2 GOT-backstop anchor), then emit the
-/// `JitWrite` GotEvent. The GOT is the single source of truth for callable
-/// addresses (Decision 35 post-rollback). Object mode:
-/// `try_get_finalized_function` returns `None` (no runtime pointer before
-/// `finish()`), so the loop short-circuits without storing. Pure extraction —
-/// byte-identical.
+/// Step 5 (compile-to-module §8.2, §9.1.3): for each target in collection
+/// order, read its finalised code pointer once. When present and the target
+/// has a slot, store it (`got.store_slot`, the one production write of a
+/// freshly compiled address) and emit the `JitWrite` GotEvent. The same read
+/// completes the target's artefact, so the recorded address is the stored
+/// address by construction. Object mode has no pointer: every target still
+/// gets its entry, with `None`, and no slot is written. No failure path.
 ///
-/// The lifecycle-owner write (D41 #1 — `Code::Jit(Arc<Jit>)` via `write_code`)
-/// stays in the integration layer for now: backend receives a generic `&mut M:
-/// Module` and does not own the `Arc<Jit>`. int reads the GOT slot ptr backend
-/// wrote here + its own `Arc<Jit>` to construct `Code::Jit`. (S77 re-wire.)
-fn write_finalized_got_slots<M, C, L>(
+/// The lifecycle owner (`Code::Jit(Arc<Jit>)`) is the caller's: the backend
+/// receives a generic `&mut M: Module` and does not own the `Arc<Jit>`.
+fn publish_finalized_functions<M, C, L>(
     module: &M,
     module_path: &ModuleFullPath,
     symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+    targets: &[CodegenTarget<'_>],
     defns: &[Defn],
-    func_ids: &HashMap<Symbol, FuncId>,
+    bodies: Vec<BodyArtifacts>,
     unit_slots: &HashMap<Symbol, usize>,
-) where
+) -> HashMap<CallableTarget, FunctionArtifacts>
+where
     M: Module + CodeFinalizer,
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    for defn in defns {
-        let Some(&func_id) = func_ids.get(&defn.name) else {
+    let mut functions = HashMap::with_capacity(targets.len());
+    for ((target, defn), body) in targets.iter().zip(defns).zip(bodies) {
+        let ptr = module.try_get_finalized_function(body.func_id);
+        functions.insert(
+            target.target().clone(),
+            FunctionArtifacts {
+                target: target.target().clone(),
+                clif_ir: body.clif_ir,
+                code_size: body.code_size,
+                jit_address: ptr.map(|ptr| ptr as usize),
+            },
+        );
+        let Some(ptr) = ptr else {
             continue;
         };
-        let Some(ptr) = module.try_get_finalized_function(func_id) else {
-            // Object-mode path: no runtime pointer exists; capability is
-            // module-wide, so subsequent symbols also return None.
-            break;
-        };
 
-        // Write the finalised ptr into the entry's GOT slot.
         if let Some(&slot) = unit_slots.get(&defn.name) {
             if let Some(table) = symbol_tables.get(module_path) {
                 table.got.store_slot(slot, ptr);
@@ -1314,89 +1321,87 @@ fn write_finalized_got_slots<M, C, L>(
             );
         }
     }
+    functions
 }
 
 // =========================================================================
 // Free function — `produce_disasm` (S75 W2 — D41 rotation; FIXME 0221)
 // =========================================================================
 
-/// On-demand machine-code disassembly entry.
+/// Disassemble the body `code` was compiled for, on request (REPL `/disasm`).
 ///
-/// Invoked lazily by the integration layer when a REPL `/disasm <fn>` request
-/// arrives, NOT eagerly per-compile (disassembly is significantly more
-/// expensive than the CLIF capture that `CompilationArtifacts` carries
-/// unconditionally, so it is factored out of the always-created path).
+/// `code` is the [`FunctionArtifacts`] the caller received from
+/// [`compile_to_module`]; it carries the target it was compiled for, so the
+/// body may be a binding, an overload arm or a macro clause. The backend
+/// persists no size. The read happens only while that target's own live GOT
+/// slot holds `code`'s address; a zero code size returns empty text.
 ///
-/// Resolves `fq` to its symbol-table entry, reads the live post-compile code
-/// pointer from the entry's GOT slot (`got.load_slot`), reads `code_size`
-/// bytes at that address, and capstone-disassembles them for the host
-/// architecture.
+/// # Errors
 ///
-/// **The caller supplies `code_size`** (S75 W2 Finding-C correction): it was
-/// returned in the compile-time `CompilationArtifacts` and is passed back here.
-/// Backend does NOT re-derive `code_size` — `ModuleEntry::Def` does not persist
-/// it, and backend never sees int's `Introspection`. This is the on-demand
-/// disassembly path (REPL `/disasm`), much more expensive than CLIF capture, so
-/// factored out of the always-created `CompilationArtifacts`; production batch
-/// pays nothing. Works for both the JIT path and the cache-hit path because the
-/// GOT slot holds the live code address in both cases.
+/// [`CompilationError::SymbolNotCompilable`], naming the target's owner, when
+/// no installed code matches the request: the owner's module has no table,
+/// the table has no arm for the target, the arm has no slot (it is not
+/// concrete), `code` has no address (object mode), or the slot holds other
+/// code (`code` is stale). [`CompilationError::CodegenFailed`] when the host
+/// disassembler fails.
+///
+/// # Panics
+///
+/// When `code`'s target names no owner. Every artefact is built by
+/// [`compile_to_module`], which refuses an ownerless target before compiling,
+/// so this is a broken backend invariant, not a caller error.
 ///
 /// # Safety
 ///
-/// Reads `code_size` bytes at the GOT-slot address via `from_raw_parts`. The
-/// address is the live finalised code pointer the backend itself wrote, and the
-/// caller-supplied `code_size` is the byte length the backend reported for that
-/// same compilation — so the range `[ptr, ptr+code_size)` is in-bounds for the
-/// finalised machine-code allocation.
+/// Not an `unsafe fn`: the read rests on the slot check. `code`'s address and
+/// size are one compile's facts about one function, so the range is that
+/// function's code and trailing constants; the slot held that address at the
+/// check, so the code was installed, and installed or displaced code stays
+/// mapped while its retention owner holds it. Two residuals are asserted
+/// (compile-to-module §11.2): a GOT store into the module of the target's
+/// owner from another thread between the check and the read, and a freed
+/// compile's address reused for the same target with a different size.
 pub fn produce_disasm<C, L>(
-    fq: &cranelisp_types::FQSymbol,
-    code_size: usize,
+    code: &FunctionArtifacts,
     symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
 ) -> Result<String, CompilationError>
 where
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    let table =
-        symbol_tables
-            .get(&fq.module)
-            .ok_or_else(|| CompilationError::SymbolNotCompilable {
-                module: fq.module.clone(),
-                symbol: fq.symbol.clone(),
-            })?;
-    let entry =
-        table
-            .get(fq.symbol.as_ref())
-            .ok_or_else(|| CompilationError::SymbolNotCompilable {
-                module: fq.module.clone(),
-                symbol: fq.symbol.clone(),
-            })?;
-    let Some(slot) = entry.callable_got_slot() else {
-        return Err(CompilationError::SymbolNotCompilable {
-            module: fq.module.clone(),
-            symbol: fq.symbol.clone(),
-        });
+    let owner = callable_target_owner(&code.target).unwrap_or_else(|| {
+        panic!(
+            "produce_disasm: artefact target {:?} names no owner; compile_to_module \
+             refuses an ownerless target before publishing (compile-to-module §8, §11.1)",
+            code.target
+        )
+    });
+    let refuse = || CompilationError::SymbolNotCompilable {
+        module: owner.module.clone(),
+        symbol: owner.symbol.clone(),
     };
+    let table = symbol_tables.get(&owner.module).ok_or_else(refuse)?;
+    let slot = table
+        .callable_target(&code.target)
+        .and_then(callable_arm_slot)
+        .ok_or_else(refuse)?;
+    let address = code.jit_address.ok_or_else(refuse)?;
     let ptr = table.got.load_slot(slot);
-    if ptr.is_null() {
-        return Err(CompilationError::SymbolNotCompilable {
-            module: fq.module.clone(),
-            symbol: fq.symbol.clone(),
-        });
+    if ptr as usize != address {
+        return Err(refuse());
     }
-    if code_size == 0 {
+    if code.code_size == 0 {
         return Ok(String::new());
     }
 
-    // SAFETY: see the fn-level # Safety note — `ptr` is the live finalised code
-    // address backend wrote to the GOT slot; `code_size` is the byte length
-    // backend reported for that compilation.
-    let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(ptr, code_size) };
+    // SAFETY: see the fn-level # Safety note — the slot holds `address`, and
+    // `code_size` is the same compile's size for the function at `address`.
+    let code_bytes: &[u8] = unsafe { std::slice::from_raw_parts(ptr, code.code_size) };
     let runtime_addr = ptr as u64;
 
     disasm_host(code_bytes, runtime_addr).map_err(|cause| CompilationError::CodegenFailed {
-        module: fq.module.clone(),
-        symbol: fq.symbol.clone(),
+        module: owner.module.clone(),
+        symbol: owner.symbol.clone(),
         cause,
         location: ErrorLocation::from_span(Span::SYNTHETIC),
     })
@@ -1404,7 +1409,8 @@ where
 
 /// Disassemble `code_bytes` (at runtime virtual address `addr`) for the host
 /// architecture using capstone. Returns one `0xADDR\tmnemonic operands` line
-/// per instruction. The `#[cfg(target_arch)]` arms select the matching ISA;
+/// per instruction, with undecodable bytes (inline data) as `.byte` lines so
+/// the listing covers all of `code_bytes`. The `#[cfg(target_arch)]` arms select the matching ISA;
 /// architectures other than aarch64 / x86_64 return a typed error.
 fn disasm_host(code_bytes: &[u8], addr: u64) -> Result<String, String> {
     use capstone::prelude::*;
@@ -1435,7 +1441,13 @@ fn disasm_host(code_bytes: &[u8], addr: u64) -> Result<String, String> {
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
-        let cs = cs.map_err(|e| format!("capstone init failed: {e}"))?;
+        let mut cs = cs.map_err(|e| format!("capstone init failed: {e}"))?;
+        // Cranelift places constants inline (aarch64 `ldr x, <lit>; b` over the
+        // literal). Without skip-data capstone stops at the first word it
+        // cannot decode; with it, such words print as `.byte` lines and
+        // decoding resumes, still bounded by `code_bytes`.
+        cs.set_skipdata(true)
+            .map_err(|e| format!("capstone skip-data failed: {e}"))?;
         let insns = cs
             .disasm_all(code_bytes, addr)
             .map_err(|e| format!("capstone disassembly failed: {e}"))?;
@@ -1466,8 +1478,8 @@ fn disasm_host(code_bytes: &[u8], addr: u64) -> Result<String, String> {
 // (`CompileContext::arity_at`; S110 W3 replaced the deleted
 // `resolve_func_arity`).
 
-/// Compile a single defn into a module using FnCompiler, returning the
-/// per-symbol introspection artifacts captured during codegen.
+/// Compile a single defn into a module using FnCompiler, returning its
+/// body record. `render_clif` renders the CLIF text into the record.
 #[allow(clippy::too_many_arguments)]
 fn compile_defn_in_module<M, C, L>(
     defn: &Defn,
@@ -1478,9 +1490,9 @@ fn compile_defn_in_module<M, C, L>(
     func_ids: &HashMap<Symbol, FuncId>,
     compile_ctx: CompileContext<'_, C, L>,
     census: compiler::census::Frame,
-    capture_clif: bool,
+    render_clif: bool,
     glue: &mut drop_glue::DropGlueRegistry,
-) -> Result<FunctionArtifacts, CranelispError>
+) -> Result<BodyArtifacts, CranelispError>
 where
     M: Module,
     C: cranelisp_types::CodeStore,
@@ -1516,16 +1528,9 @@ where
         glue,
     )?;
 
-    // Capture CLIF IR text before define_function consumes the context — but
-    // only when the caller will consume it (FIXME 0325). When `capture_clif`
-    // is false the `func.display()` rendering + allocation is skipped and
-    // `clif_ir` stays empty; batch `--run`/`--link` with introspection off
-    // drops it unread, so the work is wasted there.
-    let clif_ir = if capture_clif {
-        format!("{}", func.display())
-    } else {
-        String::new()
-    };
+    // Render before define_function consumes the function; batch runs with
+    // introspection off skip the rendering (FIXME 0325).
+    let clif_ir = render_clif.then(|| format!("{}", func.display()));
 
     let mut ctx = cranelift::codegen::Context::for_function(func);
     // Disassembly is NOT captured in the always-created path (S70 Phase B
@@ -1541,14 +1546,21 @@ where
     // Capture code size from the compiled code.
     let code_size = ctx
         .compiled_code()
-        .map(|compiled| compiled.code_info().total_size)
+        .map(|compiled| compiled.code_info().total_size as usize)
         .unwrap_or(0);
 
-    Ok(FunctionArtifacts { clif_ir, code_size })
+    Ok(BodyArtifacts {
+        func_id,
+        clif_ir,
+        code_size,
+    })
 }
 
 #[cfg(test)]
 mod clif_dump_tests;
+
+#[cfg(test)]
+mod disasm_host_tests;
 
 // Shared harness for the relocated crate-root tests (FIXME 0495 step 1).
 #[cfg(test)]

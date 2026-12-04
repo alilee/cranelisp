@@ -20,12 +20,11 @@ use cranelisp_types::{ErrorLocation, LinkerSymbol, ModuleFullPath, Symbol};
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum CompilationError {
-    /// A name passed in `names` does not resolve to a compilable entry in
-    /// the symbol table. Indicates either a stale caller (the entry was
-    /// evicted between `defined_symbols()` and the call) or a contract
-    /// violation (caller passed a name that was never compilable —
-    /// e.g., `kind == Overloaded` or `ast: None`). This is the typed signal
-    /// for the Decision-37 failure mode.
+    /// No installed code matches the request. [`crate::produce_disasm`]
+    /// returns it, naming the owner of the artefact's target, when the owner's
+    /// module has no table, the table has no arm for the target, the arm has
+    /// no slot, the artefact has no address, or the slot holds other code.
+    /// A refusal of an overload arm or a macro clause names its owner.
     SymbolNotCompilable {
         module: ModuleFullPath,
         symbol: Symbol,
