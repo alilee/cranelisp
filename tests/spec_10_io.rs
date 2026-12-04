@@ -819,7 +819,7 @@ fn sequential_poll_leaf_output(second: &str) -> helpers::e2e::CrOutput {
 
 // A second force formerly reused the first force's completed poll state.
 // spec: spec/10-io.md §10.8.1 — each sequential force must suspend again, not reuse a completed timer.
-// defect: class=consuming-force locus=crates/cranelisp-intrinsics/src/io.rs::await_poll_node found=S125 owner=/dev
+// defect: class=consuming-force locus=crates/cranelisp-intrinsics/src/io.rs::await_poll_node found=S125 owner=/dev fixed=S126/961fdfac
 #[test]
 fn run_mode_reused_poll_leaf_suspends_on_each_sequential_force() {
     sequential_poll_leaf_output("io")
@@ -843,7 +843,7 @@ fn in_flight_poll_leaf_output(second: &str, capacity: u32) -> helpers::e2e::CrOu
 }
 
 // spec: spec/10-io.md §10.8.1, §10.12.4.1 items 2 and 4 — concurrent forces share the capacity-1 pool in source order.
-// defect: class=consuming-force locus=crates/cranelisp-intrinsics/src/io.rs::await_poll_node found=S125 owner=/dev
+// defect: class=consuming-force locus=crates/cranelisp-intrinsics/src/io.rs::await_poll_node found=S125 owner=/dev fixed=S126/961fdfac
 #[test]
 fn run_mode_reused_poll_leaf_in_flight_capacity_one_serialises() {
     in_flight_poll_leaf_output("io", 1)

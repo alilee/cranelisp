@@ -98,28 +98,29 @@ fn s126_assert_operator_result(name: &str, expression: &str, mode: &str) {
 }
 
 // spec: spec/07-traits.md §7.5, §7.6 — operator symbols are ordinary function names.
-// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+// The former spelling map is gone; operator values use ordinary value lowering.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_operator_global_value_run_calls_own_body() {
     s126_assert_operator_result("+", "(let [f +] (f 10 2))", "run");
 }
 
 // spec: spec/07-traits.md §7.5, §7.6 — operator symbols are ordinary function names.
-// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_operator_global_value_link_calls_own_body() {
     s126_assert_operator_result("+", "(let [f +] (f 10 2))", "link");
 }
 
 // spec: spec/07-traits.md §7.5, §7.6 — operator symbols are ordinary function names.
-// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_operator_global_value_repl_calls_own_body() {
     s126_assert_operator_result("+", "(let [f +] (f 10 2))", "repl");
 }
 
 // spec: spec/07-traits.md §7.5, §7.6 — no operator spelling replaces a global's body.
-// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_operator_global_value_all_ten_spellings_call_own_body() {
     let mut failures = Vec::new();
@@ -137,7 +138,7 @@ fn s126_operator_global_value_all_ten_spellings_call_own_body() {
 }
 
 // spec: spec/07-traits.md §7.5, §7.6 — a global operator retains its declared argument types.
-// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_operator_global_string_value_calls_own_body() {
     s126_operator_output("+", "String", "(let [f +] (f \"ab\" \"cd\"))", "run").assert_exit(42);

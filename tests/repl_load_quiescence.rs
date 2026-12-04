@@ -70,7 +70,8 @@ fn child_load_session(child: &str, expected: &str) {
 
 // spec: spec/09-macros.md §9.3; repl/spec/03-slash-commands.md §3.7;
 // design/int/int.md §7.1 — condition 30a, no load in flight at execution.
-// defect: class=shared-state-write-race locus=src/scheduler.rs::wait_cached_loads_settled found=S126 owner=/dev
+// The repaired scheduler gate is now named wait_execution_ready.
+// defect: class=shared-state-write-race locus=src/scheduler.rs::wait_cached_loads_settled found=S126 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_declared_child_macro_mem_is_settled_before_code_turn_returns() {
     child_load_session(

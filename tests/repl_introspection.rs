@@ -2526,7 +2526,7 @@ fn s126_per_function_introspection(single: bool) {
 }
 
 // spec: repl/spec/03-slash-commands.md §3.1, §3.6 — C-INTRO-PER-FN, condition 45.
-// defect: class=aggregate-as-member locus=src/worker.rs::record_compiled_artifacts found=S126 owner=/dev
+// defect: class=aggregate-as-member locus=src/worker.rs::record_compiled_artifacts found=S126 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_intro_per_fn_neg_no_batch_aggregate() {
     s126_per_function_introspection(false);
@@ -2549,7 +2549,7 @@ const S126_DISASM_SETUP: &str =
     "(import [one []])\n(one/aa 1)\n(defn aa [:primitives/Int n] (primitives/mul-i64 n 9))\n";
 
 // spec: repl/spec/03-slash-commands.md §3.10, §3.1 — C-DISASM-QUALIFIED, condition 46.
-// defect: class=wrong-scope-lookup locus=src/repl/commands.rs::handle_disasm found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=src/repl/commands.rs::handle_disasm found=S126 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_disasm_qualified_neg_no_wrong_scope() {
     let out = s126_qualified_disasm_fixture()
@@ -6805,7 +6805,7 @@ fn s126_assert_own_home_clif(response: &str, constant: i32) {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 3.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_own_home_sig_selects_only_local() {
     let out = s126_own_home_fixture()
@@ -6816,7 +6816,7 @@ fn s126_own_home_sig_selects_only_local() {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 4.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_own_home_clif_selects_only_local() {
     let out = s126_own_home_fixture()
@@ -6864,7 +6864,7 @@ fn s126_own_home_paste_clif(name: &str, constant: i32) {
 }
 
 // spec: repl/spec/03-slash-commands.md §3.10; spec/08-modules.md §8.6.5 rule 1 — condition 47 clause 5, local paste.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_own_home_clif_refusal_local_line_pastes() {
     s126_own_home_paste_clif("user/f", 9);
@@ -6877,7 +6877,7 @@ fn s126_own_home_clif_refusal_imported_line_pastes() {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 6.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_own_home_disasm_selects_only_local() {
     let out = s126_own_home_fixture()

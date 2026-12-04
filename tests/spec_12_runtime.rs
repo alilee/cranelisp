@@ -2438,35 +2438,35 @@ fn assert_stack_exhaustion_report(mode: &str) {
 
 // Before S126, exhaustion could end without the specified cause report.
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5 — T-STACK run
-// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
+// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s125_stack_exhaustion_run_reports_stack_exhausted() {
     assert_stack_exhaustion_report("run");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5; §12.7.4.1 — T-STACK REPL
-// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
+// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s125_stack_exhaustion_repl_reports_stack_exhausted() {
     assert_stack_exhaustion_report("repl");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5; spec/09-macros.md §9.12 — T-STACK macro clause
-// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
+// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s125_stack_exhaustion_macro_clause_reports_stack_exhausted() {
     assert_stack_exhaustion_report("macro");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5 — T-STACK linked startup
-// defect: class=missing-runtime-check locus=crates/cranelisp-exe-bundle/src/lib.rs found=S125 owner=/dev
+// defect: class=missing-runtime-check locus=crates/cranelisp-exe-bundle/src/lib.rs found=S125 owner=/dev fixed=S126/5201b93c
 #[test]
 fn s125_stack_exhaustion_link_reports_stack_exhausted() {
     assert_stack_exhaustion_report("link");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5 — T-STACK after a platform force
-// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
+// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s125_stack_exhaustion_after_platform_print_reports_stack_exhausted() {
     assert_stack_exhaustion_report("platform");

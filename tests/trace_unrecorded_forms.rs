@@ -454,21 +454,21 @@ fn reenter(mode: &str, case: &str) {
 
 // Re-entering the same site formerly overwrote its saved wrapper slots.
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER subject.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_subject_run() {
     reenter("run", "subject");
 }
 
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER subject.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_subject_link() {
     reenter("link", "subject");
 }
 
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER subject.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_subject_repl() {
     reenter("repl", "subject");
@@ -511,28 +511,28 @@ fn s126_trace_reenter_twin_repl() {
 }
 
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER reuse.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_reuse_run() {
     reenter("run", "reuse");
 }
 
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER reuse.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_reuse_link() {
     reenter("link", "reuse");
 }
 
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER reuse.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_reuse_repl() {
     reenter("repl", "reuse");
 }
 
 // spec: spec/04-expressions.md §4.12.5; spec/12-runtime.md §12.3.1 — C-REENTER balance.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_balance_run() {
     // Require the subject's value before reading allocator counters: an abort
@@ -574,7 +574,7 @@ const REENTER_FOREIGN: &str = r#"
 "#;
 
 // spec: spec/04-expressions.md §4.12.5; §4.12.6 — C-REENTER another thread.
-// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev
+// defect: class=activation-state-overwrite locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace found=S126 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s126_trace_reenter_other_thread_run() {
     assert!(std::thread::available_parallelism().unwrap().get() >= 2);

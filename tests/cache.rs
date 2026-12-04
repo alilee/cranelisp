@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime};
 use helpers::e2e::Cranelisp;
 
 // spec: design/int/int.md §7.6.5; §7.6.3 — C-IMPORTER-BEFORE-REGEN (condition 33)
-// defect: class=artifact-underkey locus=src/cache/dependency_record.rs::ModuleSources::current_key found=S126 owner=/dev
+// defect: class=artifact-underkey locus=src/cache/dependency_record.rs::ModuleSources::current_key found=S126 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_importer_cached_before_byte_identical_regeneration_keeps_call_valid() {
     for regenerate in [false, true] {
@@ -3820,7 +3820,7 @@ fn s126_macro_warm(cr: Cranelisp, modules: &[&str]) {
 }
 
 // spec: spec/09-macros.md §9; design/int/int.md §7.1 — Load before clause execution (R-MACRO-WARM)
-// defect: class=null-got-slot locus=src/process_form/macro_resolution.rs::SymbolTableMacroResolver::recognize found=S126 owner=/dev
+// defect: class=null-got-slot locus=src/process_form/macro_resolution.rs::SymbolTableMacroResolver::recognize found=S126 owner=/dev fixed=S126/fe06faba
 // Attribution: tests/plan/s126-evidence-delta.md §27.8.
 // Cold and --no-cache are controls; the warm expansion must not fault.
 #[test]
@@ -3860,7 +3860,7 @@ fn s126_macro_warm_cross_module_expansion() {
 }
 
 // spec: spec/09-macros.md §9; design/int/int.md §7.1 — Load before clause execution (R-MACRO-WARM transitive twin)
-// defect: class=null-got-slot locus=src/process_form/macro_resolution.rs::SymbolTableMacroResolver::recognize found=S126 owner=/dev
+// defect: class=null-got-slot locus=src/process_form/macro_resolution.rs::SymbolTableMacroResolver::recognize found=S126 owner=/dev fixed=S126/fe06faba
 // Attribution: tests/plan/s126-evidence-delta.md §27.8.
 #[test]
 fn s126_macro_warm_transitive_cross_module_expansion() {

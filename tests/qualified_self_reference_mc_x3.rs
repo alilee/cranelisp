@@ -235,7 +235,7 @@ fn s126_own_home_fixture() -> Cranelisp {
 const S126_OWN_HOME_SETUP: &str = "(import [m [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n";
 
 // spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 clause 1.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_own_home_qualified_repl_selects_local() {
     s126_own_home_fixture()
@@ -247,7 +247,7 @@ fn s126_own_home_qualified_repl_selects_local() {
 }
 
 // spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 clause 2, staged same-cluster definition.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_own_home_qualified_run_selects_staged_local() {
     s126_own_home_fixture()
@@ -318,7 +318,7 @@ fn s126_own_home_dotted_fixture() -> Cranelisp {
 const S126_OWN_HOME_DOTTED_LOCAL: &str = "(deftype T (MkT [:primitives/Int x]))\n";
 
 // spec: spec/08-modules.md §8.6.5 rule 1 — a self-qualified dotted constructor selects the local parent despite an imported T (S126 §31.2 A).
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev fixed=S126/571c6cd9
 #[test]
 fn s126_own_home_dotted_run_selects_local_parent() {
     s126_own_home_dotted_fixture()
@@ -336,7 +336,7 @@ fn s126_own_home_dotted_run_selects_local_parent() {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1 — a self-qualified dotted constructor selects the local parent despite an imported T (S126 §31.2 A).
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev fixed=S126/571c6cd9
 #[test]
 fn s126_own_home_dotted_repl_selects_local_parent() {
     s126_own_home_dotted_fixture()
@@ -418,7 +418,7 @@ fn s126_own_home_parameter_repl(binder: &str) -> helpers::e2e::CrOutput {
 }
 
 // spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named fn parameter under --run.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev fixed=S126/571c6cd9
 #[test]
 fn s126_own_home_parameter_shadow_run_selects_module_function() {
     s126_own_home_binder_run(
@@ -430,7 +430,7 @@ fn s126_own_home_parameter_shadow_run_selects_module_function() {
 }
 
 // spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named fn parameter in the REPL.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev fixed=S126/571c6cd9
 #[test]
 fn s126_own_home_parameter_shadow_repl_selects_module_function() {
     s126_own_home_parameter_repl("f")
@@ -442,7 +442,7 @@ fn s126_own_home_parameter_shadow_repl_selects_module_function() {
 }
 
 // spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named let binder.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev fixed=S126/571c6cd9
 #[test]
 fn s126_own_home_let_shadow_run_selects_module_function() {
     s126_own_home_binder_run(
@@ -454,7 +454,7 @@ fn s126_own_home_let_shadow_run_selects_module_function() {
 }
 
 // spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named match binder.
-// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev fixed=S126/571c6cd9
 #[test]
 fn s126_own_home_match_shadow_run_selects_module_function() {
     s126_own_home_binder_run(
@@ -510,7 +510,7 @@ fn s126_own_home_match_renamed_run_control() {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1 — an import alone does not define user/f (S126 §32.3).
-// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_import_only_neg_qualified_repl_value_is_undefined() {
     let out = s126_own_home_fixture()
@@ -527,7 +527,7 @@ fn s126_import_only_neg_qualified_repl_value_is_undefined() {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1 — an import alone does not define user/f under --run (S126 §32.3).
-// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_import_only_neg_qualified_run_is_undefined() {
     let out = s126_own_home_fixture()
@@ -544,7 +544,7 @@ fn s126_import_only_neg_qualified_run_is_undefined() {
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1 — /sig must not expose an import as user/f (S126 §32.3).
-// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
 #[test]
 fn s126_import_only_neg_qualified_sig_is_undefined() {
     let out = s126_own_home_fixture()
@@ -635,4 +635,70 @@ fn s126_own_home_dotted_pattern_run_selects_local_parent() {
             out.assert_stderr_contains("type mismatch: m/T vs prog/T");
         }
     }
+}
+
+fn s126_definition_export_fixture(definition: &str) -> Cranelisp {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file("m.cl", "(defn f [] 23)\n")
+        .file("x.cl", &format!("{definition}(export [m [f]])\n"))
+}
+
+fn s126_assert_definition_export_refused(out: &helpers::e2e::CrOutput) {
+    let diagnostic = format!("{}{}", out.stdout, out.stderr);
+    let lower = diagnostic.to_lowercase();
+    assert!(
+        lower.contains("error")
+            && lower.contains('f')
+            && (lower.contains("export") || lower.contains("conflict") || lower.contains("already defined")),
+        "a private definition of x/f beside an export of m/f must receive a compile-time definition/export diagnostic; status={}; got:\n{diagnostic}",
+        out.status
+    );
+}
+
+// spec: spec/08-modules.md §8.6.4 — a private definition cannot share its name with an export of a different canonical declaration.
+// defect: class=silent-accept locus=src/imports.rs::install_exports found=S126 owner=/dev
+#[test]
+fn s126_definition_export_private_conflict_run_refused() {
+    let out = s126_definition_export_fixture("(defn- f [] 11)\n")
+        .user("(defn main [] (primitives/pure (x/f)))\n")
+        .run("user.cl")
+        .output();
+    s126_assert_definition_export_refused(&out);
+    out.assert_exit(1);
+}
+
+// spec: spec/08-modules.md §8.6.4 — the REPL must refuse a module with a private definition and a different exported f.
+// defect: class=silent-accept locus=src/imports.rs::install_exports found=S126 owner=/dev
+#[test]
+fn s126_definition_export_private_conflict_repl_refused() {
+    let out = s126_definition_export_fixture("(defn- f [] 11)\n")
+        .stdin("(x/f)\n")
+        .output()
+        .assert_ok();
+    s126_assert_definition_export_refused(&out);
+    out.assert_stdout_does_not_contain(":primitives/Int 23");
+}
+
+// spec: spec/08-modules.md §8.6.4 — an export without a same-name local definition remains valid under --run.
+#[test]
+fn s126_definition_export_without_definition_run_control() {
+    s126_definition_export_fixture("")
+        .user("(defn main [] (primitives/pure (x/f)))\n")
+        .run("user.cl")
+        .output()
+        .assert_exit(23)
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.4 — an export without a same-name local definition remains valid in the REPL.
+#[test]
+fn s126_definition_export_without_definition_repl_control() {
+    s126_definition_export_fixture("")
+        .stdin("(x/f)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 23")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
 }

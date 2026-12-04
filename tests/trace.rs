@@ -1394,7 +1394,7 @@ fn s124_prelude_child_trace(mode: &str, prelude_function: bool) {
 
 // A first launch formerly omitted p/f; restored launches already recorded it.
 // spec: spec/04-expressions.md §4.12.3; spec/08-modules.md §8.8.1 — REPRO-1087 subject
-// defect: class=enumeration-miss locus=src/cache/dependency_record.rs::covered_set found=S124 owner=/dev
+// defect: class=enumeration-miss locus=src/cache/dependency_record.rs::covered_set found=S124 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s124_1087_subject_run_first_launch() {
     let cold = s124_trace_invoke(s124_prelude_child_fixture(false), "run");
@@ -1743,7 +1743,7 @@ fn s124_mixed_restore_trace(remove_dependency_object: bool, launches: usize) {
 // The publication race is guarded by src/worker/tests.rs::covered_set_at_planning's
 // a_member_publishing_after_the_table_copy_is_a_gap and its control.
 // spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9
-// defect: class=shared-state-write-race locus=src/worker.rs::plan_staging_commit_inner found=S124 owner=/dev
+// defect: class=shared-state-write-race locus=src/worker.rs::plan_staging_commit_inner found=S124 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s124_1090_mixed_restore_subject() {
     s124_mixed_restore_trace(true, 10);
@@ -2362,7 +2362,7 @@ fn s126_trace_mark_repl() {
 
 // A first REPL launch formerly omitted p/f before the owed recompile ran.
 // spec: spec/04-expressions.md §4.12.3 — C-1087-REPL, condition 28.
-// defect: class=enumeration-miss locus=src/cache/dependency_record.rs::covered_set found=S124 owner=/dev
+// defect: class=enumeration-miss locus=src/cache/dependency_record.rs::covered_set found=S124 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_1087_subject_repl_first_launch() {
     let out = s124_trace_invoke(s124_prelude_child_fixture(false), "repl");
@@ -2414,7 +2414,7 @@ fn s126_clif_current(prelude_function: bool) {
 }
 
 // spec: repl/spec/03-slash-commands.md §3.1 — C-CLIF-CURRENT, condition 43: /clif shows the code currently running after a recompile.
-// defect: class=partial-record-update locus=src/trace_recompile.rs::compile_from_view found=S126 owner=/dev
+// defect: class=partial-record-update locus=src/trace_recompile.rs::compile_from_view found=S126 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_clif_current_neg_no_superseded_recompile() {
     s126_clif_current(false);
@@ -2428,7 +2428,7 @@ fn s126_clif_current_prelude_control() {
 
 // The trace-bearing control fixture emits an inline literal on aarch64.
 // spec: repl/spec/03-slash-commands.md §3.1 — C-DISASM-WHOLE, condition 44: /disasm shows the whole function through ret.
-// defect: class=decode-stops-on-data locus=crates/cranelisp-backend/src/lib.rs::disasm_host found=S126 owner=/dev
+// defect: class=decode-stops-on-data locus=crates/cranelisp-backend/src/lib.rs::disasm_host found=S126 owner=/dev fixed=S126/d9f9515a
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn s126_disasm_whole_neg_not_truncated_at_inline_literal() {

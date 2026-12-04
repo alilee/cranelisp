@@ -43,21 +43,21 @@ fn assert_substring_completes(n: i32, mode: &str) {
 
 // The former byte-indexed host slice aborted inside a multibyte character.
 // spec: spec/12-runtime.md §12.7 — primitives must not crash the process.
-// defect: class=host-abort-in-primitive locus=crates/cranelisp-primitives/src/string.rs::str_substring found=S126 owner=/dev
+// defect: class=host-abort-in-primitive locus=crates/cranelisp-primitives/src/string.rs::str_substring found=S126 owner=/dev fixed=S126/57ce244a
 #[test]
 fn s126_substring_unicode_run_does_not_abort() {
     assert_substring_completes(1, "run");
 }
 
 // spec: spec/12-runtime.md §12.7 — primitives must not crash the process.
-// defect: class=host-abort-in-primitive locus=crates/cranelisp-primitives/src/string.rs::str_substring found=S126 owner=/dev
+// defect: class=host-abort-in-primitive locus=crates/cranelisp-primitives/src/string.rs::str_substring found=S126 owner=/dev fixed=S126/57ce244a
 #[test]
 fn s126_substring_unicode_link_does_not_abort() {
     assert_substring_completes(1, "link");
 }
 
 // spec: spec/12-runtime.md §12.7 — a primitive call leaves the REPL usable.
-// defect: class=host-abort-in-primitive locus=crates/cranelisp-primitives/src/string.rs::str_substring found=S126 owner=/dev
+// defect: class=host-abort-in-primitive locus=crates/cranelisp-primitives/src/string.rs::str_substring found=S126 owner=/dev fixed=S126/57ce244a
 #[test]
 fn s126_substring_unicode_repl_delivers_later_result() {
     assert_substring_completes(1, "repl");

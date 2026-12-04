@@ -2415,7 +2415,8 @@ fn s125_1036_cold_written_location() {
 }
 
 // spec: repl/spec.md §5.5, §16.6
-// defect: class=error-swallow locus=crates/cranelisp-backend/src/cache/serialize.rs found=S125 owner=/dev
+// Written origins now travel through SymbolTable::written_origin.
+// defect: class=error-swallow locus=crates/cranelisp-backend/src/cache/serialize.rs found=S125 owner=/dev fixed=S126/d9f9515a
 #[test]
 fn s125_1036_cached_written_location() {
     let cr = Cranelisp::new()
@@ -2474,7 +2475,7 @@ fn s125_1036_cached_written_location() {
 }
 
 // spec: repl/spec.md §5.5; design/int/int.md §7.6.5 — regenerated and restored diagnostics locate the triggering written form
-// defect: class=partial-record-update locus=src/session_v4/lifecycle.rs::write_backing_file found=S126 owner=/dev
+// defect: class=partial-record-update locus=src/session_v4/lifecycle.rs::write_backing_file found=S126 owner=/dev fixed=S126/fe06faba
 #[test]
 fn s126_meta_span_after_repl_backing_file_rewrite() {
     let original =

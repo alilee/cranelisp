@@ -697,7 +697,7 @@ fn race_loser_logging_effect_cancelled_permit_reused_by_trailing_effect() {
 
 // Losing launched work formerly outlived cancellation in these three subjects.
 // spec: spec/10-io.md §10.12.7
-// defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev
+// defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s124_0977_race() {
     run_prog(r#"(platform poll-pool)
@@ -709,7 +709,7 @@ fn s124_0977_race() {
 }
 
 // spec: spec/10-io.md §10.12.7
-// defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev
+// defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s124_0977_select() {
     run_prog(r#"(platform poll-pool)
@@ -754,7 +754,7 @@ fn s124_0977_inline_control() {
 }
 
 // spec: spec/10-io.md §10.12.7
-// defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev
+// defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev fixed=S126/961fdfac
 #[test]
 fn s124_0977_timeout() {
     run_prog(r#"(platform poll-pool)
