@@ -375,7 +375,7 @@ fn test_batch_mono_no_constrained_fns_produces_empty() {
 //     stops over-unifying the accumulator var.
 #[test]
 fn fold_polymorphic_accumulator_does_not_over_unify() {
-    let mut tc = tc_with_prims();
+    let mut tc = tc_with_prims_and_option();
     // tc_with_prims glob-imports `primitives` into `test`, so add-i64,
     // ge-i64, vec-len, vec-get, vec-push resolve as bare names — no
     // `(import ...)` form needed (and no stdlib dependency).
@@ -383,7 +383,7 @@ fn fold_polymorphic_accumulator_does_not_over_unify() {
         (defn reduce [f init v] (reduce-loop f init v (vec-len v) 0))\n\
         (defn reduce-loop [f acc v :primitives/Int len :primitives/Int i]\n  \
           (if (ge-i64 i len) acc\n    \
-            (reduce-loop f (f acc (vec-get v i)) v len (add-i64 i 1))))\n\
+            (reduce-loop f (match (vec-get v i) [(Some x) (f acc x) None acc]) v len (add-i64 i 1))))\n\
         (defn collect [vv] (reduce vec-push [] vv))";
     let sexps = cranelisp_frontend::parse(src).expect("parse");
     let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
@@ -543,14 +543,14 @@ fn fold_polymorphic_accumulator_does_not_over_unify() {
 //   pins the end-to-end value (`(reduce add-i64 0 [1 2 3])` => 6).
 #[test]
 fn forward_reference_polymorphic_call_creates_mono_variant() {
-    let mut tc = tc_with_prims();
+    let mut tc = tc_with_prims_and_option();
     // FORWARD reference: `reduce` is defined BEFORE the helper it calls
     // (`reduce-loop`). Plus a concrete caller `main` that folds with Int.
     let src = "\
         (defn reduce [f init v] (reduce-loop f init v (vec-len v) 0))\n\
         (defn reduce-loop [f acc v :primitives/Int len :primitives/Int i]\n  \
           (if (ge-i64 i len) acc\n    \
-            (reduce-loop f (f acc (vec-get v i)) v len (add-i64 i 1))))\n\
+            (reduce-loop f (match (vec-get v i) [(Some x) (f acc x) None acc]) v len (add-i64 i 1))))\n\
         (defn main [] (reduce add-i64 0 [1 2 3]))";
     let sexps = cranelisp_frontend::parse(src).expect("parse");
     let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
@@ -626,13 +626,13 @@ fn forward_reference_polymorphic_call_creates_mono_variant() {
 //   ambiguity TypeError instead of being swallowed).
 #[test]
 fn fold_helper_mints_only_concrete_instance_no_partial() {
-    let mut tc = tc_with_prims();
+    let mut tc = tc_with_prims_and_option();
     // The 0344 fold shape with a CONCRETE caller `main` (Int accumulator).
     let src = "\
         (defn reduce [f init v] (reduce-loop f init v (vec-len v) 0))\n\
         (defn reduce-loop [f acc v :primitives/Int len :primitives/Int i]\n  \
           (if (ge-i64 i len) acc\n    \
-            (reduce-loop f (f acc (vec-get v i)) v len (add-i64 i 1))))\n\
+            (reduce-loop f (match (vec-get v i) [(Some x) (f acc x) None acc]) v len (add-i64 i 1))))\n\
         (defn main [] (reduce add-i64 0 [1 2 3]))";
     let sexps = cranelisp_frontend::parse(src).expect("parse");
     let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");

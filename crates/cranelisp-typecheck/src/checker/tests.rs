@@ -2678,3 +2678,45 @@ fn type_def_by_identity_reads_the_key_under_a_contested_spelling() {
         "a key holding a sum constructor is not a type"
     );
 }
+
+// spec: spec/08-modules.md §8.6.1; design/typecheck/typecheck.md §3.7 "The
+// binder check" — a module-qualified reference whose recorded verdict is a
+// lexical binder is a located error. A bare spelling with a `Local` verdict
+// and a qualified spelling with a `Global` verdict both pass.
+#[test]
+fn qualified_reference_with_local_verdict_is_refused() {
+    let mut tf = tf();
+    tf.set_current_module(ModuleFullPath::from("test"));
+    let local_site = Span::new(10, 16);
+    let global_site = Span::new(20, 26);
+    tf.state.method_resolutions.var_refs.insert(
+        local_site,
+        VarRef::Local {
+            binder: Symbol::from("f"),
+            binding_span: Span::new(0, 30),
+        },
+    );
+    tf.state.method_resolutions.var_refs.insert(
+        global_site,
+        VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("test"),
+            symbol: Symbol::from("f"),
+        }),
+    );
+    let env = tf.env();
+    let err = env
+        .refuse_qualified_local_verdict(&tf.state, "test/f", local_site)
+        .expect_err("a qualified spelling recorded as a binder must be refused");
+    assert!(
+        err.message().contains("'test/f'") && err.message().contains("local binder 'f'"),
+        "got {err}"
+    );
+    assert!(matches!(
+        err,
+        CranelispError::TypeError { location, .. } if location.span == local_site
+    ));
+    env.refuse_qualified_local_verdict(&tf.state, "f", local_site)
+        .expect("a bare spelling may name a binder");
+    env.refuse_qualified_local_verdict(&tf.state, "test/f", global_site)
+        .expect("a qualified spelling naming the declaration passes");
+}

@@ -1037,7 +1037,7 @@ fn cross_module_polymorphic_result_hops_monomorphise_with_concrete_result_type()
 //   0344 writeback froze `vreduce`).
 #[test]
 fn u_c1_fold_bodied_scheme_ties_result_to_params() {
-    let mut tc = tc_with_prims();
+    let mut tc = tc_with_prims_and_option();
     check_src(&mut tc, FOLD_SRC);
 
     let scheme = tc
@@ -1093,7 +1093,7 @@ fn u_c1_fold_bodied_scheme_ties_result_to_params() {
 //   result at instantiation, so the mono scheme becomes concrete.
 #[test]
 fn u_c2_minted_mono_scheme_return_is_concrete() {
-    let mut tc = tc_with_prims();
+    let mut tc = tc_with_prims_and_option();
     check_src(
         &mut tc,
         &format!("{FOLD_SRC}\n(defn usec [] (vconcat [1 2] [3 4]))"),

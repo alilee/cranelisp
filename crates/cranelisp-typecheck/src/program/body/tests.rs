@@ -20,6 +20,10 @@ fn sentinel_body_frame(module: &ModuleFullPath) -> crate::checker::BodyFrame {
             name: Symbol::from("outer-recursion"),
             frame: 0,
         }),
+        definition: Some(FQSymbol {
+            module: module.clone(),
+            symbol: Symbol::from("outer-recursion"),
+        }),
         pending_name_uses: vec![crate::candidate_selection::PendingNameUse {
             written_name: Symbol::from("outer-name"),
             source_span: Span::new(80, 81),
@@ -1177,83 +1181,45 @@ fn harvest_error_if_branches_type_mismatch_string_int() {
     assert_check_rejects("(defn main [] (if true \"hello\" 42))");
 }
 
-// spec: spec/04-scoping.md §4.6 + S113 0655 (ruling (a)) — a self-qualified
-// reference `test/helper` is another spelling of the bare `helper` and is
-// therefore SUBJECT to lexical shadowing: a `let`-bound local `helper`
-// shadows the module `helper`, so `test/helper` resolves to the LET-LOCAL.
-// FAILING-FIRST: without the Var-entry normalization, `test/helper` resolved
-// through the qualified leg to the MODULE `helper` (`(Fn [c] Bool)`), making
-// `caller` return `Bool`; with it, the identity let-local wins and `caller`
-// is the identity `(Fn [a] a)`.
+// spec: spec/08-modules.md §8.6.1; S126 ruling "own-module qualified names are
+// canonical" — a `let` binder named `helper` does not capture `test/helper`:
+// the qualified name is the module's `helper` (returns Bool), so `caller`
+// returns Bool. Capture by the identity binder would return Int.
 #[test]
-fn self_qualified_ref_let_shadow_wins_sec_4_6() {
+fn self_qualified_ref_let_binder_does_not_capture_sec_8_6_1() {
     let mut tc = tc_with_prims();
-    let src = "(defn helper [y] true)\n\
-               (defn caller [x] (let [helper (fn [z] z)] (test/helper x)))";
-    let sexps = cranelisp_frontend::parse(src).expect("parse");
-    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
-    tc.check_program_self(&program)
-        .expect("a self-qualified ref under a let-shadow MUST type-check");
-    let table = tc.symbol_table();
-    let Some(scheme) = table
-        .get("caller")
-        .and_then(Binding::callable)
-        .map(|c| &c.arm.scheme)
-    else {
-        panic!("caller not found");
-    };
-    match &scheme.ty {
-        Type::Fn(params, ret) => {
-            assert_eq!(params.len(), 1);
-            assert_eq!(
-                params[0], **ret,
-                "§4.6: the let-shadowed `test/helper` MUST resolve to the \
-                 identity let-local (ret == param), NOT the module `helper` \
-                 which returns Bool; got {:?}",
-                scheme.ty
-            );
-        }
-        other => panic!("expected caller: (Fn [a] a); got {other:?}"),
-    }
+    check_src(
+        &mut tc,
+        "(defn helper [:primitives/Int y] :primitives/Bool true)\n\
+         (defn caller [:primitives/Int x] (let [helper (fn [:primitives/Int z] z)] (test/helper x)))",
+    );
+    assert_eq!(return_type_of(&tc, "caller"), Type::Bool);
+    assert_eq!(
+        var_resolutions_named(&tc, "caller", "test/helper"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "helper"))],
+    );
 }
 
-// spec: spec/04-scoping.md §4.6 + S113 0655 (ruling (a)) — the same §4.6
-// shadow rule for a MATCH-arm binding: a var-pattern `helper` binds the
-// scrutinee, and the self-qualified `test/helper` in the arm body resolves to
-// that binding (the whole-value pattern var), NOT the module `helper`.
-// FAILING-FIRST: without normalization `test/helper` typed as the module
-// `helper` `(Fn [c] Bool)` → `caller: (Fn [a] (Fn [c] Bool))`; with it the arm
-// binding wins → `caller: (Fn [a] a)`.
+// spec: spec/08-modules.md §8.6.1; S126 ruling "own-module qualified names are
+// canonical" — the match-arm twin: a whole-value pattern binder `helper` does
+// not capture `test/helper` in value position, so `caller` returns the module
+// function `(Fn [Int] Bool)`, not the Int scrutinee.
 #[test]
-fn self_qualified_ref_match_arm_shadow_wins_sec_4_6() {
+fn self_qualified_ref_match_arm_binder_does_not_capture_sec_8_6_1() {
     let mut tc = tc_with_prims();
-    let src = "(defn helper [y] true)\n\
-               (defn caller [x] (match x [helper test/helper]))";
-    let sexps = cranelisp_frontend::parse(src).expect("parse");
-    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
-    tc.check_program_self(&program)
-        .expect("a self-qualified ref under a match-arm shadow MUST type-check");
-    let table = tc.symbol_table();
-    let Some(scheme) = table
-        .get("caller")
-        .and_then(Binding::callable)
-        .map(|c| &c.arm.scheme)
-    else {
-        panic!("caller not found");
-    };
-    match &scheme.ty {
-        Type::Fn(params, ret) => {
-            assert_eq!(params.len(), 1);
-            assert_eq!(
-                params[0], **ret,
-                "§4.6: the match-arm-bound `test/helper` MUST resolve to the \
-                 whole-value pattern binding (ret == param), NOT the module \
-                 `helper`; got {:?}",
-                scheme.ty
-            );
-        }
-        other => panic!("expected caller: (Fn [a] a); got {other:?}"),
-    }
+    check_src(
+        &mut tc,
+        "(defn helper [:primitives/Int y] :primitives/Bool true)\n\
+         (defn caller [:primitives/Int x] (match x [helper test/helper]))",
+    );
+    assert_eq!(
+        return_type_of(&tc, "caller"),
+        Type::Fn(vec![Type::Int], Box::new(Type::Bool))
+    );
+    assert_eq!(
+        var_resolutions_named(&tc, "caller", "test/helper"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "helper"))],
+    );
 }
 
 // spec: spec/08-modules.md §8.6.6 + S113 0655 (ruling (a)) — an UNSHADOWED
@@ -1302,4 +1268,472 @@ fn self_qualified_defn_body_self_call_type_checks() {
         }
         other => panic!("expected qloop: (Fn [a] Int); got {other:?}"),
     }
+}
+
+/// Check `src` in module `m` (with `f` public there), then make `test` the
+/// current module with `m/f` imported — the condition 47 world: an own-module
+/// `f` and an imported `f` share one spelling. The exposure is private, as
+/// `(import [m [f]])` installs it; `seed_specific_import` exposes publicly,
+/// which is an export and would answer `test/f` (§8.6.5 rule 1).
+fn tc_with_imported_f(imported_f: &str) -> TestFixture {
+    let mut tc = tc_with_prims();
+    tc.set_current_module(ModuleFullPath::from("m"));
+    check_src(&mut tc, imported_f);
+    tc.clear_transient_state();
+    tc.set_current_module(ModuleFullPath::from("test"));
+    tc.symbol_table_mut()
+        .expose_candidate(
+            Symbol::from("f"),
+            fq_sym("m", "f"),
+            cranelisp_types::Visibility::Private,
+        )
+        .expect("test import must install");
+    tc
+}
+
+/// The `VarRef` recorded for every `Var` named `name` in `defn`'s codegen view.
+fn var_resolutions_named(tc: &TestFixture, defn: &str, name: &str) -> Vec<cranelisp_types::VarRef> {
+    let view = main_codegen_view_of(tc, defn);
+    let mut out = Vec::new();
+    collect_var_resolutions(&view.body, &mut out);
+    out.into_iter()
+        .filter(|(written, _)| written == name)
+        .map(|(_, resolution)| resolution)
+        .collect()
+}
+
+fn return_type_of(tc: &TestFixture, defn: &str) -> Type {
+    let table = tc.symbol_table();
+    let scheme = &table
+        .get(defn)
+        .and_then(Binding::callable)
+        .unwrap_or_else(|| panic!("{defn} not found"))
+        .arm
+        .scheme;
+    match &scheme.ty {
+        Type::Fn(_, ret) => (**ret).clone(),
+        other => panic!("{defn} is not a function: {other:?}"),
+    }
+}
+
+// spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 (S126): in a
+// module that defines `f` and imports a different `f`, the own-module
+// spelling `test/f` names the local definition. The call takes the local
+// type (Int, where the import returns String), records the `VarRef::Global`
+// carrier on the local identity, and records the `callees` edge. Bare `(f 2)`
+// keeps both candidates and stays ambiguous: qualification adds no shadowing.
+#[test]
+fn own_module_qualified_call_selects_local_over_import() {
+    let mut tc = tc_with_imported_f("(defn f [:primitives/Int n] :primitives/String \"s\")");
+    check_src(
+        &mut tc,
+        "(defn f [:primitives/Int n] :primitives/Int (primitives/mul-i64 n 9))\n\
+         (defn g [] (test/f 2))",
+    );
+    assert_eq!(return_type_of(&tc, "g"), Type::Int);
+    assert_eq!(
+        var_resolutions_named(&tc, "g", "test/f"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "f"))],
+    );
+    assert_eq!(callees_of(&tc, "test", "g"), vec![fq_sym("test", "f")]);
+
+    // Control: the bare spelling has two candidates both accepting Int, and
+    // nothing constrains the result, so it is ambiguous.
+    let mut bare = tc_with_imported_f("(defn f [:primitives/Int n] :primitives/String \"s\")");
+    let sexps = cranelisp_frontend::parse(
+        "(defn f [:primitives/Int n] :primitives/Int (primitives/mul-i64 n 9))\n\
+         (defn h [] (f 2))",
+    )
+    .expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let err = bare
+        .check_program_self(&program)
+        .expect_err("bare `(f 2)` names two candidates and MUST stay ambiguous");
+    assert!(
+        format!("{err}").to_lowercase().contains("ambiguous"),
+        "bare control must be an ambiguity; got {err}"
+    );
+}
+
+// spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — S126 §31.3 lead 3: the
+// own-module spelling `test/f` names the local `f` (Int) only, so a call whose
+// argument fits only the imported `m/f` (String) is a type mismatch. It must
+// not fall back to the whole candidate set, where `m/f` would type-check and be
+// called silently. The control `(m/f "s")` checks and records the `m/f` edge,
+// which arms the `callees` observation used against the subject.
+#[test]
+fn own_module_qualified_call_refuses_argument_fitting_only_import() {
+    const IMPORTED_F: &str = "(defn f [:primitives/String s] :primitives/Int 7)";
+    const LOCAL_F: &str = "(defn f [:primitives/Int n] :primitives/Int (primitives/mul-i64 n 9))";
+
+    let mut tc = tc_with_imported_f(IMPORTED_F);
+    let sexps = cranelisp_frontend::parse(&format!("{LOCAL_F}\n(defn g [] (test/f \"s\"))"))
+        .expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let err = tc
+        .check_program_self(&program)
+        .expect_err("`(test/f \"s\")` names only the local Int `f` and MUST be refused");
+    let message = format!("{err}");
+    assert!(
+        message.contains("type mismatch")
+            && message.contains("primitives/Int")
+            && message.contains("primitives/String"),
+        "the refusal must be the Int/String type mismatch; got {message}"
+    );
+    let m_f = fq_sym("m", "f");
+    let path = ModuleFullPath::from("test");
+    let published_callees = tc
+        .modules
+        .get(&path)
+        .and_then(|module| module.get("g").map(|g| g.callees().to_vec()));
+    assert!(
+        !published_callees
+            .as_ref()
+            .is_some_and(|callees| callees.contains(&m_f)),
+        "`g` must record no `callees` edge to `m/f`; found {published_callees:?}"
+    );
+
+    // Control: the import's own spelling takes the String argument and records
+    // the edge the subject must not.
+    let mut control = tc_with_imported_f(IMPORTED_F);
+    check_src(&mut control, &format!("{LOCAL_F}\n(defn h [] (m/f \"s\"))"));
+    assert_eq!(return_type_of(&control, "h"), Type::Int);
+    assert_eq!(callees_of(&control, "test", "h"), vec![m_f]);
+}
+
+// spec: spec/08-modules.md §8.6.1, §8.6.6 — a same-program call through the
+// own-module spelling, `main` → `(test/f 1)`, with no competing import: the
+// carrier names the local and the `callees` edge is recorded. This driver
+// writes into the live tables, so it does not exercise cluster staging; the
+// batch e2e cell (`qualified_self_reference_mc_x3`) is the staging guard.
+#[test]
+fn own_module_qualified_same_program_call_records_carrier_and_edge() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(defn f [:primitives/Int n] :primitives/Int (primitives/add-i64 n 1))\n\
+         (defn main [] (test/f 1))",
+    );
+    assert_eq!(return_type_of(&tc, "main"), Type::Int);
+    assert_eq!(
+        var_resolutions_named(&tc, "main", "test/f"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "f"))],
+    );
+    assert_eq!(callees_of(&tc, "test", "main"), vec![fq_sym("test", "f")]);
+}
+
+// spec: spec/05-definitions.md §5.1.2, spec/08-modules.md §8.6.6 — a
+// same-unit multi-arity family called through the own-module spelling
+// `(test/f 1 2)` selects the two-parameter arm, as the bare spelling does.
+#[test]
+fn own_module_qualified_multi_arity_call_selects_arm() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(defn f ([:primitives/Int a] :primitives/Int a)\n\
+                 ([:primitives/Int a :primitives/Int b] :primitives/Int (primitives/add-i64 a b)))\n\
+         (defn g [] (test/f 1 2))",
+    );
+    assert_eq!(return_type_of(&tc, "g"), Type::Int);
+    let dispatches: Vec<_> = tc
+        .annotated_resolutions()
+        .into_values()
+        .filter_map(|resolution| match resolution {
+            ResolvedCall::SigDispatch { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        dispatches.contains(&overload_target("test", "f", 1)),
+        "`(test/f 1 2)` must select the two-parameter arm; found {dispatches:?}"
+    );
+    assert!(
+        !dispatches.contains(&overload_target("test", "f", 0)),
+        "`(test/f 1 2)` must not select the one-parameter arm; found {dispatches:?}"
+    );
+}
+
+/// The module function every binder cell calls: Int → Int. A captured
+/// binder in these cells has a Bool result or is not callable at one Int.
+const OWN_F: &str = "(defn f [:primitives/Int n] :primitives/Int (primitives/mul-i64 n 9))\n";
+
+/// Check `OWN_F` plus `src` and assert `defn` returns Int and records `test/f`
+/// as the module's `f`, never the binder.
+fn assert_binder_does_not_capture(src: &str, defn: &str) -> TestFixture {
+    let mut tc = tc_with_prims();
+    check_src(&mut tc, &format!("{OWN_F}{src}"));
+    assert_eq!(return_type_of(&tc, defn), Type::Int, "{src}");
+    assert_eq!(
+        var_resolutions_named(&tc, defn, "test/f"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "f"))],
+        "{src}"
+    );
+    tc
+}
+
+// spec: spec/08-modules.md §8.6.1; S126 ruling "own-module qualified names are
+// canonical" — a defn parameter named `f` does not capture `test/f`.
+#[test]
+fn own_module_qualified_parameter_binder_does_not_capture() {
+    let tc = assert_binder_does_not_capture(
+        "(defn g [:(Fn [primitives/Int] primitives/Bool) f] (test/f 5))",
+        "g",
+    );
+    assert_eq!(callees_of(&tc, "test", "g"), vec![fq_sym("test", "f")]);
+}
+
+// spec: spec/08-modules.md §8.6.1; S126 ruling — `fn`-parameter and `let`
+// binders named `f`, outside `f`'s own body, do not capture `test/f`.
+#[test]
+fn own_module_qualified_fn_and_let_binders_outside_own_body_do_not_capture() {
+    assert_binder_does_not_capture(
+        "(defn g [] ((fn [:(Fn [primitives/Int] primitives/Bool) f] (test/f 5)) \
+                     (fn [:primitives/Int x] true)))",
+        "g",
+    );
+    assert_binder_does_not_capture(
+        "(defn g [] (let [f (fn [:primitives/Int x] true)] (test/f 5)))",
+        "g",
+    );
+}
+
+/// `f` counting down through its own qualified name, the recursive call
+/// wrapped by `wrap` (`{}` is the call). Int-typed throughout, so a binder
+/// with a Bool result cannot be the callee.
+fn countdown_f(wrap: &str) -> String {
+    let call = "(test/f (primitives/add-i64 n -1))";
+    format!(
+        "(defn f [:primitives/Int n] :primitives/Int \
+           (if (primitives/eq-i64 n 0) 0 {}))",
+        wrap.replace("{}", call)
+    )
+}
+
+// spec: spec/08-modules.md §8.6.1, spec/05-definitions.md §5.1.2; S126 ruling —
+// inside `f`'s own body, `fn`-parameter and `let` binders named `f` do not
+// capture `test/f`: the shadowed self-reference reaches `f`'s own
+// registration, records `f` as `VarRef::Global`, and adds no `callees`
+// self-edge, as the unshadowed self-call does.
+#[test]
+fn own_module_qualified_binders_inside_own_body_do_not_capture() {
+    for wrap in [
+        "(let [f (fn [:primitives/Int x] true)] {})",
+        "((fn [:(Fn [primitives/Int] primitives/Bool) f] {}) (fn [:primitives/Int x] true))",
+    ] {
+        let mut tc = tc_with_prims();
+        let src = countdown_f(wrap);
+        check_src(&mut tc, &src);
+        assert_eq!(return_type_of(&tc, "f"), Type::Int, "{src}");
+        assert_eq!(
+            var_resolutions_named(&tc, "f", "test/f"),
+            vec![cranelisp_types::VarRef::Global(fq_sym("test", "f"))],
+            "{src}"
+        );
+        assert_eq!(
+            callees_of(&tc, "test", "f"),
+            Vec::<FQSymbol>::new(),
+            "{src}"
+        );
+    }
+}
+
+// spec: spec/05-definitions.md §5.1.2, spec/08-modules.md §8.6.6 — the
+// unshadowed qualified self-call keeps the recursion carve-out: it records
+// `f`'s own storage identity as `VarRef::Global` and no `callees` self-edge.
+// The shadowed cell above must match it.
+#[test]
+fn own_module_qualified_unshadowed_self_call_records_target() {
+    let mut tc = tc_with_prims();
+    check_src(&mut tc, &countdown_f("{}"));
+    assert_eq!(return_type_of(&tc, "f"), Type::Int);
+    assert_eq!(
+        var_resolutions_named(&tc, "f", "test/f"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "f"))],
+    );
+    assert_eq!(callees_of(&tc, "test", "f"), Vec::<FQSymbol>::new());
+}
+
+// spec: spec/08-modules.md §8.6.1, spec/05-definitions.md §5.1.2; S126 ruling —
+// `(defn f [f] (test/f 1))`: the parameter `f` suppresses the recursion
+// binding, yet `test/f` is still `f` itself (Int → Int), not the Int
+// parameter, with no `callees` self-edge.
+#[test]
+fn own_module_qualified_name_of_parameter_named_like_definition() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(defn f [:primitives/Int f] :primitives/Int (test/f 1))",
+    );
+    assert_eq!(return_type_of(&tc, "f"), Type::Int);
+    assert_eq!(
+        var_resolutions_named(&tc, "f", "test/f"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "f"))],
+    );
+    assert_eq!(callees_of(&tc, "test", "f"), Vec::<FQSymbol>::new());
+}
+
+// spec: spec/05-definitions.md §5.1.2, spec/08-modules.md §8.6.1; S126 ruling —
+// a same-unit overload family called through `test/fam` under a binder named
+// `fam` takes the family queue, selecting the two-parameter arm; the binder
+// (one parameter, Bool result) is not consulted.
+#[test]
+fn own_module_qualified_family_under_same_named_binder_selects_arm() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(defn fam ([:primitives/Int a] :primitives/Int a)\n\
+                   ([:primitives/Int a :primitives/Int b] :primitives/Int (primitives/add-i64 a b)))\n\
+         (defn g [] (let [fam (fn [:primitives/Int x] true)] (test/fam 1 2)))",
+    );
+    assert_eq!(return_type_of(&tc, "g"), Type::Int);
+    assert_eq!(
+        var_resolutions_named(&tc, "g", "test/fam"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "fam"))],
+    );
+    let dispatches: Vec<_> = tc
+        .annotated_resolutions()
+        .into_values()
+        .filter_map(|resolution| match resolution {
+            ResolvedCall::SigDispatch { target } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        dispatches.contains(&overload_target("test", "fam", 1)),
+        "`(test/fam 1 2)` must select the two-parameter arm; found {dispatches:?}"
+    );
+}
+
+/// `m` defines `T` with constructor `MkT`; `test` imports `T` from it.
+fn tc_with_imported_t() -> TestFixture {
+    let mut tc = tc_with_prims();
+    tc.set_current_module(ModuleFullPath::from("m"));
+    check_src(&mut tc, "(deftype T (MkT [:primitives/Int x]))");
+    tc.clear_transient_state();
+    tc.set_current_module(ModuleFullPath::from("test"));
+    seed_specific_import(&mut tc, &ModuleFullPath::from("m"), &["T"]);
+    tc
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1, §8.5.2; S126 ruling — with a local
+// and an imported `T`, `test/T.MkT` counts only the current module's parent
+// and names the local constructor. Bare `T.MkT` keeps both parents and stays
+// ambiguous.
+#[test]
+fn own_module_dotted_member_selects_local_parent() {
+    const LOCAL_T: &str = "(deftype T (MkT [:primitives/Int x]))\n";
+    let mut tc = tc_with_imported_t();
+    check_src(&mut tc, &format!("{LOCAL_T}(defn g [] (test/T.MkT 4))"));
+    let local_t = cranelisp_types::FQTypeName::new(
+        ModuleFullPath::from("test"),
+        cranelisp_types::TypeName::from("T"),
+    );
+    assert_eq!(return_type_of(&tc, "g"), Type::ADT(local_t, Vec::new()));
+    assert_eq!(
+        var_resolutions_named(&tc, "g", "test/T.MkT"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("test", "T.MkT"))],
+    );
+
+    let mut bare = tc_with_imported_t();
+    let sexps =
+        cranelisp_frontend::parse(&format!("{LOCAL_T}(defn h [] (T.MkT 4))")).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let err = bare
+        .check_program_self(&program)
+        .expect_err("bare `T.MkT` names two parents and MUST stay ambiguous");
+    assert!(
+        format!("{err}").to_lowercase().contains("ambiguous"),
+        "bare control must be an ambiguity; got {err}"
+    );
+}
+
+/// Check `(defn g [] (<callee> 1))` in the condition-47 world (`test` current,
+/// `m` loaded with `f`, `t` aliased to `test`) and return the not-found message
+/// with the load gap the resolution left pending. The miss is a `TypeError`
+/// either way at this driver; the pending gap is what the session would lift
+/// to `CheckError::Gap` and treat as a load target (`form.rs::lift_error`).
+fn qualified_miss(callee: &str) -> (String, Option<cranelisp_types::ResolutionGap>) {
+    let mut tc = tc_with_imported_f("(defn f [:primitives/Int n] :primitives/String \"s\")");
+    tc.module_aliases.insert(
+        cranelisp_types::module_alias_key(&ModuleFullPath::from("test"), "t"),
+        cranelisp_types::ModuleAliasEntry::new(
+            ModuleFullPath::from("test"),
+            cranelisp_types::Visibility::Public,
+            Span::SYNTHETIC,
+        ),
+    );
+    let sexps = cranelisp_frontend::parse(&format!("(defn g [] ({callee} 1))")).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let err = tc
+        .check_program_self(&program)
+        .expect_err(&format!("`{callee}` names no definition and MUST fail"));
+    (err.message().to_string(), tc.state.pending_gap.clone())
+}
+
+// spec: spec/08-modules.md §8.6.1 — condition 47 (S126): the current module is
+// never a load target. An own-module qualified miss `test/nosuch` is the
+// ordinary `undefined variable`, exactly as the bare spelling's, with no
+// `SymbolTypechecked` gap for the session to park on.
+#[test]
+fn own_module_qualified_miss_is_undefined_without_gap() {
+    let (message, gap) = qualified_miss("test/nosuch");
+    assert!(
+        message.contains("undefined variable: test/nosuch"),
+        "own-module miss must be the ordinary undefined variable; got {message}"
+    );
+    assert_eq!(gap, None, "the current module is never a load target");
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — an import alone does not define a
+// qualified name (user ruling 2026-12-04, S126): with `m/f` imported and no
+// local `f`, `test/f` and its alias spelling `t/f` are the ordinary undefined
+// variable with no load gap, while bare `f` (the control) reaches the import.
+#[test]
+fn own_module_qualified_import_only_is_undefined_without_gap() {
+    for callee in ["test/f", "t/f"] {
+        let (message, gap) = qualified_miss(callee);
+        assert!(
+            message.contains(&format!("undefined variable: {callee}")),
+            "an import-only `{callee}` must be the ordinary undefined variable; got {message}"
+        );
+        assert_eq!(
+            gap, None,
+            "`{callee}`: the current module is never a load target"
+        );
+    }
+
+    let mut tc = tc_with_imported_f("(defn f [:primitives/Int n] :primitives/String \"s\")");
+    check_src(&mut tc, "(defn g [] (f 1))");
+    assert_eq!(return_type_of(&tc, "g"), Type::String);
+}
+
+// spec: spec/08-modules.md §8.6.1, §8.6.6 — the same holds when the qualifier
+// is an alias whose target is the current module: `t/nosuch` with `t` → `test`
+// is undefined, with no load gap.
+#[test]
+fn own_module_alias_qualified_miss_is_undefined_without_gap() {
+    let (message, gap) = qualified_miss("t/nosuch");
+    assert!(
+        message.contains("undefined variable: t/nosuch"),
+        "aliased own-module miss must be the ordinary undefined variable; got {message}"
+    );
+    assert_eq!(
+        gap, None,
+        "an alias to the current module is not a load target"
+    );
+}
+
+// spec: spec/08-modules.md §8.6.4 — control: a miss in a FOREIGN loaded module
+// `m/nosuch` still yields the `SymbolTypechecked` gap naming `m/nosuch`, so the
+// session decides from `m`'s live state (park, or "module m has no member").
+#[test]
+fn foreign_module_qualified_miss_still_yields_gap() {
+    let (_, gap) = qualified_miss("m/nosuch");
+    assert_eq!(
+        gap,
+        Some(cranelisp_types::ResolutionGap::SymbolTypechecked(fq_sym(
+            "m", "nosuch"
+        ))),
+        "a foreign-module member miss must keep its load gap"
+    );
 }

@@ -8,7 +8,7 @@ use cranelisp_types::{
     MatchArm, Pattern, ResolvedCall, Span, Symbol, TemplateKind, Type, TypeExpr, VarRef,
 };
 
-use crate::checker::{CheckState, DottedMember, TypeCheckEnv};
+use crate::checker::{CheckState, TypeCheckEnv};
 use crate::scheme::mono;
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
@@ -245,15 +245,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         name: &Symbol,
         span: Span,
     ) -> Result<Type, CranelispError> {
-        // S113 0655 (user ruling (a)) — spelling normalization at the ONE Var
-        // entry: a reference qualified with the CURRENT module (after §8.6.6
-        // alias substitution) IS the bare local. Normalize BEFORE the env
-        // consult so every read below (scheme lookup, the value/undefined
-        // diagnostics, the dotted/carrier recorders, and — via
-        // `record_reference_target`'s env consult — the §4.6 shadow + §11.8.7
-        // recursion-self carve-out) observes the bare shape. See
-        // `TypeCheckEnv::normalize_self_qualified`.
-        let name: &str = self.normalize_self_qualified(state, name.as_ref());
+        // How the spelling is checked is decided once, before any read
+        // (`TypeCheckEnv::normalize_self_qualified`); only its `is_local`
+        // consults the environment.
+        let written: &str = name.as_ref();
+        let spelling = self.normalize_self_qualified(state, written);
+        let name: &str = spelling.name();
         let undefined = || CranelispError::TypeError {
             message: format!("undefined variable: {name}"),
             location: ErrorLocation::from_span(span),
@@ -262,8 +259,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // A dotted `Parent.member` spelling is answered by the dotted core
         // alone, resolved once (spec §8.5.2): a rejected parent is the error,
         // a miss is undefined, and the literal key is never read through scope.
-        let local = state.env.lookup(name).is_some();
-        let dotted_member = match DottedMember::parse(name).filter(|_| !local) {
+        let local = spelling.is_local(state);
+        let dotted_member = match spelling.dotted().filter(|_| !local) {
             Some(dotted) => {
                 // A dotted spelling has no module qualifier, so no gap.
                 state.pending_gap = None;
@@ -311,7 +308,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 crate::candidate_selection::language_value_scheme(entry).cloned(),
                 None,
             ),
-            None => self.lookup(state, name),
+            None if local => self.lookup(state, name),
+            None => self.lookup_declared(state, name),
         };
         // Record the in-band gap (if any) so a failed qualified-name resolution
         // surfaces as `CheckError::Gap` once the per-form dispatcher reports its
@@ -395,7 +393,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // value-position gates. A shadowed name falls through to ordinary local
         // inference (the closure's own scheme — indirect value, no carrier).
         if !state.in_call_position
-            && state.resolves_to_carrier_identity(name)
+            && spelling.resolves_to_carrier_identity(state)
             && let Some(entry) = self.resolve_entry_scoped(state, name)
             && entry.callable().is_some_and(|callable| {
                 matches!(
@@ -425,7 +423,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // value position (HOF arg / returned / container-stored) MUST resolve to the
         // LOCAL closure, never wrong-reject as "multi-sig cannot be used as a value".
         if !state.in_call_position
-            && state.resolves_to_carrier_identity(name)
+            && spelling.resolves_to_carrier_identity(state)
             && let Some(entry) = self.resolve_entry_scoped(state, name)
             && matches!(entry.declaration, Decl::Overloaded(_))
         {
@@ -460,8 +458,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .var_refs
                 .insert(span, VarRef::Global(fq));
         } else {
-            self.record_reference_target(state, name, span);
+            self.record_reference_target(state, spelling, span);
         }
+        self.refuse_qualified_local_verdict(state, written, span)?;
 
         let ty = self.instantiate(state, &scheme);
         let resolved = self.apply_subst(state, &ty);
@@ -723,8 +722,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let Some((entry, home)) = self.resolve_terminal_entry_scoped(state, name.as_ref()) else {
             return;
         };
+        // A terminal in the current module — bare, or an own-module spelling
+        // the qualified chain resolved to the local home — is the ordinary
+        // registration path's. An own-module spelling with no local home
+        // reaches only an export, whose foreign home is rehydrated like `m/f`.
         if home == state.current_module {
-            return; // local base — the ordinary registration path owns it
+            return;
         }
         if let Decl::Overloaded(declaration) = &entry.declaration {
             self.rehydrate_overload_group(state, name, &home, declaration);
@@ -828,21 +831,28 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // transient typecheck state before ordinary Var inference, otherwise
         // the removed `Group` placeholder turns every same-cluster call into an
         // `undefined variable` before the overload drain can select an arm.
-        let normalized_callee: Option<Symbol> = match callee {
-            Expr::Var { name, .. } => Some(Symbol::from(
-                self.normalize_self_qualified(state, name.as_ref()),
-            )),
+        // The callee spelling is decided by the same rule as `infer_var`
+        // (`TypeCheckEnv::normalize_self_qualified`): a same-unit family's
+        // own-module spelling is its bare queue key, read without the
+        // environment; any other own-module spelling stays qualified.
+        let callee_spelling = match callee {
+            Expr::Var { name, .. } => Some(self.normalize_self_qualified(state, name.as_ref())),
             _ => None,
+        };
+        let normalized_callee: Option<Symbol> =
+            callee_spelling.map(|spelling| Symbol::from(spelling.name()));
+        let callee_is_carrier = |state: &CheckState| {
+            callee_spelling.is_some_and(|s| s.resolves_to_carrier_identity(state))
         };
         if let Some(name) = normalized_callee.as_ref()
             && !state.overloads.contains_key(name)
-            && state.env.lookup(name.as_ref()).is_none()
+            && !callee_spelling.is_some_and(|s| s.is_local(state))
         {
             self.maybe_rehydrate_imported_overload_base(state, name);
         }
-        let overload_callee = normalized_callee.as_ref().is_some_and(|name| {
-            state.overloads.contains_key(name) && state.resolves_to_carrier_identity(name.as_ref())
-        });
+        let overload_callee = normalized_callee
+            .as_ref()
+            .is_some_and(|name| state.overloads.contains_key(name) && callee_is_carrier(state));
 
         // Mark callee as in call position so constrained fn references are allowed.
         // Save/restore is stack-based: each nesting level preserves the outer value.
@@ -960,7 +970,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // local inference (indirect call, no carrier — no schema bump).
         if let Some(name) = normalized_callee.as_ref()
             && state.overloads.contains_key(name)
-            && state.resolves_to_carrier_identity(name.as_ref())
+            && callee_is_carrier(state)
         {
             // I1 fix (§11.3.1 caveat (b)): during a multi-sig template clause's
             // mono recheck, an inner self-call to the overloaded base (`(g x)`
@@ -1236,7 +1246,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 // trait/primitive carrier over the local closure. Gate on the same
                 // Ruling-5 carrier discriminator + `normalized_callee` (Minor-1).
                 if let Some(name) = normalized_callee.as_ref()
-                    && state.resolves_to_carrier_identity(name.as_ref())
+                    && callee_is_carrier(state)
                 {
                     // Use the FULL param types from the callee's resolved type
                     // (not just the applied args) for trait resolution.
@@ -1285,7 +1295,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // `normalized_callee` so a self-qualified spelling (`(user/+ …)` inside
         // module `user`) folds to the bare carrier identity like `infer_var`.
         if let Some(name) = normalized_callee.as_ref()
-            && state.resolves_to_carrier_identity(name.as_ref())
+            && callee_is_carrier(state)
         {
             let resolved_args: Vec<Type> = arg_types
                 .iter()

@@ -138,6 +138,45 @@ pub(crate) fn tc_with_prims() -> TestFixture {
     tc
 }
 
+/// [`tc_with_prims`] plus the session's `primitives/Option` (`None` |
+/// `(Some val)`), for sources that discharge an `Option`-returning primitive
+/// such as `vec-get` with a `match`.
+pub(crate) fn tc_with_prims_and_option() -> TestFixture {
+    let mut tc = TestFixture::with_content(
+        crate::builtins::FixtureBuilder::new()
+            .with_builtin_type_names()
+            .with_primitives()
+            .with_macros_sexp()
+            .with_io(),
+    );
+    let primitives = ModuleFullPath::from("primitives");
+    tc.set_current_module(primitives.clone());
+    let TopLevel::TypeDef {
+        name,
+        docstring,
+        type_params,
+        constructors,
+        visibility,
+        span,
+        ..
+    } = option_typedef()
+    else {
+        unreachable!("option_typedef builds a TypeDef")
+    };
+    tc.register_type_def_self(
+        &name,
+        &docstring,
+        &type_params,
+        &constructors,
+        visibility,
+        span,
+    )
+    .expect("primitives/Option must register");
+    tc.set_current_module(ModuleFullPath::from("test"));
+    seed_glob_import(&mut tc, &primitives);
+    tc
+}
+
 /// Test helper: walk an Expr tree, recording whether any node carries an
 /// `inferred_type` annotation and whether all annotations are resolved
 /// (no `Type::Var`). Used by tests that previously inspected
@@ -1174,5 +1213,5 @@ pub(crate) const FOLD_SRC: &str = "\
     (defn vreduce [f init v] (vreduce-loop f init v (vec-len v) 0))\n\
     (defn vreduce-loop [f acc v :primitives/Int len :primitives/Int i]\n  \
       (if (ge-i64 i len) acc\n    \
-        (vreduce-loop f (f acc (vec-get v i)) v len (add-i64 i 1))))\n\
+        (vreduce-loop f (match (vec-get v i) [(Some x) (f acc x) None acc]) v len (add-i64 i 1))))\n\
     (defn vconcat [va vb] (vreduce vec-push va vb))";

@@ -1178,14 +1178,17 @@ fn impl_target_unknown_trait_constraint_rejected_tb24b() {
     );
 }
 
-// spec: spec/08-modules.md §8.6.6 + S113 0655 — `test/x` in module `test`
-// (after §8.6.6 alias substitution) IS the bare `x`; a genuine cross-module
-// qualifier and Principle-16 literal `/`-names are left untouched. Direct
-// unit of the normalization seam.
+// spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1, §8.6.6; S126 ruling "own-module
+// qualified names are canonical" — `normalize_self_qualified` gives each
+// own-module spelling one of four outcomes (typecheck §3.7). Only the
+// enclosing definition's recursion binding is read from the environment; a
+// binder shadowing the member leaves the spelling Qualified. Cross-module
+// qualifiers and Principle-16 literal `/`-names stay Written.
 #[test]
-fn normalize_self_qualified_collapses_current_module_spelling() {
-    let tc = tc_with_prims(); // current module = "test"
-    // An alias `t -> test` so the alias-spelled current module also collapses
+fn normalize_self_qualified_collapses_only_bare_equivalent_spellings() {
+    use crate::checker::{RecursionBinding, ValueSpelling};
+    let mut tc = tc_with_prims(); // current module = "test"
+    // An alias `t -> test` so the alias-spelled current module is recognised
     // (§8.6.6 longest-prefix substitution applied BEFORE the current-module
     // comparison).
     tc.module_aliases.insert(
@@ -1196,31 +1199,79 @@ fn normalize_self_qualified_collapses_current_module_spelling() {
             cranelisp_types::Span::SYNTHETIC,
         ),
     );
+    let int = || cranelisp_types::Scheme {
+        type_vars: Vec::new(),
+        constraints: HashMap::new(),
+        ty: Type::Int,
+    };
+    // `qloop`'s recursion binding, plus an ordinary binder `x`.
+    tc.state.env.push_scope(Span::SYNTHETIC);
+    tc.state.env.bind(Symbol::from("qloop"), int());
+    tc.state.env.bind(Symbol::from("x"), int());
+    tc.state.body_frame.recursion = Some(RecursionBinding {
+        name: Symbol::from("qloop"),
+        frame: tc.state.env.top_frame_index(),
+    });
+    // A same-unit overload family: registered, no recorded home.
+    tc.state
+        .overloads
+        .insert(Symbol::from("fam"), vec![(Symbol::from("fam__arm0"), 1)]);
+    // A rehydrated imported family: registered under the written spelling
+    // with its home recorded.
+    tc.state
+        .overloads
+        .insert(Symbol::from("ifam"), vec![(Symbol::from("ifam__arm0"), 1)]);
+    tc.state
+        .overload_homes
+        .insert(Symbol::from("ifam"), ModuleFullPath::from("m"));
+    {
+        let env = tc.env();
+        let outcome = |name| env.normalize_self_qualified(&tc.state, name);
+        // Recursion, in both the written and alias spellings (MC-X3c).
+        assert_eq!(outcome("test/qloop"), ValueSpelling::Recursion("qloop"));
+        assert_eq!(outcome("t/qloop"), ValueSpelling::Recursion("qloop"));
+        // A binder that is not the recursion binding never captures.
+        assert_eq!(outcome("test/x"), ValueSpelling::Qualified("test/x"));
+        // Unbound → Qualified, in both spellings.
+        assert_eq!(
+            outcome("test/unbound"),
+            ValueSpelling::Qualified("test/unbound")
+        );
+        assert_eq!(outcome("t/unbound"), ValueSpelling::Qualified("t/unbound"));
+        // A same-unit overload family → its bare queue key.
+        assert_eq!(outcome("test/fam"), ValueSpelling::SameUnitFamily("fam"));
+        // A rehydrated imported family is not this unit's → Qualified.
+        assert_eq!(outcome("test/ifam"), ValueSpelling::Qualified("test/ifam"));
+        // A dotted member → OwnDotted, restricted to current-module parents,
+        // so it differs from the bare spelling's dotted member.
+        let own_dotted = outcome("test/Box.v");
+        assert!(
+            matches!(
+                own_dotted,
+                ValueSpelling::OwnDotted {
+                    written: "test/Box.v",
+                    ..
+                }
+            ),
+            "got {own_dotted:?}"
+        );
+        assert_ne!(own_dotted.dotted(), outcome("Box.v").dotted());
+        assert!(outcome("Box.v").dotted().is_some());
+        // Bare, cross-module, submodule-child and Principle-16 literal
+        // spellings → Written, unchanged.
+        for written in ["qloop", "other/qloop", "util/helper", "foo/", "/bar", "/"] {
+            assert_eq!(outcome(written), ValueSpelling::Written(written));
+        }
+    }
+    // Shadow the recursion binding at a deeper frame: `test/qloop` is now
+    // Qualified, never the inner binder.
+    tc.state.env.push_scope(Span::SYNTHETIC);
+    tc.state.env.bind(Symbol::from("qloop"), int());
     let env = tc.env();
-    // Current-module-qualified → bare local.
     assert_eq!(
         env.normalize_self_qualified(&tc.state, "test/qloop"),
-        "qloop"
+        ValueSpelling::Qualified("test/qloop")
     );
-    // Alias-spelled current module → bare local (MC-X3c).
-    assert_eq!(env.normalize_self_qualified(&tc.state, "t/qloop"), "qloop");
-    // Bare name → unchanged.
-    assert_eq!(env.normalize_self_qualified(&tc.state, "qloop"), "qloop");
-    // Genuine cross-module qualifier → NOT normalized.
-    assert_eq!(
-        env.normalize_self_qualified(&tc.state, "other/qloop"),
-        "other/qloop"
-    );
-    // A submodule-child qualifier names `test.util`, NOT the current module —
-    // NOT normalized (left for the child-first qualified leg).
-    assert_eq!(
-        env.normalize_self_qualified(&tc.state, "util/helper"),
-        "util/helper"
-    );
-    // Principle-16 literal `/`-names → unchanged (never a qualified form).
-    assert_eq!(env.normalize_self_qualified(&tc.state, "foo/"), "foo/");
-    assert_eq!(env.normalize_self_qualified(&tc.state, "/bar"), "/bar");
-    assert_eq!(env.normalize_self_qualified(&tc.state, "/"), "/");
 }
 
 // spec: spec/08-modules.md §8.6.6, §8.11.2 item 1 — design/typecheck/typecheck.md

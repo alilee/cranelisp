@@ -109,6 +109,17 @@ pub(crate) fn is_type_candidate<C: cranelisp_types::CodeStore>(entry: &Binding<C
 pub(crate) struct DottedMember<'a> {
     parent: &'a str,
     member: &'a str,
+    parents: ParentScope,
+}
+
+/// Which parent candidates the dotted core may count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParentScope {
+    /// Every type or trait the head names in bare scope.
+    InScope,
+    /// Only those whose home is the current module: the member of an
+    /// own-module spelling `cur/T.m` (typecheck §3.7, OwnDotted).
+    CurrentModule,
 }
 
 impl<'a> DottedMember<'a> {
@@ -117,8 +128,72 @@ impl<'a> DottedMember<'a> {
             return None;
         }
         let (parent, member) = name.split_once('.')?;
-        (!parent.is_empty() && !member.is_empty() && !member.contains('.'))
-            .then_some(Self { parent, member })
+        (!parent.is_empty() && !member.is_empty() && !member.contains('.')).then_some(Self {
+            parent,
+            member,
+            parents: ParentScope::InScope,
+        })
+    }
+}
+
+/// How a value or callee spelling is checked: the outcome of
+/// [`TypeCheckEnv::normalize_self_qualified`] (typecheck §3.7). Only
+/// `Written` and `Recursion` may be answered by the lexical environment, so a
+/// binder has no route to capture an own-module qualified name (spec §8.6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueSpelling<'n> {
+    /// Not an own-module qualified spelling: checked as written.
+    Written(&'n str),
+    /// `cur/f` inside `f`'s own body where the innermost `f` is the recursion
+    /// binding: that binding, under the bare name.
+    Recursion(&'n str),
+    /// `cur/f` naming an overload family checked in this unit: its bare
+    /// family-queue key.
+    SameUnitFamily(&'n str),
+    /// `cur/T.m`: the dotted core, counting only current-module parents.
+    OwnDotted {
+        written: &'n str,
+        member: DottedMember<'n>,
+    },
+    /// Every other own-module spelling, shadowed or not: the qualified chain.
+    Qualified(&'n str),
+}
+
+impl<'n> ValueSpelling<'n> {
+    /// The spelling the downstream reads key on.
+    pub(crate) fn name(self) -> &'n str {
+        match self {
+            Self::Written(name)
+            | Self::Recursion(name)
+            | Self::SameUnitFamily(name)
+            | Self::Qualified(name) => name,
+            Self::OwnDotted { written, .. } => written,
+        }
+    }
+
+    /// Whether a lexical binder answers this spelling.
+    pub(crate) fn is_local(self, state: &CheckState) -> bool {
+        match self {
+            Self::Written(name) | Self::Recursion(name) => state.env.lookup(name).is_some(),
+            Self::SameUnitFamily(_) | Self::OwnDotted { .. } | Self::Qualified(_) => false,
+        }
+    }
+
+    /// [`CheckState::resolves_to_carrier_identity`] for this spelling.
+    pub(crate) fn resolves_to_carrier_identity(self, state: &CheckState) -> bool {
+        match self {
+            Self::Written(name) | Self::Recursion(name) => state.resolves_to_carrier_identity(name),
+            Self::SameUnitFamily(_) | Self::OwnDotted { .. } | Self::Qualified(_) => true,
+        }
+    }
+
+    /// The dotted member this spelling names, if it is dotted.
+    pub(crate) fn dotted(self) -> Option<DottedMember<'n>> {
+        match self {
+            Self::OwnDotted { member, .. } => Some(member),
+            Self::Written(name) => DottedMember::parse(name),
+            Self::Recursion(_) | Self::SameUnitFamily(_) | Self::Qualified(_) => None,
+        }
     }
 }
 
@@ -165,6 +240,10 @@ pub(crate) struct BodyFrame {
     pub(crate) rigid_vars: HashSet<TypeId>,
     pub(crate) written_var_scope: Option<HashMap<Symbol, TypeId>>,
     pub(crate) recursion: Option<RecursionBinding>,
+    /// The enclosing `defn`'s own identity, set even when a parameter takes
+    /// its name. A reference resolving to it is a self-reference and records
+    /// no `callees` edge, shadowed or not.
+    pub(crate) definition: Option<FQSymbol>,
     pub(crate) pending_name_uses: Vec<PendingNameUse>,
     pub(crate) pending_pattern_uses: Vec<PendingPatternUse>,
     pub(crate) user_fn_refs: HashMap<Span, FQSymbol>,
@@ -1401,48 +1480,73 @@ where
         state.env.bind(name, scheme);
     }
 
-    /// Look up a name in scope stack, falling back to current module's symbol table.
+    /// The one decision how a value or callee spelling is checked
+    /// (typecheck §3.7; spec §8.6.1). Called from `infer_var` and
+    /// `infer_apply` before any lookup. A spelling whose qualifier names the
+    /// current module, after §8.6.6 alias substitution, always means that
+    /// module's declaration; no `let`, `fn` or `match` binder captures it.
     ///
-    /// §8.6.6 + S113 0655 (user ruling (a)) — spelling normalization at the ONE
-    /// Var entry. A reference QUALIFIED with the CURRENT module — after §8.6.6
-    /// longest-prefix alias substitution — is another spelling of the bare local
-    /// name (`user/qloop` inside module `user` IS `qloop`; §4.6/§5.1.2). Applied
-    /// at [`TypeCheckEnv::infer_var`] BEFORE the env consult so that the whole
-    /// name-keyed machinery observes the bare shape: the recursion-local binding,
-    /// the §4.6 lexical-shadow gate + §11.8.7 overload gate
-    /// (`is_recursion_self_ref`), carrier recording (`record_reference_target`'s
-    /// self-recursion carve-out), the value/undefined diagnostics, and — through
-    /// the recorded carrier — the backend self-call predicate. The /arch
-    /// view-arm (`cranelisp_types::resolve_qualified` → `resolve_current_via_view`)
-    /// already answers the scope QUERY through the caller's staging view; this
-    /// keeps the local env-keyed gates from missing the self-reference on the
-    /// qualified spelling (the batch carrier-drop, FIXME 0655).
-    ///
-    /// Returns the bare member for a `<current>/member` spelling; `name`
-    /// unchanged otherwise — a genuine cross-module or submodule-child qualifier
-    /// is left for the qualified leg, and Principle-16 literal names (bare `/`,
-    /// `foo/`, `/bar`) never normalize.
+    /// The environment is read only to recognise the enclosing definition's
+    /// recursion binding. A cross-module or submodule-child qualifier and the
+    /// Principle-16 literal names (bare `/`, `foo/`, `/bar`) are `Written`.
     pub(crate) fn normalize_self_qualified<'n>(
         &self,
         state: &CheckState,
         name: &'n str,
-    ) -> &'n str {
-        let Some(slash_pos) = name.find('/') else {
-            return name;
+    ) -> ValueSpelling<'n> {
+        let Some((module_part, member)) = qualified_candidate_module(name) else {
+            return ValueSpelling::Written(name);
         };
-        let (module_part, name_part) = (&name[..slash_pos], &name[slash_pos + 1..]);
-        if module_part.is_empty() || name_part.is_empty() {
-            return name;
-        }
         let resolved = cranelisp_types::substitute_module_alias(
             self.module_aliases,
             &state.current_module,
-            &ModuleFullPath::from(module_part),
+            &module_part,
         );
-        if resolved == state.current_module {
-            name_part
+        if resolved != state.current_module {
+            return ValueSpelling::Written(name);
+        }
+        let symbol = Symbol::from(member);
+        if state.is_recursion_self_ref(member) {
+            ValueSpelling::Recursion(member)
+        } else if state.overloads.contains_key(&symbol)
+            && !state.overload_homes.contains_key(&symbol)
+        {
+            ValueSpelling::SameUnitFamily(member)
+        } else if let Some(dotted) = DottedMember::parse(member) {
+            ValueSpelling::OwnDotted {
+                written: name,
+                member: DottedMember {
+                    parents: ParentScope::CurrentModule,
+                    ..dotted
+                },
+            }
         } else {
-            name
+            ValueSpelling::Qualified(name)
+        }
+    }
+
+    /// Refuse a module-qualified reference whose recorded verdict is a lexical
+    /// binder. No [`ValueSpelling`] outcome produces one; this catches any
+    /// future path that answers a qualified spelling from the environment
+    /// (typecheck §3.7, "The binder check").
+    pub(crate) fn refuse_qualified_local_verdict(
+        &self,
+        state: &CheckState,
+        written: &str,
+        span: Span,
+    ) -> Result<(), CranelispError> {
+        match state.method_resolutions.var_refs.get(&span) {
+            Some(VarRef::Local { binder, .. }) if qualified_candidate_module(written).is_some() => {
+                Err(CranelispError::TypeError {
+                    message: format!(
+                        "internal: module-qualified name '{written}' resolved to the \
+                         local binder '{binder}'; a qualified name never names a local \
+                         binding (spec §8.6.1)"
+                    ),
+                    location: ErrorLocation::from_span(span),
+                })
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1471,7 +1575,16 @@ where
         if let Some(scheme) = state.env.lookup(name) {
             return (Some(scheme.clone()), None);
         }
+        self.lookup_declared(state, name)
+    }
 
+    /// [`Self::lookup`] without the local environment: steps 2–4, for a
+    /// spelling no binder may answer ([`ValueSpelling::is_local`]).
+    pub(crate) fn lookup_declared(
+        &self,
+        state: &CheckState,
+        name: &str,
+    ) -> (Option<Scheme>, Option<ResolutionGap>) {
         if let Some(dotted) = DottedMember::parse(name) {
             let scheme = self
                 .dotted_member_identity(state, dotted, Span::default())
@@ -1575,9 +1688,16 @@ where
     /// [`Self::dotted_member_identity`] outcome (they never resolve through
     /// `scope_resolve`) and, per the S101 residue, feed only
     /// `var_refs` (as `VarRef::Global`), never `callees`.
-    pub(crate) fn record_reference_target(&self, state: &mut CheckState, name: &str, span: Span) {
-        // Local scope shadows module scope (spec §8.6.1 resolution order).
-        if state.env.lookup(name).is_some() {
+    pub(crate) fn record_reference_target(
+        &self,
+        state: &mut CheckState,
+        spelling: ValueSpelling<'_>,
+        span: Span,
+    ) {
+        let name = spelling.name();
+        // Local scope shadows module scope (spec §8.6.1 resolution order); an
+        // own-module qualified spelling is never local.
+        if spelling.is_local(state) {
             // Self-recursion carve-out (S110 0583 leg 2, FIXME 0616):
             // `check_defn_body` binds the enclosing defn's OWN name as a
             // recursion LOCAL, so the env-shadow gate fires — but the backend
@@ -1645,12 +1765,15 @@ where
                 .method_resolutions
                 .var_refs
                 .insert(span, VarRef::Global(canonical.clone()));
-            if resolved.entry.callable().is_some_and(|callable| {
-                matches!(
-                    callable.origin,
-                    CallableOrigin::Plain | CallableOrigin::TraitMethod { .. }
-                )
-            }) {
+            let self_reference = state.body_frame.definition.as_ref() == Some(&canonical);
+            if !self_reference
+                && resolved.entry.callable().is_some_and(|callable| {
+                    matches!(
+                        callable.origin,
+                        CallableOrigin::Plain | CallableOrigin::TraitMethod { .. }
+                    )
+                })
+            {
                 state.body_frame.user_fn_refs.insert(span, canonical);
             }
         } else {
@@ -1727,6 +1850,10 @@ where
             .filter(|candidate| {
                 is_type_candidate(&candidate.entry)
                     || matches!(candidate.entry.declaration, Decl::Trait(_))
+            })
+            .filter(|candidate| match dotted.parents {
+                ParentScope::InScope => true,
+                ParentScope::CurrentModule => candidate.canonical.module == state.current_module,
             })
             .collect();
         let parent = match parents.len() {
@@ -2085,15 +2212,25 @@ where
             // `module/name` so INT need not re-probe. A qualified spelling
             // probes only its written module (§3.6), so no
             // `<current>.<qualifier>` child gap exists to compete with it.
+            //
+            // The current module is never a load target: its own qualified miss
+            // is a plain `undefined variable`, exactly as the bare spelling's.
             Err(ResolveError::TypeNotFound { .. })
             | Err(ResolveError::TraitNotFound { .. })
-            | Err(ResolveError::ConstructorNotFound { .. }) => Ok((
-                None,
-                Some(ResolutionGap::SymbolTypechecked(FQSymbol {
-                    module: module_path.clone(),
-                    symbol: Symbol::from(name),
-                })),
-            )),
+            | Err(ResolveError::ConstructorNotFound { .. }) => {
+                let own_module = cranelisp_types::substitute_module_alias(
+                    self.module_aliases,
+                    &state.current_module,
+                    module_path,
+                ) == state.current_module;
+                let gap = (!own_module).then(|| {
+                    ResolutionGap::SymbolTypechecked(FQSymbol {
+                        module: module_path.clone(),
+                        symbol: Symbol::from(name),
+                    })
+                });
+                Ok((None, gap))
+            }
             // Alias-resolved target module absent from the session tables: the
             // precise cross-module resolution gap. Reported in-band so the
             // fallback chain is not short-circuited; the `&mut`-holding caller

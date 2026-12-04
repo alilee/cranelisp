@@ -92,6 +92,14 @@ Canonical: spec §8.6; [`use-site-candidate-selection.md`](../../design/typechec
   `IO` is opaque because it has no constructors, so its spellings miss through
   the ordinary paths. Do not add a name-keyed gate or exhaustiveness exemption
   ([IO typing §1](../../design/typecheck/io-types.md#1-constructors-and-opacity)).
+- An own-module qualified spelling (`cur/f`) always names the current
+  module's declaration; no binder captures it (spec §8.6.1). Value and callee
+  spellings are decided once by `checker.rs::normalize_self_qualified`, whose
+  `ValueSpelling` outcome is the only gate for environment reads
+  (`ValueSpelling::is_local`); do not strip a current-module qualifier anywhere
+  else. `refuse_qualified_local_verdict` turns a qualified reference recorded
+  as `VarRef::Local` into a located error
+  ([typecheck §3.7](../../design/typecheck/typecheck.md#37-own-module-qualified-names)).
 - A bare `/` or `//` is a value name, not a qualified reference. The
   non-empty-parts guard lives in `cranelisp-types`; file against `arch`
   rather than short-circuiting it here.

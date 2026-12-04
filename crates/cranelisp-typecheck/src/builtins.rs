@@ -749,8 +749,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
 /// Look up the spec-mandated docstring for a builtin primitive.
 ///
-/// Docstrings are taken verbatim from the Description column in
-/// `spec/appendix-a-builtins.md` §A.3. Section A.5 requires all
+/// Docstrings copy the `cranelisp-primitives` declaration rows, which are
+/// written from `spec/appendix-a-builtins.md` §A.3. Section A.5 requires all
 /// primitive functions to have docstrings available at runtime.
 ///
 /// Returns `Some(docstring)` for known primitives, `None` otherwise.
@@ -768,7 +768,9 @@ fn builtin_docstring(name: &str) -> Option<String> {
         "add-i64" => "Add",
         "sub-i64" => "Subtract",
         "mul-i64" => "Multiply",
-        "div-i64" => "Integer division",
+        "div-i64" => {
+            "Integer quotient truncated toward zero; None for a zero divisor or Int.MIN / -1"
+        }
         // --- Float arithmetic ---
         "add-f64" => "Add",
         "sub-f64" => "Subtract",
@@ -796,19 +798,27 @@ fn builtin_docstring(name: &str) -> Option<String> {
         "string-identity" => "Identity for String (used by Display impl)",
         // --- String operations ---
         "str-concat" => "Concatenate two strings",
-        "str-eq" => "String equality (byte-wise)",
-        "str-len" => "String length in bytes",
-        "string-length" => "String length in bytes",
+        "str-eq" => "String equality",
+        "neq-string" => "String inequality",
+        "str-len" => "Number of Unicode scalar values",
         "parse-int" => "Parse decimal integer; None on failure",
         "substring" => {
-            "Extract substring from start (inclusive) to end (exclusive); clamps out-of-bounds indices"
+            "The Unicode scalar values at positions [from, from + n) that lie \
+             within the string; empty string when there are none"
         }
         "char-at" => {
-            "Character at byte index as single-character string; empty string if out of bounds"
+            "Unicode scalar value at the scalar-value index as a one-scalar \
+             string; empty string if out of bounds"
         }
-        "split" => "Split string by separator",
+        "split" => {
+            "Split string by separator, keeping empty pieces; an empty \
+             separator yields each Unicode scalar value"
+        }
         "join" => "Join strings with separator",
-        "replace" => "Replace all occurrences of from with to",
+        "replace" => {
+            "Replace every occurrence of from with to; an empty from inserts \
+             to between Unicode scalar values only"
+        }
         "trim" => "Trim leading and trailing whitespace",
         "starts-with?" => "Test if string starts with prefix",
         "ends-with?" => "Test if string ends with suffix",
@@ -818,8 +828,8 @@ fn builtin_docstring(name: &str) -> Option<String> {
         // --- Macro support ---
         "quote-sexp" => "Convert a runtime Sexp value to constructor source code",
         // --- Vec operations ---
-        "vec-get" => "Index (bounds-checked; panics on out-of-bounds)",
-        "vec-set" => "Return new Vec with element at index replaced",
+        "vec-get" => "Element at index; None if out of bounds",
+        "vec-set" => "Some new Vec with the element at index replaced; None if out of bounds",
         "vec-push" => "Return new Vec with element appended",
         "vec-len" => "Number of elements",
         "vec-map" => "Map function over elements",
@@ -875,7 +885,14 @@ pub(crate) fn seed_test_primitives<C, L>(
         ("add-i64", int_binop.clone(), lhs_rhs.clone()),
         ("sub-i64", int_binop.clone(), lhs_rhs.clone()),
         ("mul-i64", int_binop.clone(), lhs_rhs.clone()),
-        ("div-i64", int_binop.clone(), lhs_rhs.clone()),
+        (
+            "div-i64",
+            Type::Fn(
+                vec![Type::Int, Type::Int],
+                Box::new(Type::ADT(primitives_fqtn("Option"), vec![Type::Int])),
+            ),
+            lhs_rhs.clone(),
+        ),
         // Float arithmetic
         ("add-f64", float_binop.clone(), lhs_rhs.clone()),
         ("sub-f64", float_binop.clone(), lhs_rhs.clone()),
@@ -947,21 +964,12 @@ pub(crate) fn seed_test_primitives<C, L>(
                 vec![Type::String, Type::Int, Type::Int],
                 Box::new(Type::String),
             ),
-            vec![
-                Symbol::from("s"),
-                Symbol::from("start"),
-                Symbol::from("end"),
-            ],
+            vec![Symbol::from("s"), Symbol::from("from"), Symbol::from("n")],
         ),
         (
             "char-at",
             Type::Fn(vec![Type::String, Type::Int], Box::new(Type::String)),
             vec![Symbol::from("s"), Symbol::from("idx")],
-        ),
-        (
-            "string-length",
-            Type::Fn(vec![Type::String], Box::new(Type::Int)),
-            vec![Symbol::from("s")],
         ),
         // Macro support (Ring 3) — quote-sexp is monomorphic (Fn [Sexp] Sexp).
         // Seeded only if macros module's `Sexp` type is available (it is —
@@ -1021,23 +1029,26 @@ pub(crate) fn seed_test_primitives<C, L>(
     // `a`. Pattern matches `register_bind_primitive` shape.
     let vec_fqtn = primitives_fqtn("Vec");
     let vec_primitives: Vec<(&str, fn(TypeId, &FQTypeName) -> Type, Vec<Symbol>)> = vec![
-        // vec-get :: forall [a]. (Fn [(Vec a) Int] a)
+        // vec-get :: forall [a]. (Fn [(Vec a) Int] (Option a))
         (
             "vec-get",
             |a, vec_fqtn| {
                 Type::Fn(
                     vec![Type::ADT(vec_fqtn.clone(), vec![Type::Var(a)]), Type::Int],
-                    Box::new(Type::Var(a)),
+                    Box::new(Type::ADT(primitives_fqtn("Option"), vec![Type::Var(a)])),
                 )
             },
             vec![Symbol::from("v"), Symbol::from("idx")],
         ),
-        // vec-set :: forall [a]. (Fn [(Vec a) Int a] (Vec a))
+        // vec-set :: forall [a]. (Fn [(Vec a) Int a] (Option (Vec a)))
         (
             "vec-set",
             |a, vec_fqtn| {
                 let va = Type::ADT(vec_fqtn.clone(), vec![Type::Var(a)]);
-                Type::Fn(vec![va.clone(), Type::Int, Type::Var(a)], Box::new(va))
+                Type::Fn(
+                    vec![va.clone(), Type::Int, Type::Var(a)],
+                    Box::new(Type::ADT(primitives_fqtn("Option"), vec![va])),
+                )
             },
             vec![Symbol::from("v"), Symbol::from("idx"), Symbol::from("val")],
         ),
@@ -1188,7 +1199,7 @@ mod tests {
     /// Spec-mandated Ring 1 primitive names (spec appendix-a-builtins §A.3).
     const RING1_PRIMITIVE_NAMES: &[&str] = &[
         "str-concat",
-        "string-length",
+        "str-len",
         "substring",
         "char-at",
         "int-to-string",
@@ -1255,6 +1266,37 @@ mod tests {
                 "add-i64: (Fn [Int Int] Int)"
             );
         }
+    }
+
+    // spec: appendix-a-builtins §A.2 — div-i64 is (Fn [Int Int] (Option Int)), not an Int binop
+    #[test]
+    fn test_div_i64_scheme_is_option_int() {
+        let tf = TestFixture::with_content(FixtureBuilder::new().with_primitives());
+        let table = primitives_table(&tf);
+        let scheme = callable_scheme(&table, "div-i64");
+        assert!(scheme.type_vars.is_empty());
+        assert_eq!(
+            scheme.ty,
+            Type::Fn(
+                vec![Type::Int, Type::Int],
+                Box::new(Type::ADT(primitives_fqtn("Option"), vec![Type::Int])),
+            ),
+        );
+    }
+
+    // spec: appendix-a-builtins §A.3 — (substring x from n) takes a start and a count
+    #[test]
+    fn test_substring_params_are_from_and_count() {
+        let tf = TestFixture::with_content(FixtureBuilder::new().with_primitives());
+        let table = primitives_table(&tf);
+        let callable = table.get("substring").and_then(Binding::callable).unwrap();
+        let names: Vec<&str> = callable
+            .arm
+            .param_names
+            .iter()
+            .map(|s| s.as_ref())
+            .collect();
+        assert_eq!(names, ["s", "from", "n"]);
     }
 
     // spec: appendix-a-builtins §A.2 — add-f64 has monomorphic (Fn [Float Float] Float) scheme
@@ -1412,7 +1454,7 @@ mod tests {
         }
     }
 
-    // spec: 03-types §3.2.4 — vec-get is polymorphic (Fn [(Vec a) Int] a)
+    // spec: appendix-a-builtins §A.3 — vec-get is polymorphic (Fn [(Vec a) Int] (Option a))
     #[test]
     fn test_vec_get_scheme_is_polymorphic() {
         let tf = TestFixture::with_content(FixtureBuilder::new().with_primitives());
@@ -1425,12 +1467,15 @@ mod tests {
                 1,
                 "vec-get should have 1 quantified var"
             );
-            // Type: (Fn [(Vec a) Int] a)
+            let a = Type::Var(scheme.type_vars[0]);
             if let Type::Fn(params, ret) = &scheme.ty {
                 assert_eq!(params.len(), 2);
-                assert!(matches!(&params[0], Type::ADT(name, _) if name.name.as_ref() == "Vec"));
+                assert_eq!(
+                    params[0],
+                    Type::ADT(primitives_fqtn("Vec"), vec![a.clone()])
+                );
                 assert_eq!(params[1], Type::Int);
-                assert!(matches!(ret.as_ref(), Type::Var(_)));
+                assert_eq!(**ret, Type::ADT(primitives_fqtn("Option"), vec![a]));
             } else {
                 panic!("vec-get should be a function type");
             }
@@ -1447,7 +1492,7 @@ mod tests {
         }
     }
 
-    // spec: 03-types §3.2.4 — vec-set is polymorphic (Fn [(Vec a) Int a] (Vec a))
+    // spec: appendix-a-builtins §A.3 — vec-set is polymorphic (Fn [(Vec a) Int a] (Option (Vec a)))
     #[test]
     fn test_vec_set_scheme_is_polymorphic() {
         let tf = TestFixture::with_content(FixtureBuilder::new().with_primitives());
@@ -1459,12 +1504,11 @@ mod tests {
                 1,
                 "vec-set should have 1 quantified var"
             );
+            let a = Type::Var(scheme.type_vars[0]);
+            let vec_a = Type::ADT(primitives_fqtn("Vec"), vec![a.clone()]);
             if let Type::Fn(params, ret) = &scheme.ty {
-                assert_eq!(params.len(), 3, "vec-set takes (Vec a), Int, a");
-                assert!(matches!(&params[0], Type::ADT(name, _) if name.name.as_ref() == "Vec"));
-                assert_eq!(params[1], Type::Int);
-                // ret is (Vec a)
-                assert!(matches!(ret.as_ref(), Type::ADT(name, _) if name.name.as_ref() == "Vec"));
+                assert_eq!(params, &vec![vec_a.clone(), Type::Int, a]);
+                assert_eq!(**ret, Type::ADT(primitives_fqtn("Option"), vec![vec_a]));
             } else {
                 panic!("vec-set should be a function type");
             }
@@ -2359,11 +2403,17 @@ mod tests {
 
         check("not", "Boolean negation");
         check("add-i64", "Add");
-        check("div-i64", "Integer division");
+        check(
+            "div-i64",
+            "Integer quotient truncated toward zero; None for a zero divisor or Int.MIN / -1",
+        );
         check("str-concat", "Concatenate two strings");
         check("parse-int", "Parse decimal integer; None on failure");
-        check("vec-get", "Index (bounds-checked; panics on out-of-bounds)");
-        check("vec-set", "Return new Vec with element at index replaced");
+        check("vec-get", "Element at index; None if out of bounds");
+        check(
+            "vec-set",
+            "Some new Vec with the element at index replaced; None if out of bounds",
+        );
         check("vec-push", "Return new Vec with element appended");
         check("vec-len", "Number of elements");
         check(

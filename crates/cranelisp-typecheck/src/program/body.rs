@@ -417,6 +417,10 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 rigid_vars: rigid,
                 written_var_scope: Some(written_var_scope),
                 recursion,
+                definition: Some(FQSymbol {
+                    module: state.current_module.clone(),
+                    symbol: defn.name.clone(),
+                }),
                 ..BodyFrame::default()
             },
         );

@@ -13,7 +13,7 @@ use cranelisp_types::{
 };
 
 use crate::checker::test_support::TestFixture;
-use crate::program::test_support::{check_src, tc_with_prims};
+use crate::program::test_support::{check_src, tc_with_prims, tc_with_prims_and_option};
 
 use super::*;
 
@@ -942,8 +942,9 @@ fn three_parameter_rotating_self_call_converges_to_the_result_top() {
 /// seam-level condition for the same shape.
 const FIND_MIN_HELPER: &str = "(defn fmh [:(Vec Int) g :Int i :Int b :Int c] \
        (if (eq-i64 i 9) b \
-         (let [cnt (vec-get g i)] \
-           (if (lt-i64 cnt c) (fmh g (add-i64 i 1) i cnt) (fmh g (add-i64 i 1) b c)))))
+         (match (vec-get g i) \
+           [(Some cnt) (if (lt-i64 cnt c) (fmh g (add-i64 i 1) i cnt) (fmh g (add-i64 i 1) b c)) \
+            None b])))
      (defn quiet [n] (add-i64 n 1))";
 
 // spec: design/typecheck/ownership-inference.md §19.3, §19.8 — the shape QA
@@ -951,7 +952,7 @@ const FIND_MIN_HELPER: &str = "(defn fmh [:(Vec Int) g :Int i :Int b :Int c] \
 // publishes a real summary.
 #[test]
 fn find_min_helper_over_a_vec_int_converges() {
-    let mut tf = tc_with_prims();
+    let mut tf = tc_with_prims_and_option();
     let universe = source_universe(&mut tf, FIND_MIN_HELPER);
     let env = tf.env();
     let f = named(&universe, "fmh");
