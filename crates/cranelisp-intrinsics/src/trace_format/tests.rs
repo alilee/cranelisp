@@ -1,5 +1,6 @@
 use super::*;
 use crate::alloc::alloc_with_rc;
+use crate::heap_string::alloc_string;
 
 /// Allocate a base-pointer ADT cell `[alloc_size | rc=1 | tag | f0 | f1 …]`
 /// for the formatter tests (a local minimal copy of trace.rs's `alloc_adt`,
@@ -17,8 +18,9 @@ fn alloc_adt(tag: i64, fields: &[i64]) -> i64 {
 
 // ── DisplayDescriptor — blob-building helpers for tests ───────────────────
 //
-// These build descriptor blobs *by hand* into a Vec<u8>, exactly as backend
-// (FIXME 0255) will, then exercise the descriptor walk against them.
+// These build descriptor blobs *by hand* into a Vec<u8>, exactly as the
+// backend's baker does (`design/arch/tracing.md` §3.4), then exercise the
+// descriptor walk against them.
 // The builder mirrors the documented arena-blob encoding: records and data
 // packed contiguously, cross-links as self-relative i32 offsets.
 
@@ -84,9 +86,11 @@ impl BlobBuilder {
     }
 }
 
-/// Render through the descriptor walk the formatting entry wraps.
+/// Render a value word through the descriptor walk.
 fn read_format_result(value: i64, desc_ptr: i64) -> String {
-    format_with_descriptor(value, desc_ptr)
+    let descriptor = NonNull::new(desc_ptr as *mut DisplayDescriptor).expect("a descriptor");
+    // SAFETY: each test keeps `value` live and builds the descriptor for it.
+    unsafe { render_described(Borrowed::from_abi(&value), descriptor) }
 }
 
 // spec: spec/04-expressions.md §4.12.2 / §12.9 — scalar trace formatting
@@ -134,7 +138,17 @@ fn descriptor_fn() {
     let mut b = BlobBuilder::new();
     let d = b.reserve_desc();
     b.set_desc_kind(d, DescriptorKind::Fn);
-    assert_eq!(read_format_result(0, b.root_ptr() as i64), "<closure>");
+    assert_eq!(read_format_result(0, b.root_ptr() as i64), "#closure");
+}
+
+// spec: spec/12-runtime.md §12.9.1 — a nested `IO` value renders as the `#io`
+// marker and nothing is read through it.
+#[test]
+fn descriptor_io() {
+    let mut b = BlobBuilder::new();
+    let d = b.reserve_desc();
+    b.set_desc_kind(d, DescriptorKind::Io);
+    assert_eq!(read_format_result(0x10, b.root_ptr() as i64), "#io");
 }
 
 #[test]
@@ -161,11 +175,11 @@ fn descriptor_vec_of_int() {
     let vec_ptr = crate::vec_runtime::vec_new(3);
     let v = crate::vec_runtime::vec_push_grow(vec_ptr, 1);
     let v = crate::vec_runtime::vec_push_grow(v, 2);
-    let v = crate::vec_runtime::vec_push_grow(v, 3);
+    let v = crate::vec_runtime::vec_push_grow(v, 3).into_raw();
 
     let out = read_format_result(v, b.ptr_at(root) as i64);
     assert_eq!(out, "[1 2 3]");
-    crate::vec_runtime::vec_drop(v, 0);
+    crate::vec_runtime::vec_drop_scalar(v);
 }
 
 #[test]
@@ -176,9 +190,9 @@ fn descriptor_vec_empty() {
     b.set_desc_kind(root, DescriptorKind::Vec);
     b.set_desc_kind(child, DescriptorKind::Int);
     b.set_self_rel(root + 12, child);
-    let vec_ptr = crate::vec_runtime::vec_new(0);
+    let vec_ptr = crate::vec_runtime::vec_new(0).into_raw();
     assert_eq!(read_format_result(vec_ptr, b.ptr_at(root) as i64), "[]");
-    crate::vec_runtime::vec_drop(vec_ptr, 0);
+    crate::vec_runtime::vec_drop_scalar(vec_ptr);
 }
 
 // spec: spec/04-expressions.md §1.5 — ADT constructor dot notation
@@ -355,37 +369,34 @@ fn descriptor_repr_is_24_bytes() {
     assert_eq!(std::mem::align_of::<DisplayDescriptor>(), 4);
 }
 
-// ── The formatting entry formats only for the recording thread (§3) ────────
+// ── The scalar formatters the trace entries share with the walk (§3) ──────
 
-fn int_descriptor() -> BlobBuilder {
-    let mut b = BlobBuilder::new();
-    let d = b.reserve_desc();
-    b.set_desc_kind(d, DescriptorKind::Int);
-    b
-}
-
-// spec: spec/04-expressions.md §4.12.2 — a wrapper reached off the recording
-// thread formats nothing and allocates nothing (M-1038).
+// spec: spec/12-runtime.md §12.9 — the scalar formatters render as the walk
+// renders the same kind, so a scalar reads the same as a root, an argument or
+// a field.
 #[test]
-fn format_entry_declines_off_the_recording_thread() {
-    let b = int_descriptor();
-    let allocs = crate::alloc::alloc_count();
-    assert_eq!(cranelisp_trace_format(42, b.root_ptr() as i64), 0);
-    assert_eq!(crate::alloc::alloc_count(), allocs, "nothing allocated");
-}
-
-// spec: spec/04-expressions.md §4.12.2 — on the recording thread the entry
-// returns the rendered String.
-#[test]
-fn format_entry_renders_on_the_recording_thread() {
-    let b = int_descriptor();
-    let _role = crate::trace::RecordingRole::acquire();
-    let s_heap = cranelisp_trace_format(42, b.root_ptr() as i64);
-    assert_ne!(s_heap, 0);
-    // SAFETY: a non-zero result is a fresh HeapString this test owns.
+fn scalar_formatters_agree_with_the_walk() {
+    let descriptor = |kind| {
+        let mut b = BlobBuilder::new();
+        let d = b.reserve_desc();
+        b.set_desc_kind(d, kind);
+        b
+    };
+    let int = descriptor(DescriptorKind::Int);
+    let float = descriptor(DescriptorKind::Float);
+    let boolean = descriptor(DescriptorKind::Bool);
     assert_eq!(
-        unsafe { crate::heap_string::read_string_as_str(s_heap) },
-        "42"
+        render_int(-7),
+        read_format_result(-7, int.root_ptr() as i64)
     );
-    unsafe { crate::alloc::dealloc(s_heap as *mut u8) };
+    assert_eq!(render_float(2.0), "2.0");
+    assert_eq!(
+        render_float(2.0),
+        read_format_result(2.0_f64.to_bits() as i64, float.root_ptr() as i64)
+    );
+    assert_eq!(
+        render_bool(true),
+        read_format_result(1, boolean.root_ptr() as i64)
+    );
+    assert_eq!(render_bool(false), "false");
 }

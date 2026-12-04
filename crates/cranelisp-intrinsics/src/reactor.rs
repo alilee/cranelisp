@@ -72,8 +72,10 @@ use cranelisp_platform::{
     Acquire as CAcquire, HostCtx, Poll as CPoll, PollFn, Waker as CWaker, WakerVTable,
 };
 
+use crate::alloc::HeapClosure;
 use crate::runtime_switches::{self, Switch};
-use crate::strand::{StrandEvent, StrandId, emit_strand_event};
+use crate::strand::{CancelReason, StrandEvent, StrandId, emit_strand_event};
+use cranelisp_types::HeapHeader;
 
 /// The reserved mio `Token` for the reactor's cross-thread wakeup
 /// ([`Reactor::bridge_waker`]). fd registrations hand out tokens from
@@ -781,68 +783,88 @@ impl Drop for ReactorInterest {
     }
 }
 
-/// RAII holder of a reactor-deferred poll effect's **state-closure keep-alive ref**
-/// — the runtime-owned keep-alive mandated by `bounded-contexts.md §4b`
-/// **invariant 15** (FIXME 0486 bug #2). A poll-shape effect's baked heap arguments
-/// live in the host-built state-closure at the `IO_TAG_EFFECT_POLL` node's field-0;
-/// those args must stay live from establish (`io::await_poll_node` →
-/// [`EffectPoll::new_owning`]) until the reactor resolves the effect. Under the
-/// **net-zero-inc** variant, `await_poll_node` takes ONE extra RC ref on the
-/// state-closure (`rc_inc`) and hands it here — the node's field-0 is left UNTOUCHED
-/// (no sentinel), so the sub-tree's own `consume_io_tree` / `dec_shallow_io` tag-4
-/// arm still dec's the node's ref exactly as before. This guard releases the
-/// keep-alive ref **exactly once** at resolve:
+/// What one force of a poll leaf owns (`reactor.md` §2.5, §2.20; row PR-1):
 ///
-/// - on `Poll::Ready` — [`EffectPoll::poll`] calls [`StateClosure::consume`] AFTER
-///   reading the result slot;
-/// - on cancel (the future drops while `Pending`) — this guard's `Drop` runs
-///   `consume` on the still-held ref.
+/// - a **keep-alive reference** on the node's state closure, minted by
+///   `io::await_poll_node`, so the baked arguments stay live for the whole force
+///   even if the node's sub-tree is torn down first (bounded-contexts §4b
+///   invariant 15);
+/// - its own **state block**, a copy of the closure's environment (result slot,
+///   arguments, scratch) in the same layout. The poll function runs on the
+///   block, never on the closure, so every force starts from the constructed
+///   state and two forces in flight hold their own phase. The block borrows the
+///   argument words: the closure owns them, kept alive by the reference.
 ///
-/// Each `consume` is one `consume_closure` (an RC dec that runs the backend drop
-/// glue + deallocs ONLY on the closure's true last ref). So the closure is freed at
-/// the LATER of {node-release, effect-resolve}: on the normal path resolve precedes
-/// node-release (node-release frees — byte-identical timing to pre-fix); on the
-/// launched path the early node-release only dec's (this keep-alive ref survives the
-/// teardown so the deferred send reads live args), and resolve frees. The
-/// zero-after-consume makes "this ref released exactly once" *representable*
-/// (Principle 20): once `consume` has run on either path the handle is `0` and the
-/// other path is a no-op. `0` is also the constructor default (fixture/test leaves
-/// that hold no keep-alive ref), so the guard is inert there; `consume_closure`
-/// itself no-ops on the `0`/sub-`NULLARY_THRESHOLD` handle, double-safe.
-struct StateClosure(i64);
+/// Both are released together, exactly once: on `Ready` after the result is read
+/// ([`ForceState::release`]), or on drop if the force is cancelled. A fixture leaf
+/// built by [`EffectPoll::new`] owns neither.
+struct ForceState {
+    closure: i64,
+    block: Option<Box<[i64]>>,
+}
 
-impl StateClosure {
-    /// Release the keep-alive ref NOW (one `consume_closure` — an RC dec, running
-    /// drop glue + dealloc only on the closure's true last ref), if still held.
-    /// Idempotent — zeroes the handle so a later `consume`/`Drop` is a no-op. The
-    /// exactly-once release keyed to whichever resolve path fires first (invariant 15).
-    fn consume(&mut self) {
-        let clo = self.0;
-        if clo != 0 {
-            // Zero FIRST so a re-entrant / subsequent path cannot double-release.
-            self.0 = 0;
-            // `consume_closure` atomically dec's the closure RC and, on last ref,
-            // invokes the embedded drop glue (dec'ing the baked args) + deallocs.
-            // SAFETY: `StateClosure` holds this keep-alive owner until resolve
-            // or cancellation consumes it.
-            crate::drop::consume_closure(unsafe { crate::handle::Owned::from_abi(clo) });
+impl ForceState {
+    /// A force with no closure: the fixture's caller owns its state.
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            closure: 0,
+            block: None,
+        }
+    }
+
+    /// Adopt the keep-alive reference on `closure` and copy its environment.
+    ///
+    /// # Safety
+    /// `closure` is a live closure base carrying a reference this force owns.
+    unsafe fn copied_from(closure: i64) -> Self {
+        // SAFETY: a live closure's header holds its total size, written by
+        // `alloc::alloc_with_rc`, and its environment follows the fixed prefix.
+        let block = unsafe {
+            let total =
+                crate::heap_access::read_i64(closure, HeapHeader::ALLOC_SIZE_OFFSET as isize)
+                    as usize;
+            let env_bytes = total.saturating_sub(HeapClosure::CAPTURES_START);
+            let mut block = vec![0i64; env_bytes.div_ceil(8).max(1)].into_boxed_slice();
+            std::ptr::copy_nonoverlapping(
+                (closure as usize + HeapClosure::CAPTURES_START) as *const u8,
+                block.as_mut_ptr().cast::<u8>(),
+                env_bytes,
+            );
+            block
+        };
+        Self {
+            closure,
+            block: Some(block),
+        }
+    }
+
+    /// The state the poll function runs on.
+    fn state(&mut self) -> Option<*mut c_void> {
+        self.block.as_mut().map(|block| block.as_mut_ptr().cast())
+    }
+
+    /// Free the block and release the keep-alive reference, if still held.
+    fn release(&mut self) {
+        self.block = None;
+        let closure = std::mem::take(&mut self.closure);
+        if closure != 0 {
+            // SAFETY: this force owned the keep-alive reference until now.
+            crate::drop::consume_closure(unsafe { crate::handle::Owned::from_abi(closure) });
         }
     }
 }
 
-impl Drop for StateClosure {
+impl Drop for ForceState {
     fn drop(&mut self) {
-        // Cancellation path (future dropped while Pending): release the still-held
-        // keep-alive ref. On the `Ready` path `consume` already ran (handle == 0) so
-        // this is a no-op — the exactly-once guarantee (invariant 15, Principle 20).
-        self.consume();
+        self.release();
     }
 }
 
 /// Byte offset of the reserved **result slot** within a poll-fn `state` — the
-/// generic env-offset result read (S94 R1 seam decision 3, FIXME 0457). `state`
-/// is the env base of the host-built state-closure (`closure + 32`), and the
-/// result slot is the FIRST env slot, so the result is at `state + 0`. The S93
+/// generic env-offset result read (`design/intrinsics/reactor.md` §2.5). `state`
+/// has the layout of the state closure's environment, whose FIRST slot is the
+/// result slot, so the result is at `state + 0`. The S93
 /// per-effect `ResultReader` fn-pointer collapses to this one offset read.
 /// (`design/intrinsics/reactor.md §2.5`, `design/backend/io-trampoline.md §12.2`.)
 const RESULT_SLOT_OFFSET: isize = 0;
@@ -895,44 +917,21 @@ pub struct EffectPoll<'h> {
     /// deregisters this leaf's reactor interest when the future drops (the
     /// cancellation leak fix), paralleling the keyed permit release.
     _interest: ReactorInterest,
-    /// The runtime-owned keep-alive ref on this reactor-deferred effect's
-    /// state-closure (`bounded-contexts.md §4b` invariant 15; FIXME 0486). Holds an
-    /// extra net-zero-inc RC ref on the state-closure (baked heap args) across the
-    /// effect's suspend arc and releases it **exactly once** at resolve — on
-    /// `Poll::Ready` (via [`StateClosure::consume`] after the result read) or on
-    /// cancel-drop (this field's own `Drop`). `0` for a fixture/test leaf that holds
-    /// no keep-alive ref (constructed via the [`EffectPoll::new`] convenience
-    /// wrapper). See [`StateClosure`] for the exactly-once discipline.
-    _state_closure: StateClosure,
+    /// This force's keep-alive reference and state block, released exactly once:
+    /// on `Ready` after the result read, or on cancel-drop. See [`ForceState`].
+    force: ForceState,
 }
 
 impl<'h> EffectPoll<'h> {
-    /// Build an effect leaf over a poll-fn + its state, charged to `strand`. **v9
-    /// ctx-vtable (`reactor.md §7.5`):** the future is **scheduling-blind** — it does
-    /// NO pre-poll acquire and reads NO `(token, capacity)`/`role` off the node. The
-    /// *platform poll-fn* acquires its own token permit via `ctx.acquire`; the host
-    /// tracks held permits by this leaf's identity (`reg`) and releases them on
-    /// `Ready` (eager, [`EffectPoll::poll`]) or on drop ([`ReactorInterest::drop`]).
-    ///
-    /// `pub(crate)`, not `pub`: the only construction sites are this crate's
-    /// trampoline (`io::await_poll_node`) and unit tests — no external crate builds an
-    /// `EffectPoll`.
-    ///
-    /// This convenience wrapper owns **no** state-closure keep-alive (invariant 15) —
-    /// it delegates to [`EffectPoll::new_owning`] with a `0` closure handle. It is the
-    /// constructor for fixture/test leaves whose `state` is a stack/heap fixture the
-    /// caller owns, NOT a moved-out backend state-closure the runtime must consume.
-    /// The real trampoline path (`io::await_poll_node`) uses [`EffectPoll::new_owning`].
+    /// A fixture leaf: its `state` is a stack or heap fixture the caller owns,
+    /// and the leaf owns no state closure. The trampoline builds its leaves with
+    /// [`EffectPoll::new_force`].
     ///
     /// # Safety
     /// `state` must be valid for the poll-fn for the future's lifetime, and must
     /// point at an env whose first `i64` slot ([`RESULT_SLOT_OFFSET`]) is the
     /// reserved result slot the poll-fn writes before returning `Ready`;
     /// `poll_fn` must obey the v9 poll-fn contract.
-    ///
-    /// `#[cfg(test)]`: the production trampoline always owns a state-closure and so
-    /// calls [`EffectPoll::new_owning`] directly; this zero-keep-alive wrapper has
-    /// only unit-test callers (fixture leaves).
     #[cfg(test)]
     pub(crate) unsafe fn new(
         state: *mut c_void,
@@ -940,33 +939,37 @@ impl<'h> EffectPoll<'h> {
         host: &'h HostCtx,
         strand: StrandId,
     ) -> Self {
-        // No runtime-owned state-closure (fixture/test leaf): `state_closure = 0`.
-        unsafe { Self::new_owning(state, poll_fn, host, strand, 0) }
+        Self::with_force(state, poll_fn, host, strand, ForceState::none())
     }
 
-    /// Build an effect leaf that holds a **keep-alive ref** on the state-closure —
-    /// the runtime-owned keep-alive of `bounded-contexts.md §4b` **invariant 15**
-    /// (FIXME 0486 bug #2). `state_closure` is the backend-built state-closure base
-    /// pointer (the `IO_TAG_EFFECT_POLL` node's field-0) on which `io::await_poll_node`
-    /// has just taken ONE extra net-zero-inc RC ref (`rc_inc`); the node's field-0 is
-    /// left untouched. The returned [`EffectPoll`] holds that ref across the effect's
-    /// suspend arc and releases it exactly once at resolve (see [`StateClosure`]).
-    /// `state` is the poll-fn env base (`state_closure + 32`), the same pointer
-    /// [`EffectPoll::new`] takes; passing `state_closure == 0` gives the
-    /// no-keep-alive fixture behaviour.
+    /// One force of a poll node's state closure (`reactor.md` §2.5, §2.20). The
+    /// leaf adopts the keep-alive reference the caller minted on
+    /// `state_closure`, copies the closure's environment into its own state
+    /// block, and runs `poll_fn` on that block. Both are released exactly once,
+    /// on `Ready` or on drop.
     ///
     /// # Safety
-    /// Same obligations as [`EffectPoll::new`] on `state`/`poll_fn`, plus: if
-    /// `state_closure != 0` it must be a valid closure heap pointer carrying the
-    /// caller's `rc_inc` keep-alive ref, which the runtime releases via
-    /// `crate::drop::consume_closure` at resolve, and `state` must remain valid until
-    /// that release (it points INTO `state_closure`, kept live by the ref).
-    pub(crate) unsafe fn new_owning(
+    /// `state_closure` is a live state closure whose `code_ptr` is `poll_fn`,
+    /// carrying a reference the caller hands to this force; `poll_fn` obeys the
+    /// v9 poll-fn contract.
+    pub(crate) unsafe fn new_force(
+        state_closure: i64,
+        poll_fn: PollFn,
+        host: &'h HostCtx,
+        strand: StrandId,
+    ) -> Self {
+        // SAFETY: the caller hands over a live closure and its reference.
+        let mut force = unsafe { ForceState::copied_from(state_closure) };
+        let state = force.state().expect("a copied force has a state block");
+        Self::with_force(state, poll_fn, host, strand, force)
+    }
+
+    fn with_force(
         state: *mut c_void,
         poll_fn: PollFn,
         host: &'h HostCtx,
         strand: StrandId,
-        state_closure: i64,
+        force: ForceState,
     ) -> Self {
         // Mint this leaf's registrant tag from the reactor (finding #3, §2.16); the
         // same tag keys this leaf's held permits (§7.3). The reactor is the `host.host` raw
@@ -991,7 +994,7 @@ impl<'h> EffectPoll<'h> {
             polls: 0,
             reg,
             _interest: ReactorInterest { reactor, reg },
-            _state_closure: StateClosure(state_closure),
+            force,
         }
     }
 }
@@ -1059,19 +1062,10 @@ impl Future for EffectPoll<'_> {
                 // result slot (constructor obligation).
                 let value =
                     unsafe { *((this.state as *const i64).byte_offset(RESULT_SLOT_OFFSET)) };
-                // Keep-alive release (`bounded-contexts.md §4b` invariant 15; FIXME
-                // 0486): the effect has resolved, so the runtime releases its
-                // net-zero-inc keep-alive ref on the state-closure NOW — after the
-                // result read above (which reads INTO `this.state`, a pointer inside
-                // the closure, so the read must precede any last-ref free). This is
-                // one `consume_closure` dec; it frees + runs the backend drop glue
-                // only if this was the closure's true last ref (on the normal path
-                // the node still holds its ref, so this dec does not free). `consume`
-                // zeroes the handle so the subsequent field-drop is a no-op —
-                // released exactly once (Principle 20). A fixture leaf holds no ref
-                // (handle == 0) so this is inert. Ordering vs. the permit release
-                // below is independent (closure heap vs. reactor ledger).
-                this._state_closure.consume();
+                // The force has resolved: free its state block and release its
+                // keep-alive reference, after the read above, which reads the
+                // block (§2.5, §2.20).
+                this.force.release();
                 // v9 eager release (`reactor.md §7.3`): release every permit this
                 // effect (identity `reg`) holds BEFORE returning `Ready`. In a
                 // `join_all` an individual leaf is not dropped until the whole join
@@ -1479,45 +1473,67 @@ impl Drop for AcquirePermit {
 }
 
 // ===========================================================================
-// The supervisor — a single-threaded `JoinSet`-equivalent (§2.12).
+// The supervisor — a single-threaded `JoinSet`-equivalent per cancellation
+// context (§2.12, §2.19).
 //
-// A `FuturesUnordered` of supervised detached-strand futures, owned by the
-// reactor. The `IO_TAG_LAUNCH` arm (`io::launch_continue`) `spawn`s into it; the
-// executor `drive`s it each loop iteration. A language panic in a strand ends
-// the process from the strand; a Rust panic in runtime code is caught at the
-// member future's boundary and ends the process as a runtime defect, so it never
-// unwinds into the executor (§2.12). The set's item type is `()`: the executor
-// only has to drain it.
+// A `FuturesUnordered` of supervised detached-strand futures. The drive's root
+// supervisor is the root context; every executed `select` branch gets a child
+// context. The `IO_TAG_LAUNCH` arm (`io::launch_continue`) `spawn`s into the
+// context it executes in; whoever owns the context drives it: the executor for
+// the root, a branch future for a branch's. A Rust panic in runtime code is
+// caught at the member future's boundary and ends the process as a runtime
+// defect, so it never unwinds into the executor (§2.12).
 // ===========================================================================
 
-/// The supervisor: a single-threaded set of supervised detached-strand futures.
-/// `push` is `&self` (interior mutability via `RefCell`) so the `IO_TAG_LAUNCH`
-/// arm can add a strand while the set is being driven; draining removes each
-/// member as it completes. Constructed single-sited in [`block_on_reactor`]
-/// alongside the [`Reactor`]/[`TokenPool`] and reached through [`ReactorEnv`].
+type Member<'h> = Pin<Box<dyn Future<Output = ()> + 'h>>;
+
+/// One cancellation context's supervisor (§2.12, §2.19). A spawn never borrows
+/// the set: it appends to the intake, which the next drive moves into the set,
+/// so a launch from a strand the same supervisor is polling needs no second
+/// borrow. One count of live strands spans every context of a drive.
 pub(crate) struct Supervisor<'h> {
-    strands: RefCell<FuturesUnordered<Pin<Box<dyn Future<Output = ()> + 'h>>>>,
+    strands: RefCell<FuturesUnordered<Member<'h>>>,
+    intake: RefCell<Vec<Member<'h>>>,
+    live: Rc<Cell<usize>>,
+    /// Why this context is being cleared, read by its strands as they drop.
+    cancelling: Rc<Cell<Option<CancelReason>>>,
 }
 
 impl<'h> Supervisor<'h> {
-    /// A fresh empty supervisor.
+    /// A drive's root context, with a fresh count of live strands.
     pub(crate) fn new() -> Rc<Self> {
+        Self::with_count(Rc::new(Cell::new(0)))
+    }
+
+    /// A context nested in this one, sharing the drive's count.
+    pub(crate) fn child(&self) -> Rc<Self> {
+        Self::with_count(Rc::clone(&self.live))
+    }
+
+    fn with_count(live: Rc<Cell<usize>>) -> Rc<Self> {
         Rc::new(Supervisor {
             strands: RefCell::new(FuturesUnordered::new()),
+            intake: RefCell::new(Vec::new()),
+            live,
+            cancelling: Rc::new(Cell::new(None)),
         })
     }
 
-    /// `true` while no detached strand is in flight (the executor's "supervisor is
-    /// progress / a non-empty supervisor is busy" predicate — §2.12).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.strands.borrow().is_empty()
+    /// The number of live detached strands in every context of the drive.
+    pub(crate) fn live_strands(&self) -> usize {
+        self.live.get()
     }
 
-    /// Spawn a detached strand: wrap `sub_tree` — the strand's own counted
-    /// reference — in the [`supervised`] wrapper (owning that reference, the
-    /// cloned [`ReactorEnv`], and the global-budget `permit` for its whole
-    /// lifetime — RAII release on completion/drop), and push it into the set
-    /// (§2.11 step 4 / §2.12).
+    /// `true` while this context holds no member.
+    fn is_empty(&self) -> bool {
+        self.strands.borrow().is_empty() && self.intake.borrow().is_empty()
+    }
+
+    /// Spawn a detached strand into this context: wrap `sub_tree` — the
+    /// strand's own counted reference — in the [`supervised`] wrapper (owning
+    /// that reference, the cloned [`ReactorEnv`] naming this context, and the
+    /// global-budget `permit` for its whole lifetime — RAII release on
+    /// completion/drop), and add it to the intake (§2.11 step 4 / §2.12).
     pub(crate) fn spawn(
         &self,
         sub_tree: i64,
@@ -1526,37 +1542,140 @@ impl<'h> Supervisor<'h> {
         strand: StrandId,
         permit: Permit,
     ) {
-        let fut = supervised(sub_tree, result_disposer, env, strand, permit);
-        self.strands.borrow_mut().push(Box::pin(fut));
+        let live = LiveStrand::count(strand, &self.live, &self.cancelling);
+        let fut = supervised(sub_tree, result_disposer, env, live, permit);
+        self.intake.borrow_mut().push(Box::pin(fut));
     }
 
-    /// Drive every member strand once, removing each as it completes (a completed
-    /// strand has already disposed its result and released its permit and its
-    /// sub-tree reference inside its own body). Called by the executor each loop
-    /// iteration (§2.12).
-    ///
-    /// The `RefCell` borrow is held only for the synchronous `poll_next` calls.
-    /// (A *nested* launch — a launched strand that itself launches — would re-enter
-    /// `spawn`'s `borrow_mut` here and panic. Nested launch is unsupported; see
-    /// `design/intrinsics/reactor.md` §5.)
+    /// Drive every member once, removing each as it completes, until no member
+    /// is ready and the intake is empty: a member spawned during the drive is
+    /// polled in the same drive.
     pub(crate) fn drive(&self, cx: &mut Context<'_>) {
         loop {
-            let mut strands = self.strands.borrow_mut();
-            match strands.poll_next_unpin(cx) {
-                TaskPoll::Ready(Some(())) => {
-                    drop(strands); // release before the next iteration
+            let arrived = std::mem::take(&mut *self.intake.borrow_mut());
+            if !arrived.is_empty() {
+                self.strands.borrow_mut().extend(arrived);
+            }
+            loop {
+                let next = self.strands.borrow_mut().poll_next_unpin(cx);
+                match next {
+                    TaskPoll::Ready(Some(())) => {}
+                    TaskPoll::Ready(None) | TaskPoll::Pending => break,
                 }
-                TaskPoll::Ready(None) | TaskPoll::Pending => return,
+            }
+            if self.intake.borrow().is_empty() {
+                return;
             }
         }
     }
 
-    /// Drop all in-flight strands (drive-end / shutdown). Each dropped strand's
-    /// owned `EffectPoll`(s) release their per-token permits (§2.9) and its global
-    /// `Permit` releases — RAII, no leak. Breaks the `Rc` cycle the supervised
-    /// futures form (they own a cloned `ReactorEnv` holding an `Rc<Supervisor>`).
+    /// Drop every member: the drive's end, a fault, or the context's loss.
+    /// Each dropped strand releases its permits, interest and sub-tree
+    /// reference by drop (§2.14).
     pub(crate) fn clear(&self) {
-        self.strands.borrow_mut().clear();
+        let strands = std::mem::take(&mut *self.strands.borrow_mut());
+        let intake = std::mem::take(&mut *self.intake.borrow_mut());
+        drop(strands);
+        drop(intake);
+    }
+
+    /// Cancel this context for `reason`: each strand it holds records its
+    /// cancellation as it drops (§2.15 step 6).
+    fn cancel(&self, reason: CancelReason) {
+        self.cancelling.set(Some(reason));
+        self.clear();
+        self.cancelling.set(None);
+    }
+}
+
+/// Ownership of a `select` branch's context (§2.19). Dropped with its branch,
+/// it cancels the context, and with it every strand launched within it and
+/// every context nested within those. The winner's owner instead joins the
+/// context to the enclosing one ([`ContextOwner::join`]).
+pub(crate) struct ContextOwner<'h>(Option<Rc<Supervisor<'h>>>);
+
+impl<'h> ContextOwner<'h> {
+    pub(crate) fn new(context: Rc<Supervisor<'h>>) -> Self {
+        Self(Some(context))
+    }
+
+    /// The owned context.
+    pub(crate) fn context(&self) -> &Rc<Supervisor<'h>> {
+        self.0
+            .as_ref()
+            .expect("an owner holds its context until joined")
+    }
+
+    /// The winner's context joins `parent` as one member that drives it until
+    /// it is empty, so its strands keep running and are cancelled only with
+    /// `parent`. The strands stay in the context's own set: a waker a strand
+    /// stored before the join still reaches it.
+    pub(crate) fn join(mut self, parent: &Supervisor<'h>) {
+        let context = self
+            .0
+            .take()
+            .expect("an owner holds its context until joined");
+        if context.is_empty() {
+            return;
+        }
+        let mut owner = ContextOwner::new(context);
+        let member = std::future::poll_fn(move |cx| {
+            let context = owner.context();
+            context.drive(cx);
+            if context.is_empty() {
+                owner.0 = None;
+                TaskPoll::Ready(())
+            } else {
+                TaskPoll::Pending
+            }
+        });
+        parent.intake.borrow_mut().push(Box::pin(member));
+    }
+}
+
+impl Drop for ContextOwner<'_> {
+    fn drop(&mut self) {
+        if let Some(context) = self.0.take() {
+            context.cancel(CancelReason::RaceLost);
+        }
+    }
+}
+
+/// A strand's place in the drive's live count, released when the strand ends
+/// however it ends. A strand dropped while its context is cancelling records
+/// its cancellation.
+struct LiveStrand {
+    strand: StrandId,
+    live: Rc<Cell<usize>>,
+    cancelling: Rc<Cell<Option<CancelReason>>>,
+    completed: bool,
+}
+
+impl LiveStrand {
+    fn count(
+        strand: StrandId,
+        live: &Rc<Cell<usize>>,
+        cancelling: &Rc<Cell<Option<CancelReason>>>,
+    ) -> Self {
+        live.set(live.get() + 1);
+        Self {
+            strand,
+            live: Rc::clone(live),
+            cancelling: Rc::clone(cancelling),
+            completed: false,
+        }
+    }
+}
+
+impl Drop for LiveStrand {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - 1);
+        if let (false, Some(reason)) = (self.completed, self.cancelling.get()) {
+            emit_strand_event(StrandEvent::StrandCancelled {
+                strand: self.strand,
+                reason,
+            });
+        }
     }
 }
 
@@ -1586,9 +1705,10 @@ fn supervised<'h>(
     sub_tree: i64,
     result_disposer: crate::io::ResultDisposer,
     env: ReactorEnv<'h>,
-    strand: StrandId,
+    mut live: LiveStrand,
     global_permit: Permit,
 ) -> impl Future<Output = ()> + 'h {
+    let strand = live.strand;
     // SAFETY: `launch_continue` minted this reference for the strand.
     let sub_tree = DetachedSubTree(std::mem::ManuallyDrop::new(unsafe {
         crate::handle::Owned::from_abi(sub_tree)
@@ -1615,8 +1735,10 @@ fn supervised<'h>(
             }
         }
         emit_strand_event(StrandEvent::StrandCompleted { strand });
+        live.completed = true;
         drop(sub_tree);
         drop(global_permit);
+        drop(live);
     }
 }
 
@@ -1812,9 +1934,9 @@ pub(crate) struct ReactorEnv<'h> {
     pub pool: &'h Rc<TokenPool>,
     /// Worker-owned acknowledgement state for admitted blocking branches.
     pub bridge_join: Arc<BridgeJoinState>,
-    /// The supervisor that owns each detached strand (§2.12). An `Rc` (not a
-    /// borrow) so a supervised future can own a cloned `ReactorEnv` to reach it
-    /// for a nested launch without the env self-borrowing the supervisor.
+    /// The cancellation context this code executes in (§2.19): a launch spawns
+    /// its strand here. An `Rc` (not a borrow) so a supervised strand can own a
+    /// cloned `ReactorEnv` naming its own context.
     pub supervisor: Rc<Supervisor<'h>>,
 }
 
@@ -1841,7 +1963,7 @@ const MAX_TURN_BLOCK: Duration = Duration::from_secs(5);
 /// Default `OneShot` wall-clock **backstop** for one `block_on_reactor` — a
 /// liveness guard catching an **armed-but-never-readies** poll leaf (a leaf armed
 /// on an fd/timer that never fires — a hung peer, a wrong fd) under a one-shot
-/// `--run`/REPL drive. FIXME 0479 (`reactor.md §8`): the primary liveness rule is
+/// `--run`/REPL drive. Per `reactor.md` §8, the primary liveness rule is
 /// now the **structural armed-ness deadlock detector** ([`reactor_is_armed`]) which
 /// trips the instant a `Pending` top future has NOTHING armed — it fires
 /// immediately, not after this wall-clock delay. This backstop is the SECONDARY
@@ -1856,8 +1978,8 @@ const MAX_TURN_BLOCK: Duration = Duration::from_secs(5);
 /// I/O is **uncapped by design** — matching the feature-off sync stepper.
 const MAX_TOTAL_BLOCK: Duration = Duration::from_secs(30);
 
-/// How `block_on_reactor` treats the wall-clock backstop (FIXME 0479 / `reactor.md
-/// §8.2` mode knob). The structural armed-ness deadlock detector
+/// How `block_on_reactor` treats the wall-clock backstop (`reactor.md §8.2`
+/// mode knob). The structural armed-ness deadlock detector
 /// ([`reactor_is_armed`]) is ALWAYS active in both modes; the mode governs ONLY the
 /// secondary wall-clock backstop for an armed-but-never-readies hang.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1885,12 +2007,12 @@ fn reactor_is_armed(
 ) -> bool {
     reactor.has_waiters()
         || bridge_join.live_count() > 0
-        || !supervisor.is_empty()
+        || supervisor.live_strands() > 0
         || pool.any_waiter_parked()
 }
 
 /// One drive-iteration decision for the `OneShot` no-progress wall-clock backstop
-/// (FIXME 0479 / `reactor.md §8.3`).
+/// (`reactor.md §8.3`).
 ///
 /// **Deliberately does NOT take the supervisor.** A merely non-empty supervisor
 /// (parked/armed handler strands) must NOT hold the backstop off: a one-shot
@@ -1935,7 +2057,7 @@ fn oneshot_backstop_action(
 }
 
 /// Read the `OneShot`/`Server` drive-mode knob from the `CRANELISP_DRIVE_MODE`
-/// reactor-construction surface (FIXME 0479 / `reactor.md §8.3`). `server` ⇒
+/// reactor-construction surface (`reactor.md §8.3`). `server` ⇒
 /// [`DriveMode::Server`]; anything else (incl. unset / `oneshot`) ⇒
 /// [`DriveMode::OneShot`] (the default — no batch program loses its hang guard).
 fn read_drive_mode_env() -> DriveMode {
@@ -1946,7 +2068,7 @@ fn read_drive_mode_env() -> DriveMode {
 }
 
 /// Read the scaled `OneShot` wall-clock backstop from `CRANELISP_REACTOR_BACKSTOP_MS`
-/// (FIXME 0479 / `reactor.md §8.3`). Unset / unparsable / zero ⇒ [`MAX_TOTAL_BLOCK`]
+/// (`reactor.md §8.3`). Unset / unparsable / zero ⇒ [`MAX_TOTAL_BLOCK`]
 /// (30s default). The /qa suite sets a low value so the OneShot-backstop witness
 /// fits the suite-time budget instead of waiting the real 30s.
 fn read_backstop_env() -> Duration {
@@ -1970,7 +2092,7 @@ pub(crate) fn block_on_reactor<F, T>(make_future: F) -> std::io::Result<T>
 where
     F: AsyncFnOnce(&ReactorEnv<'_>) -> T,
 {
-    // FIXME 0479 (`reactor.md §8.3`): the drive mode + the scaled backstop are read
+    // `reactor.md §8.3`: the drive mode + the scaled backstop are read
     // from the reactor-construction env surface (the same channel as
     // `CRANELISP_DEGREE`). `Server` disables the wall-clock backstop so an idle-but-
     // armed `accept` loop runs indefinitely; `OneShot` (default) keeps it as a hang
@@ -2119,11 +2241,11 @@ where
         // Return only when the top future is done, every detached strand has
         // drained, and every blocking worker has acknowledged exit. The last
         // condition retains the caller tree across a cancelled bridge.
-        let supervisor_empty = supervisor.is_empty();
+        let no_live_strands = supervisor.live_strands() == 0;
         let live_bridges = bridge_join.live_count();
         #[cfg(test)]
-        observe_bridge_gate(top_result.is_some(), supervisor_empty, live_bridges, false);
-        if supervisor_empty
+        observe_bridge_gate(top_result.is_some(), no_live_strands, live_bridges, false);
+        if no_live_strands
             && live_bridges == 0
             && let Some(v) = top_result
         {
@@ -2143,7 +2265,7 @@ where
         // supervised strands genuinely progress drains and returns (above) well
         // before the window; only an armed-but-hung strand reaches the Fire arm.
         //
-        // FIXME 0479 (`reactor.md §8.3`): the wall-clock cap is the SECONDARY guard
+        // `reactor.md §8.3`: the wall-clock cap is the SECONDARY guard
         // (an armed-but-never-readies leaf/strand), retained ONLY in `OneShot` mode. A
         // `Server`-mode drive disables it, so a legitimately-idle armed `accept` loop
         // (listener fd in `fd_waiters`) runs indefinitely — the production shape. The
@@ -2171,8 +2293,8 @@ where
                     // rather than `panic!` into the `cannot_unwind`
                     // `cranelisp_run_program` boundary, which raises `SIGABRT` and
                     // core-dumps the (large) process — ~1s of latency that made a
-                    // hung program appear to linger past its own deadline (FIXME
-                    // 0479 / `reactor.md §8.3`: "aborts the drive by ≈backstop").
+                    // hung program appear to linger past its own deadline (
+                    // `reactor.md §8.3`: "aborts the drive by ≈backstop").
                     OnBackstop::ExitProcess => {
                         crate::panic::terminate(crate::panic::Fault::BackstopExpired(&msg))
                     }
@@ -2189,7 +2311,7 @@ where
         // live). SAFETY: the future is not being polled here, so the host-handle
         // raw alias is dormant; no two `&mut` coexist.
         let r = unsafe { &mut *reactor_ptr };
-        // The PRIMARY liveness rule (FIXME 0479 / `reactor.md §8.2`): the structural
+        // The PRIMARY liveness rule (`reactor.md §8.2`): the structural
         // armed-ness deadlock detector. A `Pending` top future with NOTHING armed
         // (no fd/timer waiter, no rayon bridge, no detached strand, no parked permit
         // waiter) can NEVER be woken — a true deadlock, detectable the instant it
@@ -2209,7 +2331,7 @@ where
             );
         }
         // Cap the per-turn mio block so the OneShot backstop check can fire at its
-        // deadline, not `MAX_TURN_BLOCK` later (FIXME 0479): without this a 2s
+        // deadline, not `MAX_TURN_BLOCK` later (`reactor.md §8.3`): without this a 2s
         // backstop with a 5s turn block would only be checked every 5s. In `Server`
         // mode there is no wall-clock backstop, so the full `MAX_TURN_BLOCK` re-check
         // cadence applies. The reactor's own timer wheel further clamps this to the
@@ -2245,8 +2367,8 @@ fn read_degree_env() -> u32 {
 /// State for the `async-read` demo leaf: a non-blocking raw fd + the recv result.
 ///
 /// **`result` is the FIRST field (offset 0)** so it sits at the generic
-/// [`RESULT_SLOT_OFFSET`] `EffectPoll` reads on `Ready` (S94 R1 seam decision 3,
-/// FIXME 0457) — the same env-result-slot convention the real backend-built
+/// [`RESULT_SLOT_OFFSET`] `EffectPoll` reads on `Ready` (`design/intrinsics/reactor.md`
+/// §2.5) — the same env-result-slot convention the real backend-built
 /// state-closure obeys. The S93 per-effect `ResultReader` is gone; this fixture
 /// proves the reactor + `EffectPoll` substrate against the generic offset read.
 ///

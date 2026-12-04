@@ -1,6 +1,74 @@
 use super::*;
 use crate::alloc::{alloc_count, dealloc_count};
+use crate::handle::test_owned;
 use crate::heap_string::alloc_string;
+
+// The typed entries as these tests drive them, on raw words: a zero glue word
+// selects the scalar entry, as the backend chooses it from the element's
+// category. Each Vec stays alive for the call because the test holds it.
+fn vec_new(cap: i64) -> i64 {
+    super::vec_new(cap as usize).into_raw()
+}
+
+fn glue(word: i64) -> ElemFn {
+    // SAFETY: the tests pass the address of an `ElemFn`.
+    unsafe { std::mem::transmute::<usize, ElemFn>(word as usize) }
+}
+
+fn vec_set_copy(vec: i64, idx: i64, val: i64, elem_inc_fn: i64) -> i64 {
+    // SAFETY: the test holds a reference to `vec`.
+    let vec = unsafe { Borrowed::from_abi(&vec) };
+    let idx = idx as usize;
+    if elem_inc_fn == 0 {
+        vec_set_copy_scalar(vec, idx, val)
+    } else {
+        vec_set_copy_counted(vec, idx, test_owned(val), glue(elem_inc_fn))
+    }
+    .into_raw()
+}
+
+fn vec_push_copy(vec: i64, val: i64, elem_inc_fn: i64) -> i64 {
+    // SAFETY: the test holds a reference to `vec`.
+    let vec = unsafe { Borrowed::from_abi(&vec) };
+    if elem_inc_fn == 0 {
+        vec_push_copy_scalar(vec, val)
+    } else {
+        vec_push_copy_counted(vec, test_owned(val), glue(elem_inc_fn))
+    }
+    .into_raw()
+}
+
+fn vec_push_grow(vec: i64, val: i64) -> i64 {
+    super::vec_push_grow(test_owned(vec), val).into_raw()
+}
+
+fn vec_drop(vec: i64, elem_dec_fn: i64) {
+    if elem_dec_fn == 0 {
+        vec_drop_scalar(vec)
+    } else {
+        vec_drop_counted(vec, glue(elem_dec_fn))
+    }
+}
+
+/// [`vec_strings_from_owned`] over owned String words.
+unsafe fn strings_vec(elements: Vec<i64>) -> i64 {
+    let elements = elements.into_iter().map(test_owned).collect();
+    unsafe { vec_strings_from_owned(elements) }.into_raw()
+}
+
+/// [`with_vec_strings`], observing the element words.
+unsafe fn with_strings<R>(vec: i64, read: impl FnOnce(&[i64]) -> R) -> R {
+    unsafe {
+        with_vec_strings(Borrowed::from_abi(&vec), |elements| {
+            read(
+                &elements
+                    .iter()
+                    .map(|e| e.raw_for_read())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    }
+}
 
 /// Test helper — read the `len` field of a Vec for assertions. Mirrors
 /// `cranelisp_primitives::vec::vec_len` without crossing the crate
@@ -17,7 +85,7 @@ fn heap_rc(base: i64) -> i64 {
 #[test]
 fn vec_strings_from_owned_constructs_empty_vec() {
     // SAFETY: the empty input transfers no HeapString references.
-    let vec = unsafe { vec_strings_from_owned(Vec::new()) };
+    let vec = unsafe { strings_vec(Vec::new()) };
 
     // SAFETY: `vec` is the live Vec allocation returned immediately above.
     unsafe {
@@ -35,7 +103,7 @@ fn vec_strings_from_owned_publishes_exact_layout_and_content() {
     let two = alloc_string(b"two") as i64;
     // SAFETY: `one` and `two` each carry the fresh owned reference transferred
     // by this call.
-    let vec = unsafe { vec_strings_from_owned(vec![one, two]) };
+    let vec = unsafe { strings_vec(vec![one, two]) };
 
     // SAFETY: `vec` remains live and owned by this test through these canonical
     // fixed-offset reads.
@@ -60,7 +128,8 @@ fn unpublished_vec_strings_cleanup_covers_no_partial_and_full_initialization() {
         let one = alloc_string(b"one") as i64;
         let two = alloc_string(b"two") as i64;
         let (base, data) = {
-            let mut unpublished = UnpublishedVecStrings::new(vec![one, two]);
+            let mut unpublished =
+                UnpublishedVecStrings::new(vec![test_owned(one), test_owned(two)]);
             // SAFETY: the guard owns both fresh HeapString references;
             // `initialized` ranges from zero through the two-slot capacity.
             unsafe {
@@ -91,11 +160,11 @@ fn with_vec_strings_scopes_a_non_owning_read() {
     let one = alloc_string(b"one") as i64;
     let two = alloc_string(b"two") as i64;
     // SAFETY: both fresh HeapString owned references transfer into the Vec.
-    let vec = unsafe { vec_strings_from_owned(vec![one, two]) };
+    let vec = unsafe { strings_vec(vec![one, two]) };
 
     // SAFETY: this test keeps `vec` alive and immutable for the callback, and
     // both live elements are HeapString base pointers.
-    let observed = unsafe { with_vec_strings(vec, |elements| elements.to_vec()) };
+    let observed = unsafe { with_strings(vec, |elements| elements.to_vec()) };
     assert_eq!(observed, [one, two]);
     assert_eq!(heap_rc(one), 1);
     assert_eq!(heap_rc(two), 1);
@@ -106,11 +175,11 @@ fn with_vec_strings_scopes_a_non_owning_read() {
 #[test]
 fn with_vec_strings_reads_empty_vec_through_zero_length_sentinel() {
     // SAFETY: the empty input transfers no HeapString references.
-    let vec = unsafe { vec_strings_from_owned(Vec::new()) };
+    let vec = unsafe { strings_vec(Vec::new()) };
 
     // SAFETY: `vec` is live and immutable for the callback; its canonical
     // zero-capacity representation has null data and no live elements.
-    let observed_len = unsafe { with_vec_strings(vec, |elements| elements.len()) };
+    let observed_len = unsafe { with_strings(vec, |elements| elements.len()) };
     assert_eq!(observed_len, 0);
 
     crate::drop::consume_vec_of_string(crate::handle::test_owned(vec));
@@ -120,12 +189,12 @@ fn with_vec_strings_reads_empty_vec_through_zero_length_sentinel() {
 fn with_vec_strings_does_not_consume_on_callback_unwind() {
     let string = alloc_string(b"still-owned") as i64;
     // SAFETY: the fresh HeapString owned reference transfers into the Vec.
-    let vec = unsafe { vec_strings_from_owned(vec![string]) };
+    let vec = unsafe { strings_vec(vec![string]) };
 
     let panic = std::panic::catch_unwind(|| {
         // SAFETY: `vec` remains live and immutable while the callback panics;
         // its sole live element is the HeapString allocated above.
-        unsafe { with_vec_strings(vec, |_| panic!("callback panic")) }
+        unsafe { with_strings(vec, |_| panic!("callback panic")) }
     });
     assert!(panic.is_err());
     assert_eq!(heap_rc(string), 1);
@@ -148,7 +217,7 @@ fn with_vec_strings_rejects_invalid_metadata() {
         std::panic::catch_unwind(|| {
             // SAFETY: this deliberately violates only `0 <= len`; the live,
             // aligned Vec base makes the metadata reads themselves valid.
-            unsafe { with_vec_strings(vec, |_| ()) }
+            unsafe { with_strings(vec, |_| ()) }
         })
         .is_err()
     );
@@ -161,7 +230,7 @@ fn with_vec_strings_rejects_invalid_metadata() {
         std::panic::catch_unwind(|| {
             // SAFETY: this deliberately violates only `len <= cap`; the live,
             // aligned Vec base makes the metadata reads themselves valid.
-            unsafe { with_vec_strings(vec, |_| ()) }
+            unsafe { with_strings(vec, |_| ()) }
         })
         .is_err()
     );
@@ -176,7 +245,7 @@ fn with_vec_strings_rejects_invalid_metadata() {
         std::panic::catch_unwind(|| {
             // SAFETY: this deliberately violates only the positive-capacity
             // data-pointer condition; validation panics before slice creation.
-            unsafe { with_vec_strings(vec, |_| ()) }
+            unsafe { with_strings(vec, |_| ()) }
         })
         .is_err()
     );
@@ -190,7 +259,7 @@ fn with_vec_strings_rejects_invalid_metadata() {
         std::panic::catch_unwind(|| {
             // SAFETY: this deliberately violates only byte-size
             // representability; validation panics before slice creation.
-            unsafe { with_vec_strings(vec, |_| ()) }
+            unsafe { with_strings(vec, |_| ()) }
         })
         .is_err()
     );
@@ -219,7 +288,7 @@ fn with_vec_strings_rejects_misaligned_positive_capacity_data() {
         std::panic::catch_unwind(|| {
             // SAFETY: this deliberately violates only data alignment;
             // validation panics before slice creation.
-            unsafe { with_vec_strings(vec, |_| ()) }
+            unsafe { with_strings(vec, |_| ()) }
         })
         .is_err()
     );
@@ -439,9 +508,10 @@ fn test_vec_set_copy_calls_inc_fn() {
     vec_drop(v2, 0);
 }
 
-// spec: 12-runtime §12.3.2 — vec-set copy does NOT inc the NEW value (FIXME 0417)
+// spec: 12-runtime §12.3.2 — vec-set copy does NOT inc the NEW value
+// (`design/backend/ownership-codegen.md` §12.7)
 //
-// PAIRED-OR-UAF guard (FIXME 0417). `vec_set_copy` inc's ONLY the retained
+// PAIRED-OR-UAF guard. `vec_set_copy` inc's ONLY the retained
 // copied-over elements; the new `val` stored at `idx` is left to the codegen-
 // side consuming inc emitted up-front in `compile_vec_set` (mirroring
 // `vec_push_copy`, which likewise does not inc the appended `val`). This pins
@@ -449,10 +519,10 @@ fn test_vec_set_copy_calls_inc_fn() {
 // PER RETAINED ELEMENT and ZERO TIMES for the new value.
 //
 // The earlier behaviour — `vec_set_copy` inc'ing `val` unconditionally + a
-// codegen compensation dec for temporaries — was the asymmetry FIXME 0417
+// codegen compensation dec for temporaries — was an asymmetry, since
 // removed. Reintroducing the unconditional inc here WITHOUT restoring the
-// codegen compensation (or vice-versa) is a use-after-free regression of
-// FIXME 0296 — hence this test asserts the EXACT retained-only inc count.
+// codegen compensation (or vice-versa) is a use-after-free regression —
+// hence this test asserts the EXACT retained-only inc count.
 //
 // Isolate from the parallel-shared counter by using a thread-local count: we
 // need an EXACT == assertion (not the delta >= used elsewhere) to prove the new

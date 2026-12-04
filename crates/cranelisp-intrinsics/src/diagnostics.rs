@@ -382,7 +382,7 @@ pub(crate) enum FaultAction {
     /// leaked**, so M3's ledger stays truthful.
     SuppressFree,
     /// Bump `DEALLOC_COUNT` once more without touching memory. **Honesty note
-    /// for the 0857 regrade:** this is the only UB-free route to the
+    /// for the R8 grade (`design/arch/safety-invariants.md`):** this is the only UB-free route to the
     /// `deallocs > allocs` polarity, so the M3 over-free row proves the *report
     /// polarity and atexit wiring*, not a real double-free. The real
     /// double-free face remains the debug `LIVE_ALLOCS.remove` assert (A4/§3) —

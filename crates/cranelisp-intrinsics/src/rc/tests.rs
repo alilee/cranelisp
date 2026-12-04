@@ -17,7 +17,7 @@ fn test_rc_trace_enabled_default_false() {
 
 // spec: 12-runtime §12.3.2 — A1 (safety-invariants §4 R8): rc_inc fires the
 // stale-inc liveness assert at the offending inc of a freed pointer (the
-// inc-half of the FIXME-0494 dec-half check). Debug-only; nextest runs each
+// inc-half of the A2/A3 dec-half checks, `design/intrinsics/diagnostic-modes.md` §5). Debug-only; nextest runs each
 // test in its own process, so `LIVE_ALLOCS` is not perturbed by a parallel
 // alloc re-populating the freed address.
 #[cfg(debug_assertions)]

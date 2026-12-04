@@ -111,7 +111,7 @@ static BYTES_CURRENT: AtomicUsize = AtomicUsize::new(0);
 static LIVE_ALLOCS: LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// FIXME 0494: freed tracked allocations → (total_size, payload word @+16) captured
+/// Freed tracked allocations (`design/intrinsics/diagnostic-modes.md` §2) → (total_size, payload word @+16) captured
 /// at free. Lets `rc::rc_dec_check` report the TYPE/identity of a stale-dec'd value
 /// (size discriminates closure / String / ADT / Vec-struct; the payload word is the
 /// tag / len / code-ptr). Cleared on re-alloc at the same address.
@@ -196,7 +196,7 @@ pub(crate) fn live_alloc_snapshot() -> Vec<(usize, usize, i64)> {
         .collect()
 }
 
-/// Debug + env-gated full-heap header scan (FIXME 0494 localization). When
+/// Debug + env-gated full-heap header scan (A5, `design/intrinsics/diagnostic-modes.md` §5). When
 /// `CRANELISP_HEAP_SCAN` is set, validates that EVERY currently-live tracked
 /// allocation's header `alloc_size` still equals what was recorded at alloc. Fires
 /// at the first corrupted chunk — catching an overrun into a live chunk's header at
@@ -357,7 +357,7 @@ pub unsafe fn dealloc(base: *mut u8) {
             recorded.is_some(),
             "double free or invalid free at {addr:#x}"
         );
-        // Header-integrity check (FIXME 0494): the `total_size` we read from the
+        // Header-integrity check (A4, `design/intrinsics/diagnostic-modes.md` §5): the `total_size` we read from the
         // header MUST equal what we wrote at alloc. A mismatch means an adjacent
         // overrun clobbered this chunk's header — freeing with the wrong Layout is
         // exactly the `free(): chunks in smallbin corrupted` glibc reports. This

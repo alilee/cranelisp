@@ -25,27 +25,30 @@ pub(crate) struct Ending {
 }
 
 impl Ending {
-    /// The stderr lines that are language-panic reports.
-    pub(crate) fn report_lines(&self) -> Vec<&str> {
+    /// The stderr lines that are runtime-defect reports.
+    pub(crate) fn defect_lines(&self) -> Vec<&str> {
         self.stderr
             .lines()
-            .filter(|l| l.starts_with(crate::panic::PANIC_REPORT_PREFIX))
+            .filter(|l| l.starts_with(DEFECT_REPORT_PREFIX))
             .collect()
     }
 
-    /// Assert the child ended by exactly one language panic reporting `message`.
+    /// Assert the child ended by exactly one runtime-defect report of `message`.
     #[track_caller]
-    pub(crate) fn assert_panicked_with(&self, message: &str) {
+    pub(crate) fn assert_ended_by_defect(&self, message: &str) {
         assert_eq!(
             self.code,
-            Some(crate::panic::PANIC_EXIT_STATUS),
-            "the panic status, not a signal or success:\n{}",
+            Some(crate::panic::FAULT_EXIT_STATUS),
+            "the fault status, not a signal or success:\n{}",
             self.stderr
         );
-        let expected = format!("{}{message}", crate::panic::PANIC_REPORT_PREFIX);
-        assert_eq!(self.report_lines(), [expected.as_str()], "{}", self.stderr);
+        let expected = format!("{DEFECT_REPORT_PREFIX}{message}");
+        assert_eq!(self.defect_lines(), [expected.as_str()], "{}", self.stderr);
     }
 }
+
+/// The start of a runtime-defect report line (`process-lifecycle.md` §1.1).
+const DEFECT_REPORT_PREFIX: &str = "error: runtime defect: ";
 
 /// `module_path!()` of the calling test module plus `name`, crate-relative.
 pub(crate) fn child_path(module: &str, name: &str) -> String {

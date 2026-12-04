@@ -1,9 +1,9 @@
-//! Process-ending faults: the language panic entry, the one terminator, and the
-//! program driver.
+//! Process-ending faults: the one terminator and the program driver.
 //!
-//! A runtime panic is raised inside JIT frames that have no unwind tables, so
-//! control cannot return to a host without resuming user code on a fabricated
-//! value. The runtime therefore ends the process at the raise
+//! A fault can be detected beneath frames of emitted code, which have no unwind
+//! tables, so control cannot return to a host without resuming that code on
+//! broken state. The runtime therefore ends the process where the fault is
+//! detected
 //! (`design/intrinsics/process-lifecycle.md` §1). Every fault kind enters one
 //! crate-private terminator, which claims termination once per process, flushes buffered
 //! standard output, writes one report to stderr and exits.
@@ -11,36 +11,19 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The first characters of every language-panic report (`spec/12-runtime.md`
-/// §12.7.5).
-///
-/// Every language-panic report is exactly one stderr line that begins with this
-/// prefix, after which the process exits with [`PANIC_EXIT_STATUS`]. A raiser
-/// that knows a source location leads its message with `<file>:<line>: `.
-pub const PANIC_REPORT_PREFIX: &str = "error: runtime panic: ";
-
-/// The exit status of a process ended by a language panic.
-///
-/// The status is shared with other process-ending failures, including platform
-/// dispatch faults, whose reports do not carry [`PANIC_REPORT_PREFIX`]. A
-/// consumer must not classify an ending as a panic by status alone.
-pub const PANIC_EXIT_STATUS: i32 = 1;
+/// The exit status of every fault kind but the backstop. Shared by several
+/// kinds, so a supervisor cannot classify an ending by status alone.
+pub(crate) const FAULT_EXIT_STATUS: i32 = 1;
 
 /// The exit status of the `OneShot` backstop (`reactor.md` §8.2), distinct so a
 /// hung batch program is distinguishable from a program error at the shell.
 const BACKSTOP_EXIT_STATUS: i32 = 70;
 
-/// The message of an emitted panic site that passes no text.
-const DEFAULT_PANIC_MESSAGE: &str = "match exhaustiveness failure";
-
 /// Why the process is ending. Each kind fixes its report and exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault<'a> {
-    /// A language panic (`runtime/panic`, or a runtime-raised one such as an
-    /// empty `select`).
-    Panic(&'a str),
     /// A platform `Effect` thunk faulted: a panic in the platform DLL, or a
-    /// hardware trap. Not a language panic, so its report has no panic prefix.
+    /// hardware trap.
     Dispatch { fn_name: &'a str, cause: &'a str },
     /// A Rust panic inside runtime code, caught at the supervised-strand
     /// boundary. Carries the panic payload.
@@ -55,7 +38,6 @@ impl Fault<'_> {
     /// The complete report: one line, including its terminator.
     pub(crate) fn report(&self) -> String {
         match self {
-            Fault::Panic(msg) => format!("{PANIC_REPORT_PREFIX}{}\n", OneLine(msg)),
             Fault::Dispatch { fn_name, cause } => format!(
                 "platform fn `{}` dispatch failed: {}\n",
                 OneLine(fn_name),
@@ -75,10 +57,9 @@ impl Fault<'_> {
 
     pub(crate) fn exit_status(&self) -> i32 {
         match self {
-            Fault::Panic(_)
-            | Fault::Dispatch { .. }
-            | Fault::RuntimeDefect(_)
-            | Fault::Configuration { .. } => PANIC_EXIT_STATUS,
+            Fault::Dispatch { .. } | Fault::RuntimeDefect(_) | Fault::Configuration { .. } => {
+                FAULT_EXIT_STATUS
+            }
             Fault::BackstopExpired(_) => BACKSTOP_EXIT_STATUS,
         }
     }
@@ -147,34 +128,66 @@ pub(crate) fn terminate(fault: Fault<'_>) -> ! {
     std::process::exit(fault.exit_status())
 }
 
-/// `runtime/panic`: raise a language panic. Never returns.
-///
-/// Reports `msg` with [`PANIC_REPORT_PREFIX`] and ends the process with
-/// [`PANIC_EXIT_STATUS`]. A null pointer or zero length reports the default
-/// match-exhaustiveness message.
-///
-/// # Safety
-///
-/// `msg_ptr` must point to `msg_len` valid UTF-8 bytes, or be null.
-#[unsafe(export_name = "runtime/panic")]
-#[allow(clippy::not_unsafe_ptr_arg_deref)] // Called from JIT code; cannot be marked unsafe
-pub extern "C" fn runtime_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        DEFAULT_PANIC_MESSAGE
-    } else {
-        // SAFETY: caller guarantees msg_ptr points to valid UTF-8 of length msg_len
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(msg_ptr, msg_len)) }
+/// The stack-exhaustion report (`process-lifecycle.md` §1.9). It carries no
+/// data, so the signal-context ending writes it without formatting.
+const STACK_EXHAUSTED_REPORT: &str = "error: stack exhausted\n";
+
+/// The signal-context ending's report: claim termination, then write the one
+/// line with one `write(2)`. A thread that loses the claim waits in `pause`
+/// for ever. Async-signal-safe: it allocates, locks and flushes nothing. The
+/// caller then dies on its signal; no exit handler runs.
+pub(crate) fn report_stack_exhaustion() {
+    if claim(&TERMINATION_CLAIMED) == Claim::Lost {
+        loop {
+            // SAFETY: `pause` is async-signal-safe and only waits.
+            unsafe { libc::pause() };
+        }
+    }
+    // SAFETY: the pointer and length describe a static string; `write` is
+    // async-signal-safe.
+    unsafe {
+        libc::write(
+            libc::STDERR_FILENO,
+            STACK_EXHAUSTED_REPORT.as_ptr().cast(),
+            STACK_EXHAUSTED_REPORT.len(),
+        )
     };
-    terminate(Fault::Panic(msg))
+}
+
+/// Install the runtime's trap handler for this process. Idempotent.
+///
+/// Call it first in a process's `main`, before any thread exists, so the
+/// handler is in place before the first language frame: it reports stack
+/// exhaustion on any thread with one stderr line, `error: stack exhausted`,
+/// and the process then dies on the trapping signal. It reads no runtime
+/// switch. A linked executable needs no call:
+/// [`cranelisp_install_runtime_switches`](crate::runtime_switches::cranelisp_install_runtime_switches)
+/// performs the same install.
+pub fn install_trap_handlers() {
+    crate::io_guard::install();
 }
 
 /// Run a program's `main` and, when it returns IO, force its task tree. Returns
 /// the program's reduced result word: the inner IO value, or `main`'s own
 /// result.
 ///
-/// Both run modes call this one driver: the `--run` host and the `--link`
-/// startup stub. A fault during the run ends the process, so a return is always
-/// a completed run.
+/// Every mode calls this one driver: the REPL and `--run` hosts and the
+/// `--link` startup stub. A fault during the run ends the process, so a return
+/// is always a completed run.
+///
+/// The caller has two obligations. First, it must be a host thread, never a
+/// spark task or a `rayon` worker; called from either, the return waits on that
+/// caller's own task or on the worker it occupies, and does not come. Second,
+/// while the call runs, no other host thread may run compiled code. The driver
+/// can neither see nor prevent another thread's compiled code, so this
+/// obligation is the caller's. If it is broken, the return waits until that
+/// code stops sparking, and a task that code sparks late can still be live
+/// when the call returns.
+///
+/// When the caller meets both obligations, no spark task is live anywhere in
+/// the process on return: every task, this run's and any started earlier, has
+/// ended and made all its releases. The allocation counters are settled and no
+/// code from the run's compiled batch is still executing on another thread.
 ///
 /// # Safety
 ///
@@ -189,14 +202,17 @@ pub extern "C" fn cranelisp_run_program(main_ptr: *const u8, main_returns_io: bo
     // `extern "C" fn() -> i64` (the contract of this fn's `# Safety`).
     let func: extern "C" fn() -> i64 = unsafe { std::mem::transmute(main_ptr) };
     let main_result = func();
-    if !main_returns_io {
-        return main_result;
-    }
-    let inner = crate::io::drive_io(main_result);
-    // Decision 24: the trampoline does not consume its input; release it here.
-    // SAFETY: an IO-valued main result transfers its tree owner to this driver.
-    crate::drop::consume_io_tree(unsafe { crate::handle::Owned::from_abi(main_result) });
-    inner
+    let result = if main_returns_io {
+        let inner = crate::io::drive_io(main_result);
+        // Decision 24: the trampoline does not consume its input; release it here.
+        // SAFETY: an IO-valued main result transfers its tree owner to this driver.
+        crate::drop::consume_io_tree(unsafe { crate::handle::Owned::from_abi(main_result) });
+        inner
+    } else {
+        main_result
+    };
+    crate::ivar::await_no_live_spark_tasks();
+    result
 }
 
 #[cfg(test)]

@@ -396,7 +396,7 @@ pub fn consume_shallow(handle: crate::handle::Owned) {
     // stale/interior/poisoned target is rejected instead of mutated. Off ⇒ one
     // cached bool load (byte-identical-off).
     crate::diagnostics::seam_precheck(ptr, "consume_shallow");
-    // FIXME 0494 localization: catch a dec of an already-freed pointer AT the dec.
+    // A2 (`design/intrinsics/diagnostic-modes.md` §5): catch a dec of an already-freed pointer AT the dec.
     #[cfg(debug_assertions)]
     debug_assert!(
         alloc::is_live(ptr as usize),
@@ -474,7 +474,7 @@ pub fn rc_inc(ptr: i64) {
     // inc of a freed/poisoned/zero-RC target is rejected rather than
     // resurrecting a dead chunk. Off ⇒ one cached bool load.
     crate::diagnostics::seam_precheck(ptr, "rc_inc");
-    // A1 (safety-invariants §4 R8 / §5, the inc-half of FIXME 0494's dec-half):
+    // A1 (safety-invariants §4 R8; `design/intrinsics/diagnostic-modes.md` §5, the inc-half of the A2/A3 dec checks):
     // an inc of a freed/poisoned pointer is a defect. Debug asserts liveness AT
     // the offending inc — before any deref, so a stale (freed) pointer names its
     // seam here rather than resurrecting a dead/reused chunk. Under M1 quarantine
@@ -510,13 +510,13 @@ pub fn rc_inc(ptr: i64) {
     rc_trace("inc", ptr, old_rc + 1);
 }
 
-/// FIXME 0494 localization — stale-dec liveness check, called from JIT-generated
+/// Stale-dec liveness check (`design/intrinsics/diagnostic-modes.md` §5), called from JIT-generated
 /// inline dec code ONLY when the backend was invoked with `CRANELISP_RC_DEC_CHECK`
 /// set (a codegen-time gate — off by default ⇒ zero emitted call ⇒ byte-identical).
 ///
 /// The backend emits inline RC dec as `atomic_rmw Sub`, so a dec of an
 /// already-freed heap value (e.g. a closure drop-glue dec'ing a stale capture on
-/// the launched-strand teardown, FIXME 0494 bug #2) silently corrupts the reused
+/// the launched-strand teardown) silently corrupts the reused
 /// chunk — invisible to every Rust-side guard because the write is JIT. This hook,
 /// emitted just before the atomic sub, validates the pointer is a currently-live
 /// tracked allocation and fires AT the stale dec with the exact pointer + JIT stack.

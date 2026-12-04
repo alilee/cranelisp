@@ -1,5 +1,6 @@
-//! Fault guard for forcing platform Effect thunks (FIXME 0327 — the
-//! fault-guarded FFI-dispatch funnel; Option A, S81 — fault-catch is DLL-local).
+//! Fault guard for forcing platform Effect thunks
+//! (`design/intrinsics/process-lifecycle.md` §1.8; a Rust panic is caught
+//! DLL-side, `design/arch/bounded-contexts.md` §5).
 //!
 //! The IO trampoline (`crate::io`) forces platform Effect thunks via
 //! `cranelisp_platform::call_effect_thunk`. A fault in foreign platform code —
@@ -8,7 +9,7 @@
 //! This module provides the force-site guard [`force_effect_thunk_protected`]
 //! and the trap guard [`run_trap_guarded`] it runs the platform call under.
 //!
-//! ## Two faults, two catch sites (FIXME 0327 Option A)
+//! ## Two faults, two catch sites
 //!
 //! **Rust panics are caught DLL-side, NOT here.** A platform `cdylib` statically
 //! links its own panic runtime; a `panic!` inside the DLL unwinds with the DLL's
@@ -45,7 +46,7 @@
 
 use crate::panic::{Fault, terminate};
 
-/// Force a platform Effect thunk under fault protection (FIXME 0327 Option A).
+/// Force a platform Effect thunk under fault protection.
 ///
 /// Forces the thunk via `cranelisp_platform::call_effect_thunk` and returns the
 /// resulting [`EffectOutcome`]'s value. Two fault paths end the process as a
@@ -131,7 +132,7 @@ impl TrapSignal {
 /// restored, but `f`'s frames are not a supported jump target.
 #[inline(never)]
 pub(crate) fn run_trap_guarded<T>(f: impl FnOnce() -> T) -> Result<T, TrapSignal> {
-    INSTALL.call_once(install_trap_handlers);
+    install();
     let mut context: SigJmpBuf = [0; std::mem::size_of::<SigJmpBuf>()];
     let context: *mut SigJmpBuf = &mut context;
     let _extent = ArmedExtent {
@@ -208,6 +209,12 @@ impl Drop for ArmedExtent {
     }
 }
 
+/// Install the handler for the process, once. Every later call does nothing
+/// (`process-lifecycle.md` §1.8).
+pub(crate) fn install() {
+    INSTALL.call_once(install_trap_handlers);
+}
+
 /// Record every signal's current action, then install the handler for each, so
 /// the handler finds the action it replaced from the moment it is installed.
 fn install_trap_handlers() {
@@ -247,9 +254,12 @@ fn install_trap_handler(sig: libc::c_int) {
 #[cfg(test)]
 static AFTER_HANDLER_INSTALL: std::sync::OnceLock<fn(libc::c_int)> = std::sync::OnceLock::new();
 
-/// The process-wide handler for [`TRAP_SIGNALS`]. A trap on a thread with an
-/// armed context disarms it and jumps there; any other trap is not the guard's
-/// and is forwarded.
+/// The process-wide handler for [`TRAP_SIGNALS`], in order: a trap on a thread
+/// with an armed context disarms it and jumps there; an unarmed trap that is
+/// stack exhaustion ends the process with its one line, on its signal; any
+/// other trap is not the runtime's and is forwarded
+/// (`process-lifecycle.md` §1.8, §1.9). Everything it reaches is
+/// async-signal-safe.
 extern "C" fn trap_handler(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -261,13 +271,233 @@ extern "C" fn trap_handler(
         // this thread's stack; its extent ends only after clearing the slot.
         unsafe { siglongjmp(armed, sig) };
     }
-    forward_unarmed_trap(sig, info, context);
+    // SAFETY: the kernel passes a valid `siginfo_t` and `ucontext_t` to an
+    // `SA_SIGINFO` handler, or null pointers, which the reads tolerate.
+    let (fault, stack_pointer) =
+        unsafe { (fault_address(info), interrupted_stack_pointer(context)) };
+    #[cfg(test)]
+    let stack_pointer =
+        stack_pointer.filter(|_| !CLASSIFICATION_REMOVED.load(std::sync::atomic::Ordering::SeqCst));
+    match classify_unarmed_trap(sig, fault, stack_pointer) {
+        UnarmedTrap::StackExhausted => {
+            crate::panic::report_stack_exhaustion();
+            die_by_default_action(sig);
+        }
+        UnarmedTrap::NotTheRuntimes => forward_unarmed_trap(sig, info, context),
+    }
+}
+
+/// A test plant: the handler reads no stack pointer, so no trap is classified
+/// as exhaustion (the detection proof of `process-lifecycle.md` §1.9).
+#[cfg(test)]
+static CLASSIFICATION_REMOVED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// How far from the interrupted stack pointer, below or above it, a fault
+/// still counts as stack exhaustion (`process-lifecycle.md` §1.9). A frame
+/// larger than this whose first touch lands outside it is a missed report,
+/// forwarded like any other unarmed trap.
+const EXHAUSTION_WINDOW: usize = 64 * 1024;
+
+/// What an unarmed trap is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnarmedTrap {
+    /// The thread ran out of stack: the runtime reports it.
+    StackExhausted,
+    /// Anything else: the action the install replaced decides.
+    NotTheRuntimes,
+}
+
+/// Classify an unarmed trap from the trap alone. A `SIGSEGV` or `SIGBUS` whose
+/// fault address lies within [`EXHAUSTION_WINDOW`] of the interrupted stack
+/// pointer is exhaustion: the stack around the stack pointer is mapped, so a
+/// fault next to it is a fault on the region that ends the stack. With no
+/// readable stack pointer nothing is exhaustion.
+fn classify_unarmed_trap(
+    sig: libc::c_int,
+    fault_address: usize,
+    stack_pointer: Option<usize>,
+) -> UnarmedTrap {
+    let near_the_stack_pointer = |sp: usize| fault_address.abs_diff(sp) <= EXHAUSTION_WINDOW;
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
+        && stack_pointer.is_some_and(near_the_stack_pointer)
+    {
+        UnarmedTrap::StackExhausted
+    } else {
+        UnarmedTrap::NotTheRuntimes
+    }
+}
+
+/// The faulting address of a delivered trap, or 0 when there is none.
+///
+/// # Safety
+/// `info` is null or the kernel's `siginfo_t` for this delivery.
+unsafe fn fault_address(info: *const libc::siginfo_t) -> usize {
+    if info.is_null() {
+        0
+    } else {
+        // SAFETY: a non-null `info` is the kernel's siginfo for this delivery.
+        unsafe { (*info).si_addr() as usize }
+    }
+}
+
+/// The stack pointer of the interrupted thread, read from the signal context,
+/// on the targets whose context layout this crate knows.
+///
+/// # Safety
+/// `context` is null or the kernel's `ucontext_t` for this delivery.
+unsafe fn interrupted_stack_pointer(context: *const libc::c_void) -> Option<usize> {
+    if context.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null `context` is the delivery's `ucontext_t`.
+    unsafe { stack_pointer_in(context) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe fn stack_pointer_in(context: *const libc::c_void) -> Option<usize> {
+    // SAFETY: the caller passes the delivery's `ucontext_t`.
+    Some(unsafe { (*(context as *const libc::ucontext_t)).uc_mcontext.sp } as usize)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn stack_pointer_in(context: *const libc::c_void) -> Option<usize> {
+    // SAFETY: the caller passes the delivery's `ucontext_t`.
+    let context = unsafe { &*(context as *const libc::ucontext_t) };
+    Some(context.uc_mcontext.gregs[libc::REG_RSP as usize] as usize)
+}
+
+/// The leading fields of Darwin's 64-bit `ucontext_t`, which `libc` does not
+/// declare; its machine context is reached through a pointer.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[allow(
+    dead_code,
+    reason = "fields fix the layout; only the machine context is read"
+)]
+struct DarwinUcontext {
+    uc_onstack: libc::c_int,
+    uc_sigmask: u32,
+    uc_stack: libc::stack_t,
+    uc_link: *mut libc::c_void,
+    uc_mcsize: usize,
+    uc_mcontext: *const DarwinMcontext,
+}
+
+/// The leading fields of Darwin's arm64 machine context: the exception state,
+/// then the thread state up to its stack pointer.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[repr(C)]
+#[allow(dead_code, reason = "fields fix the layout; only `sp` is read")]
+struct DarwinMcontext {
+    exception_state: [u64; 2],
+    x: [u64; 29],
+    fp: u64,
+    lr: u64,
+    sp: u64,
+}
+
+/// The leading fields of Darwin's x86-64 machine context: the exception state,
+/// then the thread state up to its stack pointer.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[repr(C)]
+#[allow(dead_code, reason = "fields fix the layout; only `sp` is read")]
+struct DarwinMcontext {
+    exception_state: [u64; 2],
+    rax_to_rbp: [u64; 7],
+    sp: u64,
+}
+
+#[cfg(all(
+    target_os = "macos",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+unsafe fn stack_pointer_in(context: *const libc::c_void) -> Option<usize> {
+    // SAFETY: the caller passes the delivery's `ucontext_t`, whose machine
+    // context pointer is valid for the delivery.
+    unsafe {
+        let mcontext = (*(context as *const DarwinUcontext)).uc_mcontext;
+        if mcontext.is_null() {
+            return None;
+        }
+        Some((*mcontext).sp as usize)
+    }
+}
+
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+)))]
+unsafe fn stack_pointer_in(_context: *const libc::c_void) -> Option<usize> {
+    None
+}
+
+/// Restore `sig`'s default action and re-raise it. The raised signal is
+/// blocked until the handler returns, then takes the default action, so the
+/// process dies on the signal. The only disposition write after the install.
+fn die_by_default_action(sig: libc::c_int) {
+    // SAFETY: installing `SIG_DFL` and raising a signal are valid and
+    // async-signal-safe.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(sig, &action, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+}
+
+/// The size of the alternate signal stack the runtime gives a thread, above
+/// one inaccessible guard page.
+const ALTERNATE_STACK_SIZE: usize = 64 * 1024;
+
+/// Give the calling thread an alternate signal stack if it has none, so the
+/// handler can run when the thread exhausts its own (`process-lifecycle.md`
+/// §1.9). For threads started outside a Rust runtime: a linked executable's
+/// main thread and its worker pool. The stack lives as long as the process; a
+/// failed mapping leaves the thread without one, so its exhaustion ends on the
+/// signal with no line.
+pub(crate) fn give_thread_alternate_stack() {
+    // SAFETY: a null new stack makes `sigaltstack` a pure query; the mapping
+    // and protection calls take their own results as arguments.
+    unsafe {
+        let mut current: libc::stack_t = std::mem::zeroed();
+        if libc::sigaltstack(std::ptr::null(), &mut current) != 0
+            || current.ss_flags & libc::SS_DISABLE == 0
+        {
+            return;
+        }
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let mapping = libc::mmap(
+            std::ptr::null_mut(),
+            page + ALTERNATE_STACK_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        if mapping == libc::MAP_FAILED {
+            return;
+        }
+        libc::mprotect(mapping, page, libc::PROT_NONE);
+        let stack = libc::stack_t {
+            ss_sp: mapping.cast::<u8>().add(page).cast(),
+            ss_flags: 0,
+            ss_size: ALTERNATE_STACK_SIZE,
+        };
+        libc::sigaltstack(&stack, std::ptr::null_mut());
+    }
 }
 
 /// Deliver an unarmed trap as the action the install replaced would have: call
 /// a previous handler with the arguments it expects, ignore it if it was
-/// ignored, and otherwise restore the default action and re-raise, so the
-/// process dies on the signal.
+/// ignored, and otherwise die on the signal by its default action.
 fn forward_unarmed_trap(sig: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     let previous = PREVIOUS_ACTIONS.get().and_then(|actions| {
         TRAP_SIGNALS
@@ -290,17 +520,7 @@ fn forward_unarmed_trap(sig: libc::c_int, info: *mut libc::siginfo_t, context: *
                 handler(sig);
             }
         }
-        _ => {
-            // SAFETY: installing `SIG_DFL` is valid; the re-raised signal is
-            // blocked until this handler returns, then takes the default action.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = libc::SIG_DFL;
-                libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(sig, &action, std::ptr::null_mut());
-                libc::raise(sig);
-            }
-        }
+        _ => die_by_default_action(sig),
     }
 }
 

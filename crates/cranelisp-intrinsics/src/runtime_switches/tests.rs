@@ -283,6 +283,63 @@ fn the_installed_pool_uses_the_core_count() {
     ));
 }
 
+#[inline(never)]
+fn recurse_without_end(depth: u64) -> u64 {
+    let frame = std::hint::black_box([depth; 32]);
+    if std::hint::black_box(depth) == u64::MAX {
+        return 0;
+    }
+    recurse_without_end(depth + 1).wrapping_add(frame[1])
+}
+
+#[test]
+fn child_installs_on_a_thread_without_an_alternate_stack_then_overflows() {
+    if !test_child::selected("child_installs_on_a_thread_without_an_alternate_stack_then_overflows")
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            // A linked executable's main thread starts with no alternate stack.
+            // SAFETY: a disabling `stack_t` is a well-formed argument.
+            unsafe {
+                let mut disable: libc::stack_t = std::mem::zeroed();
+                disable.ss_flags = libc::SS_DISABLE;
+                assert_eq!(libc::sigaltstack(&disable, std::ptr::null_mut()), 0);
+            }
+            install_values(&[]);
+            std::hint::black_box(recurse_without_end(0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// spec: design/intrinsics/process-lifecycle.md §1.9 — the linked startup's
+// install, on a thread with no alternate stack, installs the trap handler and
+// gives that thread a stack to run it on, so its exhaustion is reported.
+// (`io_guard`'s planted leg shows a thread with no alternate stack writes no
+// line.)
+#[test]
+fn the_linked_install_reports_exhaustion_on_its_calling_thread() {
+    let ending = run_child(
+        "child_installs_on_a_thread_without_an_alternate_stack_then_overflows",
+        &[],
+    );
+    assert_eq!(ending.signal, Some(libc::SIGSEGV), "{}", ending.stderr);
+    assert_eq!(
+        ending
+            .stderr
+            .lines()
+            .filter(|l| *l == "error: stack exhausted")
+            .count(),
+        1,
+        "{}",
+        ending.stderr
+    );
+}
+
 // --- The source census: no environment read outside this module.
 
 /// Sources that are compiled only for tests and may read the environment.

@@ -1,37 +1,25 @@
 //! The published flat Import-catalog of this crate's backend-emitted-call
-//! targets — `intrinsics_table()` + [`IntrinsicEntry`].
+//! targets — `intrinsics_table()` + [`IntrinsicEntry`]
+//! (`design/intrinsics/intrinsics-table.md`).
 //!
-//! BC §4b invariant 11 (Decision-0048-for-intrinsics): intrinsics self-publishes
-//! its catalog, a flat `name → (signature, ptr)` table of the backend-emitted-call
-//! targets this crate owns. The data previously lived in
-//! `cranelisp_backend::jit::intrinsic_symbols()` (enumerated by Rust path inside
-//! backend); it relocates here verbatim — same names, same fn pointers, same
-//! `(param_count, has_return)` arities — with
-//! the `ptr` expressions now naming in-crate Rust paths. Backend becomes a reader
-//! of this table, not the owner (S76 W1b switches its readers).
+//! BC §4b invariant 11: intrinsics self-publishes its catalog, a flat
+//! `name → (register classes, ptr)` table of the backend-emitted-call targets
+//! this crate owns. Backend is a reader of this table, not its owner.
 //!
-//! # `signature` is `(param_count, has_return)`, not a `cranelisp-types` type
+//! # The signature is register classes, not a `cranelisp-types` type
 //!
-//! The BC's `(signature, ptr)` "signature" half is the `(param_count, has_return)`
-//! scalar pair, NOT a `Type`/`Scheme`. Invariant 10 forbids `FQTypeName`/`TypeName`
-//! at this surface, and the value-passing C-ABI is uniformly `i64`-in /
-//! `i64`-or-void-out — so arity + return-ness fully determine the Cranelift
-//! signature `declare_intrinsics_generic` builds. No `cranelisp-types` type is
-//! named here (minimum mechanism, Principle 6 / narrow interface, Principle 2).
-//!
-//! Each row derives the pair from its function's pointer type (`signature`),
-//! so a row cannot disagree with its function and still compile.
+//! Invariant 10 forbids type names at this surface. What the backend needs to
+//! declare a call is where each value travels, and every value crosses in one
+//! register: an [`AbiClass`] per parameter and for the result. What a word
+//! means is stated by the entry's Rust signature. Each row derives its classes
+//! from its function's pointer type (`signature`), so a row cannot disagree
+//! with its function and still compile.
 //!
 //! # `pub fn` not `pub static` (S76 seam-3 ruling)
 //!
-//! Exposed as `intrinsics_table() -> &'static [IntrinsicEntry]`, not a bare
-//! `pub static`. `IntrinsicEntry` holds a `*const u8` (`!Sync`), so a `pub static`
-//! of `&[IntrinsicEntry]` would not auto-derive `Sync` and would require an
-//! `unsafe impl Sync` newtype wrapper. The fn form hands out a per-call shared
-//! `&'static` borrow of the slice literal — no shared static of a `!Sync` type
-//! exists — sidestepping the `unsafe impl` entirely (Principle 6, no `unsafe`
-//! where a fn suffices) and matching today's `intrinsic_symbols() -> Vec<…>`
-//! reader shape.
+//! `IntrinsicEntry` holds a `*const u8` (`!Sync`), so a `pub static` of
+//! `&[IntrinsicEntry]` would need an `unsafe impl Sync` wrapper. The fn form
+//! hands out a per-call shared `&'static` borrow of the slice literal instead.
 //!
 //! # ABI guardrail (BC §6)
 //!
@@ -62,40 +50,54 @@
 //!
 //! # Scope — what is NOT here
 //!
-//! The two int-owned **test** intrinsics (`discover-tests`, `run-test`) and the
-//! GOT-dispatched primitives (`add-i64`, `str-concat`, `vec-len`, …) are
-//! deliberately absent. This catalog is the `cranelisp-intrinsics` crate's
-//! contribution only, not the complete JIT symbol universe — int concatenates
-//! its own test intrinsics at JIT setup.
-//!
-//! # Trace family present (S76 trace ruling 2026-06-04)
-//!
-//! The 12 `cranelisp_trace_*` entries (incl. the pure descriptor-driven
-//! `cranelisp_trace_format`) ARE in this catalog — the 2026-06-04 user ruling
-//! retracted D40's trace-relocation-to-int and hosts the bodies here (BC §4b
-//! invariant 12; `design/arch/tracing.md`). The table holds the core entries
-//! (incl. `cranelisp_spark_budget_try_reserve`,
-//! the create-gate reservation primitive, lenient-eval.md §3.6.1, S92; the
-//! 2 S99 `runtime/rc_stat_{inc,dec}` measurement tally helpers; and the 3
-//! increment-II `runtime/{reuse_hit,reuse_miss,extern_adapt_str_len}` tally
-//! helpers, §6.5/§9.2; and `runtime/free_io_node`, the post-dec IO teardown
-//! tail) + the 12 `cranelisp_trace_*` family. The exact name set, and so the
-//! entry count, is owned by this module's test list `EXPECTED_NAMES`, pinned by
-//! `name_set_is_exactly_the_expected_names`; it is not restated here. The
-//! catalog + its tests are the single owner of the trace name-agreement
-//! contract (closing the prior no-owner gap).
+//! The int-owned host-promised externs (`discover-tests`) and the GOT-dispatched
+//! primitives (`add-i64`, `str-concat`, `vec-len`, …) are deliberately absent.
+//! This catalog is the `cranelisp-intrinsics` crate's contribution only, not the
+//! complete JIT symbol universe. The exact name set, and so the entry count, is
+//! owned by this module's test list `EXPECTED_NAMES`, pinned by
+//! `name_set_is_exactly_the_expected_names`; it is not restated here.
 
 mod signature;
 use cranelisp_platform::PollFn;
-use signature::{catalog_row, poll_leaf_row};
+use signature::{AbiParam, catalog_row, poll_leaf_row};
+
+use crate::handle::{Borrowed, Owned};
+use crate::trace::{DisplayDescriptor, SavedGot, TraceForm};
+use crate::vec_runtime::ElemFn;
+use std::ptr::NonNull;
+
+/// The register an emitted call passes a parameter or result in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbiClass {
+    /// A 64-bit integer register: an integer, a pointer or a runtime value word.
+    Word,
+    /// A 64-bit float register.
+    Float,
+    /// A truth value, 0 or 1, in an integer register. The emitting site
+    /// produces it from a comparison, never by truncating a word.
+    Bool,
+}
+
+// The crate's word types cross as their word in every profile: `Owned`'s
+// debug-only `Drop` changes who releases a value, not how it is passed.
+impl AbiParam for Owned {
+    const CLASS: AbiClass = AbiClass::Word;
+}
+impl AbiParam for Borrowed<'_> {
+    const CLASS: AbiClass = AbiClass::Word;
+}
+impl AbiParam for SavedGot {
+    const CLASS: AbiClass = AbiClass::Word;
+}
+impl AbiParam for TraceForm {
+    const CLASS: AbiClass = AbiClass::Word;
+}
+const _: () = assert!(size_of::<Owned>() == 8 && align_of::<Owned>() == 8);
+const _: () = assert!(size_of::<Borrowed<'_>>() == 8 && align_of::<Borrowed<'_>>() == 8);
+const _: () = assert!(size_of::<SavedGot>() == 8 && align_of::<SavedGot>() == 8);
+const _: () = assert!(size_of::<TraceForm>() == 8 && align_of::<TraceForm>() == 8);
 
 /// One backend-emitted-call target in the published intrinsics catalog.
-///
-/// The `signature` half of BC §4b invariant 11's `name → (signature, ptr)` is
-/// the `(param_count, has_return)` pair — every intrinsic param and return is
-/// `i64` at the ABI (heap pointers cross as integers, invariant 10 / the
-/// value-passing C-ABI), so the Cranelift signature is fully determined by the
-/// arity + return-ness. No `cranelisp-types` type is named (invariant 10).
 pub struct IntrinsicEntry {
     /// Emitted-call ABI string (the `#[export_name]` / `#[no_mangle]` linker
     /// symbol the backend emits `Linkage::Import` against). LOAD-BEARING — this
@@ -103,26 +105,19 @@ pub struct IntrinsicEntry {
     pub name: &'static str,
     /// Function pointer to the Rust implementation in this crate.
     pub ptr: *const u8,
-    /// Count of `i64` parameters (Cranelift signature param loop).
-    pub param_count: usize,
-    /// Whether the fn returns an `i64` (false = void).
-    pub has_return: bool,
+    /// Each parameter's register class, in order.
+    pub params: &'static [AbiClass],
+    /// The result's register class, or `None` for no result.
+    pub result: Option<AbiClass>,
 }
 
 /// The published flat Import-catalog of this crate's backend-emitted-call
-/// targets (BC §4b invariant 11 — Decision-0048-for-intrinsics).
+/// targets (BC §4b invariant 11). See this module's `//!` for the consumer
+/// contract, the ABI guardrail and the scope boundary.
 ///
-/// Returns a `'static` slice of the core entries (the set relocated
-/// from the retired `cranelisp_backend::jit::intrinsic_symbols()`, plus
-/// `cranelisp_ivar_dealloc`, the IVar-aware drop path;
-/// `cranelisp_spark_budget_try_reserve`, the create-gate primitive;
-/// the 2 S99 `runtime/rc_stat_{inc,dec}` tally helpers; and the 3 increment-II
-/// `runtime/{reuse_hit,reuse_miss,extern_adapt_str_len}` tally helpers,
-/// §6.5/§9.2) plus the 12
-/// `cranelisp_trace_*` family (S76 trace ruling, BC §4b invariant 12). The
-/// exact name set and entry count are the module tests' `EXPECTED_NAMES`, not
-/// restated here. See this module's `//!` for the consumer contract, the ABI
-/// guardrail, and the scope boundary.
+/// Every call-target row's `params` and `result` exactly describe its
+/// function's register use. The address-only `runtime/sleep_pollfn` row is
+/// never called; its classes are the declaration its address is taken from.
 pub fn intrinsics_table() -> &'static [IntrinsicEntry] {
     &[
         // Runtime infrastructure (internal, not user-callable).
@@ -136,14 +131,9 @@ pub fn intrinsics_table() -> &'static [IntrinsicEntry] {
             crate::alloc::heap_dealloc,
             extern "C" fn(i64) -> i64,
         ),
-        catalog_row!(
-            "runtime/panic",
-            crate::panic::runtime_panic,
-            extern "C" fn(*const u8, usize) -> !,
-        ),
         // Emitted before each inline dec only under the codegen-time
         // `CRANELISP_RC_DEC_CHECK` gate; registered unconditionally so the symbol
-        // resolves when the gate is on (FIXME 0494).
+        // resolves when the gate is on (`design/intrinsics/diagnostic-modes.md` §5).
         catalog_row!(
             "runtime/rc_dec_check",
             crate::rc::rc_dec_check,
@@ -179,17 +169,22 @@ pub fn intrinsics_table() -> &'static [IntrinsicEntry] {
         catalog_row!(
             "runtime/alloc_string",
             crate::heap_string::heap_alloc_string,
-            extern "C" fn(*const u8, i64) -> i64,
+            extern "C" fn(*const u8, usize) -> Owned,
         ),
         catalog_row!(
             "runtime/vec_new",
             crate::vec_runtime::vec_new,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(usize) -> Owned,
         ),
         catalog_row!(
-            "runtime/vec_drop",
-            crate::vec_runtime::vec_drop,
-            extern "C" fn(i64, i64),
+            "runtime/vec_drop_scalar",
+            crate::vec_runtime::vec_drop_scalar,
+            extern "C" fn(i64),
+        ),
+        catalog_row!(
+            "runtime/vec_drop_counted",
+            crate::vec_runtime::vec_drop_counted,
+            extern "C" fn(i64, ElemFn),
         ),
         catalog_row!(
             "runtime/free_io_node",
@@ -199,7 +194,7 @@ pub fn intrinsics_table() -> &'static [IntrinsicEntry] {
         catalog_row!(
             "runtime/run_io",
             crate::io::cranelisp_run_io,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Owned) -> i64,
         ),
         // `sleep`'s timer poll-fn: an address-only row whose pointer the backend
         // bakes as a poll-node `code_ptr` (`intrinsics-table.md` §2.2).
@@ -208,101 +203,167 @@ pub fn intrinsics_table() -> &'static [IntrinsicEntry] {
         catalog_row!(
             "cranelisp_ivar_create",
             crate::ivar::ivar_create,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Owned) -> Owned,
         ),
         catalog_row!(
             "cranelisp_ivar_spark",
             crate::ivar::ivar_spark,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Borrowed<'static>) -> i64,
         ),
         catalog_row!(
             "cranelisp_ivar_force",
             crate::ivar::ivar_force,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Borrowed<'static>) -> i64,
         ),
         catalog_row!(
             "cranelisp_ivar_dealloc",
             crate::ivar::ivar_dealloc,
             extern "C" fn(i64) -> i64,
         ),
-        // The backend create-gate's reservation primitive (lenient-eval.md §3.6.1):
-        // returns 1 (granted) or 0 (over budget).
+        // The backend create-gate's reservation primitive (lenient-eval.md §3.6.1).
         catalog_row!(
             "cranelisp_spark_budget_try_reserve",
             crate::ivar::spark_budget_try_reserve,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(usize) -> bool,
         ),
         // Vec COW targets the backend emits; not user-callable.
         catalog_row!(
-            "vec-set-copy",
-            crate::vec_runtime::vec_set_copy,
-            extern "C" fn(i64, i64, i64, i64) -> i64,
+            "vec-set-copy-scalar",
+            crate::vec_runtime::vec_set_copy_scalar,
+            extern "C" fn(Borrowed<'static>, usize, i64) -> Owned,
         ),
         catalog_row!(
-            "vec-push-copy",
-            crate::vec_runtime::vec_push_copy,
-            extern "C" fn(i64, i64, i64) -> i64,
+            "vec-set-copy-counted",
+            crate::vec_runtime::vec_set_copy_counted,
+            extern "C" fn(Borrowed<'static>, usize, Owned, ElemFn) -> Owned,
+        ),
+        catalog_row!(
+            "vec-push-copy-scalar",
+            crate::vec_runtime::vec_push_copy_scalar,
+            extern "C" fn(Borrowed<'static>, i64) -> Owned,
+        ),
+        catalog_row!(
+            "vec-push-copy-counted",
+            crate::vec_runtime::vec_push_copy_counted,
+            extern "C" fn(Borrowed<'static>, Owned, ElemFn) -> Owned,
         ),
         catalog_row!(
             "vec-push-grow",
             crate::vec_runtime::vec_push_grow,
-            extern "C" fn(i64, i64) -> i64,
+            extern "C" fn(Owned, i64) -> Owned,
         ),
         // The `(trace ...)` runtime family (BC §4b invariant 12; `design/arch/tracing.md`).
         catalog_row!(
-            "cranelisp_trace_enter",
-            crate::trace::cranelisp_trace_enter,
-            extern "C" fn(i64, i64, i64, i64),
-        ),
-        catalog_row!(
-            "cranelisp_trace_exit",
-            crate::trace::cranelisp_trace_exit,
-            extern "C" fn(i64, i64) -> i64,
+            "cranelisp_trace_begin",
+            crate::trace::cranelisp_trace_begin,
+            extern "C" fn() -> TraceForm,
         ),
         catalog_row!(
             "cranelisp_trace_swap_got",
             crate::trace::cranelisp_trace_swap_got,
-            extern "C" fn(i64, i64, i64, i64) -> i64,
+            extern "C" fn(
+                TraceForm,
+                *mut *const u8,
+                usize,
+                *const u32,
+                *const *const u8,
+                *mut *const u8,
+            ) -> SavedGot,
         ),
         catalog_row!(
             "cranelisp_trace_restore_got",
             crate::trace::cranelisp_trace_restore_got,
-            extern "C" fn(i64, i64),
+            extern "C" fn(*mut *const u8, SavedGot),
         ),
         catalog_row!(
-            "cranelisp_collect_trace",
-            crate::trace::cranelisp_collect_trace,
-            extern "C" fn(i64, i64) -> i64,
+            "cranelisp_trace_enter",
+            crate::trace::cranelisp_trace_enter,
+            extern "C" fn(*const u8, usize),
+        ),
+        catalog_row!(
+            "cranelisp_trace_param_int",
+            crate::trace::cranelisp_trace_param_int,
+            extern "C" fn(i64),
+        ),
+        catalog_row!(
+            "cranelisp_trace_param_float",
+            crate::trace::cranelisp_trace_param_float,
+            extern "C" fn(f64),
+        ),
+        catalog_row!(
+            "cranelisp_trace_param_bool",
+            crate::trace::cranelisp_trace_param_bool,
+            extern "C" fn(bool),
+        ),
+        catalog_row!(
+            "cranelisp_trace_param_described",
+            crate::trace::cranelisp_trace_param_described,
+            extern "C" fn(Borrowed<'static>, NonNull<DisplayDescriptor>),
+        ),
+        catalog_row!(
+            "cranelisp_trace_exit_int",
+            crate::trace::cranelisp_trace_exit_int,
+            extern "C" fn(i64),
+        ),
+        catalog_row!(
+            "cranelisp_trace_exit_float",
+            crate::trace::cranelisp_trace_exit_float,
+            extern "C" fn(f64),
+        ),
+        catalog_row!(
+            "cranelisp_trace_exit_bool",
+            crate::trace::cranelisp_trace_exit_bool,
+            extern "C" fn(bool),
+        ),
+        catalog_row!(
+            "cranelisp_trace_exit_described",
+            crate::trace::cranelisp_trace_exit_described,
+            extern "C" fn(Borrowed<'static>, NonNull<DisplayDescriptor>),
+        ),
+        catalog_row!(
+            "cranelisp_collect_trace_int",
+            crate::trace::cranelisp_collect_trace_int,
+            extern "C" fn(TraceForm, i64) -> Owned,
+        ),
+        catalog_row!(
+            "cranelisp_collect_trace_float",
+            crate::trace::cranelisp_collect_trace_float,
+            extern "C" fn(TraceForm, f64) -> Owned,
+        ),
+        catalog_row!(
+            "cranelisp_collect_trace_bool",
+            crate::trace::cranelisp_collect_trace_bool,
+            extern "C" fn(TraceForm, bool) -> Owned,
+        ),
+        catalog_row!(
+            "cranelisp_collect_trace_described",
+            crate::trace::cranelisp_collect_trace_described,
+            extern "C" fn(TraceForm, Borrowed<'static>, NonNull<DisplayDescriptor>) -> Owned,
         ),
         catalog_row!(
             "cranelisp_trace_name",
             crate::trace::cranelisp_trace_name,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Owned) -> Owned,
         ),
         catalog_row!(
             "cranelisp_trace_params",
             crate::trace::cranelisp_trace_params,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Owned) -> Owned,
         ),
         catalog_row!(
             "cranelisp_trace_result",
             crate::trace::cranelisp_trace_result,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Owned) -> Owned,
         ),
         catalog_row!(
             "cranelisp_trace_children",
             crate::trace::cranelisp_trace_children,
-            extern "C" fn(i64) -> i64,
+            extern "C" fn(Owned) -> Owned,
         ),
         catalog_row!(
             "cranelisp_trace_nanos",
             crate::trace::cranelisp_trace_nanos,
-            extern "C" fn(i64) -> i64,
-        ),
-        catalog_row!(
-            "cranelisp_trace_format",
-            crate::trace::cranelisp_trace_format,
-            extern "C" fn(i64, i64) -> i64,
+            extern "C" fn(Owned) -> i64,
         ),
     ]
 }

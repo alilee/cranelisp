@@ -1,4 +1,5 @@
-//! Single-source heap-cell read/write primitives (MED-1, FIXME 0370).
+//! Single-source heap-cell read/write primitives
+//! (`design/intrinsics/diagnostic-modes.md` §9).
 //!
 //! The bare "read/write an `i64` at a byte offset from a base pointer" operation
 //! was open-coded across `trace.rs`, `io.rs`, `ivar.rs`, `panic.rs`, and

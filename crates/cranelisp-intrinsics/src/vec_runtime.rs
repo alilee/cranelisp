@@ -16,15 +16,15 @@
 //!
 //! ## Module name rationale
 //!
-//! Renamed from `vec` to `vec_runtime` in Sprint 67 Wave 3 (FIXME 0180 close).
 //! The user-callable `vec-len` accessor physically lives in
 //! `cranelisp-primitives::vec`; everything else here is backend-emitted-call
-//! infrastructure (`runtime/vec_new`, `runtime/vec_drop`, the COW paths
-//! `vec-set-copy` / `vec-push-copy` / `vec-push-grow`).
+//! infrastructure: `runtime/vec_new`, the scalar and counted drop tails and
+//! copy paths, and `vec-push-grow`.
 
 use std::alloc::{self, Layout};
 
 use crate::alloc as heap_alloc_mod;
+use crate::handle::{Borrowed, Owned};
 
 // ---------------------------------------------------------------------------
 // Layout constants
@@ -32,25 +32,25 @@ use crate::alloc as heap_alloc_mod;
 
 /// Offset of `len` field from base pointer.
 ///
-/// Blessed public-ABI contract (FIXME 0245): read by the backend's Vec
-/// codegen and the binary's display and test runner.
+/// Blessed public-ABI contract (`design/intrinsics/heap-layout.md` §1): read by the backend's
+/// Vec codegen and the binary's display and test runner.
 pub const LEN_OFFSET: usize = 16;
 /// Offset of `cap` field from base pointer.
 ///
-/// Blessed public-ABI contract (FIXME 0245): read by the backend's Vec
-/// codegen.
+/// Blessed public-ABI contract (`design/intrinsics/heap-layout.md` §1): read by the backend's
+/// Vec codegen.
 pub const CAP_OFFSET: usize = 24;
 /// Offset of `data_ptr` field from base pointer.
 ///
-/// Blessed public-ABI contract (FIXME 0245): read by the backend's Vec
-/// codegen and the binary's display and test runner.
+/// Blessed public-ABI contract (`design/intrinsics/heap-layout.md` §1): read by the backend's
+/// Vec codegen and the binary's display and test runner.
 pub const DATA_PTR_OFFSET: usize = 32;
 /// Payload bytes after the header of a Vec struct: `len`, `cap` and
 /// `data_ptr`. The element buffer is a separate allocation. The backend reads
 /// it to size the Vec structs it allocates.
 pub const PAYLOAD_SIZE: usize = 24;
 
-// Single-source guard: lock the blessed layout-ABI offsets (FIXME 0245).
+// Single-source guard: lock the blessed layout-ABI offsets (`design/intrinsics/heap-layout.md` §1).
 // Future drift in these values fails the build.
 const _: () = assert!(LEN_OFFSET == 16);
 const _: () = assert!(CAP_OFFSET == 24);
@@ -187,8 +187,8 @@ pub(crate) unsafe fn free_data_buffer(data_ptr: *mut i64, cap: i64, site: &'stat
 // double-free / free-of-non-live detection to the untracked data buffers, WITHOUT
 // perturbing the allocation itself (no redzone, no padding, no size change) — the
 // one class of instrumentation that does not close the layout/timing race window
-// that hides bug #2 (FIXME 0494: ASAN + `MALLOC_CHECK_` both HID it by perturbing
-// allocator layout). Debug-only; compiled out entirely in release.
+// that hides the free-ownership defect on launched-strand teardown (ASAN and
+// `MALLOC_CHECK_` both hid it by perturbing allocator layout). Debug-only; compiled out entirely in release.
 #[cfg(debug_assertions)]
 mod databuf_guard {
     use std::collections::HashMap;
@@ -201,7 +201,7 @@ mod databuf_guard {
     /// re-alloc at the same address (so alloc→free→alloc→free reuse is NOT flagged;
     /// only a genuine second free of a still-freed pointer fires — this is why the
     /// side table is immune to the address-reuse false positives that confused the
-    /// whole-trace analysis in FIXME 0494).
+    /// earlier whole-trace analysis).
     static FREED: LazyLock<Mutex<HashMap<usize, &'static str>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -285,16 +285,46 @@ mod databuf_guard {
     }
 }
 
-/// Type alias for element inc/dec callback function pointer.
-type ElemFn = extern "C" fn(i64) -> i64;
+/// Backend-generated element glue: the retain or release of one counted
+/// element.
+pub type ElemFn = extern "C" fn(i64) -> i64;
 
-/// Call an element function if the pointer is non-null.
-#[inline]
-fn call_elem_fn(fn_ptr: i64, val: i64) {
-    if fn_ptr != 0 {
-        let f: ElemFn = unsafe { std::mem::transmute(fn_ptr) };
-        f(val);
+/// What a Vec operation does to the elements it copies or drops. The backend
+/// knows the element's category when it emits the call and chooses the entry;
+/// each entry fixes its policy here.
+#[derive(Clone, Copy)]
+enum Elements {
+    /// Words the Vec stores and never reads.
+    Scalar,
+    /// Counted references, retained on copy or released on drop through the
+    /// glue function.
+    Counted(ElemFn),
+}
+
+impl Elements {
+    fn apply(self, elem: i64) {
+        if let Elements::Counted(glue) = self {
+            glue(elem);
+        }
     }
+}
+
+/// Allocate a Vec struct with the given fields: the one fresh Vec reference.
+///
+/// # Safety
+/// `data` must be null at `cap == 0`, or a buffer from [`alloc_data_buffer`]
+/// with `cap` slots whose first `len` are initialized; the new Vec takes it.
+unsafe fn new_vec(len: i64, cap: i64, data: *mut i64) -> Owned {
+    let base = heap_alloc_mod::alloc_with_rc(PAYLOAD_SIZE);
+    // SAFETY: `base` is a fresh Vec allocation with room for its three fields.
+    unsafe {
+        write_len(base, len);
+        write_cap(base, cap);
+        write_data_ptr(base, data);
+    }
+    // SAFETY: `alloc_with_rc` returned the allocation with rc 1, whose one
+    // reference this handle adopts.
+    unsafe { Owned::from_abi(base as i64) }
 }
 
 /// Unpublished storage for [`vec_strings_from_owned`].
@@ -304,21 +334,19 @@ fn call_elem_fn(fn_ptr: i64, val: i64) {
 /// have been initialized: an unwind releases every transferred HeapString
 /// exactly once, then frees whichever Vec allocations exist.
 struct UnpublishedVecStrings {
-    elements: Vec<i64>,
+    elements: Vec<Owned>,
     base: *mut u8,
     data: *mut i64,
     initialized: usize,
-    armed: bool,
 }
 
 impl UnpublishedVecStrings {
-    fn new(elements: Vec<i64>) -> Self {
+    fn new(elements: Vec<Owned>) -> Self {
         Self {
             elements,
             base: std::ptr::null_mut(),
             data: std::ptr::null_mut(),
             initialized: 0,
-            armed: true,
         }
     }
 
@@ -365,18 +393,18 @@ impl UnpublishedVecStrings {
             // SAFETY: `allocate` established `data` as `elements.len()` slots;
             // `index < end <= elements.len()` keeps this write in-bounds.
             unsafe {
-                *self.data.add(index) = self.elements[index];
+                *self.data.add(index) = self.elements[index].raw_for_read();
             }
         }
         self.initialized = end;
     }
 
-    /// Publish `len` last and disarm cleanup.
+    /// Publish `len` last; the Vec takes every element reference.
     ///
     /// # Safety
     ///
     /// All element slots must have been initialized.
-    unsafe fn publish(mut self) -> i64 {
+    unsafe fn publish(mut self) -> Owned {
         assert_eq!(
             self.initialized,
             self.elements.len(),
@@ -389,31 +417,30 @@ impl UnpublishedVecStrings {
         unsafe {
             write_len(self.base, len);
         }
-
-        let published = self.base as i64;
-        self.armed = false;
-        published
+        for element in self.elements.drain(..) {
+            // The published Vec's slot now holds this reference.
+            let _ = element.into_raw();
+        }
+        let base = std::mem::replace(&mut self.base, std::ptr::null_mut());
+        // SAFETY: `base` is the published Vec allocation with rc 1, whose one
+        // reference this handle adopts; the guard no longer frees it.
+        unsafe { Owned::from_abi(base as i64) }
     }
 }
 
 impl Drop for UnpublishedVecStrings {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-
-        for &element in &self.elements {
-            // SAFETY: an unpublished Vec owns each initialized element until
-            // publication or this unwind cleanup.
-            crate::rc::consume_shallow(unsafe { crate::handle::Owned::from_abi(element) });
+        let cap = i64::try_from(self.elements.len())
+            .expect("owned Vec String element count must fit in i64");
+        for element in self.elements.drain(..) {
+            crate::rc::consume_shallow(element);
         }
 
         if !self.base.is_null() {
-            let cap = i64::try_from(self.elements.len())
-                .expect("owned Vec String element count must fit in i64");
-            // SAFETY: while armed, the guard uniquely owns `data` (null only
-            // at cap zero) and `base`; neither allocation has been published
-            // or freed, and both were allocated with these exact layouts.
+            // SAFETY: while unpublished, the guard uniquely owns `data` (null
+            // only at cap zero) and `base`; neither allocation has been
+            // published or freed, and both were allocated with these exact
+            // layouts.
             unsafe {
                 free_data_buffer(self.data, cap, "vec_strings_from_owned(unpublished)");
                 heap_alloc_mod::dealloc(self.base);
@@ -429,23 +456,18 @@ impl Drop for UnpublishedVecStrings {
 ///
 /// # Safety
 ///
-/// Every word in `elements` must be the base pointer of one live HeapString
-/// allocation and carry one owned reference transferred to this function.
-/// Duplicate words are valid only when the caller owns that many references.
-/// From call entry the caller must not consume or separately release any
-/// transferred reference, including if this function unwinds. On success the
-/// returned live Vec owns exactly those references.
+/// Every element must be one owned reference to a live HeapString.
 ///
-/// Before publication this function owns the input `Vec<i64>`, any allocated
-/// Vec object and data buffer, and all transferred HeapString references. It
-/// initializes every element slot before publishing `len` last. If it unwinds,
-/// its guard shallow-consumes every transferred reference exactly once and
-/// frees every unpublished allocation exactly once. Only `0..len` is live.
-pub unsafe fn vec_strings_from_owned(elements: Vec<i64>) -> i64 {
+/// From entry this function owns every element, any allocated Vec object and
+/// data buffer. It initializes every element slot before publishing `len`
+/// last, and the returned Vec owns exactly the element references. If it
+/// unwinds, its guard shallow-consumes every element exactly once and frees
+/// every unpublished allocation exactly once. Only `0..len` is live.
+pub unsafe fn vec_strings_from_owned(elements: Vec<Owned>) -> Owned {
     let mut unpublished = UnpublishedVecStrings::new(elements);
     // SAFETY: the caller contract transfers every live HeapString owner into
-    // this armed guard; each method's precondition is established by the
-    // preceding method, ending with every slot initialized before publish.
+    // this guard; each method's precondition is established by the preceding
+    // method, ending with every slot initialized before publish.
     unsafe {
         unpublished.allocate();
         unpublished.initialize_prefix(unpublished.elements.len());
@@ -453,27 +475,29 @@ pub unsafe fn vec_strings_from_owned(elements: Vec<i64>) -> i64 {
     }
 }
 
-/// Borrow the live HeapString words in a runtime Vec for one callback.
+/// Borrow the HeapString elements of a runtime Vec for one callback.
 ///
 /// This is a Rust-path helper only. It has no emitted-call symbol and is absent
 /// from [`crate::intrinsics_table`].
 ///
 /// # Safety
 ///
-/// `base` must be a non-null, correctly aligned base pointer to a live Vec
-/// whose live elements are HeapString base pointers. An owning Vec reference
-/// must remain alive and the Vec must not be mutated for the complete callback.
-/// The caller remains responsible for allocation provenance and liveness,
-/// which runtime field checks cannot establish.
+/// `vec` must borrow a live Vec whose live elements are HeapString
+/// references, and the Vec must not be mutated during the callback. The
+/// caller remains responsible for allocation provenance and liveness, which
+/// runtime field checks cannot establish.
 ///
 /// Before forming the slice this function checks `0 <= len <= cap`, checked
 /// `cap * size_of::<i64>()` representability, and that `data_ptr` is non-null
-/// and correctly aligned when `cap > 0`. The callback may copy a word only as a
-/// non-owning observation; retaining or consuming an element requires an
-/// explicit RC operation outside this helper's contract. Normal return and
-/// unwind perform no increment, decrement, transfer, or consumption of the Vec
-/// or its elements. Safe Rust cannot return the borrowed slice from `read`.
-pub unsafe fn with_vec_strings<R>(base: i64, read: impl FnOnce(&[i64]) -> R) -> R {
+/// and correctly aligned when `cap > 0`. The element borrows cannot outlive
+/// the callback; retaining one requires `Borrowed::to_owned`. The function
+/// performs no increment, decrement, transfer or consumption of the Vec or
+/// its elements, on return or unwind.
+pub unsafe fn with_vec_strings<R>(
+    vec: Borrowed<'_>,
+    read: impl for<'e> FnOnce(&'e [Borrowed<'e>]) -> R,
+) -> R {
+    let base = vec.raw_for_read();
     let base_addr = usize::try_from(base).expect("Vec String base pointer must be positive");
     assert_ne!(base_addr, 0, "Vec String base pointer must be non-null");
     assert_eq!(
@@ -521,11 +545,11 @@ pub unsafe fn with_vec_strings<R>(base: i64, read: impl FnOnce(&[i64]) -> R) -> 
     } else {
         data
     };
-    // SAFETY: for zero length `data` is the aligned non-null dangling
-    // sentinel. Otherwise the checked metadata gives `len <= cap`, and the
-    // caller contract guarantees `data` points to that live initialized Vec
-    // buffer for the complete callback.
-    let elements = unsafe { std::slice::from_raw_parts(data, len) };
+    // SAFETY: `Borrowed` is a transparent word. For zero length `data` is the
+    // aligned non-null dangling sentinel. Otherwise the checked metadata gives
+    // `len <= cap`, and the caller contract keeps the initialized buffer live
+    // and unmutated for the callback, which the element lifetime bounds.
+    let elements = unsafe { std::slice::from_raw_parts(data.cast::<Borrowed<'_>>(), len) };
     read(elements)
 }
 
@@ -533,186 +557,90 @@ pub unsafe fn with_vec_strings<R>(base: i64, read: impl FnOnce(&[i64]) -> R) -> 
 // Extern C interface (called from JIT code)
 // ---------------------------------------------------------------------------
 
-/// Allocate a new Vec with the given initial capacity.
-///
-/// Allocates the Vec struct (40 bytes = 16 header + 24 payload) via `alloc_with_rc`.
-/// Allocates a separate data buffer of `cap * 8` bytes.
-/// Sets len=0, cap=cap, data_ptr to the data buffer.
-/// Returns base pointer to the Vec struct (rc=1).
-///
-/// JIT name: "runtime/vec_new" — exported via export_name so link-mode resolves.
+/// Allocate a new Vec with capacity `cap` and length 0, owned by the caller.
 #[unsafe(export_name = "runtime/vec_new")]
-pub extern "C" fn vec_new(cap: i64) -> i64 {
-    let base = heap_alloc_mod::alloc_with_rc(PAYLOAD_SIZE);
-    let data = alloc_data_buffer(cap);
-
-    unsafe {
-        write_len(base, 0);
-        write_cap(base, cap);
-        write_data_ptr(base, data);
-    }
-
-    base as i64
+pub extern "C" fn vec_new(cap: usize) -> Owned {
+    let cap = cap as i64;
+    // SAFETY: the buffer is fresh with `cap` slots and none live.
+    unsafe { new_vec(0, cap, alloc_data_buffer(cap)) }
 }
 
 // `vec-len` (user-callable Vec length accessor) physically lives in
-// `cranelisp-primitives::vec` post-FIXME-0180. It is referenced from this
-// crate only via that path; no shim here.
+// `cranelisp-primitives::vec`. It is referenced from this crate only via that
+// path; no shim here.
 
-/// Vec set — copy path.
+/// The copy path of `vec-set`: a new Vec holding `vec`'s elements with `elem`
+/// at `idx`.
 ///
-/// Allocates a new Vec, copies all RETAINED elements from the source (calling
-/// `elem_inc_fn` on each copied-over element for RC), and stores `val` at `idx`.
-/// Does NOT dec the old element at `idx` — caller handles that.
-/// Returns base pointer to the new Vec (rc=1).
+/// Retained elements follow `elements`; the element at `idx` in `vec` is not
+/// released, which is the caller's. `elem` is stored without a retain: the
+/// emitting site supplies its reference (`design/backend/ownership-codegen.md`
+/// §12.7).
 ///
-/// **Does NOT inc the new `val`** (FIXME 0417): the new element's consuming inc
-/// (heap-typed Var ⇒ inc; temporary ⇒ transfer) is emitted up-front in codegen
-/// by `compile_vec_set`, exactly as `vec_push_copy` leaves the appended `val`
-/// to the codegen-side inc. This is the single division of labour for the Vec
-/// element-write convention: codegen owns the new-element consuming inc, the
-/// runtime owns only the retained-element incs. (Prior to FIXME 0417 this helper
-/// inc'd `val` unconditionally and codegen compensated a temporary's over-inc
-/// with a dec — two opposite labour splits for one operation; PAIRED-OR-UAF if
-/// only one side changes — see FIXME 0296.)
-///
-/// `elem_inc_fn`: function pointer `(i64) -> i64` for per-element RC inc.
-///                Pass 0 (null) for NeverHeap element types.
-///
-/// JIT name: "vec-set-copy" — exported via export_name so link-mode resolves.
-#[unsafe(export_name = "vec-set-copy")]
-pub extern "C" fn vec_set_copy(vec: i64, idx: i64, val: i64, elem_inc_fn: i64) -> i64 {
-    let src = vec as *const u8;
+/// # Safety
+/// `vec` must borrow a live Vec and `idx` must be below its length.
+unsafe fn set_copy(vec: Borrowed<'_>, idx: usize, elem: i64, elements: Elements) -> Owned {
+    let src = vec.raw_for_read() as *const u8;
     unsafe {
         let len = read_len(src);
         let cap = read_cap(src);
         let src_data = read_data_ptr(src);
         #[cfg(debug_assertions)]
         databuf_guard::assert_live(src_data as usize, cap, "vec_set_copy(src)");
+        debug_assert!(
+            (idx as i64) < len,
+            "vec-set copy index {idx} out of range for length {len}"
+        );
 
-        // Allocate new Vec struct + data buffer.
-        let new_base = heap_alloc_mod::alloc_with_rc(PAYLOAD_SIZE);
         let new_data = alloc_data_buffer(cap);
-
-        // Copy all elements. Inc only the RETAINED copied-over elements; the new
-        // `val` at `idx` is stored WITHOUT an inc here — its consuming inc is
-        // emitted up-front in codegen (FIXME 0417, mirroring vec_push_copy).
         for i in 0..len as usize {
-            let elem = *src_data.add(i);
-            if i as i64 == idx {
-                // Store the new value at the target index. No inc — codegen owns
-                // the new-element consuming inc.
-                *new_data.add(i) = val;
-            } else {
+            if i == idx {
                 *new_data.add(i) = elem;
-                call_elem_fn(elem_inc_fn, elem);
+            } else {
+                let retained = *src_data.add(i);
+                *new_data.add(i) = retained;
+                elements.apply(retained);
             }
         }
-
-        write_len(new_base, len);
-        write_cap(new_base, cap);
-        write_data_ptr(new_base, new_data);
-
-        new_base as i64
+        new_vec(len, cap, new_data)
     }
 }
 
-/// Vec push — copy path.
+/// The copy path of `vec-push`: a new Vec of capacity `len + 1` holding
+/// `vec`'s elements, retained per `elements`, then `elem`.
 ///
-/// Allocates a new Vec with `len + 1` capacity, copies all existing elements
-/// (calling `elem_inc_fn` on each), and appends `val`.
-/// Returns base pointer to the new Vec (rc=1).
-///
-/// JIT name: "vec-push-copy" — exported via export_name so link-mode resolves.
-#[unsafe(export_name = "vec-push-copy")]
-pub extern "C" fn vec_push_copy(vec: i64, val: i64, elem_inc_fn: i64) -> i64 {
-    let src = vec as *const u8;
+/// # Safety
+/// `vec` must borrow a live Vec.
+unsafe fn push_copy(vec: Borrowed<'_>, elem: i64, elements: Elements) -> Owned {
+    let src = vec.raw_for_read() as *const u8;
     unsafe {
         let len = read_len(src);
-        // Only read in debug builds — the databuf liveness guard below is the
-        // sole consumer (release builds compile it out).
         #[cfg(debug_assertions)]
-        let cap = read_cap(src);
+        databuf_guard::assert_live(
+            read_data_ptr(src) as usize,
+            read_cap(src),
+            "vec_push_copy(src)",
+        );
         let src_data = read_data_ptr(src);
-        #[cfg(debug_assertions)]
-        databuf_guard::assert_live(src_data as usize, cap, "vec_push_copy(src)");
 
         let new_cap = len + 1;
-
-        // Allocate new Vec struct + data buffer.
-        let new_base = heap_alloc_mod::alloc_with_rc(PAYLOAD_SIZE);
         let new_data = alloc_data_buffer(new_cap);
-
-        // Copy existing elements, calling inc_fn on each.
         for i in 0..len as usize {
-            let elem = *src_data.add(i);
-            *new_data.add(i) = elem;
-            call_elem_fn(elem_inc_fn, elem);
+            let retained = *src_data.add(i);
+            *new_data.add(i) = retained;
+            elements.apply(retained);
         }
-
-        // Append the new value.
-        *new_data.add(len as usize) = val;
-
-        write_len(new_base, len + 1);
-        write_cap(new_base, new_cap);
-        write_data_ptr(new_base, new_data);
-
-        new_base as i64
+        *new_data.add(len as usize) = elem;
+        new_vec(len + 1, new_cap, new_data)
     }
 }
 
-/// Vec push — growth path.
+/// The Vec drop tail: release each live element per `elements`, then free the
+/// data buffer and the Vec struct.
 ///
-/// Called when the Vec is the unique owner (rc==1) but the data buffer is full
-/// (len >= cap). Reallocates the data buffer with doubled capacity (minimum 4),
-/// stores val at `data[len]`, increments len. Returns the same Vec pointer.
-///
-/// JIT name: "vec-push-grow" — exported via export_name so link-mode resolves.
-#[unsafe(export_name = "vec-push-grow")]
-pub extern "C" fn vec_push_grow(vec: i64, val: i64) -> i64 {
-    let base = vec as *mut u8;
-    unsafe {
-        let len = read_len(base);
-        let old_cap = read_cap(base);
-        let old_data = read_data_ptr(base);
-        #[cfg(debug_assertions)]
-        databuf_guard::assert_live(old_data as usize, old_cap, "vec_push_grow(in)");
-
-        // Double capacity (minimum 4).
-        let new_cap = if old_cap == 0 { 4 } else { old_cap * 2 };
-        let new_data = alloc_data_buffer(new_cap);
-
-        // Copy existing elements to new buffer.
-        if len > 0 && !old_data.is_null() {
-            std::ptr::copy_nonoverlapping(old_data, new_data, len as usize);
-        }
-
-        // Free old data buffer.
-        free_data_buffer(old_data, old_cap, "vec_push_grow(old)");
-
-        // Store new value at data[len].
-        *new_data.add(len as usize) = val;
-
-        // Update Vec struct fields.
-        write_len(base, len + 1);
-        write_cap(base, new_cap);
-        write_data_ptr(base, new_data);
-
-        vec
-    }
-}
-
-/// Vec drop glue.
-///
-/// Loops through elements `0..len`, calling `elem_dec_fn` on each (if non-null).
-/// Frees the data buffer, then frees the Vec struct.
-///
-/// `elem_dec_fn`: function pointer `(i64) -> i64` for per-element RC dec.
-///                Pass 0 (null) for NeverHeap element types.
-///
-/// JIT name: "runtime/vec_drop" — exported via export_name so link-mode resolves.
-#[unsafe(export_name = "runtime/vec_drop")]
-pub extern "C" fn vec_drop(vec: i64, elem_dec_fn: i64) {
+/// # Safety
+/// `vec` must be a Vec allocation whose count has reached zero.
+unsafe fn drop_vec(vec: i64, elements: Elements) {
     let base = vec as *mut u8;
     unsafe {
         let len = read_len(base);
@@ -720,21 +648,95 @@ pub extern "C" fn vec_drop(vec: i64, elem_dec_fn: i64) {
         let data = read_data_ptr(base);
         #[cfg(debug_assertions)]
         databuf_guard::assert_live(data as usize, cap, "vec_drop(in)");
-
-        // Dec each live element.
-        if elem_dec_fn != 0 {
+        if let Elements::Counted(release) = elements {
             for i in 0..len as usize {
-                let elem = *data.add(i);
-                call_elem_fn(elem_dec_fn, elem);
+                release(*data.add(i));
             }
         }
-
-        // Free data buffer.
         free_data_buffer(data, cap, "vec_drop");
-
-        // Free Vec struct.
         heap_alloc_mod::dealloc(base);
     }
+}
+
+/// `vec-set`'s copy path for scalar elements. `idx` is below `vec`'s length:
+/// the emitting site has already checked it.
+#[unsafe(export_name = "vec-set-copy-scalar")]
+pub extern "C" fn vec_set_copy_scalar(vec: Borrowed<'_>, idx: usize, elem: i64) -> Owned {
+    // SAFETY: the emitted call passes a live Vec and an in-range index.
+    unsafe { set_copy(vec, idx, elem, Elements::Scalar) }
+}
+
+/// `vec-set`'s copy path for counted elements: each retained element is
+/// retained through `retain`, and the new Vec takes `elem`. `idx` is below
+/// `vec`'s length: the emitting site has already checked it.
+#[unsafe(export_name = "vec-set-copy-counted")]
+pub extern "C" fn vec_set_copy_counted(
+    vec: Borrowed<'_>,
+    idx: usize,
+    elem: Owned,
+    retain: ElemFn,
+) -> Owned {
+    // SAFETY: the emitted call passes a live Vec and an in-range index.
+    unsafe { set_copy(vec, idx, elem.into_raw(), Elements::Counted(retain)) }
+}
+
+/// `vec-push`'s copy path for scalar elements.
+#[unsafe(export_name = "vec-push-copy-scalar")]
+pub extern "C" fn vec_push_copy_scalar(vec: Borrowed<'_>, elem: i64) -> Owned {
+    // SAFETY: the emitted call passes a live Vec.
+    unsafe { push_copy(vec, elem, Elements::Scalar) }
+}
+
+/// `vec-push`'s copy path for counted elements: each copied element is
+/// retained through `retain`, and the new Vec takes `elem`.
+#[unsafe(export_name = "vec-push-copy-counted")]
+pub extern "C" fn vec_push_copy_counted(vec: Borrowed<'_>, elem: Owned, retain: ElemFn) -> Owned {
+    // SAFETY: the emitted call passes a live Vec.
+    unsafe { push_copy(vec, elem.into_raw(), Elements::Counted(retain)) }
+}
+
+/// `vec-push`'s growth path, for a uniquely owned Vec whose buffer is full:
+/// doubles the capacity (minimum 4), appends `elem` and returns the same Vec.
+#[unsafe(export_name = "vec-push-grow")]
+pub extern "C" fn vec_push_grow(vec: Owned, elem: i64) -> Owned {
+    let base = vec.raw_for_read() as *mut u8;
+    unsafe {
+        let len = read_len(base);
+        let old_cap = read_cap(base);
+        let old_data = read_data_ptr(base);
+        #[cfg(debug_assertions)]
+        databuf_guard::assert_live(old_data as usize, old_cap, "vec_push_grow(in)");
+
+        let new_cap = if old_cap == 0 { 4 } else { old_cap * 2 };
+        let new_data = alloc_data_buffer(new_cap);
+        if len > 0 && !old_data.is_null() {
+            std::ptr::copy_nonoverlapping(old_data, new_data, len as usize);
+        }
+        free_data_buffer(old_data, old_cap, "vec_push_grow(old)");
+        *new_data.add(len as usize) = elem;
+
+        write_len(base, len + 1);
+        write_cap(base, new_cap);
+        write_data_ptr(base, new_data);
+    }
+    vec
+}
+
+/// The drop tail of a Vec of scalar elements whose count has reached zero:
+/// frees the data buffer and the Vec struct.
+#[unsafe(export_name = "runtime/vec_drop_scalar")]
+pub extern "C" fn vec_drop_scalar(vec: i64) {
+    // SAFETY: the emitted drop glue calls this once, at count zero.
+    unsafe { drop_vec(vec, Elements::Scalar) }
+}
+
+/// The drop tail of a Vec of counted elements whose count has reached zero:
+/// releases each live element through `release`, then frees the data buffer
+/// and the Vec struct.
+#[unsafe(export_name = "runtime/vec_drop_counted")]
+pub extern "C" fn vec_drop_counted(vec: i64, release: ElemFn) {
+    // SAFETY: the emitted drop glue calls this once, at count zero.
+    unsafe { drop_vec(vec, Elements::Counted(release)) }
 }
 
 // ---------------------------------------------------------------------------

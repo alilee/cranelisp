@@ -1,7 +1,7 @@
 use super::*;
 use crate::alloc::{alloc_count, alloc_with_rc, dealloc_count};
 use crate::heap_string::alloc_string;
-use crate::vec_runtime::{vec_drop, vec_new, vec_set_copy};
+use crate::vec_runtime::{vec_drop_counted, vec_drop_scalar, vec_new, vec_set_copy_scalar};
 use cranelisp_types::{TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_LIST, TAG_SEXP_STR};
 
 const TAG_OFF: isize = TAG_OFFSET;
@@ -34,8 +34,7 @@ fn write_field(base: i64, offset: isize, value: i64) {
     unsafe { crate::heap_access::write_i64(base, offset, value) };
 }
 
-/// `extern "C" fn(i64) -> i64` element-dec for `vec_drop`, which transmutes
-/// `elem_dec_fn` to exactly this ABI. `rc::consume_shallow` is a Rust-ABI
+/// The `ElemFn` element release for `vec_drop_counted`. `rc::consume_shallow` is a Rust-ABI
 /// `fn(i64)` and cannot be passed directly — this is the ABI-correct shim.
 extern "C" fn consume_string_elem(ptr: i64) -> i64 {
     rc::consume_shallow(crate::handle::test_owned(ptr));
@@ -227,9 +226,10 @@ fn rc_balance_vec_cow_set() {
     // Build a 3-element Int Vec, then vec-set-copy produces a second,
     // independent Vec (COW). Int elements are NeverHeap (null elem fns).
     let v = vec_new(3); // 1 tracked struct alloc
-    fill_int_vec(v, &[1, 2, 3]);
+    fill_int_vec(v.raw_for_read(), &[1, 2, 3]);
     let allocs_after_first = alloc_count();
-    let v2 = vec_set_copy(v, 1, 99, 0); // 1 more tracked struct alloc
+    let v2 = vec_set_copy_scalar(v.as_borrowed(), 1, 99); // 1 more tracked struct alloc
+    let (v, v2) = (v.into_raw(), v2.into_raw());
     assert_ne!(
         v, v2,
         "vec-set-copy must produce a distinct allocation (COW)"
@@ -241,8 +241,8 @@ fn rc_balance_vec_cow_set() {
     );
 
     // Both Vecs are live and independent. Free both — exact struct balance.
-    vec_drop(v, 0);
-    vec_drop(v2, 0);
+    vec_drop_scalar(v);
+    vec_drop_scalar(v2);
 
     let allocated = alloc_count() - allocs_before;
     let deallocated = dealloc_count() - deallocs_before;
@@ -260,7 +260,7 @@ fn rc_balance_vec_of_strings() {
     let allocs_before = alloc_count();
     let deallocs_before = dealloc_count();
 
-    let v = vec_new(3); // 1 tracked struct alloc
+    let v = vec_new(3).into_raw(); // 1 tracked struct alloc
     let strs = [
         alloc_string(b"a") as i64,
         alloc_string(b"b") as i64,
@@ -268,7 +268,7 @@ fn rc_balance_vec_of_strings() {
     ]; // 3 tracked string allocs
     fill_int_vec(v, &strs);
     // Drop the Vec with the String element-dec fn so each element is freed.
-    vec_drop(v, consume_string_elem as *const () as i64);
+    vec_drop_counted(v, consume_string_elem);
 
     let allocated = alloc_count() - allocs_before;
     let deallocated = dealloc_count() - deallocs_before;

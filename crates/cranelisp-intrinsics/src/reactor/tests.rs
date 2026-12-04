@@ -220,8 +220,7 @@ unsafe extern "C" fn rec_timer_pollfn(
 // mark 2), NOT via a measured wall-clock ratio. A wall-clock assertion is
 // load-sensitive (a starved parallel test pool collapses the overlap window and
 // the assertion false-fails); the structural fact is derived from event ORDER on
-// the single reactor thread, which contention can slow but cannot reorder
-// (FIXME 0560 — the load-sensitivity fix).
+// the single reactor thread, which contention can slow but cannot reorder.
 #[test]
 fn two_async_reads_overlap_max_not_sum_one_thread() {
     *POLL_THREADS.lock().unwrap() = Some(HashSet::new());
@@ -362,7 +361,7 @@ fn two_async_reads_overlap_max_not_sum_one_thread() {
     // THEN read2) never parks both at once → peak 1 → this assertion FAILS. The
     // count is derived from event ORDER on the single reactor thread, which test-
     // pool contention can slow but cannot reorder — so it is fully decoupled from
-    // wall-clock (the load-sensitivity FIXME 0560 fixed).
+    // wall-clock.
     let reads = [s_read1, s_read2];
     let mut parked_reads = 0i32;
     let mut max_parked_reads = 0i32;
@@ -1241,7 +1240,7 @@ fn cap_still_trips_for_stuck_poll_leaf_no_bridge() {
 }
 
 // spec: design/intrinsics/reactor.md §8.3 — the `OneShot` no-progress backstop decision.
-// The regression this pins (FIXME 0479 / 5.1B): a merely non-empty supervisor must
+// The regression this pins: a merely non-empty supervisor must
 // NOT hold the backstop off — a one-shot armed-but-hung strand (a handler parked
 // reading a peer that never sends) must still hit the wall-clock guard. The rule is
 // modelled by `oneshot_backstop_action`, which by construction does NOT take the
@@ -1289,7 +1288,7 @@ fn oneshot_backstop_action_ignores_supervisor_holds_off_only_on_bridge() {
 }
 
 // ===========================================================================
-// FIXME 0479 (§8.3) — the structural armed-ness deadlock detector vs the backstop.
+// `design/intrinsics/reactor.md` §8.3 — the structural armed-ness deadlock detector vs the backstop.
 //
 // The pre-existing liveness units above cover only the SECONDARY wall-clock backstop
 // (an armed-but-never-readies leaf). These two cover the PRIMARY structural predicate
@@ -1564,7 +1563,8 @@ fn v9_dropping_inflight_consume_releases_permit() {
 }
 
 // ===========================================================================
-// Arg-lifetime-across-suspension keep-alive (invariant 15; FIXME 0486 bug #2).
+// Arg-lifetime-across-suspension keep-alive (BC §4b invariant 15;
+// `design/intrinsics/reactor.md` §2.20).
 //
 // These pin the runtime-owned state-closure keep-alive at the `EffectPoll` seam:
 // a reactor-deferred poll effect holds its moved-out state-closure ALIVE across
@@ -1578,7 +1578,7 @@ fn v9_dropping_inflight_consume_releases_permit() {
 /// whose env holds: result@32, `polls_left`@40, and a `*const AtomicUsize`
 /// counter@48 that the drop glue bumps. Returns the closure base (rc == 1) — the
 /// same shape `io::await_poll_node` moves out of an `IO_TAG_EFFECT_POLL` node and
-/// hands to `EffectPoll::new_owning`.
+/// hands to `EffectPoll::new_force`.
 fn make_keepalive_test_closure(
     polls_left: i64,
     counter: *const std::sync::atomic::AtomicUsize,
@@ -1586,7 +1586,7 @@ fn make_keepalive_test_closure(
     // payload = code_ptr(8) + drop_glue(8) + [result(8) + polls_left(8) + counter(8)]
     let clo = crate::alloc::alloc_with_rc(40) as i64;
     unsafe {
-        // code_ptr@16 is unused here (new_owning takes the poll-fn directly).
+        // code_ptr@16 is unused here (new_force takes the poll-fn directly).
         *((clo + 16) as *mut i64) = 0;
         // drop_glue@24 — the backend-drop-glue stand-in.
         *((clo + 24) as *mut i64) = keepalive_test_dropglue as *const () as usize as i64;
@@ -1624,8 +1624,8 @@ unsafe extern "C" fn keepalive_test_pollfn(
     CPoll::Ready
 }
 
-// spec: bounded-contexts.md §4b invariant 15 (arg-lifetime-across-suspension; FIXME
-// 0486 bug #2). The runtime OWNS the state-closure keep-alive at the `EffectPoll`
+// spec: bounded-contexts.md §4b invariant 15 (arg-lifetime-across-suspension;
+// `design/intrinsics/reactor.md` §2.20). The runtime OWNS the state-closure keep-alive at the `EffectPoll`
 // seam: a reactor-deferred effect's baked args stay live across the suspend arc
 // (NOT freed at establish/suspend by the sub-tree's own reclamation), and are
 // consumed EXACTLY ONCE on the eager `Poll::Ready` resolve — a subsequent
@@ -1637,10 +1637,7 @@ fn keepalive_state_closure_consumed_exactly_once_on_ready() {
 
     // Establish the leaf OWNING the moved-out state-closure; parks ONCE before Ready.
     let clo = make_keepalive_test_closure(1, &counter as *const _);
-    let state_env = (clo + 32) as *mut c_void /* closure env base = clo + header(16) + code_ptr(8) + drop_glue(8) */;
-    let mut leaf = unsafe {
-        EffectPoll::new_owning(state_env, keepalive_test_pollfn, &host, StrandId(1), clo)
-    };
+    let mut leaf = unsafe { EffectPoll::new_force(clo, keepalive_test_pollfn, &host, StrandId(1)) };
 
     // Poll #1 → Pending: the effect suspends. The state-closure MUST stay live
     // (keep-alive) — NOT consumed at establish/suspend.
@@ -1675,8 +1672,8 @@ fn keepalive_state_closure_consumed_exactly_once_on_ready() {
     );
 }
 
-// spec: bounded-contexts.md §4b invariant 15 (arg-lifetime-across-suspension; FIXME
-// 0486 bug #2). The SECOND resolve path: a still-`Pending` leaf that is DROPPED
+// spec: bounded-contexts.md §4b invariant 15 (arg-lifetime-across-suspension;
+// `design/intrinsics/reactor.md` §2.20). The SECOND resolve path: a still-`Pending` leaf that is DROPPED
 // (cancelled / race-lost / disconnected) consumes its owned state-closure EXACTLY
 // ONCE on the cancel-drop — the same exactly-once contract as the `Ready` path, on
 // the other branch. No leak (the closure is freed) and no double-free.
@@ -1688,10 +1685,8 @@ fn keepalive_state_closure_consumed_exactly_once_on_cancel_drop() {
     {
         // Never-Ready leaf owning the state-closure.
         let clo = make_keepalive_test_closure(i64::MAX, &counter as *const _);
-        let state_env = (clo + 32) as *mut c_void /* closure env base = clo + header(16) + code_ptr(8) + drop_glue(8) */;
-        let mut leaf = unsafe {
-            EffectPoll::new_owning(state_env, keepalive_test_pollfn, &host, StrandId(1), clo)
-        };
+        let mut leaf =
+            unsafe { EffectPoll::new_force(clo, keepalive_test_pollfn, &host, StrandId(1)) };
 
         assert!(
             matches!(poll_once(&mut leaf), _Poll::Pending),
@@ -1702,7 +1697,7 @@ fn keepalive_state_closure_consumed_exactly_once_on_cancel_drop() {
             0,
             "state-closure held alive while parked — not consumed at suspend"
         );
-        // DROP the in-flight leaf (cancellation) — the `_state_closure` guard consumes.
+        // DROP the in-flight leaf (cancellation) — its force state releases the reference.
     }
 
     assert_eq!(

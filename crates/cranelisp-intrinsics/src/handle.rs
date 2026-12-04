@@ -78,12 +78,31 @@ pub struct Borrowed<'a>(i64, PhantomData<&'a ()>);
 impl<'a> Borrowed<'a> {
     /// Assert a retained raw ABI reference for read-only access.
     ///
+    /// The borrow cannot outlive the variable that holds the raw word.
+    ///
     /// # Safety
     ///
-    /// `raw` must remain live for every use of the returned borrow, or be a
-    /// valid bare nullary tag. The ABI caller owns that lifetime assertion.
-    pub unsafe fn from_abi(raw: i64) -> Borrowed<'static> {
-        Borrowed(raw, PhantomData)
+    /// The word in `raw` must remain live for every use of the returned
+    /// borrow, or be a valid bare nullary tag. The ABI caller owns that
+    /// lifetime assertion.
+    pub unsafe fn from_abi(raw: &'a i64) -> Borrowed<'a> {
+        Borrowed(*raw, PhantomData)
+    }
+
+    /// Borrow the child word stored `offset` bytes from this value's base.
+    ///
+    /// The child borrow lives no longer than this one: the parent keeps the
+    /// child alive while it is borrowed.
+    ///
+    /// # Safety
+    ///
+    /// This value must be a live heap value whose layout holds a counted
+    /// reference, or a bare nullary tag, at `offset`.
+    pub unsafe fn field(self, offset: usize) -> Borrowed<'a> {
+        // SAFETY: the caller asserts `offset` lies within this live value's
+        // layout.
+        let child = unsafe { crate::heap_access::read_i64(self.0, offset as isize) };
+        Borrowed(child, PhantomData)
     }
 
     /// Acquire a new counted reference from this live borrow.

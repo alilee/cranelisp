@@ -144,7 +144,7 @@ pub type IoObserver = fn(IoEventTag, &IoEvent);
 /// Address of the currently-registered observer fn, or `0` = unregistered.
 ///
 /// Stored as the `usize` numeric address of the [`IoObserver`] fn pointer
-/// (`AtomicPtr<fn(_,_)>` is not directly representable). LOW-2 / FIXME 0370: this
+/// (`AtomicPtr<fn(_,_)>` is not directly representable). This
 /// holds the fn pointer's *integer address* via the guaranteed `fn as usize` /
 /// `usize as fn` cast pair — NOT a data↔fn `transmute` (which Rust does not
 /// bless even though it works on every current target). The cast round-trips
@@ -190,7 +190,7 @@ pub fn emit(tag: IoEventTag, event: &IoEvent) {
         return;
     }
     // SAFETY: `addr` was written by `register_io_observer` as `f as usize` from a
-    // valid `IoObserver`. LOW-2 / FIXME 0370: this is an *integer*→fn-pointer
+    // valid `IoObserver`. This is an *integer*→fn-pointer
     // transmute, which the Rust reference explicitly blesses (the canonical way
     // to reconstitute a fn pointer stored as an integer), unlike the prior
     // *data-pointer* (`*mut ()`)→fn-pointer transmute that sat on the boundary of

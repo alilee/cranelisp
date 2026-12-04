@@ -3,10 +3,9 @@
 //! `HeapString` layout is owned by this crate. The backend treats strings as
 //! opaque heap pointers — all heap-layout knowledge lives here. This module
 //! holds the **backend-emitted-call target** `runtime/alloc_string`, the
-//! Rust-path reader `string_read`, and the `HeapString` layout type. The
-//! user-callable string operations (`str-concat`, `str-len`,
-//! `substring`, …) physically live in `cranelisp-primitives::string`
-//! (FIXME 0180 close, Sprint 67 Wave 3).
+//! Rust-path reader `read_string_as_str`, and the private `HeapString` layout
+//! type. The user-callable string operations (`str-concat`, `str-len`,
+//! `substring`, …) physically live in `cranelisp-primitives::string`.
 //!
 //! Layout: `[alloc_size(0) | rc(8) | len(16) | bytes(24)...]`
 //! All offsets are from the base pointer (positive-only, base-pointer convention).
@@ -22,35 +21,30 @@ use std::mem::{self, offset_of};
 use cranelisp_types::HeapHeader;
 
 use crate::alloc;
+use crate::handle::{Borrowed, Owned};
 
 /// Heap string: `[header | len | bytes...]`.
-/// Layout owned by this crate; opaque to the backend.
+/// Read and written only in this module; every other reader, in this crate or
+/// outside it, goes through its functions, never its offsets.
 #[repr(C)]
-pub struct HeapString {
-    pub header: HeapHeader,
+pub(crate) struct HeapString {
+    pub(crate) header: HeapHeader,
     /// Number of bytes (not characters) in the string.
-    pub len: i64,
+    pub(crate) len: i64,
     // Bytes follow immediately at offset 24. Not a struct field because the
     // length is dynamic. Access via: base_ptr.byte_add(DATA_OFFSET)
 }
 
 impl HeapString {
-    /// Offset of the `len` field from the base pointer (codegen-time constant).
-    ///
-    /// Blessed, stable public layout-ABI (FIXME 0245): `cranelisp-primitives`
-    /// (`string.rs`) reads this directly for its user-callable string ops; it
-    /// holds no duplicate copy of the offset (Principle 7). Evolution is an
-    /// explicit version bump, not a source-level guard (Principle 14).
-    pub const LEN_OFFSET: i32 = offset_of!(Self, len) as i32; // 16
-    /// Offset of the byte payload from the base pointer (codegen-time constant).
-    ///
-    /// Blessed, stable public layout-ABI (FIXME 0245): the named Rust consumer
-    /// is `cranelisp-primitives`; the FFI counterpart is `cranelisp-platform`'s
-    /// `CLString::as_str`, which reaches the bytes via `read_string_as_str`.
-    pub const DATA_OFFSET: usize = mem::size_of::<Self>(); // 24
+    /// Offset of the `len` field from the base pointer. `heap_string` is its
+    /// one reader.
+    pub(crate) const LEN_OFFSET: i32 = offset_of!(Self, len) as i32; // 16
+    /// Offset of the byte payload from the base pointer. `heap_string` is its
+    /// one reader.
+    pub(crate) const DATA_OFFSET: usize = mem::size_of::<Self>(); // 24
 
     /// Total payload size after the header: len field + byte data.
-    pub const fn payload_size(byte_len: usize) -> usize {
+    pub(crate) const fn payload_size(byte_len: usize) -> usize {
         mem::size_of::<i64>() + byte_len
     }
 }
@@ -86,82 +80,55 @@ pub fn alloc_string(bytes: &[u8]) -> *mut u8 {
     base
 }
 
-/// Read string bytes from a base pointer. Returns (byte_ptr, byte_len).
-///
-/// # Safety
-///
-/// `base` must point to a valid HeapString allocation.
-unsafe fn read_string_parts(base: *const u8) -> (&'static [u8], usize) {
-    let len = unsafe { *(base.add(HeapString::LEN_OFFSET as usize) as *const i64) } as usize;
-    let bytes = if len > 0 {
-        unsafe { std::slice::from_raw_parts(base.add(HeapString::DATA_OFFSET), len) }
-    } else {
-        &[]
-    };
-    (bytes, len)
-}
-
-/// Read a string from a base pointer as a `&str`.
-///
-/// # Safety
-///
-/// `base` must point to a valid HeapString with valid UTF-8 content.
-unsafe fn read_str(base: *const u8) -> &'static str {
-    let (bytes, _) = unsafe { read_string_parts(base) };
-    // SAFETY: all strings are created from valid UTF-8 sources.
-    unsafe { std::str::from_utf8_unchecked(bytes) }
+/// Allocate a heap string from a byte slice as the one owned reference to it.
+pub(crate) fn alloc_owned_string(bytes: &[u8]) -> Owned {
+    // SAFETY: `alloc_string` returns a fresh allocation with rc 1, whose one
+    // reference this handle adopts.
+    unsafe { Owned::from_abi(alloc_string(bytes) as i64) }
 }
 
 // ---------------------------------------------------------------------------
 // Extern C interface (called from JIT code)
 // ---------------------------------------------------------------------------
 
-/// Allocate a new string from raw bytes. Copies `byte_len` bytes from `bytes_ptr`.
-/// Returns base pointer to a HeapString (rc=1).
+/// Allocate a new string by copying `len` bytes from `bytes`. Returns the
+/// fresh HeapString (rc=1), owned by the caller.
 #[unsafe(export_name = "runtime/alloc_string")]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn heap_alloc_string(bytes_ptr: *const u8, byte_len: i64) -> i64 {
-    let len = byte_len as usize;
-    let bytes = if bytes_ptr.is_null() || len == 0 {
+pub extern "C" fn heap_alloc_string(bytes: *const u8, len: usize) -> Owned {
+    let bytes = if bytes.is_null() || len == 0 {
         &[]
     } else {
-        // SAFETY: caller guarantees bytes_ptr points to valid memory of byte_len bytes.
-        unsafe { std::slice::from_raw_parts(bytes_ptr, len) }
+        // SAFETY: the caller guarantees `bytes` points to `len` readable bytes.
+        unsafe { std::slice::from_raw_parts(bytes, len) }
     };
-    alloc_string(bytes) as i64
-}
-
-/// Read a string's bytes for display/formatting. Writes pointer and length
-/// to the provided out-parameters.
-///
-/// A Rust-path operation for the binary's value formatter. No emitted code
-/// calls it, so it has no catalog row and no exported symbol name.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn string_read(s: i64, out_ptr: *mut *const u8, out_len: *mut i64) {
-    // SAFETY: `s` is a valid HeapString base pointer; out_ptr/out_len are valid.
-    unsafe {
-        let (bytes, len) = read_string_parts(s as *const u8);
-        *out_ptr = if bytes.is_empty() {
-            std::ptr::null()
-        } else {
-            bytes.as_ptr()
-        };
-        *out_len = len as i64;
-    }
+    alloc_owned_string(bytes)
 }
 
 // ---------------------------------------------------------------------------
 // Public Rust API
 // ---------------------------------------------------------------------------
 
-/// Read a string from a base pointer as a Rust `&str`. Public API for the
-/// binary crate's `format_result_value`.
+/// Read a String's text. The bytes live as long as the borrow that reached
+/// the string.
 ///
 /// # Safety
 ///
-/// `base_ptr` must be a valid HeapString base pointer (as i64).
-pub unsafe fn read_string_as_str(base_ptr: i64) -> &'static str {
-    unsafe { read_str(base_ptr as *const u8) }
+/// `s` must borrow a live HeapString, whose bytes are valid UTF-8.
+pub unsafe fn read_string_as_str<'a>(s: Borrowed<'a>) -> &'a str {
+    let base = s.raw_for_read() as *const u8;
+    // SAFETY: the caller asserts `s` borrows a live HeapString; its length
+    // field and its `len` bytes lie within the allocation the borrow keeps
+    // alive for `'a`.
+    unsafe {
+        let len = *(base.add(HeapString::LEN_OFFSET as usize) as *const i64) as usize;
+        if len == 0 {
+            return "";
+        }
+        let bytes = std::slice::from_raw_parts(base.add(HeapString::DATA_OFFSET), len);
+        // SAFETY: every HeapString is built from valid UTF-8.
+        std::str::from_utf8_unchecked(bytes)
+    }
 }
 
 #[cfg(test)]

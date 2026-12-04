@@ -1,6 +1,11 @@
 use super::*;
 use crate::alloc::alloc_with_rc;
 
+/// [`cranelisp_run_io`] on a tree word whose reference the test transfers.
+fn run_io(tree: i64) -> i64 {
+    cranelisp_run_io(crate::handle::test_owned(tree))
+}
+
 /// Helper: allocate a Pure node with the given value.
 /// Layout: [header(16) | tag=0(8) | value(8) | payload witness(8)]
 fn make_pure_node(value: i64) -> i64 {
@@ -211,7 +216,7 @@ fn bind_handoff_disarms_runtime_owner_before_continuation_consumes() {
         ResultDisposer::from_fn(count_result_disposal),
     );
 
-    assert_eq!(cranelisp_run_io(bind), 9);
+    assert_eq!(run_io(bind), 9);
     assert_eq!(
         RESULT_DISPOSALS.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -506,7 +511,7 @@ fn decision24_run_io_pure_rc_balanced() {
     // track). run_io_trampoline shallow-dec's the Pure node on the
     // no-continuation return path.
     let pure = make_pure_node(42);
-    let result = cranelisp_run_io(pure);
+    let result = run_io(pure);
     assert_eq!(result, 42);
 
     // allocs: 1 Pure node. deallocs: 1 (trampoline shallow-dec on return).
@@ -545,7 +550,7 @@ fn run_io_trampoline_rc_balanced() {
     let cont = make_add_and_pure_closure(5);
     let io = make_bind_node(inner, cont);
 
-    let result = cranelisp_run_io(io);
+    let result = run_io(io);
     assert_eq!(result, 15);
 
     assert_eq!(
@@ -576,7 +581,7 @@ fn continuation_returned_unique_bind_transfers_and_balances() {
         make_return_node_closure(returned_bind, false),
     );
 
-    assert_eq!(cranelisp_run_io(root), 73);
+    assert_eq!(run_io(root), 73);
     assert!(!crate::alloc::is_live(returned_bind as usize));
     assert!(!crate::alloc::is_live(returned_inner as usize));
     assert!(!crate::alloc::is_live(returned_cont as usize));
@@ -604,7 +609,7 @@ fn continuation_returned_shared_bind_preserves_retained_parent_fields() {
         make_return_node_closure(returned_bind, true),
     );
 
-    assert_eq!(cranelisp_run_io(root), 73);
+    assert_eq!(run_io(root), 73);
     let parent_live = crate::alloc::is_live(returned_bind as usize);
     let inner_live = crate::alloc::is_live(returned_inner as usize);
     let cont_live = crate::alloc::is_live(returned_cont as usize);
@@ -967,7 +972,7 @@ fn run_io_trampoline_deep_bind_chain_rc_balanced() {
         let cont = make_add_and_pure_closure(1);
         io = make_bind_node(io, cont);
     }
-    let result = cranelisp_run_io(io);
+    let result = run_io(io);
     assert_eq!(result, 100);
 
     let allocs = crate::alloc::alloc_count() - allocs_before;
@@ -1043,36 +1048,36 @@ fn child(name: &str) -> String {
     test_child::child_path(module_path!(), name)
 }
 
-/// A continuation `(fn [_] (/ 1 0))` whose body raises a language panic.
-fn make_panicking_cont_closure() -> i64 {
-    extern "C" fn panic_cont(_env_ptr: i64, _val: i64) -> i64 {
-        let msg = "division by zero";
-        crate::panic::runtime_panic(msg.as_ptr(), msg.len())
+/// A continuation whose body enters the terminator.
+fn make_faulting_cont_closure() -> i64 {
+    extern "C" fn faulting_cont(_env_ptr: i64, _val: i64) -> i64 {
+        crate::panic::terminate(crate::panic::Fault::RuntimeDefect("continuation fault"))
     }
     let base = alloc_with_rc(16); // code_ptr + drop_glue_ptr, no captures
     unsafe {
-        *((base as isize + 16) as *mut i64) = panic_cont as *const () as i64;
+        *((base as isize + 16) as *mut i64) = faulting_cont as *const () as i64;
         *((base as isize + 24) as *mut i64) = 0;
     }
     base as i64
 }
 
 #[test]
-fn child_panics_inside_a_bind_continuation() {
-    if !selected("child_panics_inside_a_bind_continuation") {
+fn child_faults_inside_a_bind_continuation() {
+    if !selected("child_faults_inside_a_bind_continuation") {
         return;
     }
-    let io = make_bind_node(make_pure_node(1), make_panicking_cont_closure());
+    let io = make_bind_node(make_pure_node(1), make_faulting_cont_closure());
     let _ = run_io_trampoline(io);
-    eprintln!("RESUMED-AFTER-PANIC");
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
-// spec: spec/12-runtime.md §12.7.4 — a panic inside an IO `bind` continuation
-// ends the process; the trampoline never resumes on the continuation's result.
+// spec: design/intrinsics/process-lifecycle.md §1.1 — a fault inside an IO
+// `bind` continuation ends the process; the trampoline never resumes on the
+// continuation's result.
 #[test]
-fn panic_in_a_bind_continuation_ends_the_process() {
-    let end = test_child::run(&child("child_panics_inside_a_bind_continuation"), &[]);
-    end.assert_panicked_with("division by zero");
+fn fault_in_a_bind_continuation_ends_the_process() {
+    let end = test_child::run(&child("child_faults_inside_a_bind_continuation"), &[]);
+    end.assert_ended_by_defect("continuation fault");
     assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
@@ -1087,7 +1092,7 @@ fn test_read_resource_token() {
     release_io(effect);
 }
 
-// -- FIXME 0327 — the fault-guarded platform-dispatch funnel (step 3) --
+// -- the fault-guarded platform-dispatch funnel (`design/intrinsics/process-lifecycle.md` §1.8) --
 
 /// Build a baked fn-name C-string the way the backend would (NUL-terminated
 /// UTF-8, program-lifetime). Leaks deliberately — the trampoline reads it by
@@ -1128,7 +1133,7 @@ fn child_guard_forces_a_faulting_thunk() {
 fn assert_dispatch_fault(end: &test_child::Ending, fn_name: &str, cause: &str) {
     assert_eq!(
         end.code,
-        Some(crate::panic::PANIC_EXIT_STATUS),
+        Some(crate::panic::FAULT_EXIT_STATUS),
         "{}",
         end.stderr
     );
@@ -1137,11 +1142,6 @@ fn assert_dispatch_fault(end: &test_child::Ending, fn_name: &str, cause: &str) {
         end.stderr.lines().filter(|l| *l == line).count(),
         1,
         "one dispatch-fault report:\n{}",
-        end.stderr
-    );
-    assert!(
-        end.report_lines().is_empty(),
-        "no panic prefix:\n{}",
         end.stderr
     );
     assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
@@ -1218,10 +1218,9 @@ fn make_capacity_effect_node(token: i64, capacity: i64, value: i64) -> i64 {
     effect_node_on(token, capacity, move || value)
 }
 
-fn make_capacity_panicking_effect(token: i64, capacity: i64, message: &'static str) -> i64 {
-    effect_node_on(token, capacity, move || {
-        crate::panic::runtime_panic(message.as_ptr(), message.len())
-    })
+/// A capacity-`capacity` effect on `token` whose thunk faults with `cause`.
+fn make_capacity_faulting_effect(token: i64, capacity: i64, cause: &'static str) -> i64 {
+    effect_node_on(token, capacity, move || -> i64 { panic!("{cause}") })
 }
 
 /// A capacity-`capacity` effect on `token` that reports on stderr if it runs.
@@ -1262,58 +1261,55 @@ fn blocking_par_sync_dispatcher_runs_without_semaphore_neg() {
 }
 
 #[test]
-fn child_serial_group_panics_first() {
-    if !selected("child_serial_group_panics_first") {
+fn child_serial_group_faults_first() {
+    if !selected("child_serial_group_faults_first") {
         return;
     }
     let par = make_par_node(&[
-        make_capacity_panicking_effect(5, 1, "serial-group fault"),
+        make_capacity_faulting_effect(5, 1, "serial-group fault"),
         make_reporting_capacity_effect(5, 1, 77),
     ]);
     let _ = run_par_node(par, CancellationProbe::Never, crate::strand::StrandId::ROOT);
-    eprintln!("RESUMED-AFTER-PANIC");
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
-// spec: spec/12-runtime.md §12.4.3 + spec/10-io.md §10.12.4 — capacity-1
-// same-token effects execute sequentially in source order, and the first panic
-// ends the process before the later same-token effect starts.
+// spec: spec/10-io.md §10.12.4 — capacity-1 same-token effects execute
+// sequentially in source order, and the first one's dispatch fault ends the
+// process before the later same-token effect starts.
 #[test]
-fn serial_group_first_panic_ends_before_the_later_effect() {
-    let end = test_child::run(&child("child_serial_group_panics_first"), &[]);
-    end.assert_panicked_with("serial-group fault");
+fn serial_group_first_fault_ends_before_the_later_effect() {
+    let end = test_child::run(&child("child_serial_group_faults_first"), &[]);
+    assert_dispatch_fault(&end, "<unknown>", "serial-group fault");
     assert!(!end.stderr.contains("LATER-EFFECT-RAN"), "{}", end.stderr);
-    assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
 #[test]
-fn child_async_capacity_one_panics_first() {
-    if !selected("child_async_capacity_one_panics_first") {
+fn child_async_capacity_one_faults_first() {
+    if !selected("child_async_capacity_one_faults_first") {
         return;
     }
     let par = make_par_node(&[
-        make_capacity_panicking_effect(6, 1, "async token fault"),
+        make_capacity_faulting_effect(6, 1, "async token fault"),
         make_reporting_capacity_effect(6, 1, 88),
     ]);
     let _ = crate::reactor::block_on_reactor(async |env| {
         let _ = run_par_node_async(par, env).await;
     });
-    eprintln!("RESUMED-AFTER-PANIC");
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
-// spec: spec/12-runtime.md §12.4.3
 // spec: spec/10-io.md §10.12.4.1 item 4
 // The async capacity-1 pool preserves the same rule as SerialGroup: the branch
-// parked behind the panicking source-order predecessor never starts.
+// parked behind the faulting source-order predecessor never starts.
 #[test]
-fn async_capacity_one_first_panic_ends_before_the_parked_effect() {
-    let end = test_child::run(&child("child_async_capacity_one_panics_first"), &[]);
-    end.assert_panicked_with("async token fault");
+fn async_capacity_one_first_fault_ends_before_the_parked_effect() {
+    let end = test_child::run(&child("child_async_capacity_one_faults_first"), &[]);
+    assert_dispatch_fault(&end, "<unknown>", "async token fault");
     assert!(!end.stderr.contains("LATER-EFFECT-RAN"), "{}", end.stderr);
-    assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
 // ===========================================================================
-// S94 R1 (FIXME 0457) — the real async Effect arm over `IO_TAG_EFFECT_POLL`.
+// The real async Effect arm over `IO_TAG_EFFECT_POLL` (`design/intrinsics/reactor.md` §2.5).
 // Gated `concurrency-runtime` (runs under `cargo nt-concurrency-runtime`).
 // ===========================================================================
 
@@ -1548,7 +1544,7 @@ mod poll_arm {
 
     /// Build a poll node over `slow_timer_poll` with a `delay_ms` timer returning
     /// `retval`. Widened poll node (reserved `(token, capacity)` sentinels, §13.3).
-    fn build_slow_poll_node(delay_ms: i64, retval: i64) -> i64 {
+    pub(super) fn build_slow_poll_node(delay_ms: i64, retval: i64) -> i64 {
         // closure payload: code_ptr(8)+drop_glue(8)+result(8)+delay(8)+retval(8)=40
         let clo = alloc_with_rc(40) as i64;
         unsafe {
@@ -1737,22 +1733,89 @@ mod poll_arm {
         crate::drop::consume_io_tree(crate::handle::test_owned(node));
     }
 
-    // spec: design/intrinsics/reactor.md §2.6 (two-pool join) — a mixed `Par` of one
-    // BLOCKING branch (→ rayon, across the wakeable bridge) and one POLL branch
-    // (→ reactor) overlaps on BOTH pools: the blocking branch offloaded to rayon
-    // does NOT starve the reactor, so the poll branch progresses concurrently and
-    // the join completes in ≈max(delay) not sum. The load-bearing Principle-8
-    // guard against the slice-6 starvation regression.
+    /// The blocking branch's active interval: set when its closure is entered,
+    /// cleared before it returns.
+    static BLOCKING_BRANCH_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// Set by [`overlap_observing_poll`] when it is polled inside that interval.
+    static POLLED_WHILE_BLOCKING_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// How long either branch waits for the other before giving up. A bound on
+    /// a failure, never on a pass.
+    const OVERLAP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A poll-fn that completes on the first poll inside the blocking branch's
+    /// active interval, recording that it did. Until then it re-arms a 1 ms
+    /// timer, so the reactor keeps polling it; it gives up without recording
+    /// after [`OVERLAP_PATIENCE`]. The state is `build_slow_poll_node`'s:
+    /// slot 0 holds the give-up deadline and then the result, slot 2 the value.
+    unsafe extern "C" fn overlap_observing_poll(
+        state: *mut core::ffi::c_void,
+        host: *const HostCtx,
+        waker: *const CWaker,
+    ) -> CPoll {
+        let slot = state as *mut i64;
+        let retval = unsafe { *slot.add(2) };
+        let now = crate::reactor::monotonic_nanos();
+        if unsafe { *slot } == 0 {
+            unsafe { *slot = (now + OVERLAP_PATIENCE.as_nanos() as u64) as i64 };
+        }
+        if BLOCKING_BRANCH_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            POLLED_WHILE_BLOCKING_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        } else if now < unsafe { *slot } as u64 {
+            let hc = unsafe { &*host };
+            unsafe { (hc.register_timer)(hc.host, now + 1_000_000, waker) };
+            return CPoll::Pending;
+        }
+        unsafe { *slot = retval };
+        CPoll::Ready
+    }
+
+    /// The blocking branch's value when the poll branch was polled while it
+    /// ran, and the value it reports when it gave up waiting.
+    const SAW_THE_POLL_BRANCH: i64 = 7;
+    const NEVER_SAW_THE_POLL_BRANCH: i64 = -1;
+
+    // spec: design/intrinsics/reactor.md §2.6 (two-pool join) — a mixed `Par` of
+    // one BLOCKING branch (→ rayon, across the wakeable bridge) and one POLL
+    // branch (→ reactor) overlaps on both pools: the poll branch is polled
+    // inside the blocking branch's active interval. Each branch waits for the
+    // other, so the observation is an ordering, not a duration. Either
+    // serialization fails it: blocking-first (or the blocking branch on the
+    // reactor thread) sees no poll while active; poll-first sees the poll
+    // branch give up before the blocking branch starts, and the blocking
+    // branch then sees no poll. Planted in both orders by replacing the
+    // `join!` in `run_par_node_async` with two sequential awaits. (Formerly a
+    // wall-clock bound of 75 ms against a 50 ms branch, which host load
+    // exceeded: S126 evidence delta §13.5.)
     #[test]
     fn two_pool_join_blocking_branch_does_not_starve_reactor() {
-        const DELAY_MS: u64 = 50;
-        // Branch 0: blocking, sleeps 50ms on rayon, token 0 (no acquire), → 7.
-        let blocking = build_sleeping_blocking_effect(0, 1, DELAY_MS, 7);
-        // Branch 1: poll, 50ms reactor timer, → 9.
-        let poll = build_slow_poll_node(DELAY_MS as i64, 9);
+        BLOCKING_BRANCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        POLLED_WHILE_BLOCKING_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        let blocking = effect_node_on(0, 1, || {
+            BLOCKING_BRANCH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+            let deadline = std::time::Instant::now() + OVERLAP_PATIENCE;
+            let mut saw = false;
+            while !saw && std::time::Instant::now() < deadline {
+                saw = POLLED_WHILE_BLOCKING_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+                if !saw {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            BLOCKING_BRANCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            if saw {
+                SAW_THE_POLL_BRANCH
+            } else {
+                NEVER_SAW_THE_POLL_BRANCH
+            }
+        });
+        let poll = build_slow_poll_node(0, 9);
+        let clo = unsafe { read_node_field(poll, FIELD_0_OFFSET) };
+        unsafe {
+            crate::heap_access::write_i64(clo, 16, overlap_observing_poll as *const () as i64);
+        }
         let par = make_par_node(&[blocking, poll]);
 
-        let start = std::time::Instant::now();
         let results_buf = crate::reactor::block_on_reactor(async |env| {
             run_par_node_async(par, env)
                 .await
@@ -1760,26 +1823,16 @@ mod poll_arm {
                 .transfer()
         })
         .expect("reactor");
-        let elapsed_ms = start.elapsed().as_millis() as u64;
 
-        // Both branches ran; results merged in binding order.
         let r0 = unsafe { crate::heap_access::read_i64(results_buf, FIELD_0_OFFSET) };
         let r1 = unsafe { crate::heap_access::read_i64(results_buf, FIELD_0_OFFSET + 8) };
-        assert_eq!(r0, 7, "blocking branch (idx 0) result");
+        assert_eq!(
+            r0, SAW_THE_POLL_BRANCH,
+            "the poll branch was not polled while the blocking branch ran: the \
+             two-pool join serialized its partitions or blocked the reactor"
+        );
         assert_eq!(r1, 9, "poll branch (idx 1) result");
 
-        // OVERLAP: ≈max(50ms) not sum(100ms). If the blocking branch starved the
-        // reactor (ran ON the reactor thread / block_on'd the rayon join), the
-        // poll's 50ms timer would only start AFTER the 50ms sleep ⇒ ≈100ms.
-        assert!(
-            elapsed_ms < DELAY_MS * 3 / 2,
-            "mixed blocking+poll Par must OVERLAP on both pools (≈{DELAY_MS}ms, \
-             not sum {}ms); measured {elapsed_ms}ms — the blocking branch is \
-             starving the reactor",
-            DELAY_MS * 2,
-        );
-
-        // Cleanup: free the merged results buffer + the Par tree.
         crate::rc::consume_shallow(crate::handle::test_owned(results_buf));
         crate::drop::consume_io_tree(crate::handle::test_owned(par));
     }
@@ -1832,7 +1885,7 @@ mod poll_arm {
         let launch1 = make_launch_node(build_poll_node(1));
         let bind_outer = make_bind_node(launch1, make_return_node_closure(bind_inner));
 
-        let result = cranelisp_run_io(bind_outer);
+        let result = run_io(bind_outer);
         unsafe { std::env::remove_var("CRANELISP_DEGREE") };
 
         assert_eq!(
@@ -1877,7 +1930,7 @@ mod poll_arm {
 
     /// Build an `IO_TAG_EFFECT_POLL` node over `never_ready_pollfn`, token 0 (no
     /// admission). Two `alloc_with_rc` chunks: the state closure + the node.
-    fn build_never_ready_poll_node() -> i64 {
+    pub(super) fn build_never_ready_poll_node() -> i64 {
         let clo = alloc_with_rc(32) as i64;
         unsafe {
             crate::heap_access::write_i64(clo, 16, never_ready_pollfn as *const () as i64);
@@ -1947,6 +2000,164 @@ mod poll_arm {
         // poll node was already consumed by the guard, so it is NOT in this walk.)
         crate::drop::consume_io_tree(crate::handle::test_owned(bind));
     }
+
+    // --- Per-force poll-leaf state (row PR-1; `reactor.md` §2.5) -------------
+
+    /// Every poll's `(state, result slot on entry)`, in order.
+    static POLL_LOG: std::sync::Mutex<Vec<(usize, i64)>> = std::sync::Mutex::new(Vec::new());
+
+    /// `test_timer_poll`, logging each entry: the phase lives in the result
+    /// slot, zero meaning unstarted, as `platforms/poll-pool` keeps it.
+    unsafe extern "C" fn logging_timer_poll(
+        state: *mut core::ffi::c_void,
+        host: *const HostCtx,
+        waker: *const CWaker,
+    ) -> CPoll {
+        let slot = unsafe { *(state as *const i64) };
+        POLL_LOG.lock().unwrap().push((state as usize, slot));
+        unsafe { test_timer_poll(state, host, waker) }
+    }
+
+    fn build_logging_poll_node(n: i64) -> i64 {
+        let node = build_poll_node(n);
+        let clo = unsafe { read_node_field(node, FIELD_0_OFFSET) };
+        unsafe {
+            crate::heap_access::write_i64(clo, 16, logging_timer_poll as *const () as i64);
+        }
+        node
+    }
+
+    /// The node's closure environment, as words.
+    fn closure_env(node: i64) -> [i64; 2] {
+        let clo = unsafe { read_node_field(node, FIELD_0_OFFSET) };
+        unsafe {
+            [
+                crate::heap_access::read_i64(clo, 32),
+                crate::heap_access::read_i64(clo, 40),
+            ]
+        }
+    }
+
+    fn closure_env_address(node: i64) -> usize {
+        let clo = unsafe { read_node_field(node, FIELD_0_OFFSET) };
+        clo as usize + HeapClosure::CAPTURES_START
+    }
+
+    /// The log of one force's polls, taken and cleared.
+    fn take_poll_log() -> Vec<(usize, i64)> {
+        std::mem::take(&mut *POLL_LOG.lock().unwrap())
+    }
+
+    /// Assert `log` is one force that started from the constructed state: its
+    /// first poll sees a zero slot, it suspended at least once, and it never
+    /// ran on the node's closure.
+    #[track_caller]
+    fn assert_one_fresh_force(log: &[(usize, i64)], node: i64) {
+        assert_eq!(log.first().map(|(_, slot)| *slot), Some(0), "{log:?}");
+        assert!(log.len() >= 2, "the force suspended: {log:?}");
+        assert!(
+            log.iter()
+                .all(|(state, _)| *state != closure_env_address(node)),
+            "a force polled the node's closure: {log:?}"
+        );
+    }
+
+    // spec: spec/10-io.md §10.8.1; design/intrinsics/reactor.md §2.5 (row PR-1)
+    // — two sequential forces of one poll node each start from the constructed
+    // state: each force's first poll sees a zero result slot, each suspends,
+    // each yields the leaf's value, and the node's closure is not written.
+    #[test]
+    fn sequential_forces_of_one_poll_node_each_start_from_the_constructed_state() {
+        take_poll_log();
+        let node = build_logging_poll_node(42);
+        let built = closure_env(node);
+        let (outcomes, logs) = crate::reactor::block_on_reactor(async |env| {
+            let first =
+                run_io_trampoline_inner_async(node, env, StrandId::ROOT, ResultDisposer::NONE)
+                    .await;
+            let first_log = take_poll_log();
+            let second =
+                run_io_trampoline_inner_async(node, env, StrandId::ROOT, ResultDisposer::NONE)
+                    .await;
+            ((first, second), (first_log, take_poll_log()))
+        })
+        .expect("reactor");
+        assert_eq!(
+            outcomes,
+            (
+                TrampolineOutcome::Completed(42),
+                TrampolineOutcome::Completed(42)
+            )
+        );
+        assert_one_fresh_force(&logs.0, node);
+        assert_one_fresh_force(&logs.1, node);
+        assert_eq!(
+            closure_env(node),
+            built,
+            "the node's closure is not written"
+        );
+        crate::drop::consume_io_tree(crate::handle::test_owned(node));
+    }
+
+    // spec: design/intrinsics/reactor.md §2.5 (row PR-1) — two forces of one
+    // poll node in flight together each hold their own state.
+    #[test]
+    fn two_in_flight_forces_of_one_poll_node_hold_distinct_states() {
+        take_poll_log();
+        let node = build_logging_poll_node(9);
+        let outcomes = crate::reactor::block_on_reactor(async |env| {
+            futures::join!(
+                run_io_trampoline_inner_async(node, env, StrandId::ROOT, ResultDisposer::NONE),
+                run_io_trampoline_inner_async(node, env, StrandId::ROOT, ResultDisposer::NONE),
+            )
+        })
+        .expect("reactor");
+        assert_eq!(
+            outcomes,
+            (
+                TrampolineOutcome::Completed(9),
+                TrampolineOutcome::Completed(9)
+            )
+        );
+        let log = take_poll_log();
+        let mut states: Vec<usize> = log.iter().map(|(state, _)| *state).collect();
+        states.dedup();
+        states.sort();
+        states.dedup();
+        assert_eq!(states.len(), 2, "two states in flight: {log:?}");
+        for state in states {
+            let force: Vec<_> = log.iter().copied().filter(|(s, _)| *s == state).collect();
+            assert_one_fresh_force(&force, node);
+        }
+        crate::drop::consume_io_tree(crate::handle::test_owned(node));
+    }
+
+    // spec: design/intrinsics/ownership-and-disposal.md §6.4 (row PR-1) — a
+    // force that completes, and one dropped while pending, each release the
+    // keep-alive reference: the node's teardown then balances the counted
+    // heap.
+    #[test]
+    fn a_completed_force_and_a_dropped_force_balance() {
+        let allocs_before = crate::alloc::alloc_count();
+        let deallocs_before = crate::alloc::dealloc_count();
+        let node = build_logging_poll_node(5);
+        crate::reactor::block_on_reactor(async |env| {
+            let done =
+                run_io_trampoline_inner_async(node, env, StrandId::ROOT, ResultDisposer::NONE)
+                    .await;
+            assert_eq!(done, TrampolineOutcome::Completed(5));
+            let mut pending =
+                run_io_trampoline_inner_async(node, env, StrandId::ROOT, ResultDisposer::NONE);
+            assert!(poll_boxed(&mut pending).is_pending());
+            drop(pending);
+        })
+        .expect("reactor");
+        crate::drop::consume_io_tree(crate::handle::test_owned(node));
+        assert_eq!(
+            crate::alloc::alloc_count() - allocs_before,
+            crate::alloc::dealloc_count() - deallocs_before
+        );
+    }
 }
 
 // ===========================================================================
@@ -1988,11 +2199,6 @@ fn make_bogus_tag_node(tag: i64) -> i64 {
     base as i64
 }
 
-/// Build an `IO_TAG_EFFECT` node whose thunk raises a language panic.
-fn make_panicking_effect(msg: &'static str) -> i64 {
-    effect_node(move || crate::panic::runtime_panic(msg.as_ptr(), msg.len()))
-}
-
 // spec: spec/10-io.md §10.12.7 — launch-and-continue: a launched effect runs
 // DETACHED while the launcher continues WITHOUT awaiting it. `Bind(Launch(Pure
 // 999), (fn [x] (Pure (+ x 77))))`: the launch yields `Pure Unit` (0), so the
@@ -2008,7 +2214,7 @@ fn launch_arm_detaches_subtree_continuation_proceeds_without_awaiting() {
     let cont = make_add_and_pure_closure(77); // (fn [x] (Pure (+ x 77)))
     let bind = make_bind_node(launch, cont);
 
-    let result = cranelisp_run_io(bind);
+    let result = run_io(bind);
     assert_eq!(
         result, 77,
         "the continuation proceeds on the launch's Pure Unit (0+77), NOT the \
@@ -2042,7 +2248,7 @@ fn launch_supervisor_disposes_unobserved_owning_result_once() {
     );
     let bind = make_bind_node(launch, make_add_and_pure_closure(77));
 
-    assert_eq!(cranelisp_run_io(bind), 77);
+    assert_eq!(run_io(bind), 77);
     assert_eq!(
         RESULT_DISPOSALS.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -2078,7 +2284,7 @@ fn launch_node_forced_twice_runs_its_subtree_in_each_strand_and_balances() {
     let second = make_bind_node(launch, make_add_and_pure_closure(1));
     let first = make_bind_node(launch, make_return_node_closure(second, false));
 
-    assert_eq!(cranelisp_run_io(first), 1);
+    assert_eq!(run_io(first), 1);
     assert_eq!(
         ledger.calls(),
         2,
@@ -2114,7 +2320,7 @@ fn launch_node_forced_once_balances_under_structural_release() {
     let launch = make_launch_node(sub);
 
     assert_eq!(
-        cranelisp_run_io(make_bind_node(launch, make_add_and_pure_closure(4))),
+        run_io(make_bind_node(launch, make_add_and_pure_closure(4))),
         4
     );
     assert_eq!((ledger.calls(), ledger.discharges()), (1, 1));
@@ -2200,7 +2406,7 @@ fn child_launches_a_defective_strand() {
         make_launch_node(make_bogus_tag_node(999)),
         make_add_and_pure_closure(5),
     );
-    let _ = cranelisp_run_io(bind);
+    let _ = run_io(bind);
     eprintln!("RESUMED-AFTER-DEFECT");
 }
 
@@ -2213,7 +2419,7 @@ fn supervisor_ends_the_process_on_a_runtime_defect() {
     let end = test_child::run(&child("child_launches_a_defective_strand"), &[]);
     assert_eq!(
         end.code,
-        Some(crate::panic::PANIC_EXIT_STATUS),
+        Some(crate::panic::FAULT_EXIT_STATUS),
         "{}",
         end.stderr
     );
@@ -2226,30 +2432,28 @@ fn supervisor_ends_the_process_on_a_runtime_defect() {
         "{}",
         end.stderr
     );
-    assert!(end.report_lines().is_empty(), "{}", end.stderr);
     assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
 #[test]
-fn child_launches_a_panicking_strand() {
-    if !selected("child_launches_a_panicking_strand") {
+fn child_launches_a_faulting_strand() {
+    if !selected("child_launches_a_faulting_strand") {
         return;
     }
     let bind = make_bind_node(
-        make_launch_node(make_panicking_effect("eff-boom")),
+        make_launch_node(faulting_effect_node("eff-boom")),
         make_add_and_pure_closure(3),
     );
-    let _ = cranelisp_run_io(bind);
-    eprintln!("RESUMED-AFTER-PANIC");
+    let _ = run_io(bind);
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
-// spec: spec/12-runtime.md §12.7.9 — a language panic in a detached strand
-// ends the process with its message; the launcher does not survive it.
+// spec: design/intrinsics/process-lifecycle.md §1.8 — a dispatch fault in a
+// detached strand ends the process; the launcher does not survive it.
 #[test]
-fn panic_in_a_detached_strand_ends_the_process() {
-    let end = test_child::run(&child("child_launches_a_panicking_strand"), &[]);
-    end.assert_panicked_with("eff-boom");
-    assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
+fn fault_in_a_detached_strand_ends_the_process() {
+    let end = test_child::run(&child("child_launches_a_faulting_strand"), &[]);
+    assert_dispatch_fault(&end, "<unknown>", "eff-boom");
 }
 
 /// Build a degenerate empty `IO_TAG_SELECT` node — `[header | tag=6 | branch_vec]`
@@ -2307,7 +2511,7 @@ fn select_winner_transfers_common_disposer_to_top_level_caller() {
     let disposer = ResultDisposer::from_fn(count_result_disposal);
     let select = make_select_node(&[make_pure_node(11), make_pure_node(22)], disposer);
 
-    let winner = cranelisp_run_io(select);
+    let winner = run_io(select);
     assert!(winner == 11 || winner == 22);
     assert_eq!(
         RESULT_DISPOSALS.load(std::sync::atomic::Ordering::SeqCst),
@@ -2322,31 +2526,213 @@ fn select_winner_transfers_common_disposer_to_top_level_caller() {
     );
 }
 
-#[test]
-fn child_selects_over_nothing() {
-    if !selected("child_selects_over_nothing") {
-        return;
-    }
-    extern "C" fn reporting_cont(_env_ptr: i64, _val: i64) -> i64 {
-        eprintln!("CONTINUATION-RAN");
-        make_pure_node_inline(99)
-    }
-    let cont = alloc_with_rc(16);
-    unsafe {
-        *((cont as isize + 16) as *mut i64) = reporting_cont as *const () as i64;
-        *((cont as isize + 24) as *mut i64) = 0;
-    }
-    let _ = cranelisp_run_io(make_bind_node(make_empty_select_node(), cont as i64));
-    eprintln!("RESUMED-AFTER-PANIC");
+/// Race `loser` against a `Pure 7` under an outer `select` and report the
+/// value and the allocation balance across the whole run.
+fn race_against_pure_seven(loser: impl FnOnce() -> i64) -> (i64, usize, usize) {
+    let allocs_before = crate::alloc::alloc_count();
+    let deallocs_before = crate::alloc::dealloc_count();
+    let race = make_select_node(&[loser(), make_pure_node(7)], ResultDisposer::NONE);
+    let value = run_io(race);
+    (
+        value,
+        crate::alloc::alloc_count() - allocs_before,
+        crate::alloc::dealloc_count() - deallocs_before,
+    )
 }
 
-// spec: design/intrinsics/reactor.md §9 / spec/10-io.md §10.12.8 — an empty
-// `(select [])` is a language panic: the process ends with "select over empty
-// collection" and the bind continuation never runs.
+// spec: spec/10-io.md §10.12.8; design/intrinsics/reactor.md §9 — an empty
+// `select` never completes and stays cancellable by its enclosing context:
+// raced against a completing branch it loses, the race yields the other
+// branch's value, and every allocation of the run is released.
 #[test]
-fn empty_select_panics_without_feeding_the_continuation() {
-    let end = test_child::run(&child("child_selects_over_nothing"), &[]);
-    end.assert_panicked_with("select over empty collection");
-    assert!(!end.stderr.contains("CONTINUATION-RAN"), "{}", end.stderr);
-    assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
+fn an_empty_select_loses_a_race_and_releases_everything() {
+    let (value, allocs, deallocs) = race_against_pure_seven(make_empty_select_node);
+    assert_eq!(value, 7);
+    assert_eq!(allocs, deallocs, "the cancelled empty select leaked");
+}
+
+// spec: design/intrinsics/reactor.md §9 — the control: the same race with a
+// non-empty loser that never completes.
+#[test]
+fn a_non_empty_never_ready_select_loses_the_same_race() {
+    let (value, allocs, deallocs) = race_against_pure_seven(|| {
+        make_select_node(
+            &[poll_arm::build_never_ready_poll_node()],
+            ResultDisposer::NONE,
+        )
+    });
+    assert_eq!(value, 7);
+    assert_eq!(allocs, deallocs, "the cancelled select leaked");
+}
+
+// ---------------------------------------------------------------------
+// Cancellation contexts (`reactor.md` §2.19; defect 0977). A `select` branch
+// runs in its own context: a strand launched within it is cancelled when the
+// branch loses, and keeps running, in the enclosing context, when it wins.
+// ---------------------------------------------------------------------
+
+/// A continuation that returns a counted reference to `node` and owns the
+/// captured one, released when the closure is freed, so the fixture balances
+/// whether or not it is ever called.
+fn make_owning_return_closure(node: i64) -> i64 {
+    extern "C" fn code(env_ptr: i64, _val: i64) -> i64 {
+        let node = unsafe { crate::heap_access::read_i64(env_ptr, 32) };
+        crate::rc::rc_inc(node);
+        node
+    }
+    extern "C" fn glue(closure: i64) {
+        release_io(unsafe { crate::heap_access::read_i64(closure, 32) });
+    }
+    let base = alloc_with_rc(24) as i64;
+    unsafe {
+        crate::heap_access::write_i64(base, 16, code as *const () as i64);
+        crate::heap_access::write_i64(base, 24, glue as *const () as i64);
+        crate::heap_access::write_i64(base, 32, node);
+    }
+    base
+}
+
+/// `(bind first (fn [_] then))`.
+fn then(first: i64, then: i64) -> i64 {
+    make_bind_node(first, make_owning_return_closure(then))
+}
+
+/// A strand body: wait `delay_ms`, then run a ledgered effect.
+fn delayed_ledgered(ledger: &ThunkLedger, delay_ms: i64) -> i64 {
+    then(
+        poll_arm::build_slow_poll_node(delay_ms, 0),
+        make_ledgered_effect_node(ledger, 5),
+    )
+}
+
+/// `(bind (launch strand) (fn [_] rest))`.
+fn launch_then(strand: i64, rest: i64) -> i64 {
+    then(make_launch_node(strand), rest)
+}
+
+/// Build a tree, run it to its value, and return the value with the
+/// allocation balance of building, running and releasing it.
+fn run_balanced(build: impl FnOnce() -> i64) -> (i64, usize, usize) {
+    let allocs_before = crate::alloc::alloc_count();
+    let deallocs_before = crate::alloc::dealloc_count();
+    let value = run_io(build());
+    (
+        value,
+        crate::alloc::alloc_count() - allocs_before,
+        crate::alloc::dealloc_count() - deallocs_before,
+    )
+}
+
+// spec: spec/10-io.md §10.12.7 item 5, §10.12.9; design/intrinsics/reactor.md
+// §2.19 — a strand launched in a losing branch is cancelled with it: it never
+// runs its effect, its sub-tree reference is released, a cancellation is
+// recorded for it, and the run balances.
+#[test]
+fn a_strand_launched_in_a_losing_branch_is_cancelled_with_it() {
+    start_strand_recording();
+    let ledger = ThunkLedger::default();
+    let (value, allocs, deallocs) = run_balanced(|| {
+        let losing = launch_then(
+            delayed_ledgered(&ledger, 40),
+            poll_arm::build_never_ready_poll_node(),
+        );
+        let winning = poll_arm::build_slow_poll_node(10, 7);
+        make_select_node(&[losing, winning], ResultDisposer::NONE)
+    });
+    assert_eq!(value, 7);
+    assert_eq!(ledger.calls(), 0, "the cancelled strand ran its effect");
+    assert_eq!(ledger.discharges(), 1);
+    assert_eq!(allocs, deallocs, "the cancelled strand leaked");
+    let events = drain_strand_events();
+    let launched: Vec<StrandId> = events
+        .iter()
+        .filter_map(|e| match e {
+            StrandEvent::StrandLaunched { strand, .. } => Some(*strand),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(launched.len(), 1, "{events:?}");
+    assert!(
+        events.iter().any(
+            |e| matches!(e, StrandEvent::StrandCancelled { strand, .. } if *strand == launched[0])
+        ),
+        "the launched strand's cancellation is recorded: {events:?}"
+    );
+}
+
+// spec: spec/10-io.md §10.12.9; design/intrinsics/reactor.md §2.19 — a strand
+// launched in a winning branch, parked on a timer when the select returns,
+// keeps running and is drained before the drive returns.
+#[test]
+fn a_strand_launched_in_a_winning_branch_runs_to_completion() {
+    let ledger = ThunkLedger::default();
+    let (value, allocs, deallocs) = run_balanced(|| {
+        let winning = launch_then(
+            delayed_ledgered(&ledger, 30),
+            poll_arm::build_slow_poll_node(5, 3),
+        );
+        let losing = poll_arm::build_never_ready_poll_node();
+        make_select_node(&[winning, losing], ResultDisposer::NONE)
+    });
+    assert_eq!(value, 3);
+    assert_eq!(
+        ledger.calls(),
+        1,
+        "the winner's strand ran before the drive returned"
+    );
+    assert_eq!(allocs, deallocs);
+}
+
+// spec: design/intrinsics/reactor.md §2.19 — a strand launched from a strand
+// of a winning branch's context, after the select has returned, runs to
+// completion.
+#[test]
+fn a_strand_launched_from_a_strand_of_a_won_context_runs_to_completion() {
+    let ledger = ThunkLedger::default();
+    let (value, allocs, deallocs) = run_balanced(|| {
+        let inner_launch = launch_then(delayed_ledgered(&ledger, 5), make_pure_node(0));
+        let outer_strand = then(poll_arm::build_slow_poll_node(20, 0), inner_launch);
+        let winning = launch_then(outer_strand, poll_arm::build_slow_poll_node(5, 3));
+        let losing = poll_arm::build_never_ready_poll_node();
+        make_select_node(&[winning, losing], ResultDisposer::NONE)
+    });
+    assert_eq!(value, 3);
+    assert_eq!(ledger.calls(), 1);
+    assert_eq!(allocs, deallocs);
+}
+
+// spec: design/intrinsics/reactor.md §2.19 — a context nested two selects deep
+// is cancelled when the outer branch loses.
+#[test]
+fn a_context_nested_two_selects_deep_is_cancelled_with_the_outer_branch() {
+    let ledger = ThunkLedger::default();
+    let (value, allocs, deallocs) = run_balanced(|| {
+        let inner_branch = launch_then(
+            delayed_ledgered(&ledger, 40),
+            poll_arm::build_never_ready_poll_node(),
+        );
+        let losing = make_select_node(
+            &[inner_branch, poll_arm::build_never_ready_poll_node()],
+            ResultDisposer::NONE,
+        );
+        let winning = poll_arm::build_slow_poll_node(10, 7);
+        make_select_node(&[losing, winning], ResultDisposer::NONE)
+    });
+    assert_eq!(value, 7);
+    assert_eq!(ledger.calls(), 0);
+    assert_eq!(allocs, deallocs);
+}
+
+// spec: design/intrinsics/reactor.md §2.19, §5 — a launch from inside a strand,
+// while that strand's supervisor is polling it, succeeds and runs.
+#[test]
+fn a_launch_from_inside_a_strand_runs() {
+    let ledger = ThunkLedger::default();
+    let (value, allocs, deallocs) = run_balanced(|| {
+        let strand = launch_then(make_ledgered_effect_node(&ledger, 5), make_pure_node(0));
+        launch_then(strand, make_pure_node(4))
+    });
+    assert_eq!(value, 4);
+    assert_eq!(ledger.calls(), 1);
+    assert_eq!(allocs, deallocs);
 }

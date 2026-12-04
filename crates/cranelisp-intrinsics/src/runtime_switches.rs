@@ -213,6 +213,7 @@ fn install(bytes: &[u8]) -> Result<(), Refusal> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     rayon::ThreadPoolBuilder::new()
         .num_threads(cores)
+        .start_handler(|_| crate::io_guard::give_thread_alternate_stack())
         .build_global()
         .map_err(|e| Refusal::PoolExists(e.to_string()))
 }
@@ -224,9 +225,13 @@ const INSTALL_SITE: &str = "cranelisp_install_runtime_switches";
 /// switch source.
 ///
 /// Must be called before anything else in the runtime, because an allocation
-/// already reads a switch. Also builds the worker pool with the machine's
-/// core count. Ends the process with a configuration fault if a switch was
-/// already read, the worker pool already exists, or the capture is malformed.
+/// already reads a switch. First installs the trap handler and gives the
+/// calling thread an alternate signal stack, because a linked executable has
+/// no Rust runtime start to give it one (`process-lifecycle.md` §1.9). Also
+/// builds the worker pool with the machine's core count, each worker with an
+/// alternate signal stack. Ends the process with a configuration fault if a
+/// switch was already read, the worker pool already exists, or the capture is
+/// malformed.
 ///
 /// # Safety
 ///
@@ -234,6 +239,8 @@ const INSTALL_SITE: &str = "cranelisp_install_runtime_switches";
 #[unsafe(export_name = "cranelisp_install_runtime_switches")]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // Called from the startup stub; cannot be marked unsafe
 pub extern "C" fn cranelisp_install_runtime_switches(ptr: *const u8, len: usize) {
+    crate::io_guard::install();
+    crate::io_guard::give_thread_alternate_stack();
     let bytes: &[u8] = if ptr.is_null() || len == 0 {
         &[]
     } else {

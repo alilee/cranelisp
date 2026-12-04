@@ -37,10 +37,11 @@ is the single owner of the raw `*(base+off)` primitive — do not open-code it;
 it does NOT own the header layout (that is `cranelisp_types::HeapHeader`) nor
 the consuming dec sequences (those stay per-module by design).
 
-- **Blessed layout-ABI consts are locked by `const _: () = assert!(…)`** and
-  read by `cranelisp-primitives` with no duplicate copy (FIXME 0245, Principle
-  7/14): `HeapString::{LEN_OFFSET=16, DATA_OFFSET=24}`,
-  `vec_runtime::{LEN_OFFSET=16, CAP_OFFSET=24, DATA_PTR_OFFSET=32}`. A Vec is
+- **Layout consts are locked by `const _: () = assert!(…)`** (Principle 14).
+  `HeapString::{LEN_OFFSET=16, DATA_OFFSET=24}` are `pub(crate)` and read only
+  in `heap_string`; every other String reader goes through its functions (row
+  SL-1). `vec_runtime::{LEN_OFFSET=16, CAP_OFFSET=24, DATA_PTR_OFFSET=32}` are
+  public, read by the backend and the binary with no duplicate copy. A Vec is
   TWO allocations — RC'd struct `[hdr|len|cap|data_ptr]` (40B) + a plain
   (non-RC) `cap*8` data buffer. Changing any offset is a version bump, not a
   guard.
@@ -186,13 +187,26 @@ discipline_guard.rs` is the standing gate). The plant children in
 unarmed byte-inertness is executed on every suite run.
 
 **A fault ends the process** (`design/intrinsics/process-lifecycle.md` §1).
-`panic::terminate` is the only fault exit: language panics (`runtime/panic`,
-an empty `select`, the nested-trace guard), platform dispatch faults
-(`io_guard`), runtime defects (the supervised-strand `catch_unwind`) and the
-`OneShot` backstop all enter it. It claims termination once per process (later
+`panic::terminate` is the only fault exit for ordinary execution: platform
+dispatch faults (`io_guard`), runtime defects (the supervised-strand
+`catch_unwind`), the `OneShot` backstop and configuration faults all enter it.
+There is no language-panic kind and no exported raise entry (row PN-1). The terminator claims termination once per process (later
 claimants park forever, never return), flushes stdout, writes one stderr report
 and exits; nothing is carried back to a host, so there is no error slot, no
 ferry and no fault arm in the trampoline (`TrampolineOutcome::Stopped` means
-cancellation only). Test any path that raises as a child-process cell through
-`test_child` (`selected` + `run`), never in-process: the raise exits the test
+cancellation only). Stack exhaustion is the one exception: the
+trap handler reports it in signal context through
+`panic::report_stack_exhaustion` (same claim, one `write(2)`, no formatting)
+and dies on the signal (`process-lifecycle.md` §1.9). Keep everything the
+handler reaches async-signal-safe.
+Test any path that ends the process as a child-process cell through
+`test_child` (`selected` + `run`), never in-process: the ending exits the test
 process.
+
+**Cancellation contexts** (`design/intrinsics/reactor.md` §2.19): each
+`select` branch drives its own `Supervisor` (a child of the one it executes
+in); dropping the branch's `ContextOwner` cancels it. The winner's context
+joins the enclosing one as one member, driven until empty. Do not move a
+polled strand into another `FuturesUnordered`: wakers it stored in the reactor
+point at the old set's run queue and would never wake it (planted and observed
+in `src/io/tests.rs::a_strand_launched_in_a_winning_branch_runs_to_completion`).

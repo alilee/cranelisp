@@ -13,7 +13,7 @@ use cranelisp_platform::{
 };
 use cranelisp_types::HeapHeader;
 
-use crate::handle::{Borrowed, Owned};
+use crate::handle::Owned;
 
 use crate::alloc::{HeapAdt, HeapClosure, alloc_with_rc};
 use crate::io_observer::{self, IoEvent, IoEventTag};
@@ -31,8 +31,8 @@ const FIELD_1_OFFSET: isize = HeapAdt::field_offset(1) as isize;
 /// Byte offset of the third field from the base pointer.
 ///
 /// On an `IO_TAG_EFFECT` node this is the baked fn-name handle (the fourth
-/// `i64` of the payload, ABI v4 — the node-widen from 24 → 32 bytes, FIXME
-/// 0327, the dispatch funnel). The DLL's `CLIO::effect*` reserves it as null;
+/// `i64` of the payload, ABI v4 — the node-widen from 24 → 32 bytes;
+/// `design/intrinsics/process-lifecycle.md` §1.8). The DLL's `CLIO::effect*` reserves it as null;
 /// the backend stamps the statically-known fn-name handle here after the
 /// platform-fn call returns (step 2). The fault guard reads it (step 3) so a
 /// fault in foreign code is reported with the platform fn's name.
@@ -165,22 +165,15 @@ struct ContinuationFrame {
 /// Byte offset of the code pointer within a closure from the base pointer.
 const CLOSURE_CODE_PTR_OFFSET: isize = HeapClosure::CODE_PTR_OFFSET as isize;
 
-/// Byte offset of a closure's first env slot (its captures) from the base
-/// pointer — past the header, code_ptr, and drop_glue_ptr. For a poll-shape
-/// effect's state-closure this is the env base the trampoline passes to the
-/// poll-fn as `state` (its first i64 is the reserved result slot). (S94 R1.)
-const CLOSURE_ENV_OFFSET: i64 = HeapClosure::CAPTURES_START as i64;
-
 /// Force an IO task tree to completion (extern "C" entry point).
 ///
-/// Takes a base pointer to a heap-allocated IO node (Pure/Effect/Bind/Par).
-/// Returns the final result value (i64).
+/// Takes the caller's IO node (Pure/Effect/Bind/Par) and returns the final
+/// result value as a word whose type the runtime never learns.
 ///
 /// Decision 24 (Sprint 56 Step 2c): consuming convention — the top-level IO
 /// tree handed to `cranelisp_run_io` is released via
 /// `crate::drop::consume_io_tree` after evaluation. The trampoline itself
-/// is non-consuming of its input tree (`io_ptr`); it walks the caller's
-/// tree read-only. Fresh-node release follows
+/// is non-consuming of its input tree; it walks the caller's tree read-only. Fresh-node release follows
 /// `design/intrinsics/ownership-and-disposal.md` §7: fresh Bind descent
 /// releases the parent structurally after acquiring its fields; finished
 /// fresh nodes use `drop::dec_shallow_io`. Closures reached via the caller's tree are
@@ -189,9 +182,7 @@ const CLOSURE_ENV_OFFSET: i64 = HeapClosure::CAPTURES_START as i64;
 /// returns a Bind whose cont field is fresh) are also inline-dec'd by the
 /// trampoline.
 ///
-/// # Safety
-/// `io_ptr` must be a valid base pointer to an IO node with rc > 0.
-/// The IO tree must remain live for the duration of this call.
+/// `tree` must be an IO node.
 ///
 /// Linker symbol is `_cranelisp_run_io` (default Rust name via no_mangle) —
 /// the standalone startup stub (`__startup.o`) calls into this directly by
@@ -199,16 +190,15 @@ const CLOSURE_ENV_OFFSET: i64 = HeapClosure::CAPTURES_START as i64;
 /// MUST remain the unaliased Rust name. JIT side registers it under
 /// `runtime/run_io` via function pointer (not linker name).
 #[unsafe(no_mangle)]
-pub extern "C" fn cranelisp_run_io(io_ptr: i64) -> i64 {
-    let result = drive_io(io_ptr);
+pub extern "C" fn cranelisp_run_io(tree: Owned) -> i64 {
+    let result = drive_io(tree.raw_for_read());
     // Decision 24: release the caller's tree. `consume_io_tree` transitively
     // walks Pure/Effect/Bind/Par and dec's every heap-typed sub-ref
     // (including continuation closures still owned by Bind nodes).
     // Intermediate nodes produced by the trampoline have already been
     // released by `run_io_trampoline` itself — `io_ptr` is untouched by
     // the trampoline, so this dec is not a double-free.
-    // SAFETY: the consuming trampoline entry received this tree by transfer.
-    crate::drop::consume_io_tree(unsafe { Owned::from_abi(io_ptr) });
+    crate::drop::consume_io_tree(tree);
     result
 }
 
@@ -306,19 +296,135 @@ impl Drop for TrampolineFrame {
     }
 }
 
-/// The async twin of [`run_io_trampoline_inner`] (App. B step 2c; S94 R1 — the
-/// real async Effect arm, FIXME 0457). Its loop is the sync body **verbatim
-/// except the Effect arm**, reusing the shared `feed_continuation` /
-/// `force_effect_node` helpers (Principle 7):
-///
-/// - `IO_TAG_EFFECT_POLL` (a real poll-shape effect node, host-built by the
-///   backend's poll-construction arm) ⇒ `.await` an [`crate::reactor::EffectPoll`]
-///   over the node's state-closure — the leaf suspends/resumes on the reactor.
-/// - `IO_TAG_EFFECT` (the v6 blocking thunk) ⇒ the synchronous force, exactly as
-///   the sync stepper. The feature-off sync stepper only ever sees this kind.
-/// - `IO_TAG_PAR` ⇒ [`run_par_node_async`] (`join_all` of the branches on the ONE
-///   reactor — concurrent I/O leaves overlap in ≈max not sum), vs the sync
-///   stepper's rayon dispatch.
+/// What the frame's shared transition did with its current node.
+enum Transition {
+    /// A `Pure` or blocking `Effect` node produced a value.
+    Produced(ProducedValue),
+    /// A `Bind` was descended; the walk continues on its inner node.
+    Descended,
+    /// A node with this tag that only a driver interprets.
+    DriverArm(i64),
+}
+
+/// The transitions both drivers share (`reactor.md` §4): each driver calls
+/// these and interprets only the arms that suspend or fan out.
+impl TrampolineFrame {
+    fn new(io_ptr: i64) -> Self {
+        Self {
+            current: io_ptr,
+            current_is_fresh: false,
+            cont_stack: Vec::new(),
+            armed: true,
+        }
+    }
+
+    /// The disposer for the value the current node produces: the next
+    /// continuation's input disposer, or the walk's terminal one.
+    fn edge_disposer(&self, terminal: ResultDisposer) -> ResultDisposer {
+        self.cont_stack
+            .last()
+            .map_or(terminal, |cont| cont.input_disposer)
+    }
+
+    /// Force a `Pure` or blocking `Effect` node, or descend a `Bind`; any other
+    /// node is left for the driver.
+    fn shared_transition(&mut self, terminal: ResultDisposer) -> Transition {
+        let current = self.current;
+        let current_is_fresh = self.current_is_fresh;
+        // SAFETY: the frame's current node is a live IO node.
+        let tag = unsafe { read_node_tag(current) };
+        match tag {
+            t if t == IO_TAG_PURE => Transition::Produced(ProducedValue::with_disposer(
+                force_pure_node(current, current_is_fresh),
+                self.edge_disposer(terminal),
+            )),
+            t if t == IO_TAG_EFFECT => Transition::Produced(ProducedValue::with_disposer(
+                force_effect_node(current),
+                self.edge_disposer(terminal),
+            )),
+            t if t == IO_TAG_BIND => {
+                self.descend_bind();
+                Transition::Descended
+            }
+            t => Transition::DriverArm(t),
+        }
+    }
+
+    /// Descend the current `Bind`: push its continuation, which inherits the
+    /// node's freshness, and move to its inner node, which does too.
+    fn descend_bind(&mut self) {
+        let is_fresh = self.current_is_fresh;
+        let (inner, cont, input_disposer) = read_bind_transition(self.current, is_fresh);
+        io_observer::emit(
+            IoEventTag::BindEnter,
+            &IoEvent::BindEnter {
+                inner_ptr: inner,
+                cont_ptr: cont,
+                is_fresh,
+            },
+        );
+        self.cont_stack.push(ContinuationFrame {
+            ptr: cont,
+            is_fresh,
+            input_disposer,
+        });
+        io_observer::emit(
+            IoEventTag::ContPush,
+            &IoEvent::Cont {
+                cont_ptr: cont,
+                is_fresh,
+                new_depth: self.cont_stack.len() as u32,
+            },
+        );
+        self.current = inner;
+    }
+
+    /// Feed a produced value to the next continuation. Returns the walk's
+    /// outcome when it ends: completed with no continuation left, or stopped
+    /// by cancellation.
+    fn feed(
+        &mut self,
+        produced: ProducedValue,
+        cancellation: CancellationProbe<'_>,
+    ) -> Option<TrampolineOutcome> {
+        match feed_continuation(
+            &mut self.cont_stack,
+            self.current,
+            self.current_is_fresh,
+            produced,
+            cancellation,
+        ) {
+            Step::Advance(new_io) => {
+                self.current = new_io;
+                self.current_is_fresh = true;
+                None
+            }
+            Step::Finish(value) => {
+                self.armed = false;
+                Some(TrampolineOutcome::Completed(value))
+            }
+            Step::Cancelled => Some(self.stop()),
+        }
+    }
+
+    /// Stop the walk without a value. The frame stays armed, so its drop
+    /// releases the fresh nodes it holds.
+    fn stop(&self) -> TrampolineOutcome {
+        TrampolineOutcome::Stopped
+    }
+}
+
+/// A node no driver interprets: a runtime defect.
+fn unknown_io_tag(tag: i64) -> ! {
+    panic!("cranelisp_run_io: unknown IO tag {tag}")
+}
+
+/// The async trampoline, on the reactor thread (`reactor.md` §4). The frame
+/// owns every transition it shares with the synchronous stepper
+/// ([`run_io_trampoline_inner`]); this driver interprets only the arms that
+/// suspend or fan out: a poll-shape effect is awaited on the reactor (§2.5), a
+/// `Par` is the two-pool join (§2.6), a `Launch` detaches a strand (§2.11) and a
+/// `Select` races its branches (§2.15).
 ///
 /// Returns a boxed future so the `IO_TAG_PAR` arm can recurse per branch (async
 /// recursion). The `strand` charges this walk's effect events; `IO_TAG_PAR` mints
@@ -339,128 +445,56 @@ pub(crate) fn run_io_trampoline_inner_async<'a, 'h: 'a>(
     terminal_disposer: ResultDisposer,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TrampolineOutcome> + 'a>> {
     Box::pin(async move {
-        // The cancellation drop-guard (§2.15.1) OWNS the loop's in-flight pointers —
-        // see [`TrampolineFrame`]. It frees the fresh in-flight subtree if the future
-        // is dropped before finishing (a cancelled race/select loser); it is disarmed
-        // before every return so a completed walk's drop is a no-op.
-        let mut frame = TrampolineFrame {
-            current: io_ptr,
-            current_is_fresh: false,
-            cont_stack: Vec::new(),
-            armed: true,
-        };
-
+        let mut frame = TrampolineFrame::new(io_ptr);
         loop {
-            let current = frame.current;
-            let current_is_fresh = frame.current_is_fresh;
-            let tag = unsafe { read_node_tag(current) };
-
-            let edge_disposer = frame
-                .cont_stack
-                .last()
-                .map_or(terminal_disposer, |cont| cont.input_disposer);
-
-            let produced = match tag {
-                t if t == IO_TAG_PURE => ProducedValue::with_disposer(
-                    force_pure_node(current, current_is_fresh),
-                    edge_disposer,
-                ),
-                t if t == IO_TAG_EFFECT => {
-                    ProducedValue::with_disposer(force_effect_node(current), edge_disposer)
-                }
-                // A poll-shape effect node suspends/resumes on the reactor via
-                // `EffectPoll`. Admission is the platform poll-fn's `ctx.acquire`
-                // (`reactor.md` §7), not a read of the node.
-                t if t == IO_TAG_EFFECT_POLL => ProducedValue::with_disposer(
-                    await_poll_node(current, env, strand).await,
-                    edge_disposer,
-                ),
-                t if t == IO_TAG_BIND => {
-                    let (inner, cont, input_disposer) =
-                        read_bind_transition(current, current_is_fresh);
-                    io_observer::emit(
-                        IoEventTag::BindEnter,
-                        &IoEvent::BindEnter {
-                            inner_ptr: inner,
-                            cont_ptr: cont,
-                            is_fresh: current_is_fresh,
+            let produced = match frame.shared_transition(terminal_disposer) {
+                Transition::Produced(value) => value,
+                Transition::Descended => continue,
+                Transition::DriverArm(tag) => {
+                    let current = frame.current;
+                    let edge_disposer = frame.edge_disposer(terminal_disposer);
+                    match tag {
+                        // A poll-shape effect suspends and resumes on the reactor
+                        // (§2.5); admission is the poll-fn's `ctx.acquire` (§7).
+                        t if t == IO_TAG_EFFECT_POLL => ProducedValue::with_disposer(
+                            await_poll_node(current, env, strand).await,
+                            edge_disposer,
+                        ),
+                        t if t == IO_TAG_PAR => match run_par_node_async(current, env).await {
+                            Some(value) => value,
+                            None => return frame.stop(),
                         },
-                    );
-                    frame.cont_stack.push(ContinuationFrame {
-                        ptr: cont,
-                        is_fresh: current_is_fresh,
-                        input_disposer,
-                    });
-                    io_observer::emit(
-                        IoEventTag::ContPush,
-                        &IoEvent::Cont {
-                            cont_ptr: cont,
-                            is_fresh: current_is_fresh,
-                            new_depth: frame.cont_stack.len() as u32,
-                        },
-                    );
-                    frame.current = inner;
-                    // freshness unchanged: descending the inner of a (non-)fresh Bind.
-                    continue;
+                        // Launch-and-continue (§2.11): detach the sub-tree and
+                        // continue on `Unit` without awaiting it.
+                        t if t == IO_TAG_LAUNCH => ProducedValue::with_disposer(
+                            launch_continue(current, env, strand).await,
+                            edge_disposer,
+                        ),
+                        // Race/select (§2.15, §2.19).
+                        t if t == IO_TAG_SELECT => {
+                            match run_select_node(current, env, strand).await {
+                                TrampolineOutcome::Completed(value) => {
+                                    ProducedValue::with_disposer(value, edge_disposer)
+                                }
+                                TrampolineOutcome::Stopped => return frame.stop(),
+                            }
+                        }
+                        _ => unknown_io_tag(tag),
+                    }
                 }
-                t if t == IO_TAG_PAR => match run_par_node_async(current, env).await {
-                    Some(value) => value,
-                    None => {
-                        frame.armed = false;
-                        return TrampolineOutcome::Stopped;
-                    }
-                },
-                // S96 Chunk B — launch-and-continue (§2.11): detach the launched
-                // sub-tree into a supervised strand and yield `Pure Unit` so the
-                // continuation runs WITHOUT awaiting it (fire-and-forget).
-                t if t == IO_TAG_LAUNCH => ProducedValue::with_disposer(
-                    launch_continue(current, env, strand).await,
-                    edge_disposer,
-                ),
-                // S96 Chunk C — race/select (§2.15): run all branch sub-trees
-                // concurrently on the reactor, yield the first-ready winner's
-                // value, and DROP the losers (cancellation = future-drop, which
-                // releases their permits + reactor interest via the RAII drop
-                // paths). The node is NOT moved-out — it owns the branch Vec for
-                // the tree lifetime; `consume_io_tree` reclaims every branch.
-                t if t == IO_TAG_SELECT => match run_select_node(current, env, strand).await {
-                    TrampolineOutcome::Completed(value) => {
-                        ProducedValue::with_disposer(value, edge_disposer)
-                    }
-                    TrampolineOutcome::Stopped => {
-                        frame.armed = false;
-                        return TrampolineOutcome::Stopped;
-                    }
-                },
-                _ => panic!("cranelisp_run_io: unknown IO tag {tag}"),
             };
-
-            match feed_continuation(
-                &mut frame.cont_stack,
-                current,
-                current_is_fresh,
-                produced,
-                CancellationProbe::Never,
-            ) {
-                Step::Advance(new_io) => {
-                    frame.current = new_io;
-                    frame.current_is_fresh = true;
-                }
-                Step::Finish(value) => {
-                    frame.armed = false;
-                    return TrampolineOutcome::Completed(value);
-                }
-                Step::Cancelled => return TrampolineOutcome::Stopped,
+            if let Some(outcome) = frame.feed(produced, CancellationProbe::Never) {
+                return outcome;
             }
         }
     })
 }
 
-/// Await a single `IO_TAG_EFFECT_POLL` node on the reactor. Reads only the
-/// state-closure (field 0), bakes an [`crate::reactor::EffectPoll`] over the
-/// GOT-loaded poll-fn (`closure + 16`) and the env base (`closure + 32`), and
-/// `.await`s it. The poll-fn writes its result into the env's reserved result
-/// slot (env offset 0), which `EffectPoll` reads on `Ready`.
+/// Await one force of an `IO_TAG_EFFECT_POLL` node on the reactor. Reads only
+/// the state closure (field 0) and its GOT-loaded poll-fn, and `.await`s an
+/// [`crate::reactor::EffectPoll`] that runs the poll-fn on the force's own copy
+/// of the closure's environment. The poll-fn writes its result into that copy's
+/// result slot (env offset 0), which `EffectPoll` reads on `Ready`.
 ///
 /// Admission is not taken here: the platform poll-fn calls `ctx.acquire` for the
 /// token it projects from its handle, and the reactor releases every permit held
@@ -497,55 +531,17 @@ async fn await_poll_node(
     let poll_fn: cranelisp_platform::PollFn = unsafe {
         std::mem::transmute::<*const (), cranelisp_platform::PollFn>(poll_fn_ptr as *const ())
     };
-    // The state env base is `closure + 32` (past header + code_ptr + drop_glue);
-    // the reserved result slot is its first i64 (env offset 0). (Named
-    // `state_env` to not shadow the `env: &ReactorEnv` admission handle above.)
-    let state_env = (clo + CLOSURE_ENV_OFFSET) as *mut core::ffi::c_void;
-    // Keep-alive across suspension (`bounded-contexts.md §4b` invariant 15; FIXME
-    // 0486 bug #2). A reactor-deferred poll effect's baked heap args (captured in
-    // the state-closure) must stay LIVE from establish until the reactor resolves
-    // the effect — but the enclosing IO sub-tree can be torn down first (a launched
-    // strand's `consume_io_tree` runs to completion while the terminal `send-conn`
-    // is still reactor-deferred). That teardown's tag-4 arm (`drop.rs`) would run
-    // the state-closure's drop glue and free the baked args out from under the
-    // pending poll-fn → use-after-free (RC-balanced; a UAF, not a miscount →
-    // SIGABRT).
-    //
-    // Fix = **net-zero-inc** (the RC-trace-decided variant, FIXME 0486): take ONE
-    // extra RC ref on the state-closure at establish and hand it to the
-    // `EffectPoll`, which releases it (via `consume_closure`) exactly once at
-    // resolve — on `Poll::Ready` OR on cancel-drop, keyed to the SAME two-path the
-    // permit release already rides. The node's field-0 is left UNTOUCHED (no
-    // sentinel), so the sub-tree's own tag-4 reclamation still dec's its ref
-    // exactly as before; the closure is now freed at the LATER of {node-release,
-    // effect-resolve} — i.e. at true rc→0. On the normal path resolve precedes
-    // node-release, so free-timing/ownership is byte-identical to pre-fix; on the
-    // launched path the extra ref survives the early teardown and the deferred send
-    // reads the live args, resolve then frees. This is runtime-owned keep-alive;
-    // the backend's state-closure + drop-glue obligation is unchanged (invariant
-    // 15). (The move-out-with-sentinel alternative was rejected on measurement: it
-    // eager-frees EVERY poll effect's closure on `Ready`, including the `accept`
-    // effect's closure that captures the LISTENER — freeing it early wedges the
-    // accept loop, so the server hangs and the launched vec-render never runs enough
-    // to trip the bug. That is a false-green — the SIGABRT guard sees "no signal" but
-    // the server is dead — and it reliably breaks the real serve path. Net-zero-inc
-    // preserves the pre-fix closure free-timing, so listener/conn lifetime is
-    // correct and the server keeps serving. See FIXME 0486.)
-    // SAFETY: `clo` is the live state-closure base (rc > 0) — `rc_inc` takes the
-    // keep-alive ref the `EffectPoll` owns.
+    // Keep-alive across suspension (`reactor.md` §2.20; bounded-contexts §4b
+    // invariant 15): the force takes one reference on the state closure, so the
+    // baked arguments stay live even if the node's sub-tree is torn down while
+    // the effect is parked; field 0 is left untouched, so the node's own
+    // teardown still releases the node's reference. The force runs on its own
+    // copy of the closure's environment (§2.5, row PR-1), so the node is never
+    // written and every force starts from the constructed state.
     crate::rc::rc_inc(clo);
-    // Construct the EffectPoll scheduling-blind (no permit) — the platform poll-fn
-    // acquires via `ctx.acquire`; the host releases by identity on `Ready`/drop.
-    // The `EffectPoll` now owns the keep-alive ref on `clo` and releases it exactly
-    // once at resolve (invariant 15).
-    // SAFETY: `state_env` points at the backend-built env (result slot + i64 args)
-    // INSIDE `clo` (valid for the future's whole lifetime — the keep-alive ref keeps
-    // `clo` alive at least until the EffectPoll releases it at resolve, after
-    // reading the result slot); `poll_fn` obeys the v9 poll-fn contract; `clo` is
-    // the live state-closure base carrying the keep-alive ref.
-    let leaf = unsafe {
-        crate::reactor::EffectPoll::new_owning(state_env, poll_fn, env.host, strand, clo)
-    };
+    // SAFETY: `clo` is the live state closure, carrying the reference just
+    // taken, which the leaf adopts; `poll_fn` is its `code_ptr`.
+    let leaf = unsafe { crate::reactor::EffectPoll::new_force(clo, poll_fn, env.host, strand) };
     leaf.await
 }
 
@@ -627,32 +623,22 @@ unsafe fn read_select_branches(node: i64) -> Vec<i64> {
         .collect()
 }
 
-/// Interpret an `IO_TAG_SELECT` node — the race/select combinator (§2.15).
+/// Interpret an `IO_TAG_SELECT` node — the race/select combinator (`reactor.md`
+/// §2.15, §2.19):
 ///
-/// Runs all N branch sub-trees concurrently on the ONE reactor thread, yields the
-/// **first-ready** winner's value, and **drops the losers** — and the drop IS the
-/// cancellation (§9: "cancel is the consequence of losing a race"). Steps
-/// (`design/intrinsics/reactor.md §2.15` / `io-trampoline.md §16`):
-/// 1. **Read the branches by raw pointer** off the field-0 `Vec (IO a)` — NO
-///    move-out, NO RC: the node owns the Vec for the tree lifetime; `consume_io_tree`
-///    reclaims every branch (winner + losers) uniformly at the end (§16.5).
-/// 2. **Mint a child strand per branch** (`next_strand`) so the `/strand` dump shows
-///    the fan-out, and **build one branch future** per sub-tree — each wrapped in the
-///    §2.15.1 `TrampolineFrame` drop-guard (it frees only the FRESH continuation-
-///    produced nodes a cancelled branch was mid-flight on; the non-fresh branch root
-///    stays for `consume_io_tree`, so the C2 fresh-only guard is correct verbatim for
-///    the no-move-out list-carrier model — see the §2.15 reconciliation note).
-/// 3. **Race them** with `futures::future::select_all` (first-ready-wins; it re-polls
-///    ALL pending branches each turn — the re-poll-all property that, together with
-///    the permit-forwarding `Drop for AcquirePermit`, keeps a token-contended sibling
-///    from being stranded).
-/// 4. **Drop the losers** — `select_all` returns the un-resolved futures, which are
-///    dropped after emitting `StrandCancelled { reason: RaceLost }`. Each loser
-///    drop releases its permit (§2.9), deregisters its reactor interest (§2.16),
-///    removes any parked-acquire waker / forwards its permit (§2.17 + the C3 fix),
-///    and frees its unconsumed FRESH sub-tree (§2.15.1).
-/// 5. **Return the winner's value** as the node's result (the surrounding `Bind`'s
-///    continuation runs with it — the §5.1 "inner yields a value" contract).
+/// 1. read the branches by raw pointer off the field-0 `Vec (IO a)`, with no
+///    move-out and no RC: the node owns the vector, and `consume_io_tree`
+///    reclaims every branch, winner and losers alike;
+/// 2. with no branch, never complete (§9);
+/// 3. build one branch future per branch, under a fresh child strand and in a
+///    fresh cancellation context nested in the one the select executes in;
+/// 4. race them with `select_all`, which re-polls every pending branch on each
+///    turn;
+/// 5. record the losers' cancellation, then drop them: the drop cancels each
+///    loser's branch and every strand launched within it;
+/// 6. join the winner's context to the enclosing one, so the strands it
+///    launched keep running;
+/// 7. return the winner's value.
 async fn run_select_node(
     node: i64,
     env: &crate::reactor::ReactorEnv<'_>,
@@ -663,9 +649,10 @@ async fn run_select_node(
     let branch_disposer =
         ResultDisposer::from_raw(unsafe { read_node_field(node, FIELD_1_OFFSET) });
     if branches.is_empty() {
-        // No branch can win and there is no value to return (`reactor.md` §9;
-        // `spec/10-io.md` §10.12.8): a language panic.
-        crate::panic::terminate(crate::panic::Fault::Panic("select over empty collection"));
+        // No branch can win, so the select never completes; it owns nothing,
+        // so cancelling it by drop releases nothing (`reactor.md` §9;
+        // `spec/10-io.md` §10.12.8).
+        return std::future::pending().await;
     }
 
     let mut futures = Vec::with_capacity(branches.len());
@@ -673,21 +660,23 @@ async fn run_select_node(
     for branch in branches {
         let child = crate::strand::next_strand();
         strands.push(child);
-        futures.push(run_io_trampoline_inner_async(
+        let context = crate::reactor::ContextOwner::new(env.supervisor.child());
+        let branch_env = crate::reactor::ReactorEnv {
+            supervisor: std::rc::Rc::clone(context.context()),
+            ..env.clone()
+        };
+        futures.push(Box::pin(run_select_branch(
             branch,
-            env,
+            branch_env,
+            context,
             child,
             branch_disposer,
-        ));
+        )));
     }
 
-    // Race on the ONE reactor thread: first-ready wins, `winner_idx` indexes the
-    // original `strands`/`futures`, `remaining` are the still-pending losers.
-    let (winner_val, winner_idx, remaining) = futures::future::select_all(futures).await;
+    let ((outcome, winner_context), winner_idx, losers) =
+        futures::future::select_all(futures).await;
 
-    // Cancel the losers: emit `StrandCancelled` for each, THEN drop their futures
-    // (the drop is the cancellation — RAII permit/interest release). Emit before the
-    // drop so the `/strand` stream shows the loser cancelled.
     for (i, &child) in strands.iter().enumerate() {
         if i != winner_idx {
             crate::strand::emit_strand_event(crate::strand::StrandEvent::StrandCancelled {
@@ -696,9 +685,32 @@ async fn run_select_node(
             });
         }
     }
-    drop(remaining);
+    drop(losers);
+    winner_context.join(&env.supervisor);
+    outcome
+}
 
-    winner_val
+/// One `select` branch: the async trampoline over `branch`, in its own
+/// cancellation context, which this future drives beside the trampoline
+/// (`reactor.md` §2.19). It completes when the trampoline completes and hands
+/// the context back for the select arm to join; dropped first, it cancels the
+/// context.
+async fn run_select_branch<'h>(
+    branch: i64,
+    env: crate::reactor::ReactorEnv<'h>,
+    context: crate::reactor::ContextOwner<'h>,
+    strand: crate::strand::StrandId,
+    disposer: ResultDisposer,
+) -> (TrampolineOutcome, crate::reactor::ContextOwner<'h>) {
+    let mut trampoline = run_io_trampoline_inner_async(branch, &env, strand, disposer);
+    let outcome = std::future::poll_fn(|cx| {
+        let polled = trampoline.as_mut().poll(cx);
+        env.supervisor.drive(cx);
+        polled
+    })
+    .await;
+    drop(trampoline);
+    (outcome, context)
 }
 
 /// The async `Par` overlap arm — the **two-pool join** (slice 6) wrapping the
@@ -1098,14 +1110,6 @@ unsafe fn read_node_field(node: i64, field_offset: isize) -> i64 {
     unsafe { crate::heap_access::read_i64(node, field_offset) }
 }
 
-/// Project a child borrow through the lifetime of its live IO parent.
-fn borrowed_io_field<'a>(parent: Borrowed<'a>, field_offset: isize) -> Borrowed<'a> {
-    // SAFETY: `parent` brands the live node for this call. The caller selects a
-    // field present in that node's closed IO layout, and the returned borrow is
-    // narrowed to the parent's lifetime by this function's signature.
-    unsafe { Borrowed::from_abi(read_node_field(parent.raw_for_read(), field_offset)) }
-}
-
 /// Read one Bind transition. A fresh parent is a frame-owned counted
 /// reference, so acquire independent child references before structurally
 /// releasing it. Caller-tree parents remain borrowed and untouched.
@@ -1122,8 +1126,14 @@ fn read_bind_transition(current: i64, current_is_fresh: bool) -> (i64, i64, Resu
     // continuation-produced reference represented by `current`.
     let parent = unsafe { Owned::from_abi(current) };
     let borrowed = parent.as_borrowed();
-    let inner = borrowed_io_field(borrowed, FIELD_0_OFFSET).to_owned();
-    let cont = borrowed_io_field(borrowed, FIELD_1_OFFSET).to_owned();
+    // SAFETY: a Bind node holds its inner IO and its continuation as counted
+    // references in fields 0 and 1.
+    let (inner, cont) = unsafe {
+        (
+            borrowed.field(FIELD_0_OFFSET as usize).to_owned(),
+            borrowed.field(FIELD_1_OFFSET as usize).to_owned(),
+        )
+    };
     let input_disposer =
         ResultDisposer(unsafe { read_node_field(parent.raw_for_read(), FIELD_2_OFFSET) });
     crate::drop::consume_io_tree(parent);
@@ -1205,7 +1215,7 @@ fn force_pure_node(node: i64, is_fresh: bool) -> i64 {
 }
 
 /// Force an `IO_TAG_EFFECT` node's thunk under the platform fault guard
-/// (FIXME 0327, step 3 — the dispatch funnel).
+/// (`design/intrinsics/process-lifecycle.md` §1.8).
 ///
 /// Reads the thunk + resource token + baked fn-name from the node, emits the
 /// `PlatformEffect` event, then forces the thunk via
@@ -1335,102 +1345,36 @@ fn run_par_node(
     Some(par_results_buffer(&branch_ptrs, results))
 }
 
-/// Inner loop — all state-machine instrumentation lives here; the outer
-/// `run_io_trampoline` wraps it solely to emit enter/exit bookends. Each node
-/// arm delegates to a named helper (`force_effect_node`, `run_par_node`) and the
-/// shared `feed_continuation` step; the loop body is the dispatcher.
+/// The synchronous stepper, on a rayon worker (`reactor.md` §4). The frame owns
+/// every transition it shares with the async trampoline; this driver
+/// interprets only the token-grouped `Par` and checks its cancellation probe
+/// before each node. The outer `run_io_trampoline` emits the enter/exit
+/// bookends.
 fn run_io_trampoline_inner(
     io_ptr: i64,
     cancellation: CancellationProbe<'_>,
     strand: crate::strand::StrandId,
     terminal_disposer: ResultDisposer,
 ) -> TrampolineOutcome {
-    let mut frame = TrampolineFrame {
-        current: io_ptr,
-        current_is_fresh: false,
-        cont_stack: Vec::new(),
-        armed: true,
-    };
-
+    let mut frame = TrampolineFrame::new(io_ptr);
     loop {
         if cancellation.is_cancelled() {
-            return TrampolineOutcome::Stopped;
+            return frame.stop();
         }
-        let current = frame.current;
-        let current_is_fresh = frame.current_is_fresh;
-        let tag = unsafe { read_node_tag(current) };
-
-        let edge_disposer = frame
-            .cont_stack
-            .last()
-            .map_or(terminal_disposer, |cont| cont.input_disposer);
-
-        // The value a Pure/Effect/Par arm produces, ready to feed to the next
-        // continuation via the shared `feed_continuation` step. Bind descends
-        // in-place and `continue`s without producing a value.
-        let produced = match tag {
-            t if t == IO_TAG_PURE => ProducedValue::with_disposer(
-                force_pure_node(current, current_is_fresh),
-                edge_disposer,
-            ),
-            t if t == IO_TAG_EFFECT => {
-                ProducedValue::with_disposer(force_effect_node(current), edge_disposer)
+        let produced = match frame.shared_transition(terminal_disposer) {
+            Transition::Produced(value) => value,
+            Transition::Descended => continue,
+            Transition::DriverArm(tag) if tag == IO_TAG_PAR => {
+                match run_par_node(frame.current, cancellation, strand) {
+                    Some(value) => value,
+                    None => return frame.stop(),
+                }
             }
-            t if t == IO_TAG_BIND => {
-                let (inner, cont, input_disposer) = read_bind_transition(current, current_is_fresh);
-                io_observer::emit(
-                    IoEventTag::BindEnter,
-                    &IoEvent::BindEnter {
-                        inner_ptr: inner,
-                        cont_ptr: cont,
-                        is_fresh: current_is_fresh,
-                    },
-                );
-                // The Bind's cont pointer inherits the freshness of the Bind
-                // node: caller-tree Binds hold caller-tree conts; fresh Binds
-                // (produced by an outer continuation) hold fresh conts.
-                frame.cont_stack.push(ContinuationFrame {
-                    ptr: cont,
-                    is_fresh: current_is_fresh,
-                    input_disposer,
-                });
-                io_observer::emit(
-                    IoEventTag::ContPush,
-                    &IoEvent::Cont {
-                        cont_ptr: cont,
-                        is_fresh: current_is_fresh,
-                        new_depth: frame.cont_stack.len() as u32,
-                    },
-                );
-                // current_is_fresh stays as-is: if we were fresh, the inner
-                // (allocated by the same continuation) is also fresh; if we
-                // were not, we're still descending the caller's tree.
-                frame.current = inner;
-                continue;
-            }
-            t if t == IO_TAG_PAR => match run_par_node(current, cancellation, strand) {
-                Some(value) => value,
-                None => return TrampolineOutcome::Stopped,
-            },
-            _ => panic!("cranelisp_run_io: unknown IO tag {tag}"),
+            // Poll, launch and select nodes are the async trampoline's (§4, §5).
+            Transition::DriverArm(tag) => unknown_io_tag(tag),
         };
-
-        match feed_continuation(
-            &mut frame.cont_stack,
-            current,
-            current_is_fresh,
-            produced,
-            cancellation,
-        ) {
-            Step::Advance(new_io) => {
-                frame.current = new_io;
-                frame.current_is_fresh = true;
-            }
-            Step::Finish(value) => {
-                frame.armed = false;
-                return TrampolineOutcome::Completed(value);
-            }
-            Step::Cancelled => return TrampolineOutcome::Stopped,
+        if let Some(outcome) = frame.feed(produced, cancellation) {
+            return outcome;
         }
     }
 }
@@ -1511,7 +1455,8 @@ fn read_capacity(io_ptr: i64) -> i64 {
 }
 
 /// Read the baked platform fn-name from an `IO_TAG_EFFECT` node's fourth field
-/// (FIELD_2_OFFSET, ABI v4 — FIXME 0327 the dispatch funnel).
+/// (FIELD_2_OFFSET, ABI v4), which the dispatch-fault report names
+/// (`design/intrinsics/process-lifecycle.md` §1.1).
 ///
 /// The backend stamps field-3 with a pointer to a NUL-terminated UTF-8 C-string
 /// (int's `src/exe.rs::define_cstr_data` convention — read without a length channel)
@@ -1559,7 +1504,7 @@ enum WorkItem {
 /// This `_with_trace` variant — used by the trampoline — emits `ParSpark` /
 /// `ParSerialGroupEnter` events at dispatch time. (A no-trace
 /// `dispatch_par_branches` wrapper forwarding `parent_ptr = 0` existed but was
-/// dead — zero callers — and was deleted; LOW-1, FIXME 0370. Pass `0` directly
+/// dead — zero callers — and was deleted. Pass `0` directly
 /// if an untraced dispatch is ever needed.)
 fn dispatch_par_branches_with_trace(
     branches: &[ParBranch],

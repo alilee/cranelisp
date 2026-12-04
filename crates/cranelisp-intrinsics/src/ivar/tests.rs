@@ -1,7 +1,28 @@
 use super::*;
 use crate::alloc::alloc_with_rc;
+use crate::handle::test_owned;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
+
+// The typed entries as these tests drive them, on the raw cell word. A cell
+// stays alive for each call because the test holds its reference.
+fn ivar_create(thunk: i64) -> i64 {
+    super::ivar_create(test_owned(thunk)).into_raw()
+}
+
+fn ivar_spark(ivar: i64) -> i64 {
+    // SAFETY: the test holds a reference to the cell.
+    super::ivar_spark(unsafe { Borrowed::from_abi(&ivar) })
+}
+
+fn ivar_force(ivar: i64) -> i64 {
+    // SAFETY: the test holds a reference to the cell.
+    super::ivar_force(unsafe { Borrowed::from_abi(&ivar) })
+}
+
+fn spark_budget_try_reserve(n: i64) -> i64 {
+    super::spark_budget_try_reserve(n as usize) as i64
+}
 
 /// Build a minimal closure that returns a constant value.
 /// Layout: [header(16) | code_ptr(8) | drop_glue_ptr(8) | capture(8)]
@@ -137,11 +158,10 @@ fn child(name: &str) -> String {
     test_child::child_path(module_path!(), name)
 }
 
-/// Build a zero-arg thunk that raises a runtime panic.
-fn make_panicking_thunk() -> i64 {
+/// Build a zero-arg thunk that enters the terminator.
+fn make_faulting_thunk() -> i64 {
     extern "C" fn boom_fn(_env_ptr: i64) -> i64 {
-        let msg = "ivar boom";
-        crate::panic::runtime_panic(msg.as_ptr(), msg.len())
+        crate::panic::terminate(crate::panic::Fault::RuntimeDefect("ivar boom"))
     }
     let base = alloc_with_rc(16); // code_ptr + drop_glue, no captures
     unsafe {
@@ -152,20 +172,21 @@ fn make_panicking_thunk() -> i64 {
 }
 
 #[test]
-fn child_forces_a_panicking_thunk() {
-    if !selected("child_forces_a_panicking_thunk") {
+fn child_forces_a_faulting_thunk() {
+    if !selected("child_forces_a_faulting_thunk") {
         return;
     }
-    let _ = ivar_force(ivar_create(make_panicking_thunk()));
-    eprintln!("RESUMED-AFTER-PANIC");
+    let _ = ivar_force(ivar_create(make_faulting_thunk()));
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
-// spec: 12-runtime §12.4.3 — a thunk's panic ends the process from the thread
-// that runs the thunk; the forcing caller never receives a value.
+// spec: design/intrinsics/process-lifecycle.md §1.2 — a fault in a thunk ends
+// the process from the thread that runs the thunk; the forcing caller never
+// receives a value.
 #[test]
-fn ivar_force_of_a_panicking_thunk_ends_the_process() {
-    let end = test_child::run(&child("child_forces_a_panicking_thunk"), &[]);
-    end.assert_panicked_with("ivar boom");
+fn ivar_force_of_a_faulting_thunk_ends_the_process() {
+    let end = test_child::run(&child("child_forces_a_faulting_thunk"), &[]);
+    end.assert_ended_by_defect("ivar boom");
     assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
@@ -200,7 +221,7 @@ fn test_ivar_force_clean_thunk_resolves_to_its_value() {
 // S92). The budget is a `cranelisp-intrinsics`-internal mechanism: a
 // module-static `IN_FLIGHT_SPARKS` (AtomicIsize), a `SPARK_BUDGET` cap, the
 // `spark_budget_try_reserve` reservation primitive (called by the backend
-// create-gate BEFORE any IVar allocation), and the `InFlightGuard` RAII release
+// create-gate BEFORE any IVar allocation), and the `SparkTask` RAII release
 // (one permit per completing spark) — all reachable here via `use super::*`.
 //
 // As of S92 the spawn-vs-direct decision is taken by the backend gate, NOT in
@@ -281,7 +302,7 @@ fn spark_budget_try_reserve_grants_denies_and_is_atomic() {
     IN_FLIGHT_SPARKS.store(base, Ordering::SeqCst);
 }
 
-// spec: 12-runtime §12.4.3 — MANDATORY: the `InFlightGuard` release runs on a
+// spec: 12-runtime §12.4.3 — MANDATORY: the `SparkTask` release runs on a
 // Rust unwind, so a spawned closure that panics releases its permit and leaves
 // `IN_FLIGHT_SPARKS` back at its baseline. A leaked permit would drift the cap
 // toward permanent-direct (silent serial degradation no other test catches). A
@@ -296,20 +317,25 @@ fn spark_budget_panicking_spawned_thunk_counter_returns_to_baseline() {
     // Simulate the gate reservation (+1) the spawned task holds via its guard.
     IN_FLIGHT_SPARKS.fetch_add(1, Ordering::SeqCst);
     let outcome = std::panic::catch_unwind(|| {
-        let _in_flight_guard = InFlightGuard;
+        let _task = SparkTask::begin();
         panic!("simulated unwind inside the spawned rayon closure");
     });
     assert!(outcome.is_err(), "the simulated closure must have unwound");
     assert_eq!(
         IN_FLIGHT_SPARKS.load(Ordering::SeqCst),
         base,
-        "InFlightGuard::drop must release the permit on the unwind path"
+        "SparkTask::drop must release the permit on the unwind path"
+    );
+    assert_eq!(
+        LIVE_SPARK_TASKS.load(Ordering::SeqCst),
+        0,
+        "an unwound task is no longer live"
     );
 }
 
 // spec: 12-runtime §12.4.3 — release-on-completion: the gate reserves a permit;
 // `ivar_spark` (always-spawn) holds it while the task is in flight and does NOT
-// itself touch the counter; the spawned worker's `InFlightGuard` drop releases
+// itself touch the counter; the spawned worker's `SparkTask` drop releases
 // exactly that permit on completion ⇒ reserve(1) + 1 spawn + 1 completion nets
 // zero against the counter.
 #[test]
@@ -360,7 +386,7 @@ fn spark_budget_reserve_then_spawn_releases_net_zero() {
             || IN_FLIGHT_SPARKS.load(Ordering::SeqCst) == base,
             Duration::from_secs(5),
         ),
-        "InFlightGuard::drop must release the permit on completion (net zero)"
+        "SparkTask::drop must release the permit on completion (net zero)"
     );
 
     // Cleanup: the worker already dec'd its reference; force + dec ours.
@@ -406,7 +432,7 @@ fn spark_budget_zero_try_reserve_always_rejects() {
 }
 
 // ---------------------------------------------------------------------------
-// Saturation-shaped spark gate (Sprint 99 Wave 1c, FIXME 0459). The gate reuses
+// Saturation-shaped spark gate (`design/backend/lenient-eval.md` §3.6.1). The gate reuses
 // the create-gate reservation machinery verbatim — the only change is the CAP
 // policy: `CRANELISP_SATURATION_GATE=1` (with no explicit budget) tightens the
 // cap from the default 4×threads static budget to exactly the worker count, so a
@@ -646,7 +672,7 @@ fn mdynamic_hierarchical_decline_busy_pool_inlines_nested() {
         "declined nested reservations commit nothing (allocation-free direct arm)"
     );
 
-    // A completing strand releases one permit (InFlightGuard drop): a bounded
+    // A completing strand releases one permit (SparkTask drop): a bounded
     // frontier is re-admitted — the next nested candidate sparks again.
     IN_FLIGHT_SPARKS.store(cap - 1, Ordering::SeqCst);
     assert_eq!(
@@ -918,7 +944,7 @@ fn hier_decline_worker_spark_runs_at_parent_plus_one_depth() {
     }
     let base = IN_FLIGHT_SPARKS.load(Ordering::SeqCst);
     // Model the one in-flight permit reserved for THIS spark (the worker's
-    // InFlightGuard drop pairs with it).
+    // SparkTask drop pairs with it).
     IN_FLIGHT_SPARKS.store(1, Ordering::SeqCst);
     // The main test thread sparks from depth 0.
     assert_eq!(
@@ -1113,19 +1139,18 @@ fn ivar_force_backoff_wait_resolves_to_claimant_value() {
 }
 
 #[test]
-fn child_claimant_panics_while_a_joiner_waits() {
-    if !selected("child_claimant_panics_while_a_joiner_waits") {
+fn child_claimant_faults_while_a_joiner_waits() {
+    if !selected("child_claimant_faults_while_a_joiner_waits") {
         return;
     }
     static GATE: AtomicBool = AtomicBool::new(false);
 
-    // A gated panicking thunk: spin on the gate, then raise a runtime panic.
+    // A gated faulting thunk: spin on the gate, then enter the terminator.
     extern "C" fn gated_boom_fn(_env_ptr: i64) -> i64 {
         while !GATE.load(Ordering::SeqCst) {
             std::hint::spin_loop();
         }
-        let msg = "backoff boom";
-        crate::panic::runtime_panic(msg.as_ptr(), msg.len())
+        crate::panic::terminate(crate::panic::Fault::RuntimeDefect("backoff boom"))
     }
     let thunk = {
         let b = alloc_with_rc(16);
@@ -1152,15 +1177,16 @@ fn child_claimant_panics_while_a_joiner_waits() {
     GATE.store(true, Ordering::SeqCst);
     let _ = claimant.join();
     let _ = joiner.join();
-    eprintln!("RESUMED-AFTER-PANIC");
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
-// spec: 12-runtime §12.4.3 — a panic on the claimant's thread ends the process
-// while another thread waits on the same cell; neither caller resumes.
+// spec: design/intrinsics/process-lifecycle.md §1.2 — a fault on the
+// claimant's thread ends the process while another thread waits on the same
+// cell; neither caller resumes.
 #[test]
-fn claimant_panic_ends_the_process_while_a_joiner_waits() {
-    let end = test_child::run(&child("child_claimant_panics_while_a_joiner_waits"), &[]);
-    end.assert_panicked_with("backoff boom");
+fn claimant_fault_ends_the_process_while_a_joiner_waits() {
+    let end = test_child::run(&child("child_claimant_faults_while_a_joiner_waits"), &[]);
+    end.assert_ended_by_defect("backoff boom");
     assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
@@ -1218,4 +1244,211 @@ fn trace_decline_is_counted_apart_from_budget_declines() {
         .unwrap_or_else(|| panic!("no statistics line:\n{}", end.stderr));
     assert!(line.contains(" serial_continues=0 "), "{line}");
     assert!(line.ends_with(" trace_declines=1"), "{line}");
+}
+
+// ---------------------------------------------------------------------------
+// The driver returns quiescent (design/intrinsics/process-lifecycle.md §3.6)
+// ---------------------------------------------------------------------------
+
+/// The quiescence cells' shared state. Each cell runs in its own child process.
+static TAIL_CLAIMED: AtomicBool = AtomicBool::new(false);
+static TAIL_RELEASED: AtomicBool = AtomicBool::new(false);
+static CALLER_RELEASED: AtomicBool = AtomicBool::new(false);
+static TAIL_DEALLOCS_BEFORE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The thunk's and the cell's blocks.
+const TAIL_BLOCKS: usize = 2;
+
+/// A cell over a thunk whose code marks the claim and whose drop glue holds the
+/// spark task's tail open for about 200 ms before marking the release.
+///
+/// The drop glue runs after the worker publishes the value, so it may wait for
+/// the caller's release without blocking `ivar_force`. Waiting keeps the
+/// worker's cell reference the last one however long the caller is descheduled;
+/// the delay after it is the tail an early driver return would miss.
+fn make_slow_release_cell() -> i64 {
+    extern "C" fn code(_env: i64) -> i64 {
+        TAIL_CLAIMED.store(true, Ordering::SeqCst);
+        5
+    }
+    extern "C" fn slow_drop_glue(_env: i64) -> i64 {
+        assert!(
+            spin_until(
+                || CALLER_RELEASED.load(Ordering::SeqCst),
+                Duration::from_secs(5)
+            ),
+            "the caller releases its reference"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        TAIL_RELEASED.store(true, Ordering::SeqCst);
+        0
+    }
+    let thunk = alloc_with_rc(16);
+    unsafe {
+        *((thunk as isize + 16) as *mut i64) = code as *const () as i64;
+        *((thunk as isize + 24) as *mut i64) = slow_drop_glue as *const () as i64;
+    }
+    ivar_create(thunk as i64)
+}
+
+fn tail_deallocs() -> usize {
+    crate::alloc::dealloc_count() - TAIL_DEALLOCS_BEFORE.load(Ordering::SeqCst)
+}
+
+/// `main`'s common part: spark the cell, let a worker claim it, force it and
+/// release the caller's reference. The worker owns the tail.
+fn spark_claim_force_release() {
+    TAIL_DEALLOCS_BEFORE.store(crate::alloc::dealloc_count(), Ordering::SeqCst);
+    let ivar = make_slow_release_cell();
+    assert_eq!(spark_budget_try_reserve(1), 1, "one permit for the spark");
+    ivar_spark(ivar);
+    assert!(
+        spin_until(
+            || TAIL_CLAIMED.load(Ordering::SeqCst),
+            Duration::from_secs(5)
+        ),
+        "the worker claims the cell"
+    );
+    assert_eq!(ivar_force(ivar), 5);
+    let old_rc = unsafe {
+        (*((ivar as isize + RC_OFFSET) as *const AtomicI64)).fetch_sub(1, Ordering::SeqCst)
+    };
+    assert!(old_rc > 1, "the spark task still holds the cell");
+    CALLER_RELEASED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn main_leaving_a_spark_tail() -> i64 {
+    spark_claim_force_release();
+    0
+}
+
+extern "C" fn main_awaiting_the_spark_tail() -> i64 {
+    spark_claim_force_release();
+    assert!(
+        spin_until(|| tail_deallocs() == TAIL_BLOCKS, Duration::from_secs(5)),
+        "the tail frees both blocks"
+    );
+    0
+}
+
+fn assert_tail_settled() {
+    assert!(
+        TAIL_RELEASED.load(Ordering::SeqCst),
+        "the thunk's release ran"
+    );
+    assert_eq!(
+        tail_deallocs(),
+        TAIL_BLOCKS,
+        "the thunk and the cell are freed"
+    );
+}
+
+#[test]
+fn child_driver_returns_after_the_spark_tail() {
+    if !selected("child_driver_returns_after_the_spark_tail") {
+        return;
+    }
+    crate::panic::cranelisp_run_program(main_leaving_a_spark_tail as *const u8, false);
+    assert_tail_settled();
+}
+
+#[test]
+fn child_main_awaits_the_spark_tail() {
+    if !selected("child_main_awaits_the_spark_tail") {
+        return;
+    }
+    crate::panic::cranelisp_run_program(main_awaiting_the_spark_tail as *const u8, false);
+    assert_tail_settled();
+}
+
+// spec: design/intrinsics/process-lifecycle.md §3 — the program driver returns
+// only when no spark task is live: a worker still releasing a sparked cell's
+// thunk and cell when `main` returns has finished both frees by the return.
+#[test]
+fn driver_returns_only_after_a_live_spark_task_ends() {
+    let end = test_child::run(&child("child_driver_returns_after_the_spark_tail"), &[]);
+    assert_eq!(end.code, Some(0), "{}", end.stderr);
+}
+
+// spec: design/intrinsics/process-lifecycle.md §3.6 — control: when `main`
+// itself waits for the tail, the same observations hold, so the subject fails
+// only on the order of events.
+#[test]
+fn driver_observations_hold_when_main_awaits_the_tail() {
+    let end = test_child::run(&child("child_main_awaits_the_spark_tail"), &[]);
+    assert_eq!(end.code, Some(0), "{}", end.stderr);
+}
+
+// spec: design/intrinsics/process-lifecycle.md §3.3 — with no live spark task
+// the wait returns at once.
+#[test]
+fn quiescence_wait_returns_at_once_with_no_live_task() {
+    assert_eq!(LIVE_SPARK_TASKS.load(Ordering::SeqCst), 0);
+    let start = Instant::now();
+    await_no_live_spark_tasks();
+    assert!(start.elapsed() < Duration::from_millis(50));
+}
+
+// spec: design/intrinsics/process-lifecycle.md §3.2, §3.3 — a live task held on
+// one thread holds the wait open on another; ending the task releases it.
+#[test]
+fn a_live_spark_task_holds_the_quiescence_wait_open() {
+    IN_FLIGHT_SPARKS.fetch_add(1, Ordering::SeqCst); // the permit the task releases
+    let task = SparkTask::begin();
+    let returned = std::sync::Arc::new(AtomicBool::new(false));
+    let waiter = {
+        let returned = returned.clone();
+        std::thread::spawn(move || {
+            await_no_live_spark_tasks();
+            returned.store(true, Ordering::SeqCst);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!returned.load(Ordering::SeqCst), "the wait is held open");
+    drop(task);
+    waiter.join().expect("waiter");
+    assert!(returned.load(Ordering::SeqCst));
+    assert_eq!(LIVE_SPARK_TASKS.load(Ordering::SeqCst), 0);
+}
+
+// spec: design/intrinsics/process-lifecycle.md §3.2 — a spark is counted live
+// from before its spawn until its closure has released the cell.
+#[test]
+fn a_spark_is_live_until_its_cell_release() {
+    static GATE: AtomicBool = AtomicBool::new(false);
+    extern "C" fn gated_fn(_env: i64) -> i64 {
+        while !GATE.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        3
+    }
+    // A slow release, so a count that fell before it is seen as a short free.
+    extern "C" fn slow_drop_glue(_env: i64) -> i64 {
+        std::thread::sleep(Duration::from_millis(50));
+        0
+    }
+    let thunk = alloc_with_rc(16);
+    unsafe {
+        *((thunk as isize + 16) as *mut i64) = gated_fn as *const () as i64;
+        *((thunk as isize + 24) as *mut i64) = slow_drop_glue as *const () as i64;
+    }
+    let ivar = ivar_create(thunk as i64);
+    assert_eq!(spark_budget_try_reserve(1), 1);
+    ivar_spark(ivar);
+    assert_eq!(
+        LIVE_SPARK_TASKS.load(Ordering::SeqCst),
+        1,
+        "counted at the spawn"
+    );
+    // The caller releases its reference first, so the task's release is the last.
+    let deallocs = crate::alloc::dealloc_count();
+    unsafe { (*((ivar as isize + RC_OFFSET) as *const AtomicI64)).fetch_sub(1, Ordering::SeqCst) };
+    GATE.store(true, Ordering::SeqCst);
+    await_no_live_spark_tasks();
+    assert_eq!(
+        crate::alloc::dealloc_count() - deallocs,
+        2,
+        "the thunk and the cell are freed before the count falls"
+    );
 }

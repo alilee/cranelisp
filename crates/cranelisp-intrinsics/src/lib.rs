@@ -11,7 +11,7 @@
 //!
 //! 1. **Backend-emitted call (the dominant category).** The backend emits
 //!    Cranelift IR that calls these by *string name*: the `#[export_name = "…"]`
-//!    / `#[no_mangle]` linker symbol (e.g. `runtime/alloc`, `vec-push-copy`,
+//!    / `#[no_mangle]` linker symbol (e.g. `runtime/alloc`, `vec-push-grow`,
 //!    `cranelisp_ivar_force`). `int`'s session init resolves each name to a fn
 //!    pointer and registers it with the JIT via `JITBuilder::symbol`; in
 //!    `--link` mode the system linker resolves the same symbol against the
@@ -27,14 +27,14 @@
 //! 2. **Rust-path consumers.** A second category reaches intrinsics by Rust
 //!    path, not by emitted-call relocation:
 //!    - `cranelisp-primitives` Rust-calls the allocator (`alloc_string`,
-//!      `alloc_with_rc`, `vec_new`), the drop/RC/panic helpers (`consume_sexp`,
-//!      `consume_slist`, `consume_shallow`, `runtime_panic`), constructs and
+//!      `alloc_with_rc`, `vec_new`), the drop/RC helpers (`consume_sexp`,
+//!      `consume_slist`, `consume_shallow`), reads String text
+//!      through [`heap_string::read_string_as_str`], and constructs and
 //!      callback-borrows Vecs of owned HeapStrings through
 //!      [`vec_runtime::vec_strings_from_owned`] and
-//!      [`vec_runtime::with_vec_strings`], and reads the
-//!      **heap-layout-ABI consts** [`heap_string::HeapString::LEN_OFFSET`] /
-//!      [`heap_string::HeapString::DATA_OFFSET`]. It reaches Vecs only through
-//!      `vec_runtime`'s functions, never its offsets.
+//!      [`vec_runtime::with_vec_strings`]. It reaches Strings and Vecs only
+//!      through `heap_string`'s and `vec_runtime`'s functions, never their
+//!      offsets.
 //!    - `cranelisp-backend` and `int` read the ADT and closure layouts
 //!      ([`alloc::HeapAdt`], [`alloc::HeapClosure`]) and the Vec offsets
 //!      ([`vec_runtime::LEN_OFFSET`], [`vec_runtime::CAP_OFFSET`],
@@ -45,16 +45,14 @@
 //!      [`alloc::dealloc_count`], [`alloc::bytes_current`]), drives the IO
 //!      trampoline via [`io::run_io_trampoline`], registers the IO observer via
 //!      [`io_observer::register_io_observer`] / [`io_observer::trace_anchor`],
-//!      drives a program through [`panic::cranelisp_run_program`], and
-//!      classifies a test child's ending by [`panic::PANIC_REPORT_PREFIX`] and
-//!      [`panic::PANIC_EXIT_STATUS`].
+//!      and drives a program through [`panic::cranelisp_run_program`].
 //!
 //!    Because other crates read them, the heap-object layout consts are
 //!    intrinsics' **blessed, stable public ABI** — governed by the baseline-diff
 //!    discipline and by Principle 14 (FFI layout discipline: evolution via
 //!    explicit version bump, not source-level guards). Each layout is defined
 //!    once, here, and its readers hold its names, not copies of its numbers
-//!    (Principle 7; BC §4b invariant 2). See FIXME 0245.
+//!    (Principle 7; BC §4b invariant 2). See `design/intrinsics/heap-layout.md` §1.
 //!
 //! ## `JITBuilder::symbol` narrows to intrinsics only (Decision 0048)
 //!
@@ -69,7 +67,7 @@
 //! no semantic gain. Adding a primitive to `JITBuilder::symbol` registration is
 //! a regression of the post-S68 categorical line.
 //!
-//! ## Symbol survival under dead-code elimination (FIXME 0247)
+//! ## Symbol survival under dead-code elimination
 //!
 //! `#[used]` is **not** applicable to `extern fn` (rustc accepts it on statics
 //! only). The intrinsic externs survive DCE by the same mechanism the sibling
@@ -86,7 +84,8 @@
 //!    syntactic scans gating which intrinsic to register are forbidden — they
 //!    have repeatedly drifted (Sprint 59 Defect 8; S66 Wave 3a-β regression).
 //!    The cost of registering an unused intrinsic is one `HashMap` entry; the
-//!    cost of missing one is a JIT-finalize panic. (FIXME 0178.) Only intrinsics
+//!    cost of missing one is a JIT-finalize panic (`design/intrinsics/intrinsics-table.md`
+//!    §3–§4). Only intrinsics
 //!    enumerated on this crate's surface are eligible for `JITBuilder::symbol`;
 //!    primitives use GOT-indirect dispatch (above).
 //! 2. **No trait-knowledge keys in inline-substitution tables** (Decision 43):
@@ -105,11 +104,10 @@
 //!
 //! The `(trace ...)` runtime is **hosted HERE** (the [`trace`] module — S76
 //! user ruling 2026-06-04 retracting D40's trace-relocation-to-int; BC §4b
-//! invariant 12): the 12 `cranelisp_trace_*` bodies (incl. the pure
-//! descriptor-driven `cranelisp_trace_format`), the `TRACE_STACK` GOT-swap
-//! call-frame stack, `TRACE_THREAD_ID`, the `consume_trace_call` ADT walker,
-//! the `DisplayDescriptor` layout-ABI, and the same-thread nested-trace runtime
-//! guard. They publish through [`intrinsics_table`] like every other intrinsic
+//! invariant 12): the form's begin, swap, restore and collect entries, the
+//! wrapper's enter, param and exit entries, the `Trace` field accessors, the
+//! trace stack and role, the `consume_trace_call` ADT walker, and the
+//! `DisplayDescriptor` layout-ABI with its walk ([`trace_format`]). They publish through [`intrinsics_table`] like every other intrinsic
 //! and resolve in all modes (REPL / `--run` / `--link`). The unrelated
 //! `io_trace` ring buffer (IO observation) STAYS in int via the [`io_observer`]
 //! callback contract; this crate keeps only the extension-point API.
@@ -141,11 +139,10 @@
 //! not restated here. This
 //! is the Decision-0048-for-intrinsics self-publication (the `PRIMITIVES_TABLE`
 //! precedent applied to intrinsics). Each [`IntrinsicEntry`] carries the
-//! emitted-call ABI `name`, the in-crate fn `ptr`, and the `(param_count,
-//! has_return)` scalar signature — NO `cranelisp-types` type is named
-//! (invariant 10; the value-passing C-ABI is uniformly `i64`-in /
-//! `i64`-or-void-out, so arity + return-ness fully determine the Cranelift
-//! signature).
+//! emitted-call ABI `name`, the in-crate fn `ptr`, and the register class of
+//! each parameter and of the result — NO `cranelisp-types` type is named
+//! (invariant 10; every value crosses in one register, so the classes fully
+//! determine the Cranelift signature).
 //!
 //! **Flat catalog, NOT a mounted GOT-module** (contrast
 //! `cranelisp_primitives::PRIMITIVES_TABLE`): intrinsics are Import-dispatched
@@ -159,8 +156,7 @@
 //! ruling; Principle 6 — no `unsafe` where a fn suffices).
 //!
 //! Relation to the **retired** `cranelisp_backend::jit::intrinsic_symbols()`:
-//! the data relocated here verbatim (same names/ptrs/arities);
-//! backend becomes a *reader* of this catalog, not the owner. The §"Symbol
+//! the data relocated here; backend becomes a *reader* of this catalog, not the owner. The §"Symbol
 //! survival" / per-module `#[export_name]` ABI is UNCHANGED — the table
 //! republishes the established names, it does not redefine them.
 //!
@@ -171,14 +167,15 @@
 //! | [`catalog`]          | Published Import-catalog — `intrinsics_table()` + `IntrinsicEntry` (BC §4b inv 11) |
 //! | [`alloc`]            | Heap allocator + RC header layout (Decision 11 base-pointer) |
 //! | [`drop`](mod@drop)   | `consume_*` drop-glue helpers (Sexp/SList/Vec/IO/closure) |
-//! | [`heap_string`]      | `HeapString` layout-ABI + alloc/read helpers (opaque to backend, Decision 12) |
+//! | [`heap_string`]      | String alloc/read helpers; the `HeapString` layout is private (opaque to backend, Decision 12) |
 //! | [`io`]               | `cranelisp_run_io` IO trampoline (Decision 29) |
 //! | [`io_observer`]      | IO observation extension point — registration + `IoEvent`/`IoEventTag` + `trace_anchor` (Decision 40) |
 //! | [`ivar`]             | IVar primitives for lenient evaluation (spec §12.4.3) |
 //! | [`layout`]           | `cranelisp_check_layout_hash` — `--link` platform layout-hash gate (platform-interface.md §5.5.4) |
-//! | [`panic`](mod@panic) | `runtime/panic`, the process-ending terminator, the program driver |
+//! | [`panic`](mod@panic) | the process-ending terminator, the program driver |
 //! | [`rc`]               | RC trace + underflow check + `consume_shallow` (Decision 13/24) |
-//! | [`trace`]            | `(trace ...)` runtime — 12 `cranelisp_trace_*` bodies + `TRACE_STACK` + nested-trace guard + `DisplayDescriptor` (BC §4b inv 12) |
+//! | [`trace`]            | `(trace ...)` runtime — the form bracket, the wrapper entries, the `Trace` accessors, the trace stack and role (BC §4b inv 12) |
+//! | [`trace_format`]     | `DisplayDescriptor` layout-ABI and the value walk |
 //! | [`vec_runtime`]      | Vec layout-ABI + COW ops + drop + narrow Rust-path Vec-of-String ownership boundary |
 
 pub mod alloc;
@@ -190,13 +187,14 @@ pub mod catalog;
 pub(crate) mod diagnostics;
 pub mod drop;
 pub mod handle;
-/// Single-source heap-cell `i64` read/write accessors over a base+offset (MED-1,
-/// FIXME 0370). `pub(crate)` — an internal layout-access helper, not a public
+/// Single-source heap-cell `i64` read/write accessors over a base+offset
+/// (`design/intrinsics/diagnostic-modes.md` §9). `pub(crate)` — an internal layout-access helper, not a public
 /// surface item.
 pub(crate) mod heap_access;
 pub mod heap_string;
 pub mod io;
-/// Fault guard for the platform-Effect force site (FIXME 0327). `pub(crate)` —
+/// Fault guard for the platform-Effect force site
+/// (`design/intrinsics/process-lifecycle.md` §1.8). `pub(crate)` —
 /// not a public-surface item; the trampoline (`io`) is its only consumer.
 pub(crate) mod io_guard;
 pub mod io_observer;
@@ -206,10 +204,9 @@ pub mod panic;
 pub mod rc;
 pub mod runtime_switches;
 pub mod trace;
-/// The pure `(trace ...)` value formatter — the `DisplayDescriptor` ABI + the
-/// `cranelisp_trace_format` intrinsic. Split out of `trace` (HIGH-3, FIXME 0370);
-/// its public types are re-exported under the `trace::` path for cross-crate
-/// path stability.
+/// The pure `(trace ...)` value formatter — the `DisplayDescriptor` ABI and the
+/// walk that renders a value by it. Its public types are re-exported under the
+/// `trace::` path for cross-crate path stability.
 pub mod trace_format;
 pub mod vec_runtime;
 
@@ -269,7 +266,7 @@ pub use io_observer::{register_io_observer, trace_anchor}; // src/io_trace.rs, s
 /// This is the lowest crate that can name both `cranelisp_platform::HostCallbacks`
 /// (its dependency) and both intrinsic function pointers it owns
 /// (`heap_alloc_payload`, `cranelisp_alloc_with_tag`) without inverting the crate
-/// DAG (Principle 3) — see FIXME 0419 for the home ruling.
+/// DAG (Principle 3) — see `design/arch/platform-interface.md` §6.6.
 pub fn host_callbacks() -> cranelisp_platform::HostCallbacks {
     cranelisp_platform::HostCallbacks {
         // DEF-6 (Sprint 86): `HostCallbacks::alloc` MUST return a PAYLOAD pointer
@@ -282,7 +279,7 @@ pub fn host_callbacks() -> cranelisp_platform::HostCallbacks {
 
 #[cfg(test)]
 mod host_callbacks_tests {
-    // spec: design/arch/fixmes/0419 — DEF-6 divergence-proofing. The one shared
+    // spec: design/arch/platform-interface.md §6.6 — DEF-6 divergence-proofing. The one shared
     // builder MUST wire `alloc` to the PAYLOAD-returning `heap_alloc_payload`,
     // never the base-returning `heap_alloc`. Pinning the function-pointer identity
     // makes the builder divergence-proof by construction.

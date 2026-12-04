@@ -1,6 +1,16 @@
 use super::*;
 use crate::alloc::{alloc_count, dealloc_count};
 
+/// Read a String through the public reader, by its word.
+///
+/// # Safety
+/// `s` must be a live HeapString.
+unsafe fn read_str(s: *const u8) -> String {
+    let word = s as i64;
+    // SAFETY: the caller keeps the String live for this read.
+    unsafe { read_string_as_str(Borrowed::from_abi(&word)) }.to_string()
+}
+
 // spec: 12-runtime §12.1.2 — empty string heap allocation
 #[test]
 fn test_alloc_string_empty() {
@@ -39,7 +49,7 @@ fn test_alloc_string_extern() {
     let allocs_before = alloc_count();
     let deallocs_before = dealloc_count();
     let data = b"extern test";
-    let s = heap_alloc_string(data.as_ptr(), data.len() as i64);
+    let s = heap_alloc_string(data.as_ptr(), data.len()).into_raw();
     assert_ne!(s, 0);
     unsafe {
         assert_eq!(read_str(s as *const u8), "extern test");
@@ -52,7 +62,7 @@ fn test_alloc_string_extern() {
 // spec: 12-runtime §12.1.2 — null pointer string allocation produces empty string
 #[test]
 fn test_alloc_string_null_ptr() {
-    let s = heap_alloc_string(std::ptr::null(), 0);
+    let s = heap_alloc_string(std::ptr::null(), 0).into_raw();
     // spec §12.1.2: (null, 0) must produce a valid empty heap string, not crash.
     assert_ne!(s, 0);
     unsafe {
@@ -79,16 +89,17 @@ fn test_unicode_string() {
     }
 }
 
-// spec: 12-runtime §12.1.2 — string read returns pointer and byte length
+// spec: 12-runtime §12.1.2 — the reader returns the String's text, bounded by
+// the borrow that reached it.
 #[test]
-fn test_string_read() {
-    let s = alloc_string(b"test read") as i64;
-    let mut out_ptr: *const u8 = std::ptr::null();
-    let mut out_len: i64 = 0;
-    string_read(s, &mut out_ptr, &mut out_len);
-    assert_eq!(out_len, 9);
-    assert!(!out_ptr.is_null());
-    let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) };
-    assert_eq!(std::str::from_utf8(bytes).unwrap(), "test read");
-    unsafe { alloc::dealloc(s as *mut u8) };
+fn read_string_as_str_reads_the_text_of_the_borrowed_string() {
+    let owner = alloc_owned_string(b"test read");
+    // SAFETY: `owner` keeps the String live while the text is read.
+    let text = unsafe { read_string_as_str(owner.as_borrowed()) };
+    assert_eq!(text, "test read");
+    let empty = alloc_owned_string(b"");
+    // SAFETY: as above.
+    assert_eq!(unsafe { read_string_as_str(empty.as_borrowed()) }, "");
+    crate::rc::consume_shallow(owner);
+    crate::rc::consume_shallow(empty);
 }

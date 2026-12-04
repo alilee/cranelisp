@@ -1,22 +1,39 @@
 use super::*;
 
-// spec: spec/12-runtime.md §12.7.5 — a language panic's report is the prefix,
-// then the message, on one line (P-14 composition).
+// spec: design/intrinsics/process-lifecycle.md §1.1 — the exit statuses keep
+// their values: 70 for the backstop, 1 for every other kind.
 #[test]
-fn panic_report_is_the_prefix_then_the_message() {
-    let fault = Fault::Panic("src/m.cl:3: division by zero");
-    assert_eq!(
-        fault.report(),
-        "error: runtime panic: src/m.cl:3: division by zero\n"
-    );
-    assert_eq!(fault.exit_status(), PANIC_EXIT_STATUS);
-    assert_eq!(PANIC_EXIT_STATUS, 1);
+fn exit_statuses_keep_their_values() {
+    assert_eq!(FAULT_EXIT_STATUS, 1);
+    assert_eq!(BACKSTOP_EXIT_STATUS, 70);
+    let kinds = [
+        Fault::Dispatch {
+            fn_name: "f",
+            cause: "c",
+        },
+        Fault::RuntimeDefect("d"),
+        Fault::BackstopExpired("b"),
+        Fault::Configuration {
+            site: "s",
+            detail: "d",
+        },
+    ];
+    assert_eq!(kinds.map(|k| k.exit_status()), [1, 1, 70, 1]);
+}
+
+// spec: design/intrinsics/process-lifecycle.md §1.1 — no report of any kind
+// is a language-panic report: the category is gone (row PN-1).
+#[test]
+fn no_report_reads_as_a_language_panic() {
+    for report in reports_carrying("x") {
+        assert!(!report.contains("runtime panic"), "{report:?}");
+    }
 }
 
 // spec: spec/12-runtime.md §12.7.6 — a dispatch fault names the platform
-// function and its cause, without the panic prefix (P-14 composition).
+// function and its cause.
 #[test]
-fn dispatch_fault_report_names_the_function_without_the_panic_prefix() {
+fn dispatch_fault_report_names_the_function() {
     let fault = Fault::Dispatch {
         fn_name: "stdio/read-line",
         cause: "device unavailable",
@@ -26,22 +43,18 @@ fn dispatch_fault_report_names_the_function_without_the_panic_prefix() {
         report,
         "platform fn `stdio/read-line` dispatch failed: device unavailable\n"
     );
-    assert!(!report.starts_with(PANIC_REPORT_PREFIX));
-    assert_eq!(fault.exit_status(), PANIC_EXIT_STATUS);
 }
 
 // spec: design/intrinsics/process-lifecycle.md §1.1 — a runtime defect reports
-// `error: runtime defect: <payload>` on one line, and is not a language panic.
+// `error: runtime defect: <payload>` on one line.
 #[test]
-fn runtime_defect_report_is_one_line_without_the_panic_prefix() {
+fn runtime_defect_report_is_one_line() {
     let report = Fault::RuntimeDefect("index out of bounds").report();
     assert_eq!(report, "error: runtime defect: index out of bounds\n");
-    assert!(!report.starts_with(PANIC_REPORT_PREFIX));
-    assert_eq!(Fault::RuntimeDefect("x").exit_status(), PANIC_EXIT_STATUS);
 }
 
-// spec: design/intrinsics/process-lifecycle.md §1.1 — the backstop is not a
-// language panic and keeps its own status.
+// spec: design/intrinsics/process-lifecycle.md §1.1 — the backstop reports its
+// diagnostic and keeps its own status.
 #[test]
 fn backstop_report_is_the_diagnostic_with_its_own_status() {
     let backstop = Fault::BackstopExpired("block_on_reactor: OneShot backstop exceeded 1s");
@@ -49,13 +62,13 @@ fn backstop_report_is_the_diagnostic_with_its_own_status() {
         backstop.report(),
         "block_on_reactor: OneShot backstop exceeded 1s\n"
     );
-    assert_eq!(backstop.exit_status(), 70);
+    assert_eq!(backstop.exit_status(), BACKSTOP_EXIT_STATUS);
 }
 
 // spec: design/intrinsics/process-lifecycle.md §1.1 — switch-install misuse
-// reports a located configuration message, not a language panic.
+// reports a located configuration message.
 #[test]
-fn configuration_report_names_its_site_without_the_panic_prefix() {
+fn configuration_report_names_its_site() {
     let fault = Fault::Configuration {
         site: "cranelisp_install_runtime_switches",
         detail: "a runtime switch was read before the install",
@@ -66,14 +79,11 @@ fn configuration_report_names_its_site_without_the_panic_prefix() {
         "error: runtime configuration: cranelisp_install_runtime_switches: \
          a runtime switch was read before the install\n"
     );
-    assert!(!report.starts_with(PANIC_REPORT_PREFIX));
-    assert_eq!(fault.exit_status(), PANIC_EXIT_STATUS);
 }
 
 /// Every report kind, each carrying `text` in every interpolated field.
-fn reports_carrying(text: &str) -> [String; 5] {
+fn reports_carrying(text: &str) -> [String; 4] {
     [
-        Fault::Panic(text).report(),
         Fault::Dispatch {
             fn_name: text,
             cause: text,
@@ -89,8 +99,7 @@ fn reports_carrying(text: &str) -> [String; 5] {
     ]
 }
 
-// spec: spec/12-runtime.md §12.7.5, §12.7.6; design/intrinsics/process-lifecycle.md
-// §1.1 — every report is one stderr line, whatever its payload carries.
+// spec: spec/12-runtime.md §12.7.6; design/intrinsics/process-lifecycle.md §1.1 — every report is one stderr line, whatever its payload carries.
 #[test]
 fn a_multi_line_payload_yields_a_one_line_report_of_every_kind() {
     for report in reports_carrying("first\nsecond\r\nthird\u{2028}fourth\u{85}fifth") {
@@ -104,21 +113,23 @@ fn a_multi_line_payload_yields_a_one_line_report_of_every_kind() {
 }
 
 // spec: spec/12-runtime.md §12.7.6 — a dispatch fault's cause cannot forge a
-// line that reads as a language panic.
+// line that reads as another kind's report.
 #[test]
-fn a_dispatch_cause_cannot_forge_a_panic_prefixed_line() {
+fn a_dispatch_cause_cannot_forge_a_defect_line() {
     let report = Fault::Dispatch {
         fn_name: "platform.device/read",
-        cause: "device failed\nerror: runtime panic: unrelated",
+        cause: "device failed\nerror: runtime defect: unrelated",
     }
     .report();
     assert_eq!(
         report,
         "platform fn `platform.device/read` dispatch failed: \
-         device failed\\nerror: runtime panic: unrelated\n"
+         device failed\\nerror: runtime defect: unrelated\n"
     );
     assert!(
-        report.lines().all(|l| !l.starts_with(PANIC_REPORT_PREFIX)),
+        report
+            .lines()
+            .all(|l| !l.starts_with("error: runtime defect: ")),
         "{report:?}"
     );
 }
@@ -128,10 +139,10 @@ fn a_dispatch_cause_cannot_forge_a_panic_prefixed_line() {
 // backslash, passes through unchanged.
 #[test]
 fn control_characters_are_escaped_and_printable_text_is_unchanged() {
-    let [panic, ..] = reports_carrying("a\tb\u{1b}[31mc\u{0}d\\e \u{e9}");
+    let [_, defect, ..] = reports_carrying("a\tb\u{1b}[31mc\u{0}d\\e \u{e9}");
     assert_eq!(
-        panic,
-        "error: runtime panic: a\\tb\\u{1b}[31mc\\u{0}d\\e \u{e9}\n"
+        defect,
+        "error: runtime defect: a\\tb\\u{1b}[31mc\\u{0}d\\e \u{e9}\n"
     );
 }
 
@@ -143,7 +154,6 @@ fn a_single_line_payload_is_reported_verbatim_in_every_kind() {
     assert_eq!(
         reports_carrying(text),
         [
-            format!("error: runtime panic: {text}\n"),
             format!("platform fn `{text}` dispatch failed: {text}\n"),
             format!("error: runtime defect: {text}\n"),
             format!("{text}\n"),
@@ -216,23 +226,27 @@ fn child(name: &str) -> String {
 }
 
 fn raise(msg: &str) -> ! {
-    runtime_panic(msg.as_ptr(), msg.len())
+    terminate(Fault::RuntimeDefect(msg))
 }
 
 #[test]
-fn child_raises_one_language_panic() {
-    if !selected("child_raises_one_language_panic") {
+fn child_ends_by_one_fault() {
+    if !selected("child_ends_by_one_fault") {
         return;
     }
-    print!("OUTPUT-BEFORE-PANIC");
+    print!("OUTPUT-BEFORE-FAULT");
     raise("boom");
 }
 
 #[test]
-fn child_two_threads_raise_together() {
-    if !selected("child_two_threads_raise_together") {
+fn child_two_threads_end_together() {
+    if !selected("child_two_threads_end_together") {
         return;
     }
+    // Holding stderr until both raisers are past the claim means a claim that
+    // let both through would print both reports, instead of the first `exit`
+    // usually ending the process before the second write.
+    let stderr = std::io::stderr().lock();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let threads: Vec<_> = ["first", "second"]
         .into_iter()
@@ -244,44 +258,51 @@ fn child_two_threads_raise_together() {
             })
         })
         .collect();
-    for t in threads {
-        let _ = t.join();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(stderr);
+    // Not `join`: the claim's loser parks forever, so a join would hang rather
+    // than fail if the winner's terminator wrongly returned.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !threads.iter().any(|t| t.is_finished()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    eprintln!("RESUMED-AFTER-PANIC");
+    eprintln!("RESUMED-AFTER-FAULT");
 }
 
 #[test]
-fn child_leaks_then_panics() {
-    if !selected("child_leaks_then_panics") {
+fn child_leaks_then_faults() {
+    if !selected("child_leaks_then_faults") {
         return;
     }
     let leaked = crate::alloc::alloc_with_rc(8) as i64;
     // One counted inc reads the RC-stats gate, which registers its exit printer.
     crate::rc::rc_inc(leaked);
-    raise("leaking panic");
+    raise("leaking fault");
 }
 
 #[test]
-fn child_dispatch_fault_with_a_forged_panic_line() {
-    if !selected("child_dispatch_fault_with_a_forged_panic_line") {
+fn child_dispatch_fault_with_a_forged_defect_line() {
+    if !selected("child_dispatch_fault_with_a_forged_defect_line") {
         return;
     }
     terminate(Fault::Dispatch {
         fn_name: "platform.device/read",
-        cause: "device failed\nerror: runtime panic: unrelated",
+        cause: "device failed\nerror: runtime defect: unrelated",
     });
 }
 
 // spec: spec/12-runtime.md §12.7.6 — a dispatch fault whose cause carries a
-// line break and the panic prefix ends the process with one unprefixed stderr
-// line.
+// line break and another kind's prefix ends the process with one line.
 #[test]
-fn terminator_writes_a_multi_line_dispatch_cause_as_one_unprefixed_line() {
-    let end = test_child::run(&child("child_dispatch_fault_with_a_forged_panic_line"), &[]);
-    assert_eq!(end.code, Some(PANIC_EXIT_STATUS), "{}", end.stderr);
+fn terminator_writes_a_multi_line_dispatch_cause_as_one_line() {
+    let end = test_child::run(
+        &child("child_dispatch_fault_with_a_forged_defect_line"),
+        &[],
+    );
+    assert_eq!(end.code, Some(FAULT_EXIT_STATUS), "{}", end.stderr);
     assert!(
-        end.report_lines().is_empty(),
-        "forged panic line:\n{}",
+        end.defect_lines().is_empty(),
+        "forged defect line:\n{}",
         end.stderr
     );
     let reports: Vec<_> = end
@@ -292,63 +313,60 @@ fn terminator_writes_a_multi_line_dispatch_cause_as_one_unprefixed_line() {
     assert_eq!(
         reports,
         ["platform fn `platform.device/read` dispatch failed: \
-          device failed\\nerror: runtime panic: unrelated"],
+          device failed\\nerror: runtime defect: unrelated"],
         "{}",
         end.stderr
     );
 }
 
-// spec: spec/12-runtime.md §12.7.4, §12.7.5 — a panic reports once on stderr
-// with the prefix and ends the process with status 1 (P-14).
+// spec: design/intrinsics/process-lifecycle.md §1.1 — a fault reports once on
+// stderr and ends the process with its kind's status.
 #[test]
-fn terminator_reports_once_and_exits_with_panic_status() {
-    let end = test_child::run(&child("child_raises_one_language_panic"), &[]);
-    end.assert_panicked_with("boom");
-    assert!(
-        !end.stdout.contains(PANIC_REPORT_PREFIX),
-        "report on stdout"
-    );
+fn terminator_reports_once_and_exits_with_the_fault_status() {
+    let end = test_child::run(&child("child_ends_by_one_fault"), &[]);
+    end.assert_ended_by_defect("boom");
+    assert!(!end.stdout.contains("runtime defect"), "report on stdout");
 }
 
-// spec: spec/12-runtime.md §12.7.5 — output written before the panic precedes
-// the report (P-14 ordering cell).
+// spec: design/intrinsics/process-lifecycle.md §1.1 — output written before the
+// fault precedes the report.
 #[test]
 fn terminator_flushes_prior_output_before_the_report() {
-    let merged = test_child::run_merged(&child("child_raises_one_language_panic"));
-    let before = merged.find("OUTPUT-BEFORE-PANIC");
-    let report = merged.find("error: runtime panic: boom");
+    let merged = test_child::run_merged(&child("child_ends_by_one_fault"));
+    let before = merged.find("OUTPUT-BEFORE-FAULT");
+    let report = merged.find("error: runtime defect: boom");
     assert!(
         matches!((before, report), (Some(b), Some(r)) if b < r),
         "prior output must precede the report:\n{merged}"
     );
 }
 
-// spec: spec/12-runtime.md §12.4.3 — concurrent panics produce one report,
-// naming one of the raised messages (P-14 two-raiser cell).
+// spec: design/intrinsics/process-lifecycle.md §1.1 — concurrent faults produce
+// one report, naming one of the two, and neither thread resumes.
 #[test]
-fn terminator_reports_one_of_two_concurrent_raisers() {
-    let end = test_child::run(&child("child_two_threads_raise_together"), &[]);
-    assert_eq!(end.code, Some(PANIC_EXIT_STATUS), "{}", end.stderr);
-    let lines = end.report_lines();
+fn terminator_reports_one_of_two_concurrent_faults() {
+    let end = test_child::run(&child("child_two_threads_end_together"), &[]);
+    assert_eq!(end.code, Some(FAULT_EXIT_STATUS), "{}", end.stderr);
+    let lines = end.defect_lines();
     assert_eq!(lines.len(), 1, "exactly one report:\n{}", end.stderr);
     assert!(
-        lines[0] == "error: runtime panic: first" || lines[0] == "error: runtime panic: second",
+        lines[0] == "error: runtime defect: first" || lines[0] == "error: runtime defect: second",
         "{}",
         lines[0]
     );
     assert!(!end.stderr.contains("RESUMED"), "{}", end.stderr);
 }
 
-// spec: design/intrinsics/process-lifecycle.md §1.4 — after a panic, armed
+// spec: design/intrinsics/process-lifecycle.md §1.4 — after a fault, armed
 // M3 parity stands down with one line instead of aborting, and `[RC_STATS]`
 // still prints (P-13).
 #[test]
-fn armed_parity_stands_down_after_a_panic() {
+fn armed_parity_stands_down_after_a_fault() {
     let end = test_child::run(
-        &child("child_leaks_then_panics"),
+        &child("child_leaks_then_faults"),
         &[("CRANELISP_ALLOC_PARITY", "1"), ("CRANELISP_RC_STATS", "1")],
     );
-    end.assert_panicked_with("leaking panic");
+    end.assert_ended_by_defect("leaking fault");
     let stand_downs = end
         .stderr
         .lines()
@@ -357,4 +375,37 @@ fn armed_parity_stands_down_after_a_panic() {
     assert_eq!(stand_downs, 1, "one stand-down line:\n{}", end.stderr);
     assert!(!end.stderr.contains("IMBALANCE"), "{}", end.stderr);
     assert!(end.stderr.contains("[RC_STATS]"), "{}", end.stderr);
+}
+
+// --- The signal-context ending (`process-lifecycle.md` §1.9) ----------------
+
+#[test]
+fn child_reports_exhaustion_once_then_after_a_lost_claim() {
+    if !selected("child_reports_exhaustion_once_then_after_a_lost_claim") {
+        return;
+    }
+    report_stack_exhaustion();
+    // A second reporter has lost the claim: it never returns and writes nothing.
+    std::thread::spawn(report_stack_exhaustion);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    eprintln!("MAIN-CONTINUES");
+}
+
+// spec: design/intrinsics/process-lifecycle.md §1.9 — the exhaustion report is
+// the fixed line, written once: a second reporter, having lost the
+// termination claim, waits and writes nothing.
+#[test]
+fn exhaustion_report_is_one_line_once_per_process() {
+    let end = test_child::run(
+        &child("child_reports_exhaustion_once_then_after_a_lost_claim"),
+        &[],
+    );
+    assert_eq!(end.code, Some(0), "{}", end.stderr);
+    let reports: Vec<&str> = end
+        .stderr
+        .lines()
+        .filter(|l| l.contains("stack exhausted"))
+        .collect();
+    assert_eq!(reports, ["error: stack exhausted"], "{}", end.stderr);
+    assert!(end.stderr.contains("MAIN-CONTINUES"), "{}", end.stderr);
 }

@@ -102,7 +102,7 @@ pub enum StrandEvent {
     },
     /// An effect parked on a full token pool — the (capacity+1)th effect on a
     /// token, blocked until a permit frees (the user-observable capacity-N park,
-    /// FIXME 0447). Followed by a [`StrandEvent::TokenAcquired`] when a permit
+    /// `design/intrinsics/reactor.md` §2.8). Followed by a [`StrandEvent::TokenAcquired`] when a permit
     /// frees and this strand is woken from the FIFO waiter queue.
     TokenParked {
         /// The strand that parked on the full pool.
@@ -177,10 +177,11 @@ pub enum StrandEvent {
     /// the four §2.15 release paths (permit, fd/timer interest, FIFO waker,
     /// unconsumed sub-tree); this event records *that* it happened and *why*.
     ///
-    /// The production emitter is `io::run_select_node`'s loser-drop, always with
-    /// [`CancelReason::RaceLost`]. `Supervisor::clear` drops strands at drive end
-    /// without emitting this event (graceful shutdown is open,
-    /// `design/intrinsics/reactor.md` §2.19).
+    /// The production emitters, always with [`CancelReason::RaceLost`]:
+    /// `io::run_select_node` for each losing branch, and each live strand of a
+    /// losing branch's cancellation context as it drops. `Supervisor::clear`
+    /// drops strands at drive end without emitting this event (graceful
+    /// shutdown is open, `design/intrinsics/reactor.md` §2.19).
     #[allow(dead_code)]
     StrandCancelled {
         /// The strand that was cancelled.
@@ -257,19 +258,23 @@ impl StrandEvent {
 mod sink {
     use super::StrandEvent;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// The process-global recording buffer. `None` = not recording (the steady
-    /// state — emit is a cheap lock + `is_none` check); `Some(vec)` once a
-    /// consumer calls [`start_strand_recording`]. A `Mutex` (not the
-    /// `AtomicUsize`-fn-ptr slot `io_observer` uses) because a `StrandEvent`
-    /// carries a payload — a buffer captures the events directly without forcing
-    /// the consumer to thread state through a non-capturing `fn` pointer.
+    /// The process-global recording buffer: `Some` while a recording is open.
+    /// A `Mutex` (not the `AtomicUsize`-fn-ptr slot `io_observer` uses) because a
+    /// `StrandEvent` carries a payload.
     ///
     /// M3: this is process-global single-buffer state. Concurrent recordings
     /// would clobber each other; correctness relies on nextest's
     /// process-per-test isolation (each `#[test]` is its own process, so each
     /// gets a private `BUFFER`). Do not record from two threads in one process.
     static BUFFER: Mutex<Option<Vec<StrandEvent>>> = Mutex::new(None);
+
+    /// Whether a recording is open, read with one relaxed load before any lock,
+    /// so ordinary execution never takes the buffer's lock (`reactor.md` §3). Set
+    /// after the buffer exists and cleared before it is taken; an event emitted
+    /// on another thread across a start or a drain may be missed or kept.
+    static RECORDING: AtomicBool = AtomicBool::new(false);
 
     /// Begin recording strand events into the global buffer (clearing any prior
     /// recording). The minimal dev-facing sink: a test (or the deferred `src/`
@@ -281,14 +286,16 @@ mod sink {
     #[allow(dead_code)]
     pub fn start_strand_recording() {
         *BUFFER.lock().expect("strand buffer poisoned") = Some(Vec::new());
+        RECORDING.store(true, Ordering::Relaxed);
     }
 
-    /// Emit a strand event. A no-op (one lock + `is_none`) when not recording, so
-    /// it costs nothing until a consumer calls [`start_strand_recording`].
-    /// Thread-safe: the reactor executor is single-threaded today, but
-    /// `Par`-async branches and the rayon spark path may emit from worker
-    /// threads, so the buffer is a `Mutex`.
+    /// Emit a strand event: one relaxed load while nothing records, the
+    /// buffer's lock only while a recording is open. Thread-safe: `Par`-async
+    /// branches and the rayon spark path may emit from worker threads.
     pub fn emit_strand_event(ev: StrandEvent) {
+        if !RECORDING.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(buf) = BUFFER.lock().expect("strand buffer poisoned").as_mut() {
             buf.push(ev);
         }
@@ -301,11 +308,63 @@ mod sink {
     /// `src/` consumer is its production caller; tests are the current ones.
     #[allow(dead_code)]
     pub fn drain_strand_events() -> Vec<StrandEvent> {
+        RECORDING.store(false, Ordering::Relaxed);
         BUFFER
             .lock()
             .expect("strand buffer poisoned")
             .take()
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::strand::StrandId;
+
+        // spec: design/intrinsics/reactor.md §3 (ACT-1113) — with no recording
+        // open, an emit returns without taking the buffer's lock: it returns
+        // while another thread holds the lock, and leaves the buffer untouched.
+        #[test]
+        fn an_emit_with_no_recording_open_takes_no_lock() {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let guard = BUFFER.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(guard);
+            });
+            locked_rx.recv().unwrap();
+            let (emitted_tx, emitted_rx) = std::sync::mpsc::channel();
+            let emitter = std::thread::spawn(move || {
+                emit_strand_event(StrandEvent::StrandCompleted {
+                    strand: StrandId(1),
+                });
+                emitted_tx.send(()).unwrap();
+            });
+            let returned = emitted_rx.recv_timeout(std::time::Duration::from_secs(2));
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            emitter.join().unwrap();
+            assert!(returned.is_ok(), "the emit waited for the buffer's lock");
+            assert!(BUFFER.lock().unwrap().is_none(), "the buffer was touched");
+        }
+
+        // spec: design/intrinsics/reactor.md §3 (ACT-1113) — the control: with
+        // a recording open, an emit is recorded, and a drain closes the
+        // recording so a later emit is not.
+        #[test]
+        fn an_open_recording_keeps_its_events_until_drained() {
+            start_strand_recording();
+            emit_strand_event(StrandEvent::StrandCompleted {
+                strand: StrandId(1),
+            });
+            assert_eq!(drain_strand_events().len(), 1);
+            emit_strand_event(StrandEvent::StrandCompleted {
+                strand: StrandId(2),
+            });
+            assert!(drain_strand_events().is_empty());
+        }
     }
 }
 
@@ -402,7 +461,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Recording-sink strategy tier (FIXME 0501)
+    // Recording-sink strategy tier (`design/intrinsics/reactor.md` §3)
     //
     // The sink (`start_strand_recording` / `emit_strand_event` /
     // `drain_strand_events`) is a stateful buffer: `None` = not recording,
@@ -512,7 +571,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Identity + event-correlation strategy tier (FIXME 0501)
+    // Identity + event-correlation strategy tier (`design/intrinsics/reactor.md` §3)
     // -------------------------------------------------------------------
 
     // complexity: minted strand ids are monotonic, distinct, and never ROOT

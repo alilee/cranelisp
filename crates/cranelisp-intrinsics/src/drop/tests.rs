@@ -11,7 +11,7 @@ fn alloc_slot(payload: usize) -> i64 {
     alloc_with_rc(payload) as i64
 }
 
-/// Write a field through the single mechanical owner (0850) — the fixtures use
+/// Write a field through the single mechanical owner (`design/intrinsics/diagnostic-modes.md` §9) — the fixtures use
 /// the same accessor the production drop glue does.
 fn write_field(base: i64, offset: isize, value: i64) {
     // SAFETY: `base` is a live fixture allocation with `offset + 8` bytes.
@@ -461,12 +461,12 @@ fn consume_io_select_frees_branch_vec_and_all_branches() {
     );
 }
 
-// spec: design/backend/ring2-rc.md §3.5.10 — FIXME 0474: the FRESH-node release
+// spec: design/backend/ring2-rc.md §3.5.10 — the FRESH-node release
 // path `dec_shallow_io` on a last-ref IO_TAG_SELECT (= 6) node must DEEP-free the
 // field-0 branch carrier Vec + every branch IO sub-tree (a fresh select node — one
 // a bind continuation built — is released here, NOT via consume_io_tree). RED on
 // revert: a bare shallow dec frees only the node header → the Vec + both branches
-// leak (the 0474 fresh-continuation-produced branch-Vec leak).
+// leak (the fresh-continuation-produced branch-Vec leak).
 #[test]
 fn dec_shallow_io_select_deep_frees_branch_vec_and_all_branches() {
     let allocs = alloc_count();
@@ -502,7 +502,7 @@ fn dec_shallow_io_select_deep_frees_branch_vec_and_all_branches() {
     );
 }
 
-// spec: design/backend/ring2-rc.md §3.5.10 — FIXME 0474: the same deep-free for a
+// spec: design/backend/ring2-rc.md §3.5.10 — the same deep-free for a
 // fresh IO_TAG_PAR (= 3) node. `dec_shallow_io` must walk the field0=count /
 // FIELD1+i*8 branches and free each. RED on revert: shallow dec leaks both branches.
 #[test]
@@ -772,7 +772,7 @@ fn consume_launch_node_frees_live_subtree() {
 }
 
 // ---------------------------------------------------------------------------
-// 0850 — single-owner convergence (design §9.1–§9.3, §10 heap_access row)
+// Single-owner convergence (`design/intrinsics/diagnostic-modes.md` §9, §10 heap_access row)
 // ---------------------------------------------------------------------------
 
 // GREP-ZERO: `drop.rs` carries no local raw reader. `heap_access::{read_i64,

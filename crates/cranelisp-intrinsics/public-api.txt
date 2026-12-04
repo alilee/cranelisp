@@ -30,11 +30,15 @@ pub fn cranelisp_intrinsics::alloc::dealloc_count() -> usize
 #[export_name = "runtime/dealloc"] pub c fn cranelisp_intrinsics::alloc::heap_dealloc(i64) -> i64
 pub fn cranelisp_intrinsics::alloc::is_live(usize) -> bool
 pub mod cranelisp_intrinsics::catalog
+pub enum cranelisp_intrinsics::catalog::AbiClass
+pub cranelisp_intrinsics::catalog::AbiClass::Bool
+pub cranelisp_intrinsics::catalog::AbiClass::Float
+pub cranelisp_intrinsics::catalog::AbiClass::Word
 pub struct cranelisp_intrinsics::catalog::IntrinsicEntry
-pub cranelisp_intrinsics::catalog::IntrinsicEntry::has_return: bool
 pub cranelisp_intrinsics::catalog::IntrinsicEntry::name: &'static str
-pub cranelisp_intrinsics::catalog::IntrinsicEntry::param_count: usize
+pub cranelisp_intrinsics::catalog::IntrinsicEntry::params: &'static [cranelisp_intrinsics::catalog::AbiClass]
 pub cranelisp_intrinsics::catalog::IntrinsicEntry::ptr: *const u8
+pub cranelisp_intrinsics::catalog::IntrinsicEntry::result: core::option::Option<cranelisp_intrinsics::catalog::AbiClass>
 pub fn cranelisp_intrinsics::catalog::intrinsics_table() -> &'static [cranelisp_intrinsics::catalog::IntrinsicEntry]
 pub mod cranelisp_intrinsics::drop
 pub fn cranelisp_intrinsics::drop::consume_closure(cranelisp_intrinsics::handle::Owned)
@@ -47,7 +51,8 @@ pub fn cranelisp_intrinsics::drop::dec_shallow_io(cranelisp_intrinsics::handle::
 pub mod cranelisp_intrinsics::handle
 #[repr(transparent)] pub struct cranelisp_intrinsics::handle::Borrowed<'a>(_, _)
 impl<'a> cranelisp_intrinsics::handle::Borrowed<'a>
-pub unsafe fn cranelisp_intrinsics::handle::Borrowed<'a>::from_abi(i64) -> cranelisp_intrinsics::handle::Borrowed<'static>
+pub unsafe fn cranelisp_intrinsics::handle::Borrowed<'a>::field(self, usize) -> cranelisp_intrinsics::handle::Borrowed<'a>
+pub unsafe fn cranelisp_intrinsics::handle::Borrowed<'a>::from_abi(&'a i64) -> cranelisp_intrinsics::handle::Borrowed<'a>
 pub fn cranelisp_intrinsics::handle::Borrowed<'a>::raw_for_read(self) -> i64
 pub fn cranelisp_intrinsics::handle::Borrowed<'a>::to_owned(self) -> cranelisp_intrinsics::handle::Owned
 #[repr(transparent)] pub struct cranelisp_intrinsics::handle::Owned(_)
@@ -60,19 +65,11 @@ pub fn cranelisp_intrinsics::handle::Owned::raw_for_read(&self) -> i64
 impl core::ops::drop::Drop for cranelisp_intrinsics::handle::Owned
 pub fn cranelisp_intrinsics::handle::Owned::drop(&mut self)
 pub mod cranelisp_intrinsics::heap_string
-#[repr(C)] pub struct cranelisp_intrinsics::heap_string::HeapString
-pub cranelisp_intrinsics::heap_string::HeapString::header: cranelisp_types::heap::HeapHeader
-pub cranelisp_intrinsics::heap_string::HeapString::len: i64
-impl cranelisp_intrinsics::heap_string::HeapString
-pub const cranelisp_intrinsics::heap_string::HeapString::DATA_OFFSET: usize
-pub const cranelisp_intrinsics::heap_string::HeapString::LEN_OFFSET: i32
-pub const fn cranelisp_intrinsics::heap_string::HeapString::payload_size(usize) -> usize
 pub fn cranelisp_intrinsics::heap_string::alloc_string(&[u8]) -> *mut u8
-#[export_name = "runtime/alloc_string"] pub c fn cranelisp_intrinsics::heap_string::heap_alloc_string(*const u8, i64) -> i64
-pub unsafe fn cranelisp_intrinsics::heap_string::read_string_as_str(i64) -> &'static str
-pub c fn cranelisp_intrinsics::heap_string::string_read(i64, *mut *const u8, *mut i64)
+#[export_name = "runtime/alloc_string"] pub c fn cranelisp_intrinsics::heap_string::heap_alloc_string(*const u8, usize) -> cranelisp_intrinsics::handle::Owned
+pub unsafe fn cranelisp_intrinsics::heap_string::read_string_as_str<'a>(cranelisp_intrinsics::handle::Borrowed<'a>) -> &'a str
 pub mod cranelisp_intrinsics::io
-#[no_mangle] pub c fn cranelisp_intrinsics::io::cranelisp_run_io(i64) -> i64
+#[no_mangle] pub c fn cranelisp_intrinsics::io::cranelisp_run_io(cranelisp_intrinsics::handle::Owned) -> i64
 pub fn cranelisp_intrinsics::io::run_io_trampoline(i64) -> i64
 pub mod cranelisp_intrinsics::io_observer
 #[non_exhaustive] pub enum cranelisp_intrinsics::io_observer::IoEvent
@@ -127,18 +124,16 @@ pub fn cranelisp_intrinsics::io_observer::register_io_observer(core::option::Opt
 pub fn cranelisp_intrinsics::io_observer::trace_anchor() -> &'static std::time::Instant
 pub type cranelisp_intrinsics::io_observer::IoObserver = fn(cranelisp_intrinsics::io_observer::IoEventTag, &cranelisp_intrinsics::io_observer::IoEvent)
 pub mod cranelisp_intrinsics::ivar
-#[export_name = "cranelisp_ivar_create"] pub c fn cranelisp_intrinsics::ivar::ivar_create(i64) -> i64
+#[export_name = "cranelisp_ivar_create"] pub c fn cranelisp_intrinsics::ivar::ivar_create(cranelisp_intrinsics::handle::Owned) -> cranelisp_intrinsics::handle::Owned
 #[export_name = "cranelisp_ivar_dealloc"] pub c fn cranelisp_intrinsics::ivar::ivar_dealloc(i64) -> i64
-#[export_name = "cranelisp_ivar_force"] pub c fn cranelisp_intrinsics::ivar::ivar_force(i64) -> i64
-#[export_name = "cranelisp_ivar_spark"] pub c fn cranelisp_intrinsics::ivar::ivar_spark(i64) -> i64
-#[export_name = "cranelisp_spark_budget_try_reserve"] pub c fn cranelisp_intrinsics::ivar::spark_budget_try_reserve(i64) -> i64
+#[export_name = "cranelisp_ivar_force"] pub c fn cranelisp_intrinsics::ivar::ivar_force(cranelisp_intrinsics::handle::Borrowed<'_>) -> i64
+#[export_name = "cranelisp_ivar_spark"] pub c fn cranelisp_intrinsics::ivar::ivar_spark(cranelisp_intrinsics::handle::Borrowed<'_>) -> i64
+#[export_name = "cranelisp_spark_budget_try_reserve"] pub c fn cranelisp_intrinsics::ivar::spark_budget_try_reserve(usize) -> bool
 pub mod cranelisp_intrinsics::layout
 #[export_name = "cranelisp_check_layout_hash"] pub c fn cranelisp_intrinsics::layout::cranelisp_check_layout_hash(*const u8, *const u8, *const u8)
 pub mod cranelisp_intrinsics::panic
-pub const cranelisp_intrinsics::panic::PANIC_EXIT_STATUS: i32
-pub const cranelisp_intrinsics::panic::PANIC_REPORT_PREFIX: &str
 #[export_name = "cranelisp_run_program"] pub c fn cranelisp_intrinsics::panic::cranelisp_run_program(*const u8, bool) -> i64
-#[export_name = "runtime/panic"] pub c fn cranelisp_intrinsics::panic::runtime_panic(*const u8, usize) -> never
+pub fn cranelisp_intrinsics::panic::install_trap_handlers()
 pub mod cranelisp_intrinsics::rc
 pub fn cranelisp_intrinsics::rc::consume_shallow(cranelisp_intrinsics::handle::Owned)
 pub fn cranelisp_intrinsics::rc::is_rc_trace_enabled() -> bool
@@ -156,6 +151,7 @@ pub cranelisp_intrinsics::trace::DescriptorKind::Bool = 1
 pub cranelisp_intrinsics::trace::DescriptorKind::Float = 2
 pub cranelisp_intrinsics::trace::DescriptorKind::Fn = 4
 pub cranelisp_intrinsics::trace::DescriptorKind::Int = 0
+pub cranelisp_intrinsics::trace::DescriptorKind::Io = 8
 pub cranelisp_intrinsics::trace::DescriptorKind::String = 3
 pub cranelisp_intrinsics::trace::DescriptorKind::TypeVar = 7
 pub cranelisp_intrinsics::trace::DescriptorKind::Vec = 5
@@ -166,18 +162,30 @@ pub cranelisp_intrinsics::trace::DisplayDescriptor::child0_off: i32
 pub cranelisp_intrinsics::trace::DisplayDescriptor::ctors_off: i32
 pub cranelisp_intrinsics::trace::DisplayDescriptor::kind: i32
 pub cranelisp_intrinsics::trace::DisplayDescriptor::name_off: i32
+#[repr(transparent)] pub struct cranelisp_intrinsics::trace::SavedGot(_)
+#[repr(transparent)] pub struct cranelisp_intrinsics::trace::TraceForm(_)
 pub fn cranelisp_intrinsics::trace::consume_trace_call(cranelisp_intrinsics::handle::Owned)
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_collect_trace(i64, i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_children(i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_enter(i64, i64, i64, i64)
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_exit(i64, i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_format(i64, i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_name(i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_nanos(i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_params(i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_restore_got(i64, i64)
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_result(i64) -> i64
-#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_swap_got(i64, i64, i64, i64) -> i64
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_collect_trace_bool(cranelisp_intrinsics::trace::TraceForm, bool) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_collect_trace_described(cranelisp_intrinsics::trace::TraceForm, cranelisp_intrinsics::handle::Borrowed<'_>, core::ptr::non_null::NonNull<cranelisp_intrinsics::trace_format::DisplayDescriptor>) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_collect_trace_float(cranelisp_intrinsics::trace::TraceForm, f64) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_collect_trace_int(cranelisp_intrinsics::trace::TraceForm, i64) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_begin() -> cranelisp_intrinsics::trace::TraceForm
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_children(cranelisp_intrinsics::handle::Owned) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_enter(*const u8, usize)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_exit_bool(bool)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_exit_described(cranelisp_intrinsics::handle::Borrowed<'_>, core::ptr::non_null::NonNull<cranelisp_intrinsics::trace_format::DisplayDescriptor>)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_exit_float(f64)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_exit_int(i64)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_name(cranelisp_intrinsics::handle::Owned) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_nanos(cranelisp_intrinsics::handle::Owned) -> i64
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_param_bool(bool)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_param_described(cranelisp_intrinsics::handle::Borrowed<'_>, core::ptr::non_null::NonNull<cranelisp_intrinsics::trace_format::DisplayDescriptor>)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_param_float(f64)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_param_int(i64)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_params(cranelisp_intrinsics::handle::Owned) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_restore_got(*mut *const u8, cranelisp_intrinsics::trace::SavedGot)
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_result(cranelisp_intrinsics::handle::Owned) -> cranelisp_intrinsics::handle::Owned
+#[no_mangle] pub c fn cranelisp_intrinsics::trace::cranelisp_trace_swap_got(cranelisp_intrinsics::trace::TraceForm, *mut *const u8, usize, *const u32, *const *const u8, *mut *const u8) -> cranelisp_intrinsics::trace::SavedGot
 pub mod cranelisp_intrinsics::trace_format
 #[repr(i32)] pub enum cranelisp_intrinsics::trace_format::DescriptorKind
 pub cranelisp_intrinsics::trace_format::DescriptorKind::Adt = 6
@@ -185,6 +193,7 @@ pub cranelisp_intrinsics::trace_format::DescriptorKind::Bool = 1
 pub cranelisp_intrinsics::trace_format::DescriptorKind::Float = 2
 pub cranelisp_intrinsics::trace_format::DescriptorKind::Fn = 4
 pub cranelisp_intrinsics::trace_format::DescriptorKind::Int = 0
+pub cranelisp_intrinsics::trace_format::DescriptorKind::Io = 8
 pub cranelisp_intrinsics::trace_format::DescriptorKind::String = 3
 pub cranelisp_intrinsics::trace_format::DescriptorKind::TypeVar = 7
 pub cranelisp_intrinsics::trace_format::DescriptorKind::Vec = 5
@@ -195,24 +204,27 @@ pub cranelisp_intrinsics::trace_format::DisplayDescriptor::child0_off: i32
 pub cranelisp_intrinsics::trace_format::DisplayDescriptor::ctors_off: i32
 pub cranelisp_intrinsics::trace_format::DisplayDescriptor::kind: i32
 pub cranelisp_intrinsics::trace_format::DisplayDescriptor::name_off: i32
-#[no_mangle] pub c fn cranelisp_intrinsics::trace_format::cranelisp_trace_format(i64, i64) -> i64
 pub mod cranelisp_intrinsics::vec_runtime
 pub const cranelisp_intrinsics::vec_runtime::CAP_OFFSET: usize
 pub const cranelisp_intrinsics::vec_runtime::DATA_PTR_OFFSET: usize
 pub const cranelisp_intrinsics::vec_runtime::LEN_OFFSET: usize
 pub const cranelisp_intrinsics::vec_runtime::PAYLOAD_SIZE: usize
-#[export_name = "runtime/vec_drop"] pub c fn cranelisp_intrinsics::vec_runtime::vec_drop(i64, i64)
-#[export_name = "runtime/vec_new"] pub c fn cranelisp_intrinsics::vec_runtime::vec_new(i64) -> i64
-#[export_name = "vec-push-copy"] pub c fn cranelisp_intrinsics::vec_runtime::vec_push_copy(i64, i64, i64) -> i64
-#[export_name = "vec-push-grow"] pub c fn cranelisp_intrinsics::vec_runtime::vec_push_grow(i64, i64) -> i64
-#[export_name = "vec-set-copy"] pub c fn cranelisp_intrinsics::vec_runtime::vec_set_copy(i64, i64, i64, i64) -> i64
-pub unsafe fn cranelisp_intrinsics::vec_runtime::vec_strings_from_owned(alloc::vec::Vec<i64>) -> i64
-pub unsafe fn cranelisp_intrinsics::vec_runtime::with_vec_strings<R>(i64, impl core::ops::function::FnOnce(&[i64]) -> R) -> R
+#[export_name = "runtime/vec_drop_counted"] pub c fn cranelisp_intrinsics::vec_runtime::vec_drop_counted(i64, cranelisp_intrinsics::vec_runtime::ElemFn)
+#[export_name = "runtime/vec_drop_scalar"] pub c fn cranelisp_intrinsics::vec_runtime::vec_drop_scalar(i64)
+#[export_name = "runtime/vec_new"] pub c fn cranelisp_intrinsics::vec_runtime::vec_new(usize) -> cranelisp_intrinsics::handle::Owned
+#[export_name = "vec-push-copy-counted"] pub c fn cranelisp_intrinsics::vec_runtime::vec_push_copy_counted(cranelisp_intrinsics::handle::Borrowed<'_>, cranelisp_intrinsics::handle::Owned, cranelisp_intrinsics::vec_runtime::ElemFn) -> cranelisp_intrinsics::handle::Owned
+#[export_name = "vec-push-copy-scalar"] pub c fn cranelisp_intrinsics::vec_runtime::vec_push_copy_scalar(cranelisp_intrinsics::handle::Borrowed<'_>, i64) -> cranelisp_intrinsics::handle::Owned
+#[export_name = "vec-push-grow"] pub c fn cranelisp_intrinsics::vec_runtime::vec_push_grow(cranelisp_intrinsics::handle::Owned, i64) -> cranelisp_intrinsics::handle::Owned
+#[export_name = "vec-set-copy-counted"] pub c fn cranelisp_intrinsics::vec_runtime::vec_set_copy_counted(cranelisp_intrinsics::handle::Borrowed<'_>, usize, cranelisp_intrinsics::handle::Owned, cranelisp_intrinsics::vec_runtime::ElemFn) -> cranelisp_intrinsics::handle::Owned
+#[export_name = "vec-set-copy-scalar"] pub c fn cranelisp_intrinsics::vec_runtime::vec_set_copy_scalar(cranelisp_intrinsics::handle::Borrowed<'_>, usize, i64) -> cranelisp_intrinsics::handle::Owned
+pub unsafe fn cranelisp_intrinsics::vec_runtime::vec_strings_from_owned(alloc::vec::Vec<cranelisp_intrinsics::handle::Owned>) -> cranelisp_intrinsics::handle::Owned
+pub unsafe fn cranelisp_intrinsics::vec_runtime::with_vec_strings<R>(cranelisp_intrinsics::handle::Borrowed<'_>, impl for<'e> core::ops::function::FnOnce(&'e [cranelisp_intrinsics::handle::Borrowed<'e>]) -> R) -> R
+pub type cranelisp_intrinsics::vec_runtime::ElemFn = fn(i64) -> i64
 pub struct cranelisp_intrinsics::IntrinsicEntry
-pub cranelisp_intrinsics::IntrinsicEntry::has_return: bool
 pub cranelisp_intrinsics::IntrinsicEntry::name: &'static str
-pub cranelisp_intrinsics::IntrinsicEntry::param_count: usize
+pub cranelisp_intrinsics::IntrinsicEntry::params: &'static [cranelisp_intrinsics::catalog::AbiClass]
 pub cranelisp_intrinsics::IntrinsicEntry::ptr: *const u8
+pub cranelisp_intrinsics::IntrinsicEntry::result: core::option::Option<cranelisp_intrinsics::catalog::AbiClass>
 pub fn cranelisp_intrinsics::alloc_count() -> usize
 pub fn cranelisp_intrinsics::alloc_with_rc(usize) -> *mut u8
 pub fn cranelisp_intrinsics::bytes_current() -> usize

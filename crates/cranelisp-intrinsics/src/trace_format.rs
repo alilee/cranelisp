@@ -1,34 +1,31 @@
-//! The codegen-baked **value formatter** for `(trace ...)` (the
-//! `DisplayDescriptor` ABI + [`cranelisp_trace_format`](crate::trace_format::cranelisp_trace_format)).
+//! The codegen-baked **value formatter** for `(trace ...)`: the
+//! `DisplayDescriptor` ABI and the walk that renders a value by it.
 //!
-//! Split out of `trace.rs` (HIGH-3, FIXME 0370). Its descriptor walk is the one
-//! self-contained, *pure* protocol in the trace machinery: a walk of a
-//! backend-baked descriptor blob against a runtime heap value, with no
-//! symbol-table access and no thread-local state (BC §4b invariant 12). The
-//! extern entry adds one read, the trace role, and formats only for the
-//! recording thread.
+//! The walk reads a backend-baked descriptor blob against a runtime heap value,
+//! with no symbol-table access and no thread-local state (BC §4b invariant 12).
+//! Its callers are the trace entries in [`crate::trace`], which call it only on
+//! the recording thread. The per-kind scalar formatters here are the ones those
+//! entries use for `Int`, `Float` and `Bool` values, so a scalar renders the
+//! same as a root, an argument or a field.
 //!
 //! # DisplayDescriptor — the codegen-baked, self-contained value-render contract
 //!
-//! This is the cross-crate ABI between backend (the emitter — FIXME 0255) and
-//! intrinsics (the reader —
-//! [`cranelisp_trace_format`](crate::trace_format::cranelisp_trace_format),
-//! below). Backend bakes one descriptor tree per traced param/result;
-//! `cranelisp_trace_format` walks it against the runtime heap value with ZERO
-//! symbol-table access and NO thread-local state. The full layout contract is
-//! documented on the types below — read it before touching either side.
+//! This is the cross-crate ABI between backend (the emitter) and intrinsics
+//! (the reader). Backend bakes one descriptor tree per traced value's static
+//! type. The full layout contract is documented on the types below — read it
+//! before touching either side.
 
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use crate::alloc::HeapAdt;
-use crate::heap_string::alloc_string;
+use crate::handle::Borrowed;
 
 /// Kind tag for a [`DisplayDescriptor`] (the `kind` field, an `i32`).
 ///
 /// One discriminant per renderable value shape, mirroring `int`'s
 /// `format_field_value` match. The numeric values are part of the cross-crate
 /// ABI — backend bakes these integers; do not renumber without a coordinated
-/// backend change (FIXME 0255).
+/// backend change (`design/arch/tracing.md` §3.4).
 ///
 /// # ABI: stable discriminants
 /// `#[repr(i32)]` so the discriminant is a fixed-width field backend can emit
@@ -44,7 +41,7 @@ pub enum DescriptorKind {
     Float = 2,
     /// Quoted string (`"…"`). Value is a `HeapString` pointer. No children.
     String = 3,
-    /// `<closure>`. No children, no payload.
+    /// `#closure`. No children, no payload.
     Fn = 4,
     /// `[e1 e2 …]`. Exactly ONE child descriptor (the element renderer);
     /// `child0` is its self-relative offset. Value is a `HeapVec` pointer.
@@ -57,6 +54,8 @@ pub enum DescriptorKind {
     /// should not hit this (backend bakes the substituted concrete descriptor);
     /// it exists as a defensive default. No children.
     TypeVar = 7,
+    /// `#io`: a nested `IO` value. No children, no payload read.
+    Io = 8,
 }
 
 /// One node in a baked display descriptor (the `#[repr(C)]` cross-crate ABI).
@@ -73,7 +72,7 @@ pub enum DescriptorKind {
 /// embedded as an `iconst`) and object mode (a `.rodata` data symbol, one
 /// relocation for the wrapper's reference to the blob root). This is the single
 /// encoding `/arch` blessed (`tracing.md` §3.4 "arena blob with offset-relative
-/// child links"). `cranelisp_trace_format` receives a pointer to ONE
+/// child links"). The walk receives a pointer to ONE
 /// `DisplayDescriptor` record (the blob root for that value) and follows the
 /// self-relative offsets to reach children/strings/ctor-tables.
 ///
@@ -123,7 +122,7 @@ pub enum DescriptorKind {
 /// # Lifetime
 ///
 /// Descriptors are program-lifetime (JIT: leaked; object: static `.rodata`),
-/// never freed. `cranelisp_trace_format` only reads them.
+/// never freed. The walk only reads them.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DisplayDescriptor {
@@ -176,48 +175,38 @@ unsafe fn read_blob_str<'a>(ptr: *const i32) -> &'a str {
 
 // ── The pure descriptor-driven formatter ───────────────────────────────────────
 
-/// Format a runtime value as a cranelisp heap String, driven entirely by a
-/// backend-baked [`DisplayDescriptor`], for the thread that records a trace.
-///
-/// `value` is the runtime value (an `i64` scalar or a heap pointer);
-/// `descriptor_ptr` is a `*const DisplayDescriptor` (the blob root for this
-/// value's static type).
-///
-/// On the thread holding the trace role, returns a fresh heap `String`
-/// (alloc-base pointer, RC=1), the shape `alloc_string` produces. On any other
-/// thread, returns `0` and allocates nothing: a wrapper reached outside the
-/// trace's extent records nothing, so its formatted words would have no
-/// consumer. A caller must accept `0`; the emitted wrapper passes the word to
-/// [`crate::trace::cranelisp_trace_enter`] or
-/// [`crate::trace::cranelisp_trace_exit`], which ignore it off that thread.
-///
-/// **Purity (BC §4b invariant 12).** The descriptor walk behind this entry
-/// performs no symbol-table access and holds no thread-local state; the entry
-/// alone reads the trace role. Everything the walk needs (ADT constructor
-/// names, field layouts, single-ctor suppression) is baked into the descriptor
-/// at codegen, and it reuses only the heap-layout reads intrinsics owns.
-///
-/// Arity is `(2, true)` — backend's `declare_trace_extern("cranelisp_trace_format",
-/// 2, true)` is unchanged.
-#[unsafe(no_mangle)]
-pub extern "C" fn cranelisp_trace_format(value: i64, descriptor_ptr: i64) -> i64 {
-    if !crate::trace::this_thread_records() {
-        return 0;
-    }
-    alloc_string(format_with_descriptor(value, descriptor_ptr).as_bytes()) as i64
+/// Render an `Int` (§12.9).
+pub(crate) fn render_int(value: i64) -> String {
+    format!("{value}")
 }
 
-/// The pure descriptor walk behind [`cranelisp_trace_format`]: render `value`
-/// by the descriptor at `descriptor_ptr`, or bare when there is none.
-pub(crate) fn format_with_descriptor(value: i64, descriptor_ptr: i64) -> String {
-    if descriptor_ptr == 0 {
-        // Defensive: no descriptor -> bare value.
-        format!("{value}")
-    } else {
-        // SAFETY: backend guarantees descriptor_ptr is a valid blob-root
-        // DisplayDescriptor for the static type of `value`.
-        unsafe { render_value(value, descriptor_ptr as *const DisplayDescriptor) }
-    }
+/// Render a `Float` (§12.9): `d.d`, with a mandatory `.0`.
+pub(crate) fn render_float(value: f64) -> String {
+    let s = format!("{value}");
+    if s.contains('.') { s } else { format!("{s}.0") }
+}
+
+/// Render a `Bool` (§12.9).
+pub(crate) fn render_bool(value: bool) -> String {
+    if value { "true" } else { "false" }.to_string()
+}
+
+/// Render `value` by the backend-baked descriptor for its static type.
+///
+/// **Purity (BC §4b invariant 12).** The walk performs no symbol-table access
+/// and holds no thread-local state. Everything it needs (ADT constructor names,
+/// field layouts, single-ctor suppression) is baked into the descriptor at
+/// codegen, and it reuses only the heap-layout reads intrinsics owns.
+///
+/// # Safety
+/// `descriptor` must be the root of a valid descriptor blob for the static type
+/// of `value`, and `value` must borrow a live value of that type.
+pub(crate) unsafe fn render_described(
+    value: Borrowed<'_>,
+    descriptor: NonNull<DisplayDescriptor>,
+) -> String {
+    // SAFETY: the caller's contract.
+    unsafe { render_value(value, descriptor.as_ptr()) }
 }
 
 /// Render `value` per `desc` to a Rust `String` (no `:Type` prefix).
@@ -226,36 +215,28 @@ pub(crate) fn format_with_descriptor(value: i64, descriptor_ptr: i64) -> String 
 /// `desc` must point to a valid [`DisplayDescriptor`] blob root, and `value`
 /// must be consistent with that descriptor's kind (scalar or the right heap
 /// shape).
-unsafe fn render_value(value: i64, desc: *const DisplayDescriptor) -> String {
+unsafe fn render_value(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> String {
     let kind = unsafe { (*desc).kind };
+    let word = value.raw_for_read();
     match kind {
-        k if k == DescriptorKind::Int as i32 => format!("{value}"),
-        k if k == DescriptorKind::Bool as i32 => {
-            if value != 0 {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        k if k == DescriptorKind::Float as i32 => {
-            let f = f64::from_bits(value as u64);
-            let s = format!("{f}");
-            if s.contains('.') { s } else { format!("{s}.0") }
-        }
+        k if k == DescriptorKind::Int as i32 => render_int(word),
+        k if k == DescriptorKind::Bool as i32 => render_bool(word != 0),
+        k if k == DescriptorKind::Float as i32 => render_float(f64::from_bits(word as u64)),
         k if k == DescriptorKind::String as i32 => {
-            if value == 0 || (value as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD {
-                format!("<invalid-string:{value}>")
+            if word == 0 || (word as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD {
+                format!("<invalid-string:{word}>")
             } else {
-                // SAFETY: value is a heap HeapString pointer (guarded above).
+                // SAFETY: the value is a live HeapString (guarded above).
                 let s = unsafe { crate::heap_string::read_string_as_str(value) };
                 format!("\"{s}\"")
             }
         }
-        k if k == DescriptorKind::Fn as i32 => "<closure>".to_string(),
+        k if k == DescriptorKind::Fn as i32 => "#closure".to_string(),
+        k if k == DescriptorKind::Io as i32 => "#io".to_string(),
         k if k == DescriptorKind::Vec as i32 => unsafe { render_vec(value, desc) },
         k if k == DescriptorKind::Adt as i32 => unsafe { render_adt(value, desc) },
         // TypeVar (residual) and any unknown kind: bare value fallback.
-        _ => format!("{value}"),
+        _ => render_int(word),
     }
 }
 
@@ -263,32 +244,35 @@ unsafe fn render_value(value: i64, desc: *const DisplayDescriptor) -> String {
 ///
 /// # Safety
 /// `desc.kind == Vec`; `value` is a `HeapVec` pointer or nullary.
-unsafe fn render_vec(value: i64, desc: *const DisplayDescriptor) -> String {
-    if value == 0 || (value as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD {
+unsafe fn render_vec(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> String {
+    let word = value.raw_for_read();
+    if word == 0 || (word as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD {
         return "[]".to_string();
     }
-    let base = value as *const u8;
+    let base = word as *const u8;
     // SAFETY: value is a heap HeapVec pointer (guarded above).
     let len = unsafe { *(base.add(crate::vec_runtime::LEN_OFFSET) as *const i64) } as usize;
     if len == 0 {
         return "[]".to_string();
     }
-    let data_ptr = unsafe { *(base.add(crate::vec_runtime::DATA_PTR_OFFSET) as *const *const i64) };
+    let data_ptr =
+        unsafe { *(base.add(crate::vec_runtime::DATA_PTR_OFFSET) as *const *const Borrowed<'_>) };
     if data_ptr.is_null() {
         return "[]".to_string();
     }
+    // SAFETY: the borrowed Vec keeps its `len` initialized element words live;
+    // `Borrowed` is a transparent word.
+    let elements = unsafe { std::slice::from_raw_parts(data_ptr, len) };
     // Resolve the element child descriptor (self-relative from child0_off).
     let child0_field = unsafe { ptr::addr_of!((*desc).child0_off) };
     let elem_desc: Option<*const DisplayDescriptor> = unsafe { follow_self_rel(child0_field) };
-    let mut elems = Vec::with_capacity(len);
-    for i in 0..len {
-        let elem_val = unsafe { *data_ptr.add(i) };
-        let formatted = match elem_desc {
-            Some(ed) => unsafe { render_value(elem_val, ed) },
-            None => format!("{elem_val}"),
-        };
-        elems.push(formatted);
-    }
+    let elems: Vec<String> = elements
+        .iter()
+        .map(|&elem| match elem_desc {
+            Some(ed) => unsafe { render_value(elem, ed) },
+            None => render_int(elem.raw_for_read()),
+        })
+        .collect();
     format!("[{}]", elems.join(" "))
 }
 
@@ -299,7 +283,8 @@ unsafe fn render_vec(value: i64, desc: *const DisplayDescriptor) -> String {
 ///
 /// # Safety
 /// `desc.kind == Adt`; `value` is a nullary tag or a `HeapAdt` pointer.
-unsafe fn render_adt(value: i64, desc: *const DisplayDescriptor) -> String {
+unsafe fn render_adt(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> String {
+    let word = value.raw_for_read();
     // Type name (for the Type.Ctor prefix). May be absent defensively.
     let name_field = unsafe { ptr::addr_of!((*desc).name_off) };
     let type_name: &str = match unsafe { follow_self_rel::<i32>(name_field) } {
@@ -311,7 +296,7 @@ unsafe fn render_adt(value: i64, desc: *const DisplayDescriptor) -> String {
     let ctors_field = unsafe { ptr::addr_of!((*desc).ctors_off) };
     let Some(ctab) = (unsafe { follow_self_rel::<i32>(ctors_field) }) else {
         // No ctor table -> bare value fallback.
-        return format!("{value}");
+        return render_int(word);
     };
     // CtorTable: [ n_ctors:i32 | single_match:i32 | CtorEntry[n] ]
     let n_ctors = unsafe { *ctab } as usize;
@@ -319,11 +304,11 @@ unsafe fn render_adt(value: i64, desc: *const DisplayDescriptor) -> String {
     // CtorEntry stride = 4 i32s (tag, n_fields, name_off, fields_off).
     let entries_base = unsafe { ctab.add(2) };
 
-    let is_nullary = (value as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD;
+    let is_nullary = (word as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD;
     let runtime_tag: i64 = if is_nullary {
-        value
+        word
     } else {
-        unsafe { *((value as *const u8).add(HeapAdt::TAG_OFFSET as usize) as *const i64) }
+        unsafe { *((word as *const u8).add(HeapAdt::TAG_OFFSET as usize) as *const i64) }
     };
 
     // Find the CtorEntry whose tag matches.
@@ -368,11 +353,11 @@ unsafe fn render_adt(value: i64, desc: *const DisplayDescriptor) -> String {
         // field's child DisplayDescriptor.
         let off_field = unsafe { field_offs.add(i) };
         let field_desc: Option<*const DisplayDescriptor> = unsafe { follow_self_rel(off_field) };
-        let field_val =
-            unsafe { *((value as *const u8).add(HeapAdt::field_offset(i) as usize) as *const i64) };
+        // SAFETY: a data constructor's value holds `n_fields` field words.
+        let field = unsafe { value.field(HeapAdt::field_offset(i) as usize) };
         let s = match field_desc {
-            Some(fd) => unsafe { render_value(field_val, fd) },
-            None => format!("{field_val}"),
+            Some(fd) => unsafe { render_value(field, fd) },
+            None => render_int(field.raw_for_read()),
         };
         field_strs.push(s);
     }

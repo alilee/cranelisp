@@ -14,7 +14,7 @@
 //!   +32  thunk: i64        (closure pointer — zero-arg thunk)
 //! ```
 //!
-//! Only the RC offset is shared with the backend. A thunk's runtime panic ends
+//! Only the RC offset is shared with the backend. A fault in a thunk ends
 //! the process on the thread running the thunk, so a cell never carries one
 //! (`design/intrinsics/process-lifecycle.md` §1.3).
 //!
@@ -29,11 +29,12 @@
 
 use std::cell::Cell;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 use cranelisp_types::HeapHeader;
 
 use crate::alloc::{HeapClosure, alloc_with_rc, dealloc};
+use crate::handle::{Borrowed, Owned};
 use crate::runtime_switches::{self, Switch};
 
 // ── Spark-stats profiling instrumentation (CRANELISP_SPARK_STATS=1) ──────────
@@ -41,7 +42,7 @@ use crate::runtime_switches::{self, Switch};
 // (S104 Wave 0; measurement rules in `design/backend/lenient-eval.md` §2.8.7). Gated behind
 // an env var; **zero cost when off** — the hot paths read a single `LazyLock`
 // bool and skip every counter (no atomics executed when disabled), matching the
-// `CRANELISP_NO_LENIENT` / `SPARK_BUDGET` idioms. Origin: S103 FIXME-0534.
+// `CRANELISP_NO_LENIENT` / `SPARK_BUDGET` idioms.
 static SPARK_SPAWNS: AtomicU64 = AtomicU64::new(0);
 static FORCE_CALLS: AtomicU64 = AtomicU64::new(0);
 static FORCE_FASTPATH_RESOLVED: AtomicU64 = AtomicU64::new(0);
@@ -176,7 +177,7 @@ const WAIT_SLEEP: std::time::Duration = std::time::Duration::from_micros(50);
 /// IVar/thunk: a granted batch of `n` permits commits `n` spawns (the lenient
 /// arm); an over-budget reject commits zero (the direct arm — no allocation).
 /// Each spawned spark releases exactly one permit on completion via
-/// [`InFlightGuard`]'s drop, so `reserve(n)` ↔ `n` spawns ↔ `n` guard drops is
+/// [`SparkTask`]'s drop, so `reserve(n)` ↔ `n` spawns ↔ `n` guard drops is
 /// balanced by construction. This bounds *total* in-flight sparks (and thus
 /// IVar/thunk allocation) to `O(cap)` regardless of recursion depth, restoring
 /// the never-slower-than-serial floor for over-sparking shapes (e.g. naive
@@ -192,7 +193,7 @@ const WAIT_SLEEP: std::time::Duration = std::time::Duration::from_micros(50);
 static IN_FLIGHT_SPARKS: AtomicIsize = AtomicIsize::new(0);
 
 /// The **saturation-shaped spark gate** toggle (`CRANELISP_SATURATION_GATE=1`,
-/// Sprint 99 Wave 1c measurement spike, FIXME 0459).
+/// `design/backend/lenient-eval.md` §3.6.1).
 ///
 /// **OFF by default** — a measurement spike under ablation, not yet default-on.
 /// When unset the create-gate cap stays at the pre-S99 `4 × threads` static
@@ -302,19 +303,63 @@ fn budget_grants(cur: isize, n: isize, cap: isize) -> bool {
     cur + n <= cap
 }
 
-/// RAII release of one [`IN_FLIGHT_SPARKS`] permit. Placed at the top of the
-/// spawned rayon closure so the permit reserved by the create-gate's
-/// [`spark_budget_try_reserve`] is released exactly once per spark — even on a
-/// Rust unwind (an allocation failure or internal bug), not just on normal
-/// completion. A *leaked* permit is the dangerous direction: it would
-/// permanently lower the effective budget, drifting the system toward
-/// permanent-direct (silent serial degradation no test would obviously catch).
-/// See `design/backend/lenient-eval.md` §3.6 "Release accounting".
-struct InFlightGuard;
+/// The number of spark tasks alive in the process: spawned or about to be, and
+/// not yet ended (`design/intrinsics/process-lifecycle.md` §3.2). Only
+/// [`SparkTask`] moves it. Distinct from [`IN_FLIGHT_SPARKS`], a scheduling
+/// budget whose balance depends on emitted code.
+static LIVE_SPARK_TASKS: AtomicUsize = AtomicUsize::new(0);
 
-impl Drop for InFlightGuard {
+/// One spark task's life. Constructed before the spawn and moved into the
+/// spawned closure, which drops it last, after every free the task makes; a
+/// closure dropped without running drops it too.
+///
+/// The drop releases the task's [`IN_FLIGHT_SPARKS`] permit, reserved by the
+/// create-gate's [`spark_budget_try_reserve`], exactly once, even on a Rust
+/// unwind: a leaked permit would silently drift the budget toward serial
+/// (`design/backend/lenient-eval.md` §3.6 "Release accounting"). It then ends
+/// the task's count in [`LIVE_SPARK_TASKS`], so a reader that sees the count
+/// fall sees every free the task made.
+struct SparkTask {
+    _counted: (),
+}
+
+impl SparkTask {
+    fn begin() -> Self {
+        LIVE_SPARK_TASKS.fetch_add(1, Ordering::SeqCst);
+        SparkTask { _counted: () }
+    }
+}
+
+impl Drop for SparkTask {
     fn drop(&mut self) {
         IN_FLIGHT_SPARKS.fetch_sub(1, Ordering::SeqCst);
+        LIVE_SPARK_TASKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Return once no spark task is live anywhere in the process
+/// (`design/intrinsics/process-lifecycle.md` §3.3). A process that never
+/// sparked pays one load.
+///
+/// Must not be called from a spark task or a `rayon` worker: such a caller
+/// would wait on its own task, or hold the worker a task needs to end.
+pub(crate) fn await_no_live_spark_tasks() {
+    let mut waits: u32 = 0;
+    while LIVE_SPARK_TASKS.load(Ordering::SeqCst) != 0 {
+        waits = waits.saturating_add(1);
+        back_off(waits);
+    }
+}
+
+/// One wait step of the escalating schedule, for the `waits`-th wait: spin,
+/// then yield, then a capped short sleep ([`IVAR_SPIN`]).
+fn back_off(waits: u32) {
+    if waits <= WAIT_SPIN_BURST {
+        std::hint::spin_loop();
+    } else if waits <= WAIT_SPIN_BURST + WAIT_YIELD_BURST {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(WAIT_SLEEP);
     }
 }
 
@@ -345,7 +390,7 @@ impl Drop for InFlightGuard {
 // *concurrent* in-flight sparks (memory footprint = `O(cap)`) but **permits
 // recycle**: when a strand completes it frees a permit and the next recursive
 // node grabs it and sparks again, so *total* spawn count over a recursion stays
-// `O(nodes)` — the 0534 scheduler overhead. The cap is the wrong lever for spawn
+// `O(nodes)` — a scheduler overhead. The cap is the wrong lever for spawn
 // *rate*. The depth cutoff collapses it structurally: once a strand descends past
 // `MAX_DEPTH` its whole remaining subtree runs sequentially with no nested
 // sparking, so total spawns stay `~2^MAX_DEPTH = O(cores)`.
@@ -382,7 +427,7 @@ thread_local! {
 /// (a create-gate declined because [`IN_FLIGHT_SPARKS`] is at the cap, not because
 /// the depth allowance is spent) direct-calls its child at the SAME fork-depth. A
 /// deep recursion (e.g. F5's `fib`) that gets budget-inlined at a shallow depth
-/// then re-sparks via permit-recycle at that shallow depth — the 0534 spawn
+/// then re-sparks via permit-recycle at that shallow depth — a spawn
 /// explosion — once the fan-out approaches the concurrent cap and the depth cutoff
 /// no longer bites first. Keeping `2^D ≤ n` (fan-out well under the `2n` cap) makes
 /// the depth cutoff bite *before* budget pressure, so a deep recursion collapses to
@@ -486,12 +531,12 @@ impl Drop for SparkDepthGuard {
 /// Try to reserve `n` permits for the `n` sparkable arguments/bindings of one
 /// backend create-gate site (`design/backend/lenient-eval.md` §3.6.1).
 ///
-/// Returns `1` if the **whole** batch was granted — the caller MUST then
-/// create+spark exactly `n` IVars, each of which releases one permit on
-/// completion via `InFlightGuard`'s drop. Returns `0` if over budget — the
+/// Returns `true` if the **whole** batch was granted — the caller MUST then
+/// create+spark exactly `n` IVars, each of which releases one permit when its
+/// spark task ends. Returns `false` if over budget — the
 /// caller MUST take the direct arm and allocate nothing.
 ///
-/// Also returns `0`, reserving nothing, while the calling thread holds the
+/// Also returns `false`, reserving nothing, while the calling thread holds the
 /// trace role: evaluation inside a trace's dynamic extent is sequential
 /// (spec §4.12.2). Other threads keep their parallelism.
 ///
@@ -503,7 +548,7 @@ impl Drop for SparkDepthGuard {
 /// rejects ⇒ every site takes the direct arm (≡ fully serial at the runtime
 /// layer). SeqCst throughout (Decision 13).
 #[unsafe(export_name = "cranelisp_spark_budget_try_reserve")]
-pub extern "C" fn spark_budget_try_reserve(n: i64) -> i64 {
+pub extern "C" fn spark_budget_try_reserve(n: usize) -> bool {
     let cap = *SPARK_BUDGET as isize;
     let n = n as isize;
     let stats = spark_stats_enabled();
@@ -511,7 +556,7 @@ pub extern "C" fn spark_budget_try_reserve(n: i64) -> i64 {
         if stats {
             SPARK_TRACE_DECLINES.fetch_add(1, Ordering::Relaxed);
         }
-        return 0;
+        return false;
     }
     // Structural hierarchical decline — depth-allowance form (§2.8.4, gate G3,
     // Wave 2e): if this thread's spark-nesting depth has reached MAX_DEPTH, every
@@ -526,14 +571,14 @@ pub extern "C" fn spark_budget_try_reserve(n: i64) -> i64 {
         if stats {
             SPARK_SERIAL_CONTINUES.fetch_add(1, Ordering::Relaxed);
         }
-        return 0;
+        return false;
     }
     // Fast reject (the common case under explosion): a single load, no RMW.
     if !budget_grants(IN_FLIGHT_SPARKS.load(Ordering::SeqCst), n, cap) {
         if stats {
             SPARK_SERIAL_CONTINUES.fetch_add(1, Ordering::Relaxed);
         }
-        return 0;
+        return false;
     }
     // Commit the whole batch atomically (CAS loop) — all-or-nothing.
     loop {
@@ -542,13 +587,13 @@ pub extern "C" fn spark_budget_try_reserve(n: i64) -> i64 {
             if stats {
                 SPARK_SERIAL_CONTINUES.fetch_add(1, Ordering::Relaxed);
             }
-            return 0;
+            return false;
         }
         if IN_FLIGHT_SPARKS
             .compare_exchange(cur, cur + n, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            return 1;
+            return true;
         }
     }
 }
@@ -564,15 +609,10 @@ const RC_OFFSET: isize = HeapHeader::RC_OFFSET as isize;
 const CLOSURE_CODE_PTR_OFFSET: isize = HeapClosure::CODE_PTR_OFFSET as isize;
 const CLOSURE_DROP_GLUE_OFFSET: isize = HeapClosure::DROP_GLUE_PTR_OFFSET as isize;
 
-/// Allocate an IVar cell. Sets state=PENDING, stores the thunk pointer.
-/// Returns the base pointer.
-///
-/// The thunk is a zero-arg Cranelisp closure with HeapClosure layout.
-///
-/// # Safety
-/// `thunk` must be a valid base pointer to a HeapClosure with rc > 0.
+/// Allocate an IVar cell, PENDING, that takes `thunk`, a zero-argument
+/// closure. Returns the fresh cell, owned by the caller.
 #[unsafe(export_name = "cranelisp_ivar_create")]
-pub extern "C" fn ivar_create(thunk: i64) -> i64 {
+pub extern "C" fn ivar_create(thunk: Owned) -> Owned {
     // 24 bytes payload: state(8) + value(8) + thunk(8); with the 16-byte
     // header, 40 bytes total.
     let base = alloc_with_rc(24);
@@ -581,9 +621,11 @@ pub extern "C" fn ivar_create(thunk: i64) -> i64 {
     unsafe {
         *((base as isize + STATE_OFFSET) as *mut i64) = PENDING;
         *((base as isize + VALUE_OFFSET) as *mut i64) = 0;
-        *((base as isize + THUNK_OFFSET) as *mut i64) = thunk;
+        *((base as isize + THUNK_OFFSET) as *mut i64) = thunk.into_raw();
     }
-    base as i64
+    // SAFETY: `alloc_with_rc` returned the cell with rc 1, whose one reference
+    // this handle adopts.
+    unsafe { Owned::from_abi(base as i64) }
 }
 
 /// Increment the IVar's RC and submit a force-and-dec task to the rayon
@@ -595,12 +637,11 @@ pub extern "C" fn ivar_create(thunk: i64) -> i64 {
 /// [`spark_budget_try_reserve`] check emitted *before* the IVar was even
 /// allocated. By the time `ivar_spark` runs, the lenient arm has been chosen, so
 /// the only correct action is to spawn. The spawn task releases its one reserved
-/// spark-budget permit on completion (or unwind) via `InFlightGuard`'s drop.
-///
-/// # Safety
-/// `ivar` must be a valid base pointer to an IVar with rc > 0.
+/// spark-budget permit when the task ends, on completion or unwind.
+/// `cell` must borrow a live IVar.
 #[unsafe(export_name = "cranelisp_ivar_spark")]
-pub extern "C" fn ivar_spark(ivar: i64) -> i64 {
+pub extern "C" fn ivar_spark(cell: Borrowed<'_>) -> i64 {
+    let ivar = cell.raw_for_read();
     // Inc RC — the spark task holds a reference.
     //
     // Deliberate, owned divergence from the blessed `rc::rc_inc` entry point
@@ -612,7 +653,7 @@ pub extern "C" fn ivar_spark(ivar: i64) -> i64 {
     // total order the fork-join correctness argument is verified against.
     // Demoting this one atomic to Release would break that invariant for no
     // benefit (one inc per spark, not a hot path). Per `/arch` ruling:
-    // FIXME 0397; `design/arch/bounded-contexts.md` §4b invariant 3 (table row
+    // `design/arch/bounded-contexts.md` §4b invariant 3 (table row
     // `ivar.rs::ivar_spark` — KEEP SeqCst). Do NOT route this through `rc_inc`.
     // SAFETY: ivar is a valid base pointer; RC at offset 8 is an aligned i64.
     unsafe {
@@ -636,11 +677,11 @@ pub extern "C" fn ivar_spark(ivar: i64) -> i64 {
         0
     };
 
+    let task = SparkTask::begin();
     rayon::spawn(move || {
-        // Release the in-flight-spark reservation on normal completion OR on a
-        // Rust unwind (§3.6). Placed FIRST so its `drop` runs last, after the
-        // RC dec below — and runs even if anything in this closure unwinds.
-        let _in_flight_guard = InFlightGuard;
+        // Bound first so it drops last: after the cell release below, and on
+        // an unwind too.
+        let _task = task;
 
         // Restore the captured parent depth for the dynamic extent of this
         // dispatched spark (§2.8.4, gate G3, Wave 2e): the fresh worker rests at
@@ -651,7 +692,7 @@ pub extern "C" fn ivar_spark(ivar: i64) -> i64 {
         {
             let _depth_base = (*HIER_DECLINE_ON).then(|| SparkDepthGuard::enter_base(parent_depth));
             // Force the IVar (evaluate thunk if still PENDING).
-            ivar_force(ivar);
+            force_cell(ivar);
         }
 
         // Dec RC — spark task's reference is released.
@@ -690,10 +731,15 @@ pub extern "C" fn ivar_dealloc(ivar: i64) -> i64 {
 /// - If EVALUATING: spin-wait until RESOLVED.
 /// - If RESOLVED: return value immediately.
 ///
-/// # Safety
-/// `ivar` must be a valid base pointer to an IVar with rc > 0.
+/// `cell` must borrow a live IVar.
 #[unsafe(export_name = "cranelisp_ivar_force")]
-pub extern "C" fn ivar_force(ivar: i64) -> i64 {
+pub extern "C" fn ivar_force(cell: Borrowed<'_>) -> i64 {
+    force_cell(cell.raw_for_read())
+}
+
+/// The force of [`ivar_force`], on the cell's word: also run by a spark task,
+/// which holds its own reference to the cell.
+fn force_cell(ivar: i64) -> i64 {
     // SAFETY: ivar is a valid base pointer. state at offset 16 is an aligned i64.
     let state_ptr = unsafe { &*((ivar as isize + STATE_OFFSET) as *const AtomicI64) };
 
@@ -806,15 +852,8 @@ pub extern "C" fn ivar_force(ivar: i64) -> i64 {
                     std::hint::spin_loop();
                     continue;
                 }
-                // Escalating backoff: spin → yield → capped sleep.
                 waits = waits.saturating_add(1);
-                if waits <= WAIT_SPIN_BURST {
-                    std::hint::spin_loop();
-                } else if waits <= WAIT_SPIN_BURST + WAIT_YIELD_BURST {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(WAIT_SLEEP);
-                }
+                back_off(waits);
             }
         }
     }

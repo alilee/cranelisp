@@ -54,7 +54,7 @@ use crate::handle::Owned;
 use crate::heap_access;
 use crate::rc;
 // Vec layout authority — the blessed, `const _: () = assert!(…)`-locked offsets
-// (FIXME 0245). This module reads them; it does not restate them.
+// (`design/intrinsics/heap-layout.md` §1). This module reads them; it does not restate them.
 use crate::vec_runtime::{CAP_OFFSET, DATA_PTR_OFFSET, LEN_OFFSET};
 
 /// NULLARY_TAG_THRESHOLD as i64 for comparison with pointer values.
@@ -261,10 +261,8 @@ const SELECT_FIELDS: &[IoField] = &[IoField {
 }];
 
 // The raw `*(base + off)` primitive is `heap_access::{read_i64, write_i64}` —
-// the single mechanical owner (MED-1 / FIXME 0370 / 0850). This module used to
-// carry a private `read_i64` twin with a `usize` offset; it is deleted, and
-// every read below goes through the owner the crate's `AGENTS.md` already
-// declared. `heap_access` does NOT own the header layout (`HeapHeader`) nor the
+// the single mechanical owner (`design/intrinsics/diagnostic-modes.md` §9);
+// every read below goes through it. `heap_access` does NOT own the header layout (`HeapHeader`) nor the
 // Vec layout (`vec_runtime`) nor the consuming dec sequences (per-module by
 // design) — only the accessor.
 
@@ -288,11 +286,12 @@ fn owned_field(base: i64, offset: isize) -> Owned {
 unsafe fn atomic_dec_rc(ptr: i64) -> i64 {
     // A3 PREcheck (design §7.5): the env-gated seam validation runs FIRST — before
     // the `fetch_sub` below and before the always-on debug twin. This is the funnel
-    // every recursive drop-glue leaf routes through, so the 0633/0638 recursive-free
-    // seams inherit validation-before-mutation. Callers have already applied the
+    // every recursive drop-glue leaf routes through, so the recursive-free seams
+    // inherit validation-before-mutation. Callers have already applied the
     // nullary-tag guard. Off ⇒ one cached bool load (byte-identical-off).
     crate::diagnostics::seam_precheck(ptr, "atomic_dec_rc (drop glue)");
-    // FIXME 0494 localization: a dec of an already-freed (stale) heap pointer writes
+    // Stale-dec localization (A3, `design/intrinsics/diagnostic-modes.md` §5): a
+    // dec of an already-freed (stale) heap pointer writes
     // into reclaimed/reused memory (the atomic fetch_sub clobbers a smallbin chunk's
     // freelist pointer) — the UAF-write that surfaces later as `free(): chunks in
     // smallbin corrupted`. Validate liveness at the dec point so we abort AT the
@@ -333,7 +332,7 @@ unsafe fn atomic_dec_rc(ptr: i64) -> i64 {
     );
     // A3 release-gate (safety-invariants §5): the underflow half fires in the
     // release/`--link` lane too — this is the funnel every recursive drop-glue
-    // leaf routes through, so the 0633/0638 recursive-free seams inherit it.
+    // leaf routes through, so the recursive-free seams inherit it.
     // Under M2 scrub a stale dec reads a poisoned (wild-negative) rc.
     if crate::diagnostics::rc_check_release_enabled() && old <= 0 {
         crate::diagnostics::seam_hard_fail(&format!(
@@ -501,7 +500,7 @@ pub fn consume_vec_with(handle: Owned, elem_consume: fn(Owned)) {
     unsafe {
         let base = ptr as *mut u8;
         // Layout authority: `vec_runtime`'s locked offsets. Mechanical access:
-        // `heap_access`. Neither is restated here (0850).
+        // `heap_access`. Neither is restated here (`design/intrinsics/diagnostic-modes.md` §9).
         let len = heap_access::read_i64(ptr, LEN_OFFSET as isize);
         let cap = heap_access::read_i64(ptr, CAP_OFFSET as isize);
         let data = heap_access::read_i64(ptr, DATA_PTR_OFFSET as isize) as *mut i64;
@@ -516,7 +515,7 @@ pub fn consume_vec_with(handle: Owned, elem_consume: fn(Owned)) {
 
         // Free the data buffer (plain allocation, not tracked by alloc_with_rc)
         // through the SINGLE vec-data-buffer free path (Principle 7), so the debug
-        // untracked-buffer double-free guard sees this crossing too (FIXME 0494).
+        // untracked-buffer double-free guard sees this crossing too.
         crate::vec_runtime::free_data_buffer(data, cap, "consume_vec_with");
 
         alloc::dealloc(base);
@@ -783,25 +782,20 @@ pub fn consume_closure(handle: Owned) {
 mod tests;
 
 // ---------------------------------------------------------------------------
-// RC-balance harvest (FIXME 0129 — ports tests/legacy/rc_alloc_trace.rs)
+// RC balance (`design/intrinsics/ownership-and-disposal.md` §8)
 // ---------------------------------------------------------------------------
 //
-// Harvested from `tests/legacy/rc_alloc_trace.rs` (Sprint 64 quarantine,
-// FIXME 0129). The quarantined file's 38 `assert_rc_balanced` tests ran a
-// whole compiled program under `CRANELISP_RC_TRACE=1` and parsed stderr
-// alloc/free trace lines to assert the counter pair was balanced. That whole-
-// program path is the e2e tier (the language-observable "heap-using bodies run
-// cleanly" property is preserved in `tests/spec_12_runtime.rs`); the Rust-
-// internal slice 0129 names — "alloc count == dealloc count for every category
-// of heap value" at the runtime allocator — is ported HERE, where the counters
-// (`crate::alloc`) and the drop glue (this module) actually live.
+// "alloc count == dealloc count for every category of heap value", asserted at
+// the runtime allocator, where the counters (`crate::alloc`) and the drop glue
+// (this module) live. The language-observable property is the e2e tier's
+// (`tests/spec_12_runtime.rs`).
 //
 // These tests assemble each named heap-value category with the real runtime
 // alloc + the real drop-glue consumers, then assert EXACT parity through the
 // shared `assert_balanced` helper — the crate-internal analogue of the legacy
 // `assert_rc_balanced`. They are stronger than the legacy `>=` checks: a leak
 // (alloc without matching dealloc) OR a double-free (extra dealloc) fails the
-// equality. Representatives per FIXME 0129's invariant-cluster list:
+// equality. Representatives, one per heap-value category:
 //
 //   - ADT heap field freed with container (product + sum)         [rc_balance_adt_*]
 //   - String alloc/dealloc balance (via the Sexp/SList carriers)  [rc_balance_string_*]

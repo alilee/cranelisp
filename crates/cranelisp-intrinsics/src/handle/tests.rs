@@ -48,6 +48,9 @@ fn owner_drop_during_unrelated_unwind_does_not_double_panic() {
 fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
     let sources = production_sources();
 
+    // Entries receive their references as handles, so adoption at an entry is
+    // not a site here; what remains mints a fresh allocation or takes a field
+    // out of a node whose count reached zero.
     assert_eq!(
         token_sites(&sources, "Owned::from_abi"),
         expected(&[
@@ -55,37 +58,40 @@ fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
             ("drop.rs::owned_field", 1),
             ("handle.rs::Borrowed::to_owned", 1),
             ("handle.rs::test_owned", 1),
+            ("heap_string.rs::alloc_owned_string", 1),
             ("io.rs::ProducedValue::drop", 1),
             ("io.rs::TrampolineFrame::drop", 2),
             ("io.rs::call_continuation", 1),
-            ("io.rs::cranelisp_run_io", 1),
             ("io.rs::feed_continuation", 2),
             ("io.rs::read_bind_transition", 1),
+            ("ivar.rs::ivar_create", 1),
             ("panic.rs::cranelisp_run_program", 1),
-            ("reactor.rs::StateClosure::consume", 1),
+            ("reactor.rs::ForceState::release", 1),
             ("reactor.rs::supervised", 1),
+            ("trace.rs::alloc_adt", 1),
             ("trace.rs::consume_slist_of_string", 2),
             ("trace.rs::consume_slist_of_trace", 2),
             ("trace.rs::consume_trace_call", 4),
-            ("trace.rs::cranelisp_trace_children", 1),
-            ("trace.rs::cranelisp_trace_name", 1),
-            ("trace.rs::cranelisp_trace_nanos", 1),
-            ("trace.rs::cranelisp_trace_params", 1),
-            ("trace.rs::cranelisp_trace_result", 1),
-            ("vec_runtime.rs::UnpublishedVecStrings::drop", 1),
+            ("vec_runtime.rs::UnpublishedVecStrings::publish", 1),
+            ("vec_runtime.rs::new_vec", 1),
+        ])
+    );
+    assert_eq!(token_sites(&sources, "Borrowed::from_abi"), expected(&[]));
+    // The parent-borrow projection.
+    assert_eq!(
+        token_sites(&sources, ".field("),
+        expected(&[
+            ("io.rs::read_bind_transition", 2),
+            ("trace.rs::take_field", 1),
+            ("trace_format.rs::render_adt", 1),
         ])
     );
     assert_eq!(
-        token_sites(&sources, "Borrowed::from_abi"),
-        expected(&[("io.rs::borrowed_io_field", 1)])
-    );
-    assert_eq!(
-        token_sites(&sources, "borrowed_io_field("),
-        expected(&[("io.rs::read_bind_transition", 2)])
-    );
-    assert_eq!(
         token_sites(&sources, ".to_owned()"),
-        expected(&[("io.rs::read_bind_transition", 2)])
+        expected(&[
+            ("io.rs::read_bind_transition", 2),
+            ("trace.rs::take_field", 1),
+        ])
     );
 
     assert_eq!(

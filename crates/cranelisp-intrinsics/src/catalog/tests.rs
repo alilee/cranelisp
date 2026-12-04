@@ -6,24 +6,18 @@ use super::*;
 const EXPECTED_NAMES: &[&str] = &[
     "runtime/alloc",
     "runtime/dealloc",
-    "runtime/panic",
     "runtime/rc_dec_check",
-    // S99 Wave 0.1 RC-op instrumentation tally helpers (env-gated via the
-    // backend's `CRANELISP_RC_STATS` codegen gate; inert off). Added to the
-    // table in S99 (`e63c4ca`); joined this expected set at S101 when the
-    // crate lib tier entered the canonical run (default-members) and exposed
-    // the stale 32-name pin.
+    // RC-stats tally helpers, emitted only under the backend's
+    // `CRANELISP_RC_STATS` codegen gate; inert off.
     "runtime/rc_stat_inc",
     "runtime/rc_stat_dec",
-    // Increment-II (§6.5 / §9.2) RC-stats tally helpers: reuse-hit/miss runtime
-    // tallies on the COW arms + the `str-len` per-extern adaptation-pair tally.
-    // Env-gated via the backend's `CRANELISP_RC_STATS` codegen gate; inert off.
     "runtime/reuse_hit",
     "runtime/reuse_miss",
     "runtime/extern_adapt_str_len",
     "runtime/alloc_string",
     "runtime/vec_new",
-    "runtime/vec_drop",
+    "runtime/vec_drop_scalar",
+    "runtime/vec_drop_counted",
     "runtime/free_io_node",
     "runtime/run_io",
     "runtime/sleep_pollfn",
@@ -32,21 +26,33 @@ const EXPECTED_NAMES: &[&str] = &[
     "cranelisp_ivar_force",
     "cranelisp_ivar_dealloc",
     "cranelisp_spark_budget_try_reserve",
-    "vec-set-copy",
-    "vec-push-copy",
+    "vec-set-copy-scalar",
+    "vec-set-copy-counted",
+    "vec-push-copy-scalar",
+    "vec-push-copy-counted",
     "vec-push-grow",
-    // The `(trace ...)` runtime family (S76 trace ruling — BC §4b inv 12).
-    "cranelisp_trace_enter",
-    "cranelisp_trace_exit",
+    // The `(trace ...)` runtime family (BC §4b inv 12).
+    "cranelisp_trace_begin",
     "cranelisp_trace_swap_got",
     "cranelisp_trace_restore_got",
-    "cranelisp_collect_trace",
+    "cranelisp_trace_enter",
+    "cranelisp_trace_param_int",
+    "cranelisp_trace_param_float",
+    "cranelisp_trace_param_bool",
+    "cranelisp_trace_param_described",
+    "cranelisp_trace_exit_int",
+    "cranelisp_trace_exit_float",
+    "cranelisp_trace_exit_bool",
+    "cranelisp_trace_exit_described",
+    "cranelisp_collect_trace_int",
+    "cranelisp_collect_trace_float",
+    "cranelisp_collect_trace_bool",
+    "cranelisp_collect_trace_described",
     "cranelisp_trace_name",
     "cranelisp_trace_params",
     "cranelisp_trace_result",
     "cranelisp_trace_children",
     "cranelisp_trace_nanos",
-    "cranelisp_trace_format",
 ];
 
 /// Name-set completeness + uniqueness: the table contains exactly the
@@ -88,21 +94,48 @@ fn every_ptr_is_non_null() {
     }
 }
 
-// spec: design/intrinsics/intrinsics-table.md §2.1 — a row whose hand copy
-// disagreed with its function carries the derived values (P-16).
+fn row(name: &str) -> &'static IntrinsicEntry {
+    intrinsics_table()
+        .iter()
+        .find(|e| e.name == name)
+        .unwrap_or_else(|| panic!("no entry for {name}"))
+}
+
+use AbiClass::{Bool, Float, Word};
+
+// spec: design/intrinsics/intrinsics-table.md §2.1 — each row carries the
+// register classes derived from its function's type: one row per class
+// combination in use.
 #[test]
-fn corrected_rows_carry_their_functions_signatures() {
-    let row = |name: &str| {
-        intrinsics_table()
-            .iter()
-            .find(|e| e.name == name)
-            .unwrap_or_else(|| panic!("no entry for {name}"))
+fn rows_carry_their_functions_register_classes() {
+    let classes = |name: &str| {
+        let e = row(name);
+        (e.params, e.result)
     };
-    let panic = row("runtime/panic");
+    assert_eq!(classes("runtime/rc_stat_inc"), (&[][..], Some(Word)));
+    assert_eq!(classes("runtime/free_io_node"), (&[Word][..], None));
+    assert_eq!(classes("cranelisp_trace_begin"), (&[][..], Some(Word)));
     assert_eq!(
-        (panic.param_count, panic.has_return),
-        (2, false),
-        "runtime/panic never returns, so it declares no result"
+        classes("cranelisp_trace_swap_got"),
+        (&[Word, Word, Word, Word, Word, Word][..], Some(Word))
+    );
+    assert_eq!(classes("cranelisp_trace_param_float"), (&[Float][..], None));
+    assert_eq!(classes("cranelisp_trace_exit_bool"), (&[Bool][..], None));
+    assert_eq!(
+        classes("cranelisp_collect_trace_float"),
+        (&[Word, Float][..], Some(Word))
+    );
+    assert_eq!(
+        classes("cranelisp_collect_trace_bool"),
+        (&[Word, Bool][..], Some(Word))
+    );
+    assert_eq!(
+        classes("cranelisp_spark_budget_try_reserve"),
+        (&[Word][..], Some(Bool))
+    );
+    assert_eq!(
+        classes("vec-set-copy-counted"),
+        (&[Word, Word, Word, Word][..], Some(Word))
     );
 }
 
@@ -111,11 +144,11 @@ fn corrected_rows_carry_their_functions_signatures() {
 // address from.
 #[test]
 fn poll_leaf_row_declares_three_words_and_a_result() {
-    let leaf = intrinsics_table()
-        .iter()
-        .find(|e| e.name == "runtime/sleep_pollfn")
-        .expect("no entry for runtime/sleep_pollfn");
-    assert_eq!((leaf.param_count, leaf.has_return), (3, true));
+    let leaf = row("runtime/sleep_pollfn");
+    assert_eq!(
+        (leaf.params, leaf.result),
+        (&[Word, Word, Word][..], Some(Word))
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -134,11 +167,13 @@ fn compile_planted_row(label: &str, row: &str) -> Option<String> {
     let source = format!(
         r#"#![allow(dead_code, unused)]
 mod catalog {{
+    #[derive(Clone, Copy)]
+    pub enum AbiClass {{ Word, Float, Bool }}
     pub struct IntrinsicEntry {{
         pub name: &'static str,
         pub ptr: *const u8,
-        pub param_count: usize,
-        pub has_return: bool,
+        pub params: &'static [AbiClass],
+        pub result: Option<AbiClass>,
     }}
     pub struct HostCtx;
     pub struct Waker;
@@ -157,8 +192,10 @@ use catalog::{{HostCtx, Poll, Waker}};
 use std::ffi::c_void;
 extern "C" fn word(_: i64) -> i64 {{ 0 }}
 extern "C" fn nothing(_: i64) {{}}
-extern "C" fn narrow(_: bool) -> i64 {{ 0 }}
+extern "C" fn narrow(_: i32) -> i64 {{ 0 }}
+extern "C" fn single(_: f32) -> i64 {{ 0 }}
 extern "C" fn half(_: i64) -> i32 {{ 0 }}
+extern "C" fn classes(_: f64, _: bool, _: *const u8) -> bool {{ false }}
 extern "C" fn diverge(_: i64) -> ! {{ loop {{}} }}
 unsafe extern "C" fn leaf(_: *mut c_void, _: *const HostCtx, _: *const Waker) -> Poll {{
     Poll::Ready
@@ -211,13 +248,15 @@ fn assert_refused(label: &str, row: &str, code: &str) {
 }
 
 // spec: design/intrinsics/intrinsics-table.md §2.1 — matched rows compile,
-// including a diverging function declaring no result.
+// including a diverging function declaring no result and a row of every
+// class.
 #[test]
 fn derivation_accepts_matched_rows() {
     let rows = r#"
         catalog_row!("w", word, extern "C" fn(i64) -> i64),
         catalog_row!("n", nothing, extern "C" fn(i64)),
         catalog_row!("d", diverge, extern "C" fn(i64) -> !),
+        catalog_row!("c", classes, extern "C" fn(f64, bool, *const u8) -> bool),
     "#;
     if let Some(stderr) = compile_planted_row("control", rows) {
         panic!("the matched control must compile:\n{stderr}");
@@ -236,8 +275,8 @@ fn derivation_refuses_a_wrong_arity() {
 }
 
 // spec: design/intrinsics/intrinsics-table.md §2.1 — a row claiming a result
-// its function does not return does not compile, for a void and a diverging
-// function alike.
+// its function does not return, or a class it does not have, does not
+// compile.
 #[test]
 fn derivation_refuses_a_wrong_return() {
     assert_refused(
@@ -250,15 +289,26 @@ fn derivation_refuses_a_wrong_return() {
         r#"catalog_row!("d", diverge, extern "C" fn(i64) -> i64)"#,
         "E0605",
     );
+    assert_refused(
+        "class-mismatch",
+        r#"catalog_row!("c", classes, extern "C" fn(i64, bool, *const u8) -> bool)"#,
+        "E0605",
+    );
 }
 
 // spec: design/intrinsics/intrinsics-table.md §2.1 — a parameter or result
-// narrower than a 64-bit word does not compile.
+// with no register class (a narrower integer, a 32-bit float) does not
+// compile.
 #[test]
-fn derivation_refuses_narrow_words() {
+fn derivation_refuses_types_without_a_class() {
     assert_refused(
         "narrow-param",
-        r#"catalog_row!("b", narrow, extern "C" fn(bool) -> i64)"#,
+        r#"catalog_row!("b", narrow, extern "C" fn(i32) -> i64)"#,
+        "E0277",
+    );
+    assert_refused(
+        "single-param",
+        r#"catalog_row!("s", single, extern "C" fn(f32) -> i64)"#,
         "E0277",
     );
     assert_refused(
