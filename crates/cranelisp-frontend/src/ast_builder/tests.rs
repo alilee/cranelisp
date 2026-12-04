@@ -1320,13 +1320,10 @@ fn test_repl_deftype() {
 #[test]
 fn test_trace_produces_trace_node() {
     match parse_and_build_expr("(trace 42)").unwrap() {
-        Expr::Trace { modules, body, .. } => {
-            assert!(modules.is_empty());
-            match *body {
-                Expr::IntLit { value, .. } => assert_eq!(value, 42),
-                other => panic!("expected IntLit body, got {other:?}"),
-            }
-        }
+        Expr::Trace { body, .. } => match *body {
+            Expr::IntLit { value, .. } => assert_eq!(value, 42),
+            other => panic!("expected IntLit body, got {other:?}"),
+        },
         other => panic!("expected Trace, got {other:?}"),
     }
 }

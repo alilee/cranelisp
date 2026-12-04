@@ -1772,7 +1772,6 @@ fn build_trace(children: &[Sexp], span: Span) -> Result<Expr, CranelispError> {
     // former blanket arity error).
     let body = build_body_to_end(children, 1, "trace")?;
     Ok(Expr::Trace {
-        modules: vec![],
         body: Box::new(body),
         span,
         inferred_type: None,
