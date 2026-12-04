@@ -30,11 +30,16 @@
     n
     (add-i64 (fib (sub-i64 n 1)) (fib (sub-i64 n 2)))))
 
-;; GCD -- Euclidean algorithm, naturally tail-recursive
+;; GCD -- subtraction form of Euclid, for nonnegative a and b.
+;; This needs only comparison and subtraction; division and Option come in 11.
 (defn gcd [a b]
   (if (eq-i64 b 0)
     a
-    (gcd b (sub-i64 a (mul-i64 (div-i64 a b) b)))))
+    (if (eq-i64 a 0)
+      b
+      (if (gt-i64 a b)
+        (gcd (sub-i64 a b) b)
+        (gcd a (sub-i64 b a))))))
 
 ;; Sum 1..n using tail-recursive accumulator
 ;; This can handle very large n thanks to TCO.

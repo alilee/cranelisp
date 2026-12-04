@@ -9,8 +9,8 @@
 ;;
 ;; Vec primitives:
 ;;   (vec-len v)       ;; Number of elements
-;;   (vec-get v i)     ;; Get element at index i (0-based, bounds-checked)
-;;   (vec-set v i x)   ;; Return new Vec with element i replaced by x
+;;   (vec-get v i)     ;; Some element at index i (0-based), or None
+;;   (vec-set v i x)   ;; Some updated Vec, or None for an invalid index
 ;;   (vec-push v x)    ;; Return new Vec with x appended
 ;;
 ;; Vec is polymorphic: [1 2 3] has type (Vec Int),
@@ -28,6 +28,13 @@
 ;; 593 mod 256 = 81. (Several earlier examples wrap the same way; 05 is
 ;; the first.)
 
+(import [primitives [None Some split join]])
+
+;; As in 11, the caller chooses a policy for None. These small numeric
+;; demonstrations use zero; vec-get itself never invents a missing element.
+(defn get-or-default [opt fallback]
+  (match opt [(Some x) x None fallback]))
+
 ;; --- Basic operations ---
 
 ;; Create and measure
@@ -37,18 +44,35 @@
 ;; Access elements by index
 (defn check-get []
   (let [v [10 20 30]]
-    (add-i64 (vec-get v 0)
-             (add-i64 (vec-get v 1)
-                      (vec-get v 2)))))
+    (add-i64 (get-or-default (vec-get v 0) 0)
+             (add-i64 (get-or-default (vec-get v 1) 0)
+                      (get-or-default (vec-get v 2) 0)))))
 
 ;; Replace an element
 (defn check-set []
-  (vec-get (vec-set [10 20 30] 1 99) 1))
+  (let [original [10 20 30]]
+    (match (vec-set original 1 99)
+      [(Some updated) (if (eq-i64 (get-or-default (vec-get original 1) 0) 20)
+                        (get-or-default (vec-get updated 1) 0)
+                        0)
+       None 0])))
 
 ;; Append an element
 (defn check-push []
   (let [v (vec-push [1 2] 3)]
-    (add-i64 (vec-len v) (vec-get v 2))))
+    (add-i64 (vec-len v) (get-or-default (vec-get v 2) 0))))
+
+;; Invalid indices include negatives and the length itself. Failed updates
+;; return None, with no updated vector inside; the original remains usable.
+(defn check-bounds []
+  (let [v [10 20]]
+    (add-i64 (match (vec-get v -1) [None 1 (Some _) 0])
+      (add-i64 (match (vec-get v 2) [None 1 (Some _) 0])
+        (add-i64 (match (vec-set v -1 99) [None 1 (Some _) 0])
+          (match (vec-set v 2 99)
+            [None (match (vec-get v 1)
+                    [(Some x) (if (eq-i64 x 20) 1 0) None 0])
+             (Some _) 0]))))))
 
 ;; --- Building Vecs incrementally ---
 
@@ -58,15 +82,21 @@
 
 ;; Chain multiple sets
 (defn check-set-chain []
-  (let [v (vec-set (vec-set (vec-set [0 0 0] 0 1) 1 2) 2 3)]
-    (add-i64 (vec-get v 0)
-             (add-i64 (vec-get v 1)
-                      (vec-get v 2)))))
+  (match (vec-set [0 0 0] 0 1)
+    [None 0
+     (Some a) (match (vec-set a 1 2)
+                [None 0
+                 (Some b) (match (vec-set b 2 3)
+                            [None 0
+                             (Some v) (add-i64 (get-or-default (vec-get v 0) 0)
+                                        (add-i64 (get-or-default (vec-get v 1) 0)
+                                                 (get-or-default (vec-get v 2) 0)))])])]))
 
 ;; --- Vecs as function arguments ---
 
 (defn sum-first-two [v]
-  (add-i64 (vec-get v 0) (vec-get v 1)))
+  (add-i64 (get-or-default (vec-get v 0) 0)
+           (get-or-default (vec-get v 1) 0)))
 
 (defn check-as-arg []
   (sum-first-two [100 200 300]))
@@ -79,20 +109,22 @@
 ;; example 13's capability).
 ;;
 ;; `apply2` below is one generic helper, and it is used at two different
-;; vec primitives: `vec-get` (index in, element out) and `vec-push`
+;; vec primitives: `vec-get` (index in, Option out) and `vec-push`
 ;; (element in, Vec out). Each call site instantiates it at that
 ;; primitive's own type.
 
 (defn apply2 [f v x] (f v x))
 (defn apply3 [f v i x] (f v i x))
 
-;; Pass vec-get itself as the argument: (vec-get [7 8 9] 1) = 8
+;; Passing vec-get preserves its result type: (vec-get [7 8 9] 1) = (Some 8).
 (defn check-get-as-value []
-  (apply2 vec-get [7 8 9] 1))
+  (get-or-default (apply2 vec-get [7 8 9] 1) 0))
 
 ;; Pass vec-set: replace index 0 with 40, then read it back.
 (defn check-set-as-value []
-  (vec-get (apply3 vec-set [1 2 3] 0 40) 0))
+  (match (apply3 vec-set [1 2 3] 0 40)
+    [(Some v) (get-or-default (vec-get v 0) 0)
+     None 0]))
 
 ;; Pass vec-push: append a fourth element, then measure.
 (defn check-push-as-value []
@@ -104,7 +136,23 @@
 
 (defn check-vec-in-adt []
   (match (MkPair [10 20] 42)
-    [(MkPair v n) (add-i64 (vec-get v 1) n)]))
+    [(MkPair v n) (add-i64 (get-or-default (vec-get v 1) 0) n)]))
+
+;; --- Unicode strings as vectors of scalar values (09) ---
+;; Splitting once avoids repeatedly scanning a UTF-8 string with char-at.
+;; Empty separators yield scalars only; nonempty separators keep empty pieces.
+(defn check-split []
+  (let [scalars (split "aé🦀" "")
+        pieces (split ",é,,🦀," ",")]
+    (if (eq-i64 (vec-len scalars) 3)
+      (if (str-eq (get-or-default (vec-get scalars 1) "missing") "é")
+        (if (eq-i64 (vec-len (split "" "")) 0)
+          (if (eq-i64 (vec-len pieces) 5)
+            (if (str-eq (join "," pieces) ",é,,🦀,") 1 0)
+            0)
+          0)
+        0)
+      0)))
 
 ;; --- Summing results ---
 
@@ -114,14 +162,16 @@
   ;; Lift the combined result with the built-in function pure, giving main
   ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (check-literal)
-      (add-i64 (check-get)
-        (add-i64 (check-set)
-          (add-i64 (check-push)
-            (add-i64 (check-from-empty)
-              (add-i64 (check-set-chain)
-                (add-i64 (check-as-arg)
-                  (add-i64 (check-vec-in-adt)
-                    (add-i64 (check-get-as-value)
-                      (add-i64 (check-set-as-value)
-                               (check-push-as-value)))))))))))))
+    (if (eq-i64 (add-i64 (check-bounds) (check-split)) 5)
+      (add-i64 (check-literal)
+        (add-i64 (check-get)
+          (add-i64 (check-set)
+            (add-i64 (check-push)
+              (add-i64 (check-from-empty)
+                (add-i64 (check-set-chain)
+                  (add-i64 (check-as-arg)
+                    (add-i64 (check-vec-in-adt)
+                      (add-i64 (check-get-as-value)
+                        (add-i64 (check-set-as-value)
+                                 (check-push-as-value)))))))))))
+      0)))

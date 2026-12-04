@@ -44,7 +44,7 @@
 ;; CRANELISP_NO_LENIENT=1; it does not affect these explicit combinators.)
 
 ;; The combinators live in the `primitives` module alongside pure/bind.
-(import [primitives [pure bind sleep race select]])
+(import [primitives [pure bind sleep race select Option None Some div-i64]])
 
 
 ;; === Branch helpers ===
@@ -117,17 +117,14 @@
 ;; branches. `select [a b]` is observationally equivalent to `race a b`.
 ;; (`select` takes a Vec literal `[...]`, never a List.)
 ;;
-;; The EMPTY select is a boundary worth knowing. `(select [])` has no
-;; branch that could win, and the runtime does NOT hang and does NOT
-;; synthesise a value: it reports "select over empty collection" and ends
-;; the process (spec §10.12.8, §12.7.2). Ensure the Vec has a branch before
-;; calling select; the runnable example below supplies three.
+;; An empty select has no branch that can win: (select []) never completes.
+;; It remains cancellable by an enclosing race or timeout (spec §10.12.8).
+;; Supply a branch when a result is required; this example supplies three.
 ;;
-;; A panic in any branch ends the whole process, including in the REPL.
-;; Cancellation does not contain a panic that occurs. For expected failure,
-;; use checked operations and handle their Option values, as checked-quot
-;; does in 11-destructuring.cl. Wrapping a computation in a thunk or an IO
-;; value does not make a panic recoverable.
+;; Operation failures remain values inside concurrent work. A branch can
+;; return Option and its caller matches Some or None, as div-i64 does in 11.
+;; A race chooses the first completed value, even when that value is None;
+;; it does not search for the first successful result.
 
 (defn check-select-first-wins []
   (bind (select [(slow-work) (fast-work) (slow-work)])
@@ -167,11 +164,19 @@
   (bind (sleep 50) (fn [_] (pure 42))))       ;; continuation ran -> 42, then check below
 
 
+;; A typed failure is already a completed result. The pending branch below
+;; has no winner at all; racing it against None completes with None. The
+;; Option propagated in 24a remains ordinary data inside IO too.
+(defn check-failure-completes []
+  (bind (race (pure (div-i64 12 0)) (select []))
+    (fn [answer]
+      (pure (match answer [None 1 (Some _) 0])))))
+
 ;; --- Verify all results ---
 ;;
 ;; Each sub-test contributes 1 to the pass count when its outcome is
-;; correct. Six sub-tests all pass -> main returns 6 -> exit code 6.
-;; A regression in any combinator drops the count below 6.
+;; correct. Seven sub-tests all pass -> main returns 7 -> exit code 7.
+;; A regression in any combinator drops the count below 7.
 ;;
 ;; Wall-clock: every race cancels its loser, so each race completes in
 ;; ~= the winner's delay (~50 ms or instant), not the loser's 300 ms.
@@ -184,5 +189,6 @@
   (bind (check-timeout-completes) (fn [d]
   (bind (check-timeout-fires) (fn [e]
   (bind (check-sleep-resumes) (fn [r6]
-    (pure (add-i64 a (add-i64 b (add-i64 c (add-i64 d (add-i64 e (if (eq-i64 r6 42) 1 0)))))))
-  )))))))))))))
+  (bind (check-failure-completes) (fn [g]
+    (pure (add-i64 a (add-i64 b (add-i64 c (add-i64 d (add-i64 e (add-i64 g (if (eq-i64 r6 42) 1 0))))))))
+  )))))))))))))))

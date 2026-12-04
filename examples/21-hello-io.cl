@@ -167,9 +167,11 @@
 
 ;; === Part 6: IO with recursion ===
 
-;; Recursive functions can compose IO actions. The trampoline
-;; evaluates bind chains iteratively, so deep chains don't
-;; overflow the call stack.
+;; sum-io calls itself while evaluating bind's first argument, before the
+;; runtime executes any action. Building this IO tree consumes ordinary call
+;; stack: the trampoline's iterative execution does not make construction
+;; stack-safe. Keep this input small. The countdown below instead recurses
+;; inside a continuation, building the next step only during execution.
 
 (defn sum-io [n]
   (if (eq-i64 n 0)
@@ -302,6 +304,9 @@
 
 ;; Recursive application: emit one line per step, then finish.
 ;; Each recursive call is in the continuation of the preceding print.
+;; Constructing print-countdown builds only the next action and its closure;
+;; execution prints a line before invoking that continuation to build the next
+;; step. This differs from eagerly constructing the entire countdown tree.
 (defn print-countdown [n]
   (if (eq-i64 n 0)
     (print "go!")

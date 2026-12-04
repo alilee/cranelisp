@@ -19,23 +19,14 @@
 ;; Values are heap-allocated and reference-counted. Constructors are
 ;; called like functions.
 ;;
-;; Reading fields. This example reads every field with `match`, because
-;; `match` is what 11-destructuring.cl goes on to teach in full. That is
-;; NOT the only way, and for a single field it is not the idiomatic way:
-;; `deftype` also GENERATES a field accessor per named field, spelled
-;; `Type.field` (spec §5.2.6) -- `(Point.x (Point 3 4))` is `3`. Prefer
-;; the accessor when you want one field; prefer `match` when you are
-;; discriminating between constructors or binding several fields at once.
+;; Reading one product field uses a generated Type.field accessor.
+;; Sum-constructor payload labels do not generate accessors: use match to
+;; distinguish None from Some and bind the payload. Example 11 develops that.
 
-;; A product type: a 2D point
 (deftype Point [:Int x :Int y])
 
-;; Construct a point and extract its x coordinate via match
-(defn get-x [p]
-  (match p [(Point px py) px]))
-
-(defn get-y [p]
-  (match p [(Point px py) py]))
+(defn get-x [p] (Point.x p))
+(defn get-y [p] (Point.y p))
 
 ;; Create a point and compute x + y
 (defn check-point []

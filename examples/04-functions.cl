@@ -5,7 +5,10 @@
 ;; Functions can call other functions (including themselves).
 ;; A function can call one declared later in the same compilation cluster.
 ;; Example 33 explores forward references and duplicate definitions.
-;; Type annotations on parameters are optional: (defn f [:Int x] ...)
+;; :Type constrains the immediately following form; it checks a type rather
+;; than converting a value. Parameter annotations are optional when inference
+;; has enough information: (defn f [:Int x] ...) pins x to Int. Example 10
+;; uses the same notation for required field types; 29 is the capstone.
 
 ;; A function that doubles its argument
 (defn double [x] (mul-i64 x 2))

@@ -10,10 +10,14 @@
 ;;
 ;; `--test` compiles the program, finds its test functions, runs every one
 ;; and reports each result. It never calls `main`. It exits 0 when no test
-;; fails, and 1 when any test fails or panics.
-;; A panic ends the test child process. The --test supervisor reports the
-;; failure and starts another child for later tests; user code cannot resume
-;; after a panic.
+;; fails, and 1 when any test fails. Operation failures such as division by
+;; zero are typed values, which the test must inspect. Process failures
+;; such as exhausted memory or stack are separate (spec §12.7); the test
+;; supervisor reports an interrupted child as a failure. There is no language
+;; exception handler for such a fault: allocation failure, stack exhaustion,
+;; runtime defects and invalid runtime configuration end the process. An
+;; ordinary helper cannot turn them into None or continue after them. Keep
+;; those process outcomes separate from a test returning (Some reason).
 ;;
 ;; Running:
 ;;   ./target/debug/cranelisp --test examples/38-program-tests.cl
@@ -61,7 +65,9 @@
   (expect-int (add-i64 2 3) 5 "2 + 3 should be 5"))
 
 (defn test-division-truncates []
-  (expect-int (div-i64 17 5) 3 "integer division should truncate"))
+  (match (div-i64 17 5)
+    [(Some q) (expect-int q 3 "integer division should truncate")
+     None (Some "17 divided by 5 should have a quotient")]))
 
 (defn test-concat []
   (if (str-eq (str-concat "hello, " "world") "hello, world")

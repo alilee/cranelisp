@@ -1,9 +1,11 @@
 ;; 15-traits.cl -- Trait-based operator dispatch and constrained polymorphism
 ;;
-;; Cranelisp defines traits for operator dispatch. This example declares
-;; the Num, Eq, and Ord traits and their implementations for Int and Float
-;; (Eq also for Bool and String). The operators dispatch to the correct
-;; implementation based on the types of their arguments.
+;; Traits such as Num, Fractional, Eq and Ord are library definitions, not
+;; language-defined operator families. We declare them here without a stdlib.
+;; +, -, *, / and = are ordinary names: they gain their meaning from these
+;; declarations and implementations, just as a method named combine would.
+;; Num and Ord have Int and Float implementations here; Fractional has Float
+;; only, and Eq also has Bool and String. Argument types select the impl.
 ;;
 ;; Functions that use trait operators become constrained polymorphic:
 ;; (defn double [x] (+ x x)) works on any Num type. The compiler
@@ -20,19 +22,24 @@
 (deftrait Num
   (+ [a b] self)
   (- [a b] self)
-  (* [a b] self)
-  (/ [a b] self))
+  (* [a b] self))
 
 (impl Num Int
   (defn + [a b] (add-i64 a b))
   (defn - [a b] (sub-i64 a b))
-  (defn * [a b] (mul-i64 a b))
-  (defn / [a b] (div-i64 a b)))
+  (defn * [a b] (mul-i64 a b)))
 
 (impl Num Float
   (defn + [a b] (add-f64 a b))
   (defn - [a b] (sub-f64 a b))
-  (defn * [a b] (mul-f64 a b))
+  (defn * [a b] (mul-f64 a b)))
+
+;; Fractional division preserves Float. Integer division returns Option Int
+;; through div-i64, as taught in 11; it cannot satisfy this signature.
+(deftrait Fractional
+  (/ [a b] self))
+
+(impl Fractional Float
   (defn / [a b] (div-f64 a b)))
 
 (deftrait Eq
@@ -78,7 +85,10 @@
 (defn check-plus-int [] (+ 3 4))                      ;; -> 7
 (defn check-minus-int [] (- 10 3))                     ;; -> 7
 (defn check-mul-int [] (* 6 7))                        ;; -> 42
-(defn check-div-int [] (/ 20 4))                       ;; -> 5
+;; / has only a Float implementation here, following the reference prelude.
+;; (/ 20 4) has no Int implementation; use div-i64 and match its Option.
+(defn check-div-float []
+  (if (eq-f64 (/ 20.0 4.0) 5.0) 5 0))                  ;; -> 5
 
 ;; Nested arithmetic using trait operators
 (defn check-nested-arith [] (* (+ 2 3) (- 10 4)))     ;; -> 30
@@ -137,7 +147,9 @@
 (defn check-factorial []
   (if (eq-i64 (fact 10) 3628800) 1 0))               ;; -> 1
 
-;; Tail-recursive sum using trait operators
+;; Recursive sum using trait operators. This call is not in tail position:
+;; + still has work to do after the recursive result returns. Compare 05's
+;; accumulator, which passes the partial sum into a tail call.
 (defn sum-to [n]
   (if (= n 0) 0 (+ n (sum-to (- n 1)))))
 
@@ -242,7 +254,7 @@
     (add-i64 (check-plus-int)
       (add-i64 (check-minus-int)
         (add-i64 (check-mul-int)
-          (add-i64 (check-div-int)
+          (add-i64 (check-div-float)
             (add-i64 (check-nested-arith)
               (add-i64 (check-plus-float)
                 (add-i64 (check-mul-float)

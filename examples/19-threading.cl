@@ -62,14 +62,19 @@
 (deftrait Num
   (+ [a b] self)
   (- [a b] self)
-  (* [a b] self)
-  (/ [a b] self))
+  (* [a b] self))
 
 (impl Num Int
   (defn + [a b] (add-i64 a b))
   (defn - [a b] (sub-i64 a b))
-  (defn * [a b] (mul-i64 a b))
-  (defn / [a b] (div-i64 a b)))
+  (defn * [a b] (mul-i64 a b)))
+
+(import [primitives [None Some]])
+
+;; An ordinary pipeline step can consume an Option (11). The choice of
+;; zero for a missing quotient belongs to this pipeline, not to div-i64.
+(defn quotient-or-zero [q]
+  (match q [(Some n) n None 0]))
 
 (deftrait Eq
   (= [a b] Bool))
@@ -105,7 +110,8 @@
 (defn check-thread-first-chain []
   (-> 100
       (- 20)
-      (/ 4)
+      (div-i64 4)
+      quotient-or-zero
       (+ 1)))                                        ;; 100-20=80, 80/4=20, 20+1=21
 
 ;; Thread-first with a bare symbol (no extra args)

@@ -25,9 +25,9 @@
 
 ;; Types for this example
 (deftype Point [:Int x :Int y])
-;; 10 built an Option type by hand. The compiler's checked operations return
+;; 10 built an Option type by hand. The compiler's fallible operations return
 ;; primitives/Option, so use that type and its constructors here.
-(import [primitives [Option None Some checked-quot]])
+(import [primitives [Option None Some div-i64]])
 
 ;; --- Extracting fields from product types ---
 
@@ -107,19 +107,18 @@
 
 ;; --- Chaining checked operations ---
 
-;; A runtime panic ends the process, including in the REPL. Use a checked
-;; operation when failure is an expected outcome: checked-quot returns
-;; (Some quotient), or None for a zero divisor or Int.MIN divided by -1.
-;; Neither None case panics; match decides what the program does next.
-;; Unchecked (div-i64 -9223372036854775808 -1) instead wraps to Int.MIN
-;; (-9223372036854775808); it does not panic (spec §12.7.3). The checked
-;; operation refuses this overflow as None. Unchecked division by zero panics.
+;; div-i64 returns (Some quotient), or None for a zero divisor or
+;; Int.MIN divided by -1. Operation failures are typed values (spec §12.7);
+;; match chooses how to continue. There is no unchecked division primitive.
 
-;; Chain two divisions: a / b / c, choosing 0 if either has no quotient.
+;; This local policy chooses 0 if either division has no quotient, merging
+;; absence with a valid zero result. That may be appropriate at a boundary,
+;; but helpers can instead return None unchanged: 24a-typed-failure.cl carries
+;; absence through parsing and division before choosing a user response.
 (defn chain-div [a b c]
-  (match (checked-quot a b)
+  (match (div-i64 a b)
     [None     0
-     (Some r) (match (checked-quot r c)
+     (Some r) (match (div-i64 r c)
                 [None     0
                  (Some s) s])]))
 
@@ -129,11 +128,11 @@
 
 ;; A valid negative quotient truncates toward zero. The overflow boundary
 ;; returns None, so execution continues with an ordinary match arm.
-(defn check-checked-quot-boundaries []
-  (let [truncates (match (checked-quot -17 5)
+(defn check-div-i64-boundaries []
+  (let [truncates (match (div-i64 -17 5)
                    [(Some q) (if (eq-i64 q -3) 1 0)
                     None 0])
-        overflow (match (checked-quot -9223372036854775808 -1)
+        overflow (match (div-i64 -9223372036854775808 -1)
                    [None 1
                     (Some _) 0])]
     (add-i64 truncates overflow)))
@@ -150,4 +149,4 @@
             (add-i64 (check-count-some)
               (add-i64 (check-add-opts)
                 (add-i64 (check-chain-div)
-                         (check-checked-quot-boundaries))))))))))
+                         (check-div-i64-boundaries))))))))))

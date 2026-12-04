@@ -73,11 +73,16 @@
 (defn heavy [:Int x]
   (add-i64 x (sub-i64 (work 1000000 0) 1000000)))       ;; -> x, after real work
 
+(import [primitives [None Some]])
+
 ;; --- Cheap split point: midpoint of the half-open range [lo, hi) ------------
 ;; Integer arithmetic -- cheap, so never sparked, and safely RECOMPUTED in
-;; each half rather than bound once.
+;; each half rather than bound once. For 0 <= lo <= hi, division by two
+;; always succeeds; its Option still needs matching, as in 11.
 (defn mid-of [:Int lo :Int hi]
-  (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+  (match (div-i64 (sub-i64 hi lo) 2)
+    [(Some half) (add-i64 lo half)
+     None lo]))
 
 ;; ===========================================================================
 ;; STAGE 1 -- Recursive divide-and-conquer map-reduce on a Vec
@@ -89,7 +94,10 @@
 ;; (recur right))` runs the two halves in parallel automatically.
 (defn par-map-reduce [v :Int lo :Int hi]
   (if (le-i64 (sub-i64 hi lo) 1)
-      (heavy (vec-get v lo))                              ;; leaf: map one element
+      (if (eq-i64 lo hi) 0
+        (match (vec-get v lo)
+          [(Some x) (heavy x)
+           None 0]))                                    ;; no element contributes zero
       (add-i64 (par-map-reduce v lo (mid-of lo hi))       ;; sparked apply-arg
                (par-map-reduce v (mid-of lo hi) hi))))    ;; sparked apply-arg
 

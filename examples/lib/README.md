@@ -52,7 +52,7 @@ The stdlib is learned from the stdlib docs, not from this directory.
 | Module | Provides | Earned by |
 |---|---|---|
 | `prelude.cl` | Re-exports of the `primitives` names examples use; no definitions | — (name surface) |
-| `operators.cl` | `Num` (`+ - * /`) and `Ord` (`< > <= >=`) for `Int` and `Float`; `Eq` (`= !=`) for `Int`, `Float`, `Bool` and `String` | `15-traits.cl` |
+| `operators.cl` | `Num` (`+ - *`) and `Ord` (`< > <= >=`) for `Int` and `Float`; `Fractional` (`/`) for `Float`; `Eq` (`= !=`) for `Int`, `Float`, `Bool` and `String` | `15-traits.cl` |
 
 Candidate modules and their earning lessons are in
 [the examples plan](../plan-examples.md#3-the-examples-local-library).

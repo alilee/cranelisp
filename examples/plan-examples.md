@@ -31,37 +31,39 @@ test function (38).
 
 | # | Capability taught | Builds on |
 |---|---|---|
-| 01 | Integer literals and the four arithmetic operators | — |
+| 01 | Integer literals, arithmetic, grouping and wrapping overflow | — |
 | 02 | Boolean literals and comparison operators | 01 |
 | 03 | Local names with `let`: sequential and nested bindings | 01 |
 | 04 | Named functions with `defn`; `if` as an expression | 02, 03 |
 | 05 | Self-recursion and tail calls | 04 |
 | 06 | Nullary ADTs (`deftype` enums) and `match` | 04 |
 | 07 | Let-polymorphism, including one definition used at several types | 04 |
-| 08 | Float literals and the monomorphic float primitives | 01, 02 |
-| 09 | The `String` type and basic string operations | 04 |
-| 10 | Product and sum types with typed fields; generated `Type.field` accessors named | 06 |
-| 11 | Pattern matching that binds constructor fields; chaining `checked-quot` through `Option` | 10 |
+| 08 | Float literals, monomorphic primitives, infinity and NaN | 01, 02 |
+| 09 | Unicode scalar strings, concatenation, start/length slicing and empty-string boundary results | 04 |
+| 10 | Product and sum types with typed fields; generated `Type.field` accessors exercised | 06 |
+| 11 | Pattern matching that binds constructor fields; chaining `div-i64` through `Option` | 10 |
 | 12 | Anonymous functions (`fn`) and capture | 04 |
 | 13 | Functions as arguments and results; composition | 12 |
-| 14 | `Vec` literals and operations; vec primitives as values through one generic helper | 13 |
-| 15 | Traits, operator dispatch, constrained polymorphism, default methods | 10 |
+| 14 | `Vec` operations returning `Option`, failed bounds and pure updates; primitives as values; scalar `split` and `join` | 09, 11, 13 |
+| 15 | Library-defined traits, ordinary operator names, dispatch, constrained polymorphism, default methods; `Num` versus Float-only `Fractional` | 10, 11 |
 | 16 | Multi-file programs: `mod`, specific-name `import`, qualified references | 04 |
 | 17 | User-defined traits and `Display` | 15 |
 | 18 | `defmacro`, quasiquote and unquote, multi-clause macros, intentional capture versus auto-gensym, declaration boundaries | 04 |
-| 19 | Threading pipelines with `->` and `->>` | 18 |
+| 19 | Threading pipelines with `->` and `->>`, including an Option-consuming step | 11, 15, 18 |
 | 20 | Implementing traits for user ADTs; constrained impls and finite re-entry at nested payload types | 07, 10, 15, 17 |
 | 21 | Opaque IO: `pure` lifts values, `bind` sequences actions, evaluation performs no effect; derived combinators, console output, repeated execution and a recursive countdown | 04, 12 |
 | 22 | Testable IO through the `test-capture` platform | 21 |
 | 24 | Scripted nonempty input with `read-line`; transformation, multiple reads and exhaustion | 21, 22 |
+| 24a | Scripted input parsed to `Option`, division, absence propagated through helpers, response chosen at the IO boundary | 11, 21, 24 |
 | 25 | Auto-currying: of a `defn`, a local closure, a trait operator and `bind` taken as a function value; first library import (`operators`) | 12, 13, 15, 21 |
 | 26 | The higher-kinded `Functor` trait, for `Option` and for `IO` | 15, 10, 21 |
-| 27 | Lazy sequences | 12, 13 |
+| 27 | Lazy sequences, optional lookup and folding collected vectors until absence | 11–14 |
 | 28 | Lenient evaluation: independent `let` bindings spark in parallel | 03 |
+| 28a | `trace` as returned data: root fields, formatted results and `SList` traversal; commented REPL body-selection exercise | 10, 11, 18, 28 |
 | 29 | The `:Type` annotation model (capstone), including spaced `: Int` | 04, 10, 15 |
 | 30 | A general parallel `par-map` over a `Functor` through apply-argument sparking | 26, 28 |
 | 31 | Bitwise integer primitives as bitmask set operations | 01, 02 |
-| 32 | Explicit-control concurrency: `sleep`, `race`, `select`, inline timeout pattern | 21 |
+| 32 | Explicit-control concurrency: `sleep`, `race`, `select`, inline timeout pattern; a completed `None` wins over noncompletion | 21, 24a |
 | 33 | Forward references within one compilation cluster; duplicate `defn` rejection | 04, 15 |
 | 34 | A poll-shape platform leaf that suspends and resumes on the host reactor | 21 |
 | 35 | Same-named constructors across types: dotted `Type.Ctor` in value and pattern position; `.` is never part of a binder | 06, 10 |
@@ -74,7 +76,7 @@ test function (38).
 These notes prevent plausible but wrong edits.
 
 - **11.** 10 constructs an `Option` by hand; 11 imports `primitives/Option`
-  because that is the type `checked-quot` returns. Checked division handles
+  because that is the type `div-i64` returns. Integer division handles
   expected failure as a value, including the `Int.MIN / -1` boundary.
 - **21 and 22.** 21 is the complete IO introduction with console output. 22 adds the `test-capture` platform; 24 returns to
   `stdio` for scripted input. Do not
@@ -86,9 +88,9 @@ These notes prevent plausible but wrong edits.
   divide-and-conquer is the only intended parallelism.
 - **32.** Each `race` and `select` branch is a named helper because that reads
   more clearly. The timeout pattern is written inline because stdlib `timeout`
-  is outside the free-standing boundary. Per the spec, `(select [])` is a
-  runtime panic that ends the process. A panic in any branch ends the process;
-  cancellation does not contain it. 11 teaches checked operations instead.
+  is outside the free-standing boundary. `(select [])` never completes and
+  remains cancellable. Failures are typed values: a race chooses the first
+  completed value even if it is `None`, not the first successful value.
 - **33.** Batch definition ordering is the lesson. Live replacement across
   separate REPL inputs is a different operation, owned by the REPL and user
   guides.
@@ -130,7 +132,7 @@ their exit codes. Batch those changes, because `test` reconciles
 ## 4. Standing assessment
 
 The current whole-sequence assessment and delivered bounded work are in
-[§4.7](#47-s125-delivered-teaching-scope). Earlier dated observations below retain
+[§4.9](#49-s126-phase-6b-teaching-completion). Earlier dated observations below retain
 their original evidence scope.
 
 S125 W4 (2026-11-26) inspects the opaque-IO lesson and its prerequisites:
@@ -178,29 +180,22 @@ the redesign below.
 
 The stdlib's new collection instances, `derive`, `vec-flatten` and `par-*`
 changes do not enter this free-standing sequence. They belong to stdlib
-learning material. A dedicated tracing lesson remains held on
-[S124-Q13](../spec/appendix-d-open-questions.md#s124-q13-what-are-a-trace-roots-name-parameters-and-children):
-ACT-1094's result correction has landed, but the root's name, parameters and
-shape are unsettled. The other open trace questions are recorded in
-[tracing §6](../design/arch/tracing.md#6-nested-trace-guard); do not teach their
-answers as settled. Current defect evidence is maintained by `qa` in
-[the S124 evidence delta §14](../tests/plan/s124-evidence-delta.md#14-the-standing-state).
+learning material. [28a](28a-trace.cl) teaches the trace root and child data
+specified in [§4.12](../spec/04-expressions.md#412-trace-expression).
+The former S124-Q13 blocker is resolved; it does not hold this lesson.
 
 ### 4.1 Coverage gaps
 
 | Gap | Spec | Evidence | Notes |
 |---|---|---|---|
-| **A1** The full error model: panic sources and process termination in every mode, errors encoded in types, wrapping arithmetic, `Inf`/`NaN` | §12.7, App A.3 | S123: 11 teaches checked division and contrasts unchecked `Int.MIN / -1` wrapping; 32 explains process termination for branch panics | Checked failure cases run; panic sources still need teaching as a subject (§4.3) |
-| **A2** Generated `Type.field` accessors as the idiomatic single-field read. 10 names them; no example uses them. The boundary to teach is that accessors are minted for product fields only, while sum-constructor payload labels mint none | §5.2.6 | S115 probe; spec settled S121 | A corpus-wide style pass, not one beat |
+| **A2** Generated `Type.field` accessors as the idiomatic single-field read. 10 runs them; later examples still wrap single-field matches. The boundary to teach is that accessors are minted for product fields only, while sum-constructor payload labels mint none | §5.2.6 | S126: 10 exercises Point.x and Point.y; spec settled S121 | Remaining corpus-wide style pass, not one beat |
 | **A4** Module visibility and the import/export surface: private `-` forms and the private-import rejection, `export`/re-export, glob, member, alias and renamed imports, `super`, shadowing and conflict | §8.3–§8.7 | scan 2026-09-22: no `defn-`, `(export`, or `[*]` in any example | Grow `16-modules/` |
-| **A5** The string surface beyond basics, including `parse-int` to `Option` as the fallible-input idiom | App A.3, §12.1.2 | scan 2026-09-22: 09's comment defers these | Extend 09; no `Byte`/text examples until those facilities ship |
+| **A5** The remaining string surface, after parsing has joined the input arc | App A.3, §12.1.2 | S126: 09 teaches scalar length/indexing, substring and replace; 14 teaches split/join; 24a teaches parsing and propagation; trim and case conversion remain untaught | Extend the string/input arc |
 | **B1** Pattern-matching negative space: nested, literal and or-patterns, guards; exhaustiveness as a compile-time rejection | §6.5–§6.6 | S115 | Comment-grade plus the boundaries example |
-| **B4** String byte length versus character length | §12.1.2 | S115 | — |
 | **B5** Strict left-to-right evaluation, named as the contrast for 27, 28 and 30 | §12.4.1 | S115 | Prose beat |
-| **B6** Detached strands, launch-and-continue, cancellation and draining; any strand's panic ends the process | §10.12.7, §12.7.9 | S122: the cancellation-context and drain obligations are marked uncovered in the spec; S123: panics terminate the whole process | Wait for evidence of the delivered behaviour |
+| **B6** Detached strands, launch-and-continue, cancellation and draining | §10.12.7, §12.7.9 | 32 teaches structured races and their values, without a detached-strand lesson | Check delivered behaviour and evidence before teaching the detached lifecycle |
 | **B7** Docstrings in all six positions | §5.2.5, §5.12, §7.1.2, §9.2.4 | S115 | — |
 | **B7a** Reader surface: string escapes, comma as whitespace, `'form`, `#(… %1)` | §1.2–§1.5 | S124 scan: no string-escape or shorthand-lambda lesson; auto-gensym is taught in 18 | — |
-| **B7b** `trace` and the `Trace`/`TraceCall` ADT | §2.3.10, §4.12.4 | S124: 28 and 30 explain strict trace evaluation; no executable trace lesson | Held on S124-Q13; the landed root-result fix alone does not settle root shape |
 | **B8** Sexp and macro surface: nested quasiquote, `begin` expansion, zero-argument macros, SList helpers. 19 explains the rest marker and `~@` in one note only | §9 | S115 | — |
 | **B10** Explicit trait constraints; operators as values beyond 25's partial | §7.6, §7.8.2 | S115 | — |
 | **C2** Network poll shape (accept, read, send) | — | [FIXME 0463](../design/arch/fixmes/0463-examples-network-poll-shape-example.md) (open; trigger unmet, S125) | 34 teaches the timer mechanism; the network lesson needs a self-driving socket platform or an examples-harness client driver |
@@ -247,15 +242,16 @@ change co-planned with `test`, and it comes after the content gaps close.
 ### 4.3 Negative space
 
 Boundary teaching is concentrated in 11, 18, 20, 29 (the strongest boundary
-writing), 32, 33, 35 and 36. No example has a boundary as its subject. A
+writing), 32, 33, 35 and 36. 24a makes a fallible-input boundary its subject. A
 runnable example cannot contain a type error, so compile-time boundaries can
 only be comments, and comments go stale unobserved. S115 found six false
 comment claims, all corrected then. S124 adds verified macro-declaration
-refusals and a running capture-versus-gensym contrast in 18. Checked operations
-let expected failures run as sub-tests: 11 matches the `Option` from checked
-division. A runtime panic ends the process, so panic demonstrations require separate executions
-rather than sub-tests that continue afterward. A boundaries example should
-follow A1 and gather §6.6's prohibitions,
+refusals and a running capture-versus-gensym contrast in 18. Operation failures
+are values: 11 matches the `Option` from division, and 14 handles invalid
+indices without termination. 09 runs empty-string boundaries and separates
+scalars from graphemes; 27 replaces a missing-element sentinel with `Option`.
+Process resource failures remain separate and cannot be demonstrated as
+sub-tests that continue in the same process. A later compile-time boundaries example should gather §6.6's prohibitions,
 exhaustiveness, the binder rules, the annotation traps and ambiguity.
 S123 checked ACT-1017 at its source filing: both its failed-dependency
 location and duplicate-prefix faces are resolved. S124 re-read ACT-1036's
@@ -405,3 +401,117 @@ yet the best learning order: §§4.1–4.6 retain the broader coverage, order,
 boundary and readability gaps. The checksum driver in 21 remains a reading
 cost; the bounded merge does not redesign all drivers. No additional scope
 is silently scheduled.
+
+
+### 4.8 S126 robust operations and Unicode
+
+**2026-12-02, Phase 5 Wave 3.** The whole-sequence pass checked the numbered
+lessons and local library for obsolete division, unchecked indexing, panic
+teaching, byte-oriented strings and substring argument order. All executable
+changes stay within `examples/`, use primitives only and keep names and
+pinned exits. No example is retired or renumbered.
+
+| Material | What it now teaches |
+|---|---|
+| 01, 05 | Division waits until constructor matching in 11. 01 uses arithmetic grouping instead; 05 uses subtraction-based Euclid for nonnegative inputs. |
+| 09 | Unicode scalar length, including a combining-mark grapheme; `char-at` returns a whole scalar or empty string; `substring` takes start and length and clamps; empty-search `replace` inserts between scalars only. |
+| 11 | `div-i64` is the sole integer division primitive; `Some` carries a truncating quotient, while zero divisors and `Int.MIN / -1` return `None`. Matching chains operations and chooses a fallback. |
+| 14 | `vec-get` and `vec-set` return `Option`, including when passed as values. Invalid bounds return `None`; updates preserve the original. Chained updates match each result. `split` on an empty separator yields scalars without empty ends; nonempty separators preserve empty pieces, and `join` reconstructs the input. |
+| 15, `lib/operators.cl`, `lib/README.md` | `Num` has `+ - *`; `/` belongs to `Fractional` with a Float implementation only. These are examples-local declarations following the reference prelude's division split. Integer division still uses the primitive and its Option. |
+| 19 | A threading step can change the flowing type to `Option`; the next step explicitly chooses how to consume it. |
+| 27 | A collected-vector fold stops at `None`; lazy lookup also returns `Option`, with running empty-sequence and negative-index cases instead of an integer sentinel. |
+| 30 | Midpoint division matches its Option; a missing leaf contributes zero, and an empty interval has no leaf. Parallel recursion keeps its two independent arguments. |
+| 32 | Empty `select` never completes and remains cancellable. Races choose completion, including a failure value, rather than searching for success. |
+| 38 | Tests inspect optional division and give a reason for unexpected absence. Typed operation failures and interrupted test processes are separate concepts. |
+
+There were no `char-at` loops or executable `substring` calls before this
+change. All new substring calls use `(s from n)`. 14 shows splitting once
+for scalar traversal. 29's `(/ a b)` occurs only in a quoted reader diagnostic
+about whitespace around a bare slash; it makes no integer-division claim.
+The examples-local prelude still contains re-exports only.
+
+**Verification (2026-12-02).** The opening foreground
+`cargo nextest run --test examples --no-fail-fast` reproduced the three
+reported REDs: ten entries failed in each umbrella run/link cell, and 38
+failed to typecheck in test mode. After the edits, the same target passed
+**8/8 tests**, including all three reported cells. The final
+private-copy material replay matched **37 entries × four cells = 148/148**
+documented exits with empty stderr: cold/warm caches in `--run` and linked
+execution, with scripted input for 24. 38 under `--test` reported exactly
+four `ok` lines and exited 0. No stdlib path was supplied. These are material
+consistency checks, not independent language acceptance evidence.
+`git diff --check -- examples` is clean. The root document checker exits 1
+with 509 finding lines, all outside `examples/` as source; no owned source
+findings remain. Those repository findings remain for their owners.
+
+**Standing answer.** The affected progression now teaches absence before
+fallible arithmetic and vector operations, and does not teach runtime panics
+as operation failure handling. Scalar strings are executable material rather
+than byte-oriented prose. The sequence remains incomplete and is not yet the
+best learning order: §§4.1–4.6 retain the broader gaps, including module and
+reader boundaries, dedicated tracing, late appended subjects and checksum
+rather than pass-count drivers. The new boundary checks guard the existing
+checksums without expanding the harness's exit table. Those drivers remain
+a reading cost for the future coordinated redesign.
+
+**Handoffs.** No new usability action or compiler-defect reproduction was
+needed. The current §7.7.1 spec example still places `/` in `Num` and shows
+integer `(/ 7 2)` returning `3`; `sprint` should route reconciliation with the
+approved reference-prelude split to `spec`. No spec prose was edited here.
+Next invoke `test` through `sprint` for independent language evidence and the
+Wave 3 coordinator gate; these runs establish teaching-material consistency.
+
+
+### 4.9 S126 Phase 6b teaching completion
+
+**2026-12-03.** The approved ranks 1–6 and bounded inspection exercise add
+material beside its prerequisites rather than extending the late tail.
+
+| Material | Teaching outcome |
+|---|---|
+| 01, 08, 38 | Wrapping integer arithmetic, IEEE infinity/NaN and typed operation failures are distinct from process faults. A terminated process cannot continue through an Option handler. |
+| 04, 10, 29 | The early annotation explanation precedes typed fields; 10 runs generated product accessors. 29 remains the capstone and distinguishes valid constrained polymorphism from an ambiguous nullary method. |
+| 11, 24a | 11 names its local zero-fallback policy. 24a reads scripted input, parses it, divides and carries None through helper calls before choosing a response. It intentionally merges parse and division failure; distinct reasons would need another sum type. |
+| 15, 21 | Operator names get their meaning from local trait declarations. The recursive sum has work after recursion; sum-io eagerly builds its recursive tree on the ordinary stack; the countdown constructs the next step in the executed print continuation. |
+| 28a | Trace is data, with a synthetic root, formatted arguments/results and linked-list children. Its commented REPL exercise inspects one body, lists multiple bodies by type, selects the Int instance and refuses macros. |
+| 32 | A completed None wins a race against an empty select; noncompletion is not a typed failure value. |
+
+**Harness handoff to `test`.** Add `24a-typed-failure.cl` with exit 3 and
+stdin `4\nnot-a-number\n0\n`; closed stdin exits 2. Its scripted stdout is
+`quotient: 30`, `no quotient`, `no quotient`, each newline-terminated; closed
+stdin prints `no quotient` three times. Add `28a-trace.cl` with exit 5 and
+closed stdin. Change 01's exit 69 → 68, 08's 10 → 13 and 32's 6 → 7.
+No renames, removals or other exit changes. 10 and 29 retain exits 9 and 120.
+
+**Standing answer.** The affected arc now moves from local optional results
+to propagation and an outer response policy; numeric boundaries and process
+faults have separate explanations. Tracing now has executable data traversal
+and a verified inspection workflow. The whole sequence remains incomplete:
+module visibility, reader/macro boundaries, later subject ordering, remaining
+accessor style and checksum drivers are still the gaps in §§4.1–4.6. This
+bounded phase does not undertake that redesign or add library definitions.
+
+
+**Verification.** The final foreground `cargo nextest run --test examples
+--no-fail-fast` run has six passing cells and two expected handoff failures:
+the run umbrella rejects the two new filenames at its parity check, and the
+link umbrella observes precisely the three changed exits above. No compiler
+error remains in those linked entries. A private-copy replay, with no stdlib
+path or inherited compiler settings, matches **39 entries × four cells =
+156/156 exits** (cold/warm cache × run/link), all with empty stderr. 24a also
+matches its closed-stdin transcript and exit in both modes. 38 under `--test`
+reports four passes and exits 0. The commented REPL exercise was executed:
+both commands list Bool/Int bodies, the Int qualifier selects one, and both
+refuse the macro. These replays check teaching-material consistency; independent
+language acceptance evidence remains `test`'s. The repository document checker
+reports zero findings; `git diff --check -- examples` is clean.
+
+**QA handoff.** An exploratory unannotated `describe-any` used at both Int and
+Float in one batch file is rejected with `expected primitives/Int, got
+primitives/Float`. A one-type batch control exits 8; separate REPL turns show
+the Show-constrained signature and accept both calls (results 5 and 3). Opened
+`tests/constrained_file_cluster_narrowing.rs`: its T-NARROW repro is a possible
+existing match, not an attribution made here. `sprint` should ask `qa` to compare
+the reduced source and controls with that carry and have `test` preserve any
+uncovered case. 29 corrects the prose claim and retains its original executable
+checks and exit; it does not teach the batch refusal as language semantics.

@@ -4,24 +4,29 @@
 ;; of Ord's <= and >= where 15 demonstrates default method bodies.
 ;; It is an examples-local recap, not the standard library. See README.md.
 
-;; --- Num: the four arithmetic operators (15-traits.cl) ----------------
+;; --- Num: addition, subtraction and multiplication (15-traits.cl) ----------------
 
 (deftrait Num
   (+ [a b] self)
   (- [a b] self)
-  (* [a b] self)
-  (/ [a b] self))
+  (* [a b] self))
 
 (impl Num Int
   (defn + [a b] (add-i64 a b))
   (defn - [a b] (sub-i64 a b))
-  (defn * [a b] (mul-i64 a b))
-  (defn / [a b] (div-i64 a b)))
+  (defn * [a b] (mul-i64 a b)))
 
 (impl Num Float
   (defn + [a b] (add-f64 a b))
   (defn - [a b] (sub-f64 a b))
-  (defn * [a b] (mul-f64 a b))
+  (defn * [a b] (mul-f64 a b)))
+
+;; Fractional division preserves Float. Integer division returns Option Int
+;; through div-i64, as taught in 11; it cannot satisfy this signature.
+(deftrait Fractional
+  (/ [a b] self))
+
+(impl Fractional Float
   (defn / [a b] (div-f64 a b)))
 
 ;; --- Eq: equality, dispatched by type (15-traits.cl) ------------------

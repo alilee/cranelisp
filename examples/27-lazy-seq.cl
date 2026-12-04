@@ -22,6 +22,8 @@
 ;; This example defines the Seq type and operations inline.
 ;; The standard library provides these in the seq module.
 
+(import [primitives [None Some]])
+
 ;; --- The Seq type ---
 
 (deftype (Seq a)
@@ -67,11 +69,22 @@
       [SeqNil SeqNil
        (SeqCons _ t) (seq-drop (sub-i64 n 1) (t))])))
 
-;; Get the nth element (0-indexed)
+;; Get the nth element (0-indexed), keeping absence in the type as in 14.
 (defn seq-nth [:Int n s]
-  (match s
-    [SeqNil (sub-i64 0 1)
-     (SeqCons h t) (if (eq-i64 n 0) h (seq-nth (sub-i64 n 1) (t)))]))
+  (if (lt-i64 n 0) None
+    (match s
+      [SeqNil None
+       (SeqCons h t) (if (eq-i64 n 0) (Some h) (seq-nth (sub-i64 n 1) (t)))])))
+
+;; Numeric checks choose zero for an absent result, as in 14.
+(defn get-or-zero [opt]
+  (match opt [(Some x) x None 0]))
+
+;; Fold a collected Vec, stopping when indexing reports no next element.
+(defn sum-vec [v :Int i]
+  (match (vec-get v i)
+    [None 0
+     (Some x) (add-i64 x (sum-vec v (add-i64 i 1)))]))
 
 ;; Apply a function to each element (lazy)
 (defn seq-map [f s]
@@ -85,11 +98,7 @@
 ;; Sum = 0+1+2+3+4 = 10
 (defn check-range-take []
   (let [v (seq-take 5 (range-from 0))]
-    (add-i64 (vec-get v 0)
-      (add-i64 (vec-get v 1)
-        (add-i64 (vec-get v 2)
-          (add-i64 (vec-get v 3)
-                   (vec-get v 4)))))))                      ;; -> 10
+    (sum-vec v 0)))                                      ;; -> 10
 
 ;; Sum first 10 integers (1..10) via reduce
 ;; 1+2+3+4+5+6+7+8+9+10 = 55
@@ -105,17 +114,19 @@
        (SeqCons h t) (SeqCons h (fn [] (seq-take-as-seq (sub-i64 n 1) (t))))])))
 
 ;; iterate: powers of 2 (1, 2, 4, 8, 16, 32, ...)
-;; 6th element (index 5) = 32
+;; 6th element (index 5) = Some 32; an empty sequence or negative index is None.
 (defn check-iterate []
-  (seq-nth 5 (iterate (fn [x] (mul-i64 x 2)) 1)))          ;; -> 32
+  (match (seq-nth 0 :(Seq Int) SeqNil)
+    [None (match (seq-nth -1 (range-from 0))
+            [None (get-or-zero (seq-nth 5 (iterate (fn [x] (mul-i64 x 2)) 1)))
+             (Some _) 0])
+     (Some _) 0]))                                        ;; -> 32
 
 ;; repeat: constant sequence
 ;; Take 3 of (repeat 7), sum = 21
 (defn check-repeat []
   (let [v (seq-take 3 (repeat 7))]
-    (add-i64 (vec-get v 0)
-      (add-i64 (vec-get v 1)
-               (vec-get v 2)))))                            ;; -> 21
+    (sum-vec v 0)))                                      ;; -> 21
 
 ;; seq-map: double each element of range
 ;; range-from 1 => 1,2,3,4,5,...
@@ -124,17 +135,14 @@
 (defn check-seq-map []
   (let [doubled (seq-map (fn [x] (mul-i64 x 2)) (range-from 1))
         v (seq-take 4 doubled)]
-    (add-i64 (vec-get v 0)
-      (add-i64 (vec-get v 1)
-        (add-i64 (vec-get v 2)
-                 (vec-get v 3))))))                         ;; -> 20
+    (sum-vec v 0)))                                      ;; -> 20
 
 ;; seq-drop: skip first 5, then take element
 ;; range-from 0 => 0,1,2,3,4,5,6,...
 ;; drop 5 => 5,6,7,...
 ;; nth 0 => 5
 (defn check-drop []
-  (seq-nth 0 (seq-drop 5 (range-from 0))))                 ;; -> 5
+  (get-or-zero (seq-nth 0 (seq-drop 5 (range-from 0)))))  ;; -> 5
 
 ;; Composition: map then take
 ;; iterate (* 3) from 1 => 1, 3, 9, 27, 81, ...
@@ -142,10 +150,7 @@
 (defn check-compose []
   (let [powers (iterate (fn [x] (mul-i64 x 3)) 1)
         v (seq-take 4 powers)]
-    (add-i64 (vec-get v 0)
-      (add-i64 (vec-get v 1)
-        (add-i64 (vec-get v 2)
-                 (vec-get v 3))))))                         ;; -> 40
+    (sum-vec v 0)))                                      ;; -> 40
 
 ;; Expected: 10 + 55 + 32 + 21 + 20 + 5 + 40 = 183
 (defn main []

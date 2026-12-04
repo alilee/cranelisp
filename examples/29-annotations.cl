@@ -40,8 +40,8 @@
 ;;      RETURN type -- is ambiguous and is REJECTED. Annotating it resolves
 ;;      which instance to select, and the program compiles.
 ;;
-;; Both purposes are demonstrated below with code that genuinely needs the
-;; annotation. The error cases at the end show what happens WITHOUT it.
+;; Disambiguation needs a concrete type; constraining a parameter deliberately
+;; narrows an otherwise valid polymorphic function. These are different uses.
 
 ;; --- A tiny trait family we can be ambiguous about ------------------------
 ;;
@@ -100,13 +100,18 @@
 ;; (b) Annotate a PARAMETER. `describe`'s parameter `v` is only constrained
 ;; by `(show v)`, which is itself polymorphic over Show. Annotating the
 ;; parameter `:Int v` pins the body to the `Show Int` instance, so `show`
-;; resolves to `int-to-string`. Without the annotation the parameter type is
-;; under-determined and the call is ambiguous.
+;; resolves to `int-to-string`. Without the annotation it remains a valid
+;; Show-constrained polymorphic function, specialised at each concrete call.
 (defn describe [:Int v]
   (str-len (show v)))                                     ;; uses Show Int
 
 (defn constrain-param []
   (describe 12345))                                       ;; len of "12345" -> 5
+
+;; The unannotated version is valid constrained polymorphism, not an error:
+;;   (defn describe-any [v] (str-len (show v)))
+;; Its parameter retains the Show constraint. Contrast this with the bare
+;; (default) expression above, whose result has no concrete type clue.
 
 ;; --- Simplest form: annotate a literal (shown once, for completeness) -----
 ;;

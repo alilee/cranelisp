@@ -62,9 +62,11 @@ bash tests/scripts/build-link-prereqs.sh
   cd "$scratch" || exit 1
   compiler="$repo/target/debug/cranelisp"
   printf 'Ada\nLove\nlace\nhello\n' > "$scratch/input.txt"
+  printf '4\nnot-a-number\n0\n' > "$scratch/failure-input.txt"
   for f in [0-9]*.cl 16-modules/main.cl 37-method-import/main.cl; do
     input=/dev/null
     if [ "$f" = 24-io-echo.cl ]; then input="$scratch/input.txt"; fi
+    if [ "$f" = 24a-typed-failure.cl ]; then input="$scratch/failure-input.txt"; fi
     find . -type d -name .cranelisp-cache -prune -exec rm -rf {} +
     "$compiler" --run "$f" <"$input" >run.log 2>&1
     echo "$f cold run => $?"
@@ -88,6 +90,9 @@ bash tests/scripts/build-link-prereqs.sh
 - **Scripted input:** 24 receives `Ada`, `Love`, `lace`, `hello`, each with
   a newline, then EOF; it exits 4. Also replay it with closed stdin: exit 1.
   Its comments state both transcripts. No test-capture host queue is needed.
+- **Typed-failure input:** 24a receives `4`, `not-a-number`, `0`, each with
+  a newline; it prints `quotient: 30`, then `no quotient` twice, and exits 3.
+  With closed stdin it prints `no quotient` three times and exits 2.
 - **Test mode:** 38 must report four `ok` lines and exit 0.
 - **Free-standing lookup:** keep `CRANELISP_LIB` unset and
   `CRANELISP_NO_ENV=1`. Library directories are an additive union

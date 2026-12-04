@@ -50,10 +50,23 @@
 (defn check-area []
   (bool-to-int (gt-f64 (circle-area 1.0) 3.0)))
 
+;; IEEE boundaries produce Float values, not Option or exceptions.
+;; Positive / zero is infinity; negative / zero is negative infinity.
+;; Zero / zero is NaN. NaN is unequal even to itself, so do not test it with =.
+(defn check-infinity []
+  (bool-to-int (gt-f64 (div-f64 1.0 0.0) 1000000.0)))
+
+(defn check-negative-infinity []
+  (bool-to-int (lt-f64 (div-f64 -1.0 0.0) -1000000.0)))
+
+(defn check-nan []
+  (let [nan (div-f64 0.0 0.0)]
+    (bool-to-int (not (eq-f64 nan nan)))))
+
 ;; Every sub-test asserts a TRUE proposition, so each correct result
 ;; contributes 1. A regression that breaks any float op or comparison
 ;; drops a 1 to 0, lowering the exit code below the expected total.
-;; Expected: 1+1+1+1+1+1+1+1+1+1 = 10
+;; Expected: ten ordinary checks + three IEEE boundary checks = 13
 (defn main []
   ;; Lift the combined result with the built-in function pure, giving main
   ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
@@ -67,4 +80,6 @@
                 (add-i64 (check-le)
                   (add-i64 (check-ge)
                     (add-i64 (check-neg)
-                             (check-area))))))))))))
+                             (add-i64 (check-area)
+                               (add-i64 (check-infinity)
+                                 (add-i64 (check-negative-infinity) (check-nan)))))))))))))))
