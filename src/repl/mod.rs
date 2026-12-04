@@ -848,11 +848,40 @@ impl CompilerSession {
         &self,
         name: &str,
     ) -> Option<dashmap::mapref::one::Ref<'_, FQSymbol, Introspection>> {
+        self.introspection_at(&self.introspection_key(name))
+    }
+
+    /// The identity a written introspection argument names: its alias-resolved
+    /// home and bare name. A reader that needs both the record and other state
+    /// at that identity (`/disasm`'s live code) resolves it once here.
+    pub(crate) fn introspection_key(&self, name: &str) -> FQSymbol {
         let (module, bare) = self.resolve_symbol_arg(name);
-        self.introspection_at(&FQSymbol {
+        FQSymbol {
             module,
             symbol: Symbol::from(bare),
-        })
+        }
+    }
+
+    /// The type a written type expression denotes in the current module,
+    /// resolved as a `:Type` annotation is; `None` when it does not parse or
+    /// resolve.
+    pub(crate) fn written_type(&self, source: &str) -> Option<Type> {
+        let expr = cranelisp_frontend::parse_type_expr(source).ok()?;
+        let module = self.current_module_path();
+        let mut ctx = cranelisp_typecheck::SymbolTableAccess::live(
+            &self.shared.symbol_tables,
+            module.clone(),
+        );
+        cranelisp_typecheck::check_type_expr(
+            &expr,
+            &mut ctx,
+            &self.shared.symbol_tables,
+            &self.shared.module_aliases,
+            &self.shared.prelude_fallback,
+            &module,
+            Span::SYNTHETIC,
+        )
+        .ok()
     }
 
     /// The introspection record at a canonical identity — the keyed read

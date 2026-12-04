@@ -116,6 +116,15 @@ fn module_relative_path(module: &ModuleFullPath) -> String {
 // Expression compilation (REPL eval path)
 // ---------------------------------------------------------------------------
 
+// A test observation of the session state at the REPL execution point, run on
+// the eval thread before the turn's code is called.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AT_EXECUTION: std::cell::RefCell<
+        Option<Box<dyn FnMut(&crate::session_v4::SharedState)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// Execute the current module's already-compiled `__expr` entry and return
 /// `(value, type)`.
 ///
@@ -136,14 +145,21 @@ fn module_relative_path(module: &ModuleFullPath) -> String {
 /// trampoline. (Eval-result lifetime / reclaim is driven by the `Code::Jit`
 /// `Drop` when the entry is later replaced — `int.md` §5.3.)
 ///
-/// `_ready` shows that every cached object load the code could call has
-/// ended (`design/int/int.md` §7.1, *load before execution*).
+/// `_ready` shows that no cached object load is outstanding and no load is in
+/// flight that could run compiled code beside this call
+/// (`design/int/int.md` §7.1, *No load in flight*).
 pub fn execute_compiled_expr(
     display: Option<&cranelisp_types::DisplayInfo>,
     shared: &crate::session_v4::SharedState,
     current_module: &ModuleFullPath,
     _ready: crate::scheduler::ExecutionReadiness,
 ) -> Result<crate::result_owner::OwnedProgramResult, CranelispError> {
+    #[cfg(test)]
+    AT_EXECUTION.with(|hook| {
+        if let Some(observe) = hook.borrow_mut().as_mut() {
+            observe(shared);
+        }
+    });
     let symbol_tables = &shared.symbol_tables;
     // Read the GOT address + observed type + code lifetime owner for the
     // compiled `__expr` entry, in ONE read (`design/int/result-owner.md` §4.3
@@ -209,8 +225,8 @@ pub fn execute_compiled_expr(
         });
     }
 
-    // Run through the same C-ABI driver `--run` and `--link` use. A runtime
-    // panic ends the process inside the driver, so it returns only after a
+    // Run through the same C-ABI driver `--run` and `--link` use. A fault
+    // ends the process inside the driver, so it returns only after a
     // clean run (`design/int/io-integration.md` §1.2).
     //
     // SAFETY: `got_addr` is the finalized code pointer for the zero-arg

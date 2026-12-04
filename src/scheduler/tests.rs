@@ -316,13 +316,13 @@ fn nice_worker_lifecycle_spawn_and_shutdown() {
         importable_indices: crate::session_v4::ImportableIndices::default(),
         // No redefinition transaction runs in this lifecycle test.
         retained_code: Mutex::new(Vec::new()),
+        owed_trace_recompiles: Default::default(),
         fresh_jit_drop_glues: dashmap::DashMap::new(),
         // D1 ruling §4: run-mode carrier. This scheduler unit test does not
         // exercise the introspection gate or the layout-hash gate; `Repl`
         // is an inert default here.
         run_mode: crate::session_v4::RunMode::Repl,
         entry_module: cranelisp_types::ModuleFullPath::from("user"),
-        definition_origins: dashmap::DashMap::new(),
         entered_forms: std::sync::atomic::AtomicU64::new(0),
         // Sprint 66 Wave 3a-γ: TestRunnerState stub for the scheduler
         // unit test. The test exercises the nice-worker lifecycle, not
@@ -1805,7 +1805,8 @@ enum Answered {
     Claimed,
     Loaded,
     Pending,
-    Unavailable,
+    NoCachedLoad,
+    Refused,
 }
 
 /// Record the answer; a claimed load is completed as loaded.
@@ -1817,7 +1818,8 @@ fn settle(answer: CachedLoadAnswer<'_>) -> Answered {
         }
         CachedLoadAnswer::Loaded => Answered::Loaded,
         CachedLoadAnswer::Pending => Answered::Pending,
-        CachedLoadAnswer::Unavailable => Answered::Unavailable,
+        CachedLoadAnswer::NoCachedLoad => Answered::NoCachedLoad,
+        CachedLoadAnswer::Refused(_) => Answered::Refused,
     }
 }
 
@@ -1839,17 +1841,92 @@ fn spawn_claim_waiter(
 
 type Settled = Result<ExecutionReadiness, SchedulerError>;
 
-/// Run the execution wait on its own thread, so a planted fault turns a row
-/// RED by timeout instead of hanging the suite.
-fn spawn_execution_wait(
-    sched: &std::sync::Arc<CompileScheduler>,
-) -> std::sync::mpsc::Receiver<Settled> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let sched = std::sync::Arc::clone(sched);
-    std::thread::spawn(move || {
-        let _ = tx.send(sched.wait_cached_loads_settled());
+/// The execution wait running on its own thread, so a planted fault turns a
+/// row RED by timeout instead of hanging the suite. A wait that has not
+/// returned when the row ends, whether it passed or failed, is released by
+/// shutting the scheduler down, and its thread is joined within a bound.
+struct ExecutionWait {
+    sched: std::sync::Arc<CompileScheduler>,
+    settled: std::sync::mpsc::Receiver<Settled>,
+    returned: std::cell::Cell<bool>,
+    parks_before: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ExecutionWait {
+    /// Assert that this wait has parked inside the scheduler, so a transition
+    /// the row makes next must wake it: a lost wakeup then fails the row
+    /// instead of passing on a wait that started after the transition.
+    fn assert_parked_first(&self, why: &str) {
+        assert!(
+            self.sched
+                .await_execution_waits_parked(self.parks_before + 1, WAITER_WAKES),
+            "the execution wait must park: {why}"
+        );
+    }
+
+    fn recv_timeout(
+        &self,
+        bound: std::time::Duration,
+    ) -> Result<Settled, std::sync::mpsc::RecvTimeoutError> {
+        let answer = self.settled.recv_timeout(bound);
+        if answer.is_ok() {
+            self.returned.set(true);
+        }
+        answer
+    }
+}
+
+impl Drop for ExecutionWait {
+    fn drop(&mut self) {
+        if !self.returned.get() {
+            self.sched.shutdown();
+        }
+        let deadline = std::time::Instant::now() + WAITER_WAKES;
+        if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+fn spawn_execution_wait(sched: &std::sync::Arc<CompileScheduler>) -> ExecutionWait {
+    let parks_before = sched.execution_waits_parked();
+    let (tx, settled) = std::sync::mpsc::channel();
+    let waiting = std::sync::Arc::clone(sched);
+    let thread = std::thread::spawn(move || {
+        let _ = tx.send(waiting.wait_execution_ready());
     });
-    rx
+    ExecutionWait {
+        sched: std::sync::Arc::clone(sched),
+        settled,
+        returned: std::cell::Cell::new(false),
+        parks_before,
+        thread: Some(thread),
+    }
+}
+
+/// The execution wait on a scheduler the row does not share by `Arc`, bounded:
+/// a wait still parked at the bound is released by shutdown before the scoped
+/// thread is joined.
+fn bounded_execution_wait(
+    sched: &CompileScheduler,
+) -> Result<Settled, std::sync::mpsc::RecvTimeoutError> {
+    std::thread::scope(|scope| {
+        let (tx, settled) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(sched.wait_execution_ready());
+        });
+        let answer = settled.recv_timeout(WAITER_WAKES);
+        if answer.is_err() {
+            sched.shutdown();
+        }
+        answer
+    })
 }
 
 /// Run the named-module in-memory wait on its own thread.
@@ -1969,7 +2046,7 @@ fn direct_claim_after_ladder_claim_is_pending() {
 
 // spec: design/int/int.md §7.1 — every exit from a restore releases its hold,
 // including a failed walk's error return; the failed module's load is
-// unavailable (§6.11, failure paths).
+// refused (§6.11, failure paths).
 #[test]
 fn hold_released_on_restore_error_path() {
     fn failing_restore(sched: &CompileScheduler, module: &ModuleFullPath) -> Result<(), ()> {
@@ -1990,7 +2067,7 @@ fn hold_released_on_restore_error_path() {
     assert!(take_cache_load(&sched).is_none());
     assert!(matches!(
         sched.claim_or_await_cached_load(&cached),
-        CachedLoadAnswer::Unavailable
+        CachedLoadAnswer::Refused(_)
     ));
 }
 
@@ -2041,7 +2118,7 @@ fn awaiting_caller_on_claimed_load_returns_loaded() {
 // spec: design/int/int.md §7.1 — a waiter parked on another caller's claim
 // wakes without a claim when that load completes as failed.
 #[test]
-fn awaiting_caller_on_failed_load_returns_unavailable() {
+fn awaiting_caller_on_failed_load_is_refused() {
     let sched = std::sync::Arc::new(CompileScheduler::new());
     let cached = mod_path("a");
     let claim = claimed_cached_module(&sched, &cached);
@@ -2052,7 +2129,7 @@ fn awaiting_caller_on_failed_load_returns_unavailable() {
     let answered = rx
         .recv_timeout(WAITER_WAKES)
         .expect("a failed completion must wake the waiter");
-    assert_eq!(answered, Answered::Unavailable);
+    assert_eq!(answered, Answered::Refused);
     waiter.join().unwrap();
 }
 
@@ -2108,13 +2185,15 @@ fn hold_leaves_uncached_and_objectless_modules_unchanged() {
     assert!(sched.wait_inmem_complete().is_ok());
     assert!(matches!(
         sched.try_claim_cached_load(&mod_path("unregistered")),
-        CachedLoadAnswer::Unavailable
+        CachedLoadAnswer::NoCachedLoad
     ));
 }
 
 // spec: design/int/int.md §7.1 — one classification: a fresh registration
 // that also sits in the cached set is not a cached-object load, so a claim
-// request finds it unavailable and the execution wait ignores it.
+// request finds no cached load, without waiting. The execution wait parks on it
+// as fresh work in flight (*No load in flight*), not as a cached load, and
+// returns once it is terminal.
 #[test]
 fn fresh_registration_in_the_cached_set_is_not_a_cached_load() {
     let sched = std::sync::Arc::new(CompileScheduler::new());
@@ -2128,20 +2207,24 @@ fn fresh_registration_in_the_cached_set_is_not_a_cached_load() {
 
     assert!(matches!(
         sched.try_claim_cached_load(&fresh),
-        CachedLoadAnswer::Unavailable
+        CachedLoadAnswer::NoCachedLoad
     ));
     let (rx, waiter) = spawn_claim_waiter(&sched, &fresh);
     assert_eq!(
         rx.recv_timeout(WAITER_WAKES)
             .expect("a claim request on fresh work must not wait"),
-        Answered::Unavailable
+        Answered::NoCachedLoad
     );
     waiter.join().unwrap();
+    let settled = spawn_execution_wait(&sched);
+    settled.assert_parked_first("the fresh module is in flight");
+    sched.notify_source_pass_ready(&fresh, &[]);
     assert!(
-        spawn_execution_wait(&sched)
+        settled
             .recv_timeout(WAITER_WAKES)
-            .expect("the execution wait must not wait on fresh work")
-            .is_ok()
+            .expect("the fresh module turning terminal wakes the wait")
+            .is_ok(),
+        "a terminal fresh module is ready, not a failed cached load"
     );
 }
 
@@ -2160,10 +2243,7 @@ fn execution_wait_blocks_while_a_cached_load_is_held_or_claimed() {
     let hold = restored_without_children(&sched, cached.clone(), HashSet::new());
 
     let settled = spawn_execution_wait(&sched);
-    assert!(
-        settled.recv_timeout(WAITER_STAYS_PARKED).is_err(),
-        "the wait must not return while the load is held"
-    );
+    settled.assert_parked_first("the load is held");
     drop(hold);
     let claim = take_cache_load(&sched).expect("the released load is claimable");
     assert!(
@@ -2191,10 +2271,7 @@ fn execution_wait_covers_an_earlier_load_after_a_later_one_completes() {
     claimed_cached_module(&sched, &later).complete_loaded(&[]);
 
     let settled = spawn_execution_wait(&sched);
-    assert!(
-        settled.recv_timeout(WAITER_STAYS_PARKED).is_err(),
-        "the earlier claimed load is still outstanding"
-    );
+    settled.assert_parked_first("the earlier claimed load is still outstanding");
     earlier_claim.complete_loaded(&[]);
     assert!(
         settled
@@ -2222,8 +2299,9 @@ fn execution_wait_reports_a_failed_cached_load_on_every_call() {
     }
 }
 
-// spec: design/int/int.md §7.1 — U-RC (d, neg): nothing outstanding means
-// ready at once, whatever fresh, objectless or loaded modules exist.
+// spec: design/int/int.md §7.1 — U-RC (d, neg): nothing outstanding or in
+// flight means ready at once, whatever terminal fresh, objectless or loaded
+// modules exist.
 #[test]
 fn execution_wait_is_ready_at_once_when_no_cached_load_is_outstanding() {
     let sched = std::sync::Arc::new(CompileScheduler::new());
@@ -2241,7 +2319,8 @@ fn execution_wait_is_ready_at_once_when_no_cached_load_is_outstanding() {
         sched.take_priority_work(),
         Some(PriorityWork::Typecheck { .. })
     ));
-    ready_now(&sched, "fresh module mid-typecheck");
+    sched.notify_source_pass_ready(&fresh, &[]);
+    ready_now(&sched, "terminal fresh module");
 
     restored_without_children_or_object(&sched, mod_path("generic.only"));
     ready_now(&sched, "cached module with no object");
@@ -2259,11 +2338,196 @@ fn execution_wait_returns_at_shutdown() {
     let _hold = restored_without_children(&sched, cached.clone(), HashSet::new());
 
     let settled = spawn_execution_wait(&sched);
-    assert!(settled.recv_timeout(WAITER_STAYS_PARKED).is_err());
+    settled.assert_parked_first("the load is held");
     sched.shutdown();
     match settled.recv_timeout(WAITER_WAKES) {
         Ok(Err(SchedulerError::InmemIncomplete { module })) => assert_eq!(module, cached),
         other => panic!("shutdown must end the wait without readiness, got {other:?}"),
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// No load in flight (`design/int/int.md` §7.1, row DQ-2): the execution wait
+// also parks while any module sits in a typecheck pool, queued, worked or
+// blocked. Each row parks the wait first and then makes the transition, so a
+// transition that does not wake `completion` fails the row.
+// ──────────────────────────────────────────────────────────────────────
+
+/// Pop the next typecheck work item, which must be `expected`'s, moving it to
+/// `TypecheckWorking`.
+fn take_typecheck_of(sched: &CompileScheduler, expected: &ModuleFullPath) {
+    match sched.take_priority_work() {
+        Some(PriorityWork::Typecheck { module, .. }) => assert_eq!(&module, expected),
+        other => panic!("expected the typecheck of {expected}, got {other:?}"),
+    }
+}
+
+fn assert_parked(settled: &ExecutionWait, why: &str) {
+    assert!(
+        settled.recv_timeout(WAITER_STAYS_PARKED).is_err(),
+        "the execution wait must stay parked: {why}"
+    );
+}
+
+fn assert_ready(settled: &ExecutionWait, why: &str) {
+    match settled.recv_timeout(WAITER_WAKES) {
+        Ok(Ok(_)) => {}
+        other => panic!("the execution wait must return readiness: {why}; got {other:?}"),
+    }
+}
+
+// spec: design/int/int.md §7.1 No load in flight, Evidence E1 — a fresh module
+// in a queued pool parks the wait, which stays parked while the module is
+// worked and returns once it is terminal.
+#[test]
+fn execution_wait_parks_on_a_queued_fresh_module_until_it_is_terminal() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let fresh = mod_path("fresh");
+    sched.register_module(fresh.clone(), no_sexps(), true);
+
+    let settled = spawn_execution_wait(&sched);
+    settled.assert_parked_first("the fresh module is queued");
+    take_typecheck_of(&sched, &fresh);
+    assert_parked(&settled, "the fresh module is worked");
+    sched.notify_source_pass_ready(&fresh, &[]);
+    assert_ready(&settled, "the fresh module is terminal");
+}
+
+// spec: design/int/int.md §7.1 No load in flight, Evidence E2 — a parent
+// whose generation has published, driving a declared child in flight, parks
+// the wait until both are terminal: still parked once the child is terminal
+// and the parent is not.
+#[test]
+fn execution_wait_parks_on_a_published_parent_and_its_declared_child() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let parent = mod_path("p");
+    let child = mod_path("p.c");
+    sched.register_module(parent.clone(), no_sexps(), true);
+    take_typecheck_of(&sched, &parent);
+    sched.mark_generation_published(&parent);
+    assert!(
+        sched.is_ready_for_declaration(&parent),
+        "precondition: the parent is ready for declaration"
+    );
+    sched.register_module(child.clone(), no_sexps(), true);
+
+    let settled = spawn_execution_wait(&sched);
+    settled.assert_parked_first("the published parent and its child are in flight");
+    take_typecheck_of(&sched, &child);
+    sched.notify_source_pass_ready(&child, &[]);
+    assert_eq!(
+        sched.module_pool(&parent),
+        Some(ModulePool::TypecheckWorking),
+        "precondition: the parent is still worked"
+    );
+    assert_parked(
+        &settled,
+        "the child is terminal but the published parent is not",
+    );
+    sched.notify_source_pass_ready(&parent, &[]);
+    assert_ready(&settled, "the parent and its child are terminal");
+}
+
+// spec: design/int/int.md §7.1 No load in flight, Evidence E3 — a module
+// blocked on another in-flight module parks the wait until both are
+// terminal: still parked once the blocker is terminal and the blocked module
+// sits requeued.
+#[test]
+fn execution_wait_parks_on_a_blocked_module_and_its_blocker() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let blocker = mod_path("b");
+    let blocked = mod_path("a");
+    sched.register_module(blocker.clone(), no_sexps(), true);
+    take_typecheck_of(&sched, &blocker);
+    sched.register_module(blocked.clone(), no_sexps(), true);
+    take_typecheck_of(&sched, &blocked);
+    sched
+        .block_for_typecheck(&blocked, &blocker, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    assert_eq!(
+        sched.module_pool(&blocked),
+        Some(ModulePool::TypecheckBlocked),
+        "precondition: the module is blocked"
+    );
+
+    let settled = spawn_execution_wait(&sched);
+    settled.assert_parked_first("the blocker is worked and the module blocked");
+    sched.notify_source_pass_ready(&blocker, &[]);
+    assert!(
+        matches!(
+            sched.module_pool(&blocked),
+            Some(ModulePool::TypecheckFirst | ModulePool::TypecheckNext)
+        ),
+        "precondition: the blocker's sweep requeued the module, got {:?}",
+        sched.module_pool(&blocked)
+    );
+    assert_parked(
+        &settled,
+        "the blocker is terminal but the module is requeued",
+    );
+    take_typecheck_of(&sched, &blocked);
+    sched.notify_source_pass_ready(&blocked, &[]);
+    assert_ready(&settled, "the module and its blocker are terminal");
+}
+
+// spec: design/int/int.md §7.1 No load in flight, Evidence E4 — a fresh
+// module that fails while the wait is parked lets it return readiness, not a
+// refusal: the refused set is unchanged, and only a failed cached load
+// refuses.
+#[test]
+fn execution_wait_returns_readiness_when_a_fresh_module_fails_during_it() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let fresh = mod_path("fresh");
+    sched.register_module(fresh.clone(), no_sexps(), true);
+    take_typecheck_of(&sched, &fresh);
+
+    let settled = spawn_execution_wait(&sched);
+    settled.assert_parked_first("the fresh module is worked");
+    sched.notify_module_failed(&fresh, dummy_error("type error in fresh"));
+    assert!(sched.is_failed(&fresh), "precondition: the module failed");
+    assert_ready(&settled, "a fresh failure is settled, not a refusal");
+}
+
+// spec: design/int/int.md §7.1 No load in flight, Evidence E5 — a module in
+// `TypecheckDone` whose in-memory completion is unset, with no cached load,
+// does not park the wait: a terminal module, such as the REPL's, is never
+// waited on.
+#[test]
+fn execution_wait_does_not_park_on_a_terminal_module_without_inmem_completion() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let terminal = mod_path("user");
+    sched.register_module(terminal.clone(), no_sexps(), true);
+    take_typecheck_of(&sched, &terminal);
+    sched.notify_typecheck_done(&terminal);
+    assert_eq!(
+        sched.module_pool(&terminal),
+        Some(ModulePool::TypecheckDone)
+    );
+    assert!(
+        !sched.lock().modules[&terminal].inmem_done,
+        "precondition: in-memory completion is unset"
+    );
+
+    let settled = spawn_execution_wait(&sched);
+    assert_ready(&settled, "a terminal module is never waited on");
+}
+
+// spec: design/int/int.md §7.1 No load in flight, Evidence E6 — at shutdown
+// a module in flight ends the wait as incomplete, naming that module, never
+// as readiness.
+#[test]
+fn execution_wait_returns_incomplete_at_shutdown_while_a_module_is_in_flight() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let fresh = mod_path("fresh");
+    sched.register_module(fresh.clone(), no_sexps(), true);
+    take_typecheck_of(&sched, &fresh);
+
+    let settled = spawn_execution_wait(&sched);
+    settled.assert_parked_first("the fresh module is worked");
+    sched.shutdown();
+    match settled.recv_timeout(WAITER_WAKES) {
+        Ok(Err(SchedulerError::InmemIncomplete { module })) => assert_eq!(module, fresh),
+        other => panic!("shutdown must end the wait as incomplete for `fresh`, got {other:?}"),
     }
 }
 
@@ -2297,7 +2561,7 @@ fn assert_abandoned_load_failed(
         waiter
             .recv_timeout(WAITER_WAKES)
             .expect("an abandoned claim must wake the parked waiter"),
-        Answered::Unavailable
+        Answered::Refused
     );
     {
         let state = sched.lock();
@@ -3242,12 +3506,12 @@ fn assert_cached_load_refused(sched: &CompileScheduler, parent: &ModuleFullPath)
     assert!(
         matches!(
             sched.claim_or_await_cached_load(parent),
-            CachedLoadAnswer::Unavailable
+            CachedLoadAnswer::Refused(_)
         ),
         "the claim does not report the object loaded"
     );
     assert!(
-        sched.wait_cached_loads_settled().is_err(),
+        matches!(bounded_execution_wait(sched), Ok(Err(_))),
         "no execution readiness past the parent's failure"
     );
     assert!(!sched.lock().modules[parent].inmem_done);
@@ -3300,7 +3564,7 @@ fn restored_parent_child_failed_then_load_completed_stays_refused() {
 // spec: design/int/int.md §6.11 A restored parent, failure paths — a module
 // restored without declared children is not terminal until its walk returns,
 // and a failed walk fails it as a fresh module's failed dependency
-// registration does: never complete, and its object load unavailable. The
+// registration does: never complete, and its object load refused. The
 // twin whose walk succeeds completes when the walk returns.
 #[test]
 fn a_failed_walk_fails_a_restored_module_without_declared_children() {

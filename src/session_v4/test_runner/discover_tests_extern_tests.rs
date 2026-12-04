@@ -51,3 +51,30 @@ fn extern_returns_empty_vec_when_no_session() {
     let len = unsafe { *((v as *const u8).add(16) as *const i64) };
     assert_eq!(len, 0);
 }
+
+// spec: design/arch/test-discovery.md §6 — the `(Vec String)` argument is
+// read as module paths, in order; a null argument reads as no paths.
+#[test]
+fn module_path_argument_reads_each_string_in_order() {
+    let elements = ["alpha", "beta/gamma"]
+        .iter()
+        .map(|s| {
+            let bytes = s.as_bytes();
+            cranelisp_intrinsics::heap_string::heap_alloc_string(bytes.as_ptr(), bytes.len())
+        })
+        .collect();
+    // SAFETY: each element is one owned reference to a fresh HeapString.
+    let vec = unsafe { cranelisp_intrinsics::vec_runtime::vec_strings_from_owned(elements) };
+
+    let paths = unsafe { read_module_paths(vec.raw_for_read()) };
+    assert_eq!(
+        paths,
+        [
+            ModuleFullPath::from("alpha"),
+            ModuleFullPath::from("beta/gamma")
+        ]
+    );
+    assert!(unsafe { read_module_paths(0) }.is_empty());
+
+    cranelisp_intrinsics::drop::consume_vec_of_string(vec);
+}

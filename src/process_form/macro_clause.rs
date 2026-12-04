@@ -27,12 +27,16 @@ pub(super) enum MacroCheckpoint {
 ///
 /// The publication records the attempt's macro-head modules and the clause
 /// bodies' own lookup dependencies (`design/int/int.md` §7.6.2), and is
-/// refused when it would close a module cycle (§6.11).
+/// refused when it would close a module cycle (§6.11). It carries the
+/// macro's `written_origin`, when its form was read from the module's file,
+/// so the origin publishes with the macro and a gap records nothing
+/// (`design/int/io-integration.md` §1.4).
 pub(super) fn compile_macro_checkpoint(
     env: &MacroClauseEnv<'_>,
     module: &ModuleFullPath,
     info: &cranelisp_frontend::DefmacroInfo,
     macro_sexp: &cranelisp_types::Sexp,
+    written_origin: Option<Span>,
     attempt: &super::AttemptFacts,
 ) -> Result<MacroCheckpoint, CranelispError> {
     let span = macro_sexp.span();
@@ -120,6 +124,9 @@ pub(super) fn compile_macro_checkpoint(
             visibility,
         )
         .map_err(|error| lifecycle_error(&info.name, span, error))?;
+    if let Some(origin) = written_origin {
+        staging.record_written_origin(info.name.clone(), origin);
+    }
     staging.next_seq = seq.saturating_add(1);
     // The clause bodies were checked in the scratch table, which is not
     // published, so their lookup dependencies move to the macro's table.
@@ -302,6 +309,35 @@ fn pin_macro_clause_ownership(
     // backend to its all-Owned convention for every clause shape.
     view.mode_summary = None;
     view
+}
+
+/// Cache metadata is accepted only when every owned macro clause has the
+/// canonical expansion argument ABI, a concrete result, and a concrete body.
+/// Macro bodies retain their inferred concrete result type: definition alone
+/// does not require it to be `Sexp`; invocation validates the produced value.
+/// Family roster identity and lifecycle shape are validated by the types-owned
+/// deserialization gate.
+pub(crate) fn cached_clauses_keep_the_abi(table: &cranelisp_types::SymbolTable) -> bool {
+    let abi = macro_clause_scheme();
+    for (_, binding) in table.all_symbols() {
+        let Decl::Macro(declaration) = &binding.declaration else {
+            continue;
+        };
+        for clause in &declaration.clauses {
+            if !same_macro_abi(&clause.callable.scheme, &abi)
+                || !matches!(
+                    clause.callable.life,
+                    Life::Concrete {
+                        realization: Realization::Body { .. },
+                        ..
+                    }
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn same_macro_abi(actual: &Scheme, expected: &Scheme) -> bool {

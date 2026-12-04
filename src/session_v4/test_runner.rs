@@ -10,6 +10,7 @@
 use std::sync::Mutex;
 
 use cranelisp_intrinsics::alloc::{HeapAdt, HeapClosure, alloc_with_rc};
+use cranelisp_intrinsics::handle::Borrowed;
 use cranelisp_intrinsics::vec_runtime;
 use cranelisp_types::ModuleFullPath;
 
@@ -263,26 +264,22 @@ pub(crate) extern "C" fn discover_tests_extern(modules_vec: i64) -> i64 {
 /// Read a heap `(Vec String)` into owned `ModuleFullPath`s. A null pointer or a
 /// zero-length vec yields an empty list.
 unsafe fn read_module_paths(vec_ptr: i64) -> Vec<ModuleFullPath> {
+    if vec_ptr == 0 {
+        return Vec::new();
+    }
+    // SAFETY: a non-null argument is the caller's live `(Vec String)`, which
+    // `vec_ptr` holds for the duration of this read.
     unsafe {
-        if vec_ptr == 0 {
-            return Vec::new();
-        }
-        let base = vec_ptr as *const u8;
-        let len = *(base.add(vec_runtime::LEN_OFFSET) as *const i64);
-        let data_ptr = *(base.add(vec_runtime::DATA_PTR_OFFSET) as *const i64) as *const i64;
-        if len <= 0 || data_ptr.is_null() {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(len as usize);
-        for i in 0..len as usize {
-            let elem = *data_ptr.add(i); // heap String pointer
-            if elem == 0 {
-                continue;
-            }
-            let s = cranelisp_intrinsics::heap_string::read_string_as_str(elem);
-            out.push(ModuleFullPath::from(s));
-        }
-        out
+        vec_runtime::with_vec_strings(Borrowed::from_abi(&vec_ptr), |elements| {
+            elements
+                .iter()
+                .map(|&elem| {
+                    ModuleFullPath::from(cranelisp_intrinsics::heap_string::read_string_as_str(
+                        elem,
+                    ))
+                })
+                .collect()
+        })
     }
 }
 
@@ -290,7 +287,7 @@ unsafe fn read_module_paths(vec_ptr: i64) -> Vec<ModuleFullPath> {
 /// `vec_new` so the layout + data-buffer allocation convention match exactly
 /// what backend codegen and `vec_drop` expect.
 unsafe fn alloc_empty_vec() -> i64 {
-    vec_runtime::vec_new(0)
+    vec_runtime::vec_new(0).into_raw()
 }
 
 /// Allocate a heap `Vec` whose elements are the given i64 values, using the
@@ -300,7 +297,7 @@ unsafe fn alloc_empty_vec() -> i64 {
 unsafe fn alloc_vec_from(elems: &[i64]) -> i64 {
     unsafe {
         let n = elems.len();
-        let base = vec_runtime::vec_new(n as i64) as *mut u8;
+        let base = vec_runtime::vec_new(n).into_raw() as *mut u8;
         if n == 0 {
             return base as i64;
         }

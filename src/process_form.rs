@@ -54,13 +54,14 @@ mod type_query;
 
 pub(crate) use self::dependency::drive_module_dep;
 use self::dependency::{
-    BlockAction, drive_submodules, ensure_prelude_bit, fq_module_is_loaded, handle_export,
-    handle_import, handle_mod, inject_prelude_if_needed,
+    BlockAction, GapVerdict, drive_submodules, ensure_prelude_bit, fq_module_is_loaded,
+    gap_verdict, handle_export, handle_import, handle_mod, inject_prelude_if_needed,
 };
+pub(crate) use self::macro_clause::cached_clauses_keep_the_abi;
 use self::platform::handle_platform;
-// `register_dep` (the per-dep prologue) lives in `dependency`; `cache_restore`
-// reaches it via `super::register_dep`, so it must be in the parent's scope.
-use self::dependency::register_dep;
+// `load_fresh` (the fresh dependency load) lives in `dependency`; `cache_restore`
+// reaches it via `super::load_fresh`, so it must be in the parent's scope.
+use self::dependency::load_fresh;
 use self::form_dispatch::{
     AuthoredFacts, FormKind, classify_form, record_exports_on_symbol_table,
     record_macro_introspection, record_platform_on_symbol_table, wrap_exprs_as_defns,
@@ -152,7 +153,9 @@ pub fn process_cluster_once(
     generation_started: bool,
     turn_definitions: Option<&mut crate::session_v4::TurnDefinitions>,
 ) -> Result<ClusterOnce, CranelispError> {
-    let mut prefix = ExpandedPrefix::resuming(continuation);
+    // Readiness is observed before the attempt reads any table, so a gap's
+    // verdict can tell a module published since (`design/int/int.md` §6.3.2).
+    let mut prefix = ExpandedPrefix::resuming(continuation, ctx.scheduler.readiness_observation());
     let outcome = attempt_cluster(
         ctx,
         module,
@@ -281,8 +284,9 @@ fn attempt_cluster(
 struct BuiltProgram {
     forms: Vec<TopLevel>,
     records: Vec<(BuiltIdentity, crate::session_v4::Introspection)>,
-    /// The authored top-level form's span for every built definition, in
-    /// every mode; installed with the generation's publication.
+    /// The written origin of every built definition read from the module's
+    /// file (`design/int/io-integration.md` §1.4); recorded into the table
+    /// the generation publishes.
     origins: Vec<(BuiltIdentity, Span)>,
     /// The position each authored form of this attempt was given, by span, so
     /// every definition one form produces shares it.
@@ -329,14 +333,15 @@ impl BuiltProgram {
     /// Append `built`, staging one record per definition when the session
     /// keeps introspection. Every definition takes its authored entry's form.
     fn extend(&mut self, ctx: &ModuleCompiler, module: &ModuleFullPath, built: Built<'_>) {
-        let origin = built.authored_origin.span();
-        self.origins.extend(
-            built
-                .forms
-                .iter()
-                .filter_map(|top| definition_identity(module, top))
-                .map(|identity| (identity, origin)),
-        );
+        if let Some(origin) = written_origin(ctx, built.authored_origin) {
+            self.origins.extend(
+                built
+                    .forms
+                    .iter()
+                    .filter_map(|top| definition_identity(module, top))
+                    .map(|identity| (identity, origin)),
+            );
+        }
         if ctx.introspection.is_some() {
             let position = self.position_of(ctx, built.authored_origin);
             let source = verbatim_source_slice(ctx, module, built.authored_origin)
@@ -369,23 +374,58 @@ impl BuiltProgram {
     }
 }
 
-/// Record a published macro's definition origin: the written top-level form
-/// its checkpoint came from (`design/int/io-integration.md` §1).
-fn record_macro_origin(
+/// The written origin of `authored`: its span when the form was read from
+/// the module's file, and none for a form the REPL entered, whose span is not
+/// a position in the file (`design/int/io-integration.md` §1.4). The same
+/// discriminator chooses an authored form's position
+/// ([`BuiltProgram::position_of`]), so origin and position agree.
+fn written_origin(ctx: &ModuleCompiler, authored: &Sexp) -> Option<Span> {
+    (!ctx.eval_driven).then(|| authored.span())
+}
+
+/// Record a cluster's keyed written origins into the table its generation
+/// publishes: the prepared turn's staging table, or the live table under its
+/// write guard where the check committed directly
+/// (`design/int/io-integration.md` §1.4). Every key lies in the cluster's
+/// module; one outside it is an internal error (row WO-1's return condition).
+fn record_written_origins(
     ctx: &ModuleCompiler,
     module: &ModuleFullPath,
-    name: &cranelisp_types::Symbol,
-    authored: &Sexp,
-) {
-    if let Some(shared) = ctx.shared_state {
-        shared.definition_origins.insert(
-            FQSymbol {
-                module: module.clone(),
-                symbol: name.clone(),
-            },
-            authored.span(),
-        );
+    origins: Vec<(FQSymbol, Span)>,
+    prepared: Option<&mut crate::worker::PreparedCommit>,
+) -> Result<(), CranelispError> {
+    if origins.is_empty() {
+        return Ok(());
     }
+    let mut keyed = Vec::with_capacity(origins.len());
+    for (key, span) in origins {
+        if key.module != *module {
+            return Err(CranelispError::CodegenError {
+                message: format!(
+                    "internal: the written origin of `{key}` is keyed outside its cluster's module `{module}`"
+                ),
+                location: ErrorLocation::from_span(span),
+            });
+        }
+        keyed.push((key.symbol, span));
+    }
+    match prepared {
+        Some(prepared) => prepared.record_written_origins(keyed),
+        None => {
+            let mut table = ctx.symbol_tables.get_mut(module).ok_or_else(|| {
+                CranelispError::CodegenError {
+                    message: format!(
+                        "internal: module `{module}` has no table to record its written origins in"
+                    ),
+                    location: ErrorLocation::from_span(Span::SYNTHETIC),
+                }
+            })?;
+            for (name, span) in keyed {
+                table.record_written_origin(name, span);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A cluster attempt's staged per-definition records, keyed once the
@@ -424,6 +464,9 @@ struct ExpandedPrefix {
 pub(super) struct AttemptFacts {
     pub(super) macro_lookup_dependencies: BTreeSet<ModuleFullPath>,
     provenance: SourceProvenance,
+    /// Readiness at the attempt's start, which every gap verdict reads
+    /// (`design/int/int.md` §6.3.2).
+    readiness: crate::scheduler::ReadinessObservation,
 }
 
 impl AttemptFacts {
@@ -444,12 +487,16 @@ impl AttemptFacts {
 }
 
 impl ExpandedPrefix {
-    fn resuming(continuation: &SourceContinuation) -> Self {
+    fn resuming(
+        continuation: &SourceContinuation,
+        readiness: crate::scheduler::ReadinessObservation,
+    ) -> Self {
         ExpandedPrefix {
             forms: Vec::new(),
             attempt: AttemptFacts {
                 macro_lookup_dependencies: continuation.macro_lookup_dependencies().clone(),
                 provenance: continuation.provenance().clone(),
+                readiness,
             },
         }
     }
@@ -900,14 +947,15 @@ fn finalize_cluster(
                     module_aliases: ctx.module_aliases,
                 },
             );
-            // Module present AND terminal (`fq_module_is_loaded`) ⇒ its
-            // signatures are fully published, so the member GENUINELY does not
-            // exist ⇒ the honest "module X has no member Y" at the reference
-            // site (§8.5.4). Authored via the single `module_has_no_member_error`
-            // seam (I4, 0571.2 — the sole author of this diagnostic, and now its
-            // sole caller). Never re-drive a terminal module (the member stays
-            // absent on every retry — an infinite loop).
-            if fq_module_is_loaded(ctx, &dep) {
+            // Module loaded before this attempt read any table, and still
+            // (`gap_verdict`) ⇒ its signatures were fully published when
+            // typecheck read them, so the member GENUINELY does not exist ⇒
+            // the honest "module X has no member Y" at the reference site
+            // (§8.5.4, `design/int/int.md` §6.3.2). Authored via the single
+            // `module_has_no_member_error` seam (I4, 0571.2). A module that
+            // published since is retried once; the retry's observation sees it
+            // ready, so a genuinely absent member is then refused.
+            if gap_verdict(ctx, &prefix.attempt.readiness, &dep) == GapVerdict::Absent {
                 return Err(module_has_no_member_error(&dep, &member, ref_span));
             }
             // Absent OR present-but-non-terminal ⇒ drive it (register + park): a
@@ -967,6 +1015,7 @@ fn finalize_cluster(
             span,
         )?;
     }
+    record_written_origins(ctx, module, origins, prepared.as_mut())?;
 
     // Cluster-level metadata. The per-symbol staging entries already committed
     // to live inside `check_program_compat`; the typecheck warning channel
@@ -976,7 +1025,6 @@ fn finalize_cluster(
     // only when this cluster's generation publishes.
     let mut processed =
         crate::cluster::ProcessedCluster::from_parts(cluster_warnings, Vec::new(), records);
-    processed.definition_origins = origins;
     // 0611 carrier — the return-poly dispatch sites still unresolved at
     // finalize (EMPTY for every valid program). The eval driver consults these
     // at the `__expr` eval-result boundary (class (b), Principle 19): a bare
@@ -1499,6 +1547,7 @@ fn pass2_check_bodies_with_expansion(
 
 pub(super) fn macro_checkpoint_gap_target(
     ctx: &ModuleCompiler,
+    attempt: &AttemptFacts,
     gap: &cranelisp_types::ResolutionGap,
     span: Span,
 ) -> Result<ModuleFullPath, CranelispError> {
@@ -1506,13 +1555,34 @@ pub(super) fn macro_checkpoint_gap_target(
         message: unresolved_reference_message(gap),
         location: ErrorLocation::from_span(span),
     })?;
-    if dependency::fq_module_is_loaded(ctx, &dep) {
+    if gap_verdict(ctx, &attempt.readiness, &dep) == GapVerdict::Absent {
         return Err(CranelispError::TypeError {
             message: unresolved_reference_message(gap),
             location: ErrorLocation::from_span(span),
         });
     }
     Ok(dep)
+}
+
+/// The point between an attempt's gap and its verdict, where a module test
+/// publishes the gap's module (`design/int/int.md` §6.3.2, Evidence).
+#[cfg(test)]
+pub(super) mod gap_hooks {
+    use cranelisp_types::ModuleFullPath;
+    use std::sync::Mutex;
+
+    type GapDecided = Box<dyn FnMut(&ModuleFullPath) + Send>;
+
+    /// Run on whichever thread decides a gap, with the gap's module, after
+    /// the attempt's typecheck returned the gap and before its verdict.
+    pub(crate) static GAP_DECIDED: Mutex<Option<GapDecided>> = Mutex::new(None);
+
+    pub(crate) fn gap_decided(dep: &ModuleFullPath) {
+        let mut hook = GAP_DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(action) = hook.as_mut() {
+            action(dep);
+        }
+    }
 }
 
 fn store_pool_continuation(
@@ -1970,7 +2040,10 @@ fn publish_defmacro(
     facts: AuthoredFacts,
     attempt: &AttemptFacts,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
-    if let Some(dep_module) = compile_macro_if_needed(ctx, module, info, form, &facts, attempt)? {
+    let origin = written_origin(ctx, authored);
+    if let Some(dep_module) =
+        compile_macro_if_needed(ctx, module, info, form, origin, &facts, attempt)?
+    {
         return Ok(Some(dep_module));
     }
     let authored_source = verbatim_source_slice(ctx, module, authored);
@@ -1983,7 +2056,6 @@ fn publish_defmacro(
         authored_source,
         facts,
     );
-    record_macro_origin(ctx, module, &info.name, authored);
     Ok(None)
 }
 

@@ -551,12 +551,10 @@ impl<'r, 'a, C: CodeStore, L: LinkerStore> Pass<'r, 'a, C, L> {
                 }
             }
             Expr::Trace {
-                modules,
                 body,
                 span,
                 inferred_type,
             } => Expr::Trace {
-                modules,
                 body: Box::new(self.transform(*body)),
                 span,
                 inferred_type,

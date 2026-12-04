@@ -1,74 +1,80 @@
 //! Disk-cache restoration (S87 §1.1 extraction from `process_form.rs`).
 //!
 //! Restore a module from the disk cache, skipping typecheck: validity check →
-//! meta decode → table install → platform re-resolve → scheduler register →
-//! transitive recurse. `try_cache_hit_load` is the single entry point (called
-//! from `dependency.rs`'s structural handlers before they fall through to a
-//! fresh build); the phase helpers (`cache_validity_check`/`extract_cached_specs`/
-//! `install_cached_table`/`reresolve_cached_platforms`/`register_cached_with_scheduler`)
-//! were lifted along the existing `1.`…`9.` phase comments (S87 §3.1).
+//! meta decode → load claim → platform re-resolve → table install → scheduler
+//! publication → transitive recurse. `try_cache_hit_load` is the single entry
+//! point (called from `dependency.rs`'s structural handlers before they fall
+//! through to a fresh build).
 //!
-//! Cross-submodule: calls `super::register_dep` (the per-dep prologue lives in
+//! Cross-submodule: calls `super::load_fresh` (the fresh load lives in
 //! `dependency.rs`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use cranelisp_types::{
-    CranelispError, Decl, ErrorLocation, Life, ModDecl, ModuleFullPath, PlatformSpec, Realization,
-    Span, Symbol, WrittenTraitImpl,
+    CranelispError, Decl, ErrorLocation, ModDecl, ModuleFullPath, PlatformSpec, Span, Symbol,
+    WrittenTraitImpl,
 };
 
-use crate::cache::StoredObject;
 use crate::cache::dependency_record::{
     DependencyRecord, ModuleSources, PreludeEdge, is_compiler_owned, reference_edges,
 };
-use crate::scheduler::{CachedLoadHold, CompileScheduler};
+use crate::cache::{ObjectLoad, RestorableMeta};
+use crate::scheduler::{LoadClaimAnswer, LoadRoute, ModuleLoadClaim, PublishedRestore};
 use crate::session_setup::CacheValidity;
 use crate::worker::{ModuleCompiler, ensure_typecheck_product};
 
-use super::register_dep;
+use super::dependency::dependency_table_is_ready;
+use super::load_fresh;
+
+/// What [`try_cache_hit_load`] did with a dependency.
+#[must_use]
+pub(super) enum CacheRestore<'s> {
+    /// The module's table exists and it is ready for declaration, or this
+    /// call restored it.
+    Satisfied,
+    /// Another load claimed the module first, or its table is not yet
+    /// published. The caller waits on it as on any module in flight
+    /// (`design/int/int.md` §7.1, *One claim per load*, *Satisfied means
+    /// published*).
+    InFlight,
+    /// No restore. The caller loads the module fresh, under this claim when
+    /// the restore had already won one.
+    Miss(Option<ModuleLoadClaim<'s>>),
+}
 
 /// Attempt to load a module from the disk cache, skipping typecheck.
 ///
-/// Returns `true` if the module was successfully loaded from cache:
-/// type info restored into TC, module registered with scheduler as
-/// published (terminal once its declared children are), GOT slots
-/// pre-allocated, **and transitive imports
-/// recursively cache-loaded or registered for fresh build**. Returns
-/// `false` on any cache miss (caller falls through to full typecheck
-/// path).
-///
-/// **Decision 37 / Sprint 58 Wave 2c**: cache-hit decision lives inside
-/// the recursive `register_module(M)` flow. After installing M's symbol
-/// table, we walk M's reference edges (`design/int/int.md` §7.6.4) and
-/// recursively attempt cache-load for each transitive dep — failing over
-/// to fresh-build registration when
-/// any dep is not cached. This ensures cache-hit modules' transitive
-/// `__cranelisp_got_{transitive_dep}` symbols are registerable when the
-/// codegen-phase worker walks `symbol_tables` (per Decision 37 §3.2).
+/// A restore claims the module before it installs anything, installs the
+/// decoded table only into a vacant entry, and then publishes the module and
+/// walks every module its object and declarations reach, restoring or
+/// registering each (Decision 37; `design/int/int.md` §7.1, §7.6.4).
 pub(super) fn try_cache_hit_load<'a>(
     ctx: &mut ModuleCompiler<'a>,
     dep: &ModuleFullPath,
     dep_file: &Path,
-) -> Result<bool, CranelispError> {
-    // Already-installed guard: another path may have installed this dep
-    // already (concurrent load, prelude pre-load). Skip without re-reading.
-    // Returning `true` signals "this dep is satisfied — caller proceeds";
-    // the caller will register imports against the existing table.
+) -> Result<CacheRestore<'a>, CranelispError> {
+    // A table exists only for a registered module, so its load is under way
+    // or done. It satisfies only once published: the one predicate the Pass-0
+    // declaration gate reads (`design/int/int.md` §7.1, *Satisfied means
+    // published*).
     if ctx.symbol_tables.contains_key(dep) {
-        return Ok(true);
+        return Ok(if dependency_table_is_ready(ctx, dep) {
+            CacheRestore::Satisfied
+        } else {
+            CacheRestore::InFlight
+        });
     }
 
-    // Phases 1–3: validity check + meta decode + `.o`-exists gate. `None` on any
-    // miss → caller returns `false`.
+    // Phases 1–3: validity check + meta decode + `.o`-exists gate.
     let Some(ValidCacheEntry {
         cached,
         source,
         needs_inmem_load,
     }) = cache_validity_check(ctx, dep, dep_file)
     else {
-        return Ok(false);
+        return Ok(CacheRestore::Miss(None));
     };
 
     // Phase 4: extract all data BEFORE moving the symbol table (avoids clone /
@@ -85,7 +91,7 @@ pub(super) fn try_cache_hit_load<'a>(
         .iter()
         .any(|spec| super::platform::platform_declaration_scope(dep, entry, spec).is_err())
     {
-        return Ok(false);
+        return Ok(CacheRestore::Miss(None));
     }
 
     // A writer-side impl record publishes its discovery shell into the trait's
@@ -94,59 +100,84 @@ pub(super) fn try_cache_hit_load<'a>(
     // as an ordinary miss so fresh typecheck can drive the dependency. This
     // also keeps malformed metadata distinct from a benign cache miss.
     if !prepare_cached_trait_homes(ctx, dep, &specs.written_trait_impls)? {
-        return Ok(false);
+        return Ok(CacheRestore::Miss(None));
     }
 
-    // Restore type info into TC (consumes `symbol_table` by value).
-    install_cached_table(ctx, dep, cached);
+    #[cfg(test)]
+    hooks::before_install(ctx, dep);
 
-    // Re-resolve platform fn ptrs. A failure aborts the cache-hit (miss).
+    let route = if needs_inmem_load {
+        LoadRoute::RestoreWithObject
+    } else {
+        LoadRoute::RestoreWithoutObject
+    };
+    let claim = match ctx.scheduler.claim_module_load(dep, route) {
+        LoadClaimAnswer::Won(claim) => claim,
+        LoadClaimAnswer::Lost => return Ok(CacheRestore::InFlight),
+    };
+    #[cfg(test)]
+    hooks::claimed(ctx, dep);
+
+    // Re-resolve platform fn ptrs before the install, so a failure leaves no
+    // table: the restore misses and the claim passes to the fresh load.
     if !reresolve_cached_platforms(ctx, &specs.platforms) {
-        return Ok(false);
+        return Ok(CacheRestore::Miss(Some(claim)));
     }
 
-    // Phases 5–8: scheduler register + typecheck-product + record-hit +
-    // cached-module insert + file_to_module. The object load stays held until
-    // the walk, which installs the tables `dep`'s object links against, has
-    // returned by any path (`design/int/int.md` §7.1).
+    if install_cached_table(ctx, dep, cached) == TableInstall::Occupied {
+        claim.fail(occupied_table_error(dep));
+        return Err(occupied_table_error(dep));
+    }
+    #[cfg(test)]
+    hooks::table_visible(ctx, dep);
+
+    // Phases 5–8: session environment, scheduler publication,
+    // typecheck-product, record-hit, file_to_module. The object load stays
+    // held until the walk, which installs the tables `dep`'s object links
+    // against, has returned by any path (`design/int/int.md` §7.1).
     let symbols = std::mem::take(&mut specs.symbols);
     let restored = RestoredModule {
         symbols,
         source,
-        needs_inmem_load,
         declared_children: specs
             .submodules
             .iter()
             .map(|decl| crate::imports::declared_child_path(dep, decl.name.as_ref()))
             .collect(),
     };
-    let load_hold = register_cached_with_scheduler(ctx, dep, dep_file, restored)?;
-    let walked = walk_restored_module(ctx, dep, &specs, load_hold.as_ref());
-    // The restore ends at publication: `dep` turns terminal through the wait
+    let restore = publish_restored_module(ctx, claim, dep, dep_file, restored)?;
+    let walked = walk_restored_module(ctx, dep, &specs, &restore);
+    // The restore ends with its walk: `dep` turns terminal through the wait
     // on its declared children that the walk enrolled, or fails with a walk
     // that did not enrol them (`design/int/int.md` §6.11, A restored parent).
-    ctx.scheduler.end_restore(dep, &walked);
+    // Its object load is released only after that end.
+    let load_hold = restore.end(&walked);
+    #[cfg(test)]
+    if load_hold.is_some() {
+        hooks::load_released(ctx, dep, &specs.reference_edges);
+    }
+    drop(load_hold);
     if let Some(shared) = ctx.shared_state {
         crate::session_v4::index_worker::on_restorations_settled(shared);
     }
     walked?;
 
-    Ok(true)
+    Ok(CacheRestore::Satisfied)
 }
 
 /// Phase 9 of `try_cache_hit_load`: restore or register everything `dep`'s
-/// object and declarations reach. Borrowing the hold keeps `dep`'s object
-/// load held until this walk returns.
+/// object and declarations reach. Borrowing the published restore keeps
+/// `dep`'s object load held until this walk returns.
 fn walk_restored_module(
     ctx: &mut ModuleCompiler,
     dep: &ModuleFullPath,
     specs: &CachedSpecs,
-    _load_hold: Option<&CachedLoadHold<'_>>,
+    _restore: &PublishedRestore<'_>,
 ) -> Result<(), CranelispError> {
     // The walk installs no names in `dep`; the session-installed edges are
     // already present (`design/int/int.md` §7.6.4).
     for edge in &specs.reference_edges {
-        register_cached_dependency(ctx, edge)?;
+        register_cached_dependency(ctx, dep, edge)?;
     }
     enrol_cached_written_impls(ctx, dep, &specs.written_trait_impls)?;
     // Declared submodules are part of the parent's load graph even when they
@@ -169,8 +200,6 @@ struct RestoredModule {
     /// All `Def`-named symbols.
     symbols: std::collections::HashSet<Symbol>,
     source: RestoredSource,
-    /// Whether the module has an `.o` to load (a generic-only module has none).
-    needs_inmem_load: bool,
     /// The children the restored table declares, which the module waits on
     /// before it is terminal.
     declared_children: Vec<ModuleFullPath>,
@@ -184,8 +213,9 @@ struct RestoredSource {
 }
 
 /// Phases 1–3 of `try_cache_hit_load`: cache-dir check, source read + hash,
-/// manifest validity (own source and every recorded dependency), meta decode,
-/// and the `.o`-exists / generic-only gate. Returns `None` on any cache miss.
+/// and the module's restore verdict (`design/int/int.md` §7.6.5), the one
+/// decision an importer's prediction of this module also reads. Returns
+/// `None` on any cache miss.
 fn cache_validity_check(
     ctx: &ModuleCompiler,
     dep: &ModuleFullPath,
@@ -207,7 +237,8 @@ fn cache_validity_check(
         ctx.symbol_tables,
         &shared.cache,
     );
-    let CacheValidity::Valid { record } = shared.cache.validate(dep, &source_hash, &sources) else {
+    let CacheValidity::Valid { record } = shared.cache.restore_verdict(dep, &source_hash, &sources)
+    else {
         return None;
     };
     // The module is restored from what this read validated, so it is the
@@ -220,25 +251,20 @@ fn cache_validity_check(
 
     // `CRANELISP_MODULE_TRACE` — the module-discovery / compile-order / cache-hit
     // observability channel (tests/AGENTS.md §"Diagnostic Logging"). The
-    // manifest entry validated; the object gate below can still miss, so this
+    // restore verdict holds; the session's own gates can still miss, so this
     // line alone does not mean the module was restored.
     if std::env::var("CRANELISP_MODULE_TRACE").is_ok() {
         eprintln!("module-trace: cache hit (.meta valid) for {dep}");
     }
 
-    // 2. The stored module, decoded once with validation's read of its layout.
-    let cached = shared.cache.stored_module(dep)?;
-    if !cache_macro_clauses_valid(&cached.symbol_table) {
-        return None;
-    }
-
-    // 3. The object gate. A generic-only module's schemes are cached with no
-    //    `.o`; it is registered without an object load (FIXME 0387).
-    let needs_inmem_load = match StoredObject::of(&cached) {
-        StoredObject::Load => true,
-        StoredObject::NothingToLoad => false,
-        StoredObject::Missing => return None,
-    };
+    // The stored module, decoded once with the verdict's read of it. Its
+    // gates are the verdict's, answered again if the `.meta` was rewritten
+    // since.
+    let RestorableMeta {
+        module: cached,
+        object,
+    } = shared.cache.take_restorable(dep)?;
+    let needs_inmem_load = object == ObjectLoad::Load;
 
     Some(ValidCacheEntry {
         cached,
@@ -248,35 +274,6 @@ fn cache_validity_check(
         },
         needs_inmem_load,
     })
-}
-
-/// Cache metadata is accepted only when every owned macro clause has the
-/// canonical expansion argument ABI, a concrete result, and a concrete body.
-/// Macro bodies retain their inferred concrete result type: definition alone
-/// does not require it to be `Sexp`; invocation validates the produced value.
-/// Family roster identity and lifecycle shape are validated by the types-owned
-/// deserialization gate.
-fn cache_macro_clauses_valid(table: &cranelisp_types::SymbolTable) -> bool {
-    let abi = super::macro_clause::macro_clause_scheme();
-    for (_, binding) in table.all_symbols() {
-        let Decl::Macro(declaration) = &binding.declaration else {
-            continue;
-        };
-        for clause in &declaration.clauses {
-            if !super::macro_clause::same_macro_abi(&clause.callable.scheme, &abi)
-                || !matches!(
-                    clause.callable.life,
-                    Life::Concrete {
-                        realization: Realization::Body { .. },
-                        ..
-                    }
-                )
-            {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// Structural specs pulled out of a `CachedModule`'s symbol table BEFORE it is
@@ -377,16 +374,29 @@ fn prepare_cached_trait_homes(
             return Ok(false);
         }
         let home = &record.trait_name.module;
-        if home == writer || ctx.symbol_tables.contains_key(home) {
+        // A home satisfies only once published, the rule a restore's own
+        // answer follows; an unpublished home is in flight, so the writer
+        // misses (`design/int/int.md` §7.1, *Satisfied means published*).
+        if home == writer || dependency_table_is_ready(ctx, home) {
             continue;
+        }
+        if ctx.symbol_tables.contains_key(home) {
+            return Ok(false);
         }
         let Some(home_file) =
             crate::pipeline::resolve_module_file(home, ctx.project_root, ctx.lib_dirs)
         else {
             return Ok(false);
         };
-        if !try_cache_hit_load(ctx, home, &home_file)? {
-            return Ok(false);
+        match try_cache_hit_load(ctx, home, &home_file)? {
+            CacheRestore::Satisfied => {}
+            CacheRestore::InFlight => return Ok(false),
+            CacheRestore::Miss(claim) => {
+                if let Some(claim) = claim {
+                    register_fresh_without_wait(ctx, home, &home_file, Some(claim));
+                }
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -415,30 +425,43 @@ fn enrol_cached_written_impls(
     Ok(())
 }
 
-/// Install the cached (decoded) symbol table into the live tables — the
-/// `advance_next_id_past_table` + `install_module` pair (consumes `cached`).
-///
-/// Restore type info into TC (consumes symbol_table by value).
-/// Sprint 58 Wave 3b: cached `<()>` table is converted to `<Code, ()>`
-/// via `into_concrete` (every entry's `code` becomes `None::<Code>`;
-/// codegen will populate fresh `Code::Jit` / `Code::Linker` entries).
-///
-/// Sprint 67 hack-back (FIXME 0192 method 11 split): the prior
-/// `restore_cached_module` method is deleted. Compose the two primitives
-/// directly: advance `next_type_id` past any TypeId vars in the cached
-/// schemes (preserves the consistency invariant — fresh vars must not
-/// collide with cached vars during `apply_subst`), then atomically
-/// install the decoded table via the `cranelisp-types` primitive.
+/// Whether a restore's table went into the session tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableInstall {
+    Installed,
+    /// The entry was occupied, which a won claim excludes; nothing changed.
+    Occupied,
+}
+
+/// Install the decoded table into `dep`'s vacant entry, after advancing
+/// `next_type_id` past its type variables so fresh variables cannot collide
+/// with cached ones. A load never replaces a live table: code built against
+/// the earlier table still addresses its GOT slab (`design/int/int.md` §7.1,
+/// *One claim per load*).
 fn install_cached_table(
     ctx: &ModuleCompiler,
     dep: &ModuleFullPath,
     cached: cranelisp_backend::cache::CachedModule,
-) {
+) -> TableInstall {
+    let dashmap::mapref::entry::Entry::Vacant(entry) = ctx.symbol_tables.entry(dep.clone()) else {
+        return TableInstall::Occupied;
+    };
     let concrete_table = cached.symbol_table.into_concrete::<crate::code::Code, ()>();
     cranelisp_typecheck::advance_next_id_past_table(ctx.next_type_id, &concrete_table);
-    cranelisp_types::install_module(ctx.symbol_tables, dep.clone(), concrete_table);
+    entry.insert(concrete_table);
     if let Some(shared) = ctx.shared_state {
         shared.cache.end_stored_hold(dep);
+    }
+    TableInstall::Installed
+}
+
+fn occupied_table_error(dep: &ModuleFullPath) -> CranelispError {
+    CranelispError::ModuleError {
+        message: format!(
+            "restoring module '{dep}' from cache found a table already installed for it \
+             under the restore's own load claim"
+        ),
+        location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
     }
 }
 
@@ -494,52 +517,51 @@ fn reresolve_cached_platforms(ctx: &ModuleCompiler, cached_platforms: &[Platform
     true
 }
 
-/// Phases 5–8 of `try_cache_hit_load`: scheduler register (object / no-object),
-/// typecheck-product create, record-cache-hit, cached-module insert, and the
-/// file_to_module mapping. Returns the object-load hold, if one was placed; a
-/// refused module-path route in the restored declarations is an error.
+/// Phases 5–8 of `try_cache_hit_load`: the session environment, the
+/// scheduler publication under `claim`, the typecheck product, the cache-hit
+/// record and the file_to_module mapping. Returns the published restore; a
+/// refused module-path route in the restored declarations fails the module
+/// and is returned.
 #[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
-fn register_cached_with_scheduler<'a>(
+fn publish_restored_module<'a>(
     ctx: &ModuleCompiler<'a>,
+    claim: ModuleLoadClaim<'a>,
     dep: &ModuleFullPath,
     dep_file: &Path,
     restored: RestoredModule,
-) -> Result<Option<CachedLoadHold<'a>>, CranelispError> {
+) -> Result<PublishedRestore<'a>, CranelispError> {
     let RestoredModule {
         symbols,
         source,
-        needs_inmem_load,
         declared_children,
     } = restored;
-    let Some(shared) = ctx.shared_state else {
-        return Ok(None);
-    };
-    let scheduler: &'a CompileScheduler = ctx.scheduler;
 
     // Establish the session-env companions (prelude-fallback bit + aliases) from
     // the just-installed table's structural fields (S102 CS-D3a, §6.2.2). The
     // cache-restore path populated none of them, so a `/mod {dep}` turn would
     // otherwise typecheck with no prelude fallback (`undefined variable: +`) and
-    // no aliases — the /port D3 / FIXME 0487 env wall. It runs before the scheduler
-    // registration, so a refused route leaves the module unregistered.
-    crate::imports::install_module_session_env(
+    // no aliases — the /port D3 / FIXME 0487 env wall. A refusal ends the claim
+    // through the scheduler's failure path, which wakes every waiter.
+    if let Err(refusal) = crate::imports::install_module_session_env(
         ctx.symbol_tables,
         dep,
         ctx.module_aliases,
         ctx.prelude_fallback,
-    )?;
+    ) {
+        claim.fail(CranelispError::ModuleError {
+            message: format!(
+                "restoring module '{dep}' from cache failed: {}",
+                refusal.message()
+            ),
+            location: refusal.location().clone(),
+        });
+        return Err(refusal);
+    }
 
-    // 5. Register with the scheduler: published, and not terminal until the
-    //    caller ends the restore after the walk (`end_restore`). A
-    //    generic-only module with no `.o` (FIXME 0387) has no codegen load to
-    //    schedule; any other cached module registers with its `.o` load held
-    //    for the caller to release.
-    let load_hold = if needs_inmem_load {
-        scheduler.register_module_cached(dep.clone(), symbols, declared_children)
-    } else {
-        scheduler.register_module_cached_no_object(dep.clone(), symbols, declared_children);
-        None
-    };
+    // 5. Publish: ready for declaration, and not terminal until the caller
+    //    ends the restore after the walk. The returned restore owns that end
+    //    and, for a restore with an object, the load's hold.
+    let restore = claim.publish_restored(symbols, declared_children);
 
     // 6. Create typecheck product with GOT table for cached module, and make
     //    `file_path` authoritative (S102 CS-D3a, §6.2.1): the restore is keyed
@@ -553,22 +575,21 @@ fn register_cached_with_scheduler<'a>(
         tp.file_path = Some(dep_file.to_path_buf());
     }
 
-    // 7. Record cache hit with the record it validated under.
-    shared
-        .cache
-        .record_cache_hit(dep, source.source_hash, source.record);
-
-    // 8. Record in cached_modules set (via scheduler — Sprint 67 Cluster B
-    //    sub-fire 2e) and file_to_module mapping.
-    shared.scheduler.cached_module_insert(dep.clone());
-    if let Ok(canonical) = dep_file.canonicalize() {
+    // 7. Record cache hit with the record it validated under, and the
+    //    file_to_module mapping.
+    if let Some(shared) = ctx.shared_state {
         shared
-            .file_to_module
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(canonical, dep.clone());
+            .cache
+            .record_cache_hit(dep, source.source_hash, source.record);
+        if let Ok(canonical) = dep_file.canonicalize() {
+            shared
+                .file_to_module
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(canonical, dep.clone());
+        }
     }
-    Ok(load_hold)
+    Ok(restore)
 }
 
 /// Ensure one dependency of a cache-restored module is installed, by cache
@@ -581,9 +602,15 @@ fn register_cached_with_scheduler<'a>(
 /// - A cache miss registers the module with the scheduler without blocking:
 ///   restore runs inside the outer module's form processing, which cannot
 ///   also drive a fresh build.
+/// - A dependency left without a table is claimed by another load inside its
+///   claimant section, or has failed. The walk waits for that claim to end
+///   and then requires the table, so `restored`'s object is never relocated
+///   against a missing one (`design/int/int.md` §7.1, *The walk waits for a
+///   claimed table*).
 #[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
 fn register_cached_dependency(
     ctx: &mut ModuleCompiler,
+    restored: &ModuleFullPath,
     dependency: &ModuleFullPath,
 ) -> Result<(), CranelispError> {
     if is_compiler_owned(dependency)
@@ -597,15 +624,55 @@ fn register_cached_dependency(
     else {
         return Ok(());
     };
-    if try_cache_hit_load(ctx, dependency, &dep_file)? {
+    match try_cache_hit_load(ctx, dependency, &dep_file)? {
+        CacheRestore::Satisfied | CacheRestore::InFlight => {}
+        CacheRestore::Miss(claim) => register_fresh_without_wait(ctx, dependency, &dep_file, claim),
+    }
+    if ctx.symbol_tables.contains_key(dependency) {
         return Ok(());
     }
-    // `register_dep` publishes the sexps before returning, stashes the source
-    // text and hash, and maps the file. A read or parse failure here is left
-    // for the regular handler to surface when it reaches the dependency.
-    let dep_file_ref = dep_file.clone();
+    #[cfg(test)]
+    hooks::walk_waits(dependency);
+    ctx.scheduler.wait_load_claim_ended(dependency);
+    require_walked_table(ctx, restored, dependency)
+}
+
+/// After a walked edge's claim has ended: its table exists, or the walk fails
+/// with the dependency's cause.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+fn require_walked_table(
+    ctx: &ModuleCompiler,
+    restored: &ModuleFullPath,
+    dependency: &ModuleFullPath,
+) -> Result<(), CranelispError> {
+    ctx.scheduler
+        .refuse_failed_dependency(restored, dependency, Span::SYNTHETIC)?;
+    if ctx.symbol_tables.contains_key(dependency) {
+        return Ok(());
+    }
+    Err(CranelispError::ModuleError {
+        message: format!(
+            "module '{dependency}', which the cached object of '{restored}' links against, \
+             has no table after its load claim ended"
+        ),
+        location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+    })
+}
+
+/// Load `dependency` fresh without waiting on it: a restore runs inside the
+/// outer module's form processing, which cannot also drive a fresh build. A
+/// read or parse failure is left for the regular handler to surface when it
+/// reaches the dependency.
+fn register_fresh_without_wait<'a>(
+    ctx: &mut ModuleCompiler<'a>,
+    dependency: &ModuleFullPath,
+    dep_file: &Path,
+    claim: Option<ModuleLoadClaim<'a>>,
+) {
+    let dep_file_ref = dep_file.to_path_buf();
     let dep_for_err = dependency.clone();
-    let Ok(dep_sexps) = register_dep(ctx, None, dependency, &dep_file, |e| {
+    // `register_dep` has already recorded a failure as the dependency's own.
+    let _ = load_fresh(ctx, None, dependency, dep_file, claim, |e| {
         CranelispError::ModuleError {
             message: format!(
                 "failed to read transitive dep '{}' from '{}': {}",
@@ -615,14 +682,7 @@ fn register_cached_dependency(
             ),
             location: ErrorLocation::from_span_file(Span::SYNTHETIC, Some(dep_file_ref.clone())),
         }
-    }) else {
-        return Ok(());
-    };
-    // Every dependency site passes `delays_other = true`
-    // (`design/int/int.md` §6.1, queue-priority rule).
-    ctx.scheduler
-        .register_module(dependency.clone(), dep_sexps, true);
-    Ok(())
+    });
 }
 
 /// Enrol every child declared by a cache-restored parent. Metadata restoration
@@ -635,19 +695,202 @@ fn register_cached_submodules(
     declarations: &[ModDecl],
 ) -> Result<(), CranelispError> {
     for decl in declarations {
-        // The restored parent waits on every child from `end_restore`, not
+        // The restored parent waits on every child from its restore's end, not
         // per enrolment, because it has no cluster to retry.
         let _ = super::dependency::enrol_declared_submodule(ctx, parent, decl)?;
     }
     Ok(())
 }
 
+/// Interleaving points a module test holds a load at
+/// (`design/int/int.md` §7.1, *One claim per load*, Evidence).
+#[cfg(test)]
+pub(super) mod hooks {
+    use crate::worker::ModuleCompiler;
+    use cranelisp_types::ModuleFullPath;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    type BeforeInstall = Box<dyn FnOnce(&mut ModuleCompiler<'_>, &ModuleFullPath)>;
+    type Claimed = Box<dyn FnOnce(&ModuleCompiler<'_>, &ModuleFullPath)>;
+    type WalkWaits = Box<dyn FnOnce(&ModuleFullPath)>;
+    type TableVisible = Box<dyn FnMut(&ModuleCompiler<'_>, &ModuleFullPath) + Send>;
+    type LoadReleased =
+        Box<dyn FnMut(&ModuleCompiler<'_>, &ModuleFullPath, &BTreeSet<ModuleFullPath>)>;
+
+    thread_local! {
+        /// Run once on the restoring thread when a restore has passed every
+        /// cache gate and has neither claimed the module nor installed a table.
+        pub(crate) static BEFORE_INSTALL: RefCell<Option<BeforeInstall>> =
+            const { RefCell::new(None) };
+
+        /// Run once on a restorer after its won claim and before its platform
+        /// re-resolution: the module is claimed and has no table.
+        pub(crate) static CLAIMED: RefCell<Option<Claimed>> = const { RefCell::new(None) };
+
+        /// Run once on a walker as it begins to wait for a claimed
+        /// dependency's table.
+        pub(crate) static WALK_WAITS: RefCell<Option<WalkWaits>> = const { RefCell::new(None) };
+
+        /// Run on a restorer each time a restore's object-load hold
+        /// releases, with the restored module's reference edges.
+        pub(crate) static LOAD_RELEASED: RefCell<Option<LoadReleased>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Run on whichever thread loads a module, each time a load's table for it
+    /// has just become visible in the session tables.
+    pub(crate) static TABLE_VISIBLE: Mutex<Option<TableVisible>> = Mutex::new(None);
+
+    pub(crate) fn before_install(ctx: &mut ModuleCompiler<'_>, dep: &ModuleFullPath) {
+        if let Some(action) = BEFORE_INSTALL.with(|hook| hook.borrow_mut().take()) {
+            action(ctx, dep);
+        }
+    }
+
+    pub(crate) fn claimed(ctx: &ModuleCompiler<'_>, dep: &ModuleFullPath) {
+        if let Some(action) = CLAIMED.with(|hook| hook.borrow_mut().take()) {
+            action(ctx, dep);
+        }
+    }
+
+    pub(crate) fn walk_waits(dependency: &ModuleFullPath) {
+        if let Some(action) = WALK_WAITS.with(|hook| hook.borrow_mut().take()) {
+            action(dependency);
+        }
+    }
+
+    pub(crate) fn load_released(
+        ctx: &ModuleCompiler<'_>,
+        dep: &ModuleFullPath,
+        edges: &BTreeSet<ModuleFullPath>,
+    ) {
+        LOAD_RELEASED.with(|hook| {
+            if let Some(action) = hook.borrow_mut().as_mut() {
+                action(ctx, dep, edges);
+            }
+        });
+    }
+
+    pub(crate) fn table_visible(ctx: &ModuleCompiler<'_>, dep: &ModuleFullPath) {
+        let mut hook = TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(action) = hook.as_mut() {
+            action(ctx, dep);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::try_cache_hit_load;
+    use super::hooks::{BEFORE_INSTALL, CLAIMED, LOAD_RELEASED, TABLE_VISIBLE, WALK_WAITS};
+    use super::{CacheRestore, try_cache_hit_load};
+    use crate::eval::DependencyReadiness;
+    use crate::scheduler::CachedLoadAnswer;
     use crate::session_v4::{CompilerSession, RunMode, SessionSettings};
+    use crate::worker::ModuleCompiler;
     use cranelisp_types::{CodegenBehaviour, ModuleFullPath};
+    use std::collections::BTreeSet;
     use std::path::Path;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    /// What the table-visible hook saw of `module` each time a load made its
+    /// table visible.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct VisibleTable {
+        registered: bool,
+        ready_for_declaration: bool,
+        slab_base: usize,
+    }
+
+    /// Record every table-visible point for `module` until the guard drops.
+    struct TableVisibleRecorder {
+        seen: Arc<Mutex<Vec<VisibleTable>>>,
+    }
+
+    impl TableVisibleRecorder {
+        fn install(module: &ModuleFullPath) -> Self {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            let watched = module.clone();
+            *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Box::new(move |ctx, dep| {
+                    if *dep != watched {
+                        return;
+                    }
+                    let slab_base = ctx
+                        .symbol_tables
+                        .get(dep)
+                        .map_or(0, |table| table.got.base_ptr() as usize);
+                    sink.lock().unwrap().push(VisibleTable {
+                        registered: ctx.scheduler.is_registered(dep),
+                        ready_for_declaration: ctx.scheduler.is_ready_for_declaration(dep),
+                        slab_base,
+                    });
+                }));
+            Self { seen }
+        }
+
+        fn seen(&self) -> Vec<VisibleTable> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for TableVisibleRecorder {
+        fn drop(&mut self) {
+            *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// A restore's outcome, without the claim a miss may carry.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Satisfied,
+        InFlight,
+        Miss,
+    }
+
+    fn outcome(restore: CacheRestore<'_>) -> Outcome {
+        match restore {
+            CacheRestore::Satisfied => Outcome::Satisfied,
+            CacheRestore::InFlight => Outcome::InFlight,
+            CacheRestore::Miss(_) => Outcome::Miss,
+        }
+    }
+
+    fn slab_base(s: &CompilerSession, module: &ModuleFullPath) -> usize {
+        s.shared.symbol_tables.get(module).unwrap().got.base_ptr() as usize
+    }
+
+    /// The word in the standing table's GOT slot of every restored callable.
+    fn restored_slot_words(s: &CompilerSession, module: &ModuleFullPath) -> Vec<(String, usize)> {
+        let table = s.shared.symbol_tables.get(module).unwrap();
+        table
+            .all_symbols()
+            .filter_map(|(name, binding)| {
+                let slot = binding.callable_got_slot()?;
+                Some((name.to_string(), table.got.load_slot(slot) as usize))
+            })
+            .collect()
+    }
+
+    /// The eval thread's drive of `module` and its declaration wait.
+    fn drive_and_wait(s: &CompilerSession, module: &ModuleFullPath) {
+        let user = ModuleFullPath::from("user");
+        s.with_eval_compiler(&user, |ctx| {
+            crate::process_form::drive_module_dep(
+                ctx,
+                &user,
+                module,
+                cranelisp_types::Span::SYNTHETIC,
+            )
+        })
+        .expect("the eval drive of the module succeeds");
+        s.register_dep_for_eval(module, &BTreeSet::new(), DependencyReadiness::Declaration)
+            .map_err(|failed| failed.error)
+            .expect("the declaration wait succeeds");
+    }
 
     fn session(root: &Path) -> CompilerSession {
         let settings = SessionSettings {
@@ -700,8 +943,9 @@ mod tests {
             let root = cached_project(ghost);
             let mut s = session(root.path());
             let file = root.path().join("P.cl");
-            let restored =
-                s.with_eval_compiler(&user, |ctx| try_cache_hit_load(ctx, &module, &file));
+            let restored = s.with_eval_compiler(&user, |ctx| {
+                try_cache_hit_load(ctx, &module, &file).map(outcome)
+            });
             assert!(
                 s.shared.scheduler.is_cached_module(&module),
                 "ghost={ghost}: precondition: `P` is restored from the cache"
@@ -718,7 +962,7 @@ mod tests {
                 );
                 assert!(!s.shared.scheduler.is_typechecked(&module));
             } else {
-                assert!(restored.unwrap());
+                assert_eq!(restored.unwrap(), Outcome::Satisfied);
                 assert!(
                     s.shared.scheduler.is_typechecked(&module),
                     "`P` is complete"
@@ -726,5 +970,780 @@ mod tests {
             }
             s.shutdown();
         }
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 1 — a
+    // second restore of the same module, run where the first has passed every
+    // cache gate, leaves the first one's table standing: exactly one restore
+    // installs a table and registers the module, and that table's slots are
+    // filled once the cached loads settle.
+    #[test]
+    fn a_second_restorer_neither_replaces_nor_registers_the_module() {
+        let module = ModuleFullPath::from("P");
+        let user = ModuleFullPath::from("user");
+        let root = cached_project(false);
+        let mut s = session(root.path());
+        let file = root.path().join("P.cl");
+        let recorder = TableVisibleRecorder::install(&module);
+
+        let base_after_second = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&base_after_second);
+        let second_file = file.clone();
+        BEFORE_INSTALL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |ctx, dep| {
+                let second = try_cache_hit_load(ctx, dep, &second_file).map(outcome);
+                assert_eq!(
+                    second.unwrap(),
+                    Outcome::Satisfied,
+                    "the second restore restores"
+                );
+                *sink.lock().unwrap() = ctx
+                    .symbol_tables
+                    .get(dep)
+                    .map(|table| table.got.base_ptr() as usize);
+            }));
+        });
+        let first = s.with_eval_compiler(&user, |ctx| {
+            try_cache_hit_load(ctx, &module, &file).map(outcome)
+        });
+        assert!(
+            BEFORE_INSTALL.with(|hook| hook.borrow().is_none()),
+            "precondition: the second restore ran"
+        );
+        assert_eq!(
+            first.expect("the first restore succeeds"),
+            Outcome::InFlight,
+            "the first restore yields to the claim the second one won"
+        );
+
+        let standing = slab_base(&s, &module);
+        assert_eq!(
+            *base_after_second.lock().unwrap(),
+            Some(standing),
+            "the table standing after the second restore is the one that stands at the end"
+        );
+        let installs = recorder.seen();
+        assert_eq!(
+            installs.len(),
+            1,
+            "exactly one restore installs a table for the module: {installs:?}"
+        );
+        assert!(installs[0].registered, "{installs:?}");
+
+        s.shared
+            .scheduler
+            .wait_execution_ready()
+            .expect("every load in flight settles");
+        let words = restored_slot_words(&s, &module);
+        assert!(
+            !words.is_empty(),
+            "precondition: `P` has a restored callable"
+        );
+        assert!(
+            words.iter().all(|(_, word)| *word != 0),
+            "every restored callable's slot is filled in the standing table: {words:?}"
+        );
+        drop(recorder);
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 2 — once a
+    // restore's table is visible the module is registered and not yet ready
+    // for declaration, so no reader takes the table as satisfied; after the
+    // restore returns, the eval drive and its declaration wait succeed.
+    #[test]
+    fn a_restored_table_is_never_visible_for_an_unregistered_module() {
+        let module = ModuleFullPath::from("P");
+        let user = ModuleFullPath::from("user");
+        let root = cached_project(false);
+        let mut s = session(root.path());
+        let file = root.path().join("P.cl");
+        let recorder = TableVisibleRecorder::install(&module);
+
+        let restored = s.with_eval_compiler(&user, |ctx| {
+            try_cache_hit_load(ctx, &module, &file).map(outcome)
+        });
+        assert_eq!(restored.expect("the restore succeeds"), Outcome::Satisfied);
+        let seen = recorder.seen();
+        assert_eq!(
+            seen.len(),
+            1,
+            "precondition: the restore installed: {seen:?}"
+        );
+        assert!(
+            seen[0].registered && !seen[0].ready_for_declaration,
+            "the visible table belongs to a registered, unpublished module: {seen:?}"
+        );
+        drop(recorder);
+
+        drive_and_wait(&s, &module);
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 3 — the
+    // fresh window: a declared child built from source has no table before it
+    // is registered, and its drive and declaration wait succeed.
+    #[test]
+    fn a_fresh_child_table_is_never_visible_for_an_unregistered_module() {
+        let parent = ModuleFullPath::from("P");
+        let child = ModuleFullPath::from("P.c");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("P.cl"), "(mod c)\n(defn x [] 1)\n").unwrap();
+        std::fs::create_dir(root.path().join("P")).unwrap();
+        std::fs::write(root.path().join("P/c.cl"), "(defn y [] 2)\n").unwrap();
+        let mut s = session(root.path());
+        let recorder = TableVisibleRecorder::install(&child);
+
+        s.eval("(import [P [x]])")
+            .expect("the import loads `P` and its child");
+        s.shared
+            .scheduler
+            .wait_module_inmem_complete_blocking(&parent)
+            .expect("`P` completes");
+        let seen = recorder.seen();
+        assert!(!seen.is_empty(), "precondition: the child was loaded fresh");
+        assert!(
+            seen.iter()
+                .all(|visible| visible.registered && !visible.ready_for_declaration),
+            "the child's table is visible only for a registered, unpublished module: {seen:?}"
+        );
+        drop(recorder);
+
+        drive_and_wait(&s, &child);
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 4 — the
+    // control for rows 1 and 2: with both hooks idle one restore installs one
+    // table, its load fills every restored slot, and the drive and wait
+    // succeed.
+    #[test]
+    fn a_single_restore_installs_one_table_and_fills_its_slots() {
+        let module = ModuleFullPath::from("P");
+        let user = ModuleFullPath::from("user");
+        let root = cached_project(false);
+        let mut s = session(root.path());
+        let file = root.path().join("P.cl");
+
+        let restored = s.with_eval_compiler(&user, |ctx| {
+            try_cache_hit_load(ctx, &module, &file).map(outcome)
+        });
+        assert_eq!(restored.expect("the restore succeeds"), Outcome::Satisfied);
+        let installed = slab_base(&s, &module);
+        assert!(s.shared.scheduler.is_cached_module(&module));
+
+        s.shared
+            .scheduler
+            .wait_execution_ready()
+            .expect("every load in flight settles");
+        assert_eq!(slab_base(&s, &module), installed, "the table stands");
+        let words = restored_slot_words(&s, &module);
+        assert!(
+            !words.is_empty(),
+            "precondition: `P` has a restored callable"
+        );
+        assert!(words.iter().all(|(_, word)| *word != 0), "{words:?}");
+
+        drive_and_wait(&s, &module);
+        s.shutdown();
+    }
+
+    // ── Review findings (`design/int/int.md` §7.1, Evidence for the review
+    // findings, rows 5 to 8). ─────────────────────────────────────────────
+
+    /// A second compiler over `ctx`'s session, for another thread.
+    fn sibling<'a>(ctx: &ModuleCompiler<'a>, module: &ModuleFullPath) -> ModuleCompiler<'a> {
+        ModuleCompiler {
+            symbol_tables: ctx.symbol_tables,
+            next_type_id: ctx.next_type_id,
+            module_aliases: ctx.module_aliases,
+            prelude_fallback: ctx.prelude_fallback,
+            check_state: cranelisp_typecheck::CheckState::new(module.clone()),
+            current_module: module.clone(),
+            scheduler: ctx.scheduler,
+            typecheck_products: ctx.typecheck_products,
+            introspection: ctx.introspection,
+            lib_dirs: ctx.lib_dirs,
+            platform_dirs: ctx.platform_dirs,
+            project_root: ctx.project_root,
+            shared_state: ctx.shared_state,
+            eval_driven: true,
+        }
+    }
+
+    /// A project whose cache holds valid entries for `a`, `b` and `c`, where
+    /// `a`'s object references `b` and `c`.
+    fn cached_abc_project() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("b.cl"), "(defn g [] 2)\n").unwrap();
+        std::fs::write(root.path().join("c.cl"), "(defn h [] 3)\n").unwrap();
+        std::fs::write(
+            root.path().join("a.cl"),
+            "(import [b [g]])\n(import [c [h]])\n(defn f [] (g))\n(defn k [] (h))\n",
+        )
+        .unwrap();
+        let mut warm = session(root.path());
+        warm.eval("(import [a [f k]])").unwrap();
+        warm.wait_object_complete().unwrap();
+        warm.shutdown();
+        root
+    }
+
+    /// What *load released* saw on `a`'s restorer.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ReleasedLoad {
+        tables: Vec<(String, bool)>,
+        restored_failed: bool,
+    }
+
+    fn record_load_released() -> Arc<Mutex<Option<ReleasedLoad>>> {
+        let record = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&record);
+        LOAD_RELEASED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |ctx, dep, edges| {
+                if dep.as_ref() != "a" {
+                    return;
+                }
+                *sink.lock().unwrap() = Some(ReleasedLoad {
+                    tables: edges
+                        .iter()
+                        .map(|edge| (edge.to_string(), ctx.symbol_tables.contains_key(edge)))
+                        .collect(),
+                    restored_failed: ctx.scheduler.is_failed(dep),
+                });
+            }));
+        });
+        record
+    }
+
+    fn table_of(record: &ReleasedLoad, module: &str) -> bool {
+        record
+            .tables
+            .iter()
+            .find(|(edge, _)| edge == module)
+            .unwrap_or_else(|| panic!("precondition: `a` references `{module}`: {record:?}"))
+            .1
+    }
+
+    /// What became of thread Y's restore of `b`, parked in *claimed* until
+    /// signal S.
+    enum ClaimantEnd {
+        Completes,
+        Panics,
+    }
+
+    /// The bound on every wait of rows 5 and 6 on the parked claimant Y: a
+    /// regression fails the row rather than hangs it. It does not order the
+    /// interleaving.
+    const CLAIMANT_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Releases Y with S on every exit of X, failing ones included, before
+    /// the scope joins Y. On an unwind it also shuts the scheduler down, so
+    /// no scheduler wait Y reaches after its release can hold the join.
+    struct ReleasedClaimant {
+        signal: mpsc::Sender<()>,
+        shared: Arc<crate::session_v4::SharedState>,
+    }
+
+    impl Drop for ReleasedClaimant {
+        fn drop(&mut self) {
+            let _ = self.signal.send(());
+            if std::thread::panicking() {
+                self.shared.scheduler.shutdown();
+            }
+        }
+    }
+
+    /// Thread Y restores `b` and parks in *claimed* until S; X (this thread)
+    /// restores `a`, whose *walk waits* sends S. Every wait is bounded by
+    /// `CLAIMANT_BOUND`, and a `ReleasedClaimant` releases Y on every exit of
+    /// X before the scope joins it.
+    fn restore_a_beside_a_claimed_b(
+        s: &CompilerSession,
+        root: &Path,
+        claimant: ClaimantEnd,
+    ) -> Result<Outcome, cranelisp_types::CranelispError> {
+        let (a, b) = (ModuleFullPath::from("a"), ModuleFullPath::from("b"));
+        let user = ModuleFullPath::from("user");
+        let (a_file, b_file) = (root.join("a.cl"), root.join("b.cl"));
+        let shared = Arc::clone(&s.shared);
+        s.with_eval_compiler(&user, |ctx| {
+            let mut y_ctx = sibling(ctx, &user);
+            let (claimed_tx, claimed_rx) = mpsc::channel::<()>();
+            let (signal_tx, signal_rx) = mpsc::channel::<()>();
+            let unreleased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let y_unreleased = Arc::clone(&unreleased);
+            let y_module = b.clone();
+            std::thread::scope(|scope| {
+                let release = ReleasedClaimant {
+                    signal: signal_tx,
+                    shared,
+                };
+                let y = scope.spawn(move || {
+                    let b = y_module;
+                    let panics = matches!(claimant, ClaimantEnd::Panics);
+                    CLAIMED.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+                            let _ = claimed_tx.send(());
+                            if signal_rx.recv_timeout(CLAIMANT_BOUND).is_err() {
+                                y_unreleased.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if panics {
+                                panic!("planted: the claimant of `b` fails in its section");
+                            }
+                        }));
+                    });
+                    let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        try_cache_hit_load(&mut y_ctx, &b, &b_file).map(outcome)
+                    }));
+                    assert_eq!(
+                        restored.is_err(),
+                        panics,
+                        "Y's restore of `b` ends as planted"
+                    );
+                });
+                claimed_rx
+                    .recv_timeout(CLAIMANT_BOUND)
+                    .expect("precondition: Y claims `b` before X restores `a`");
+                assert!(
+                    !ctx.symbol_tables.contains_key(&b),
+                    "precondition: `b` has no table"
+                );
+                let walk_signal = release.signal.clone();
+                WALK_WAITS.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |_| {
+                        let _ = walk_signal.send(());
+                    }));
+                });
+                let restored = try_cache_hit_load(ctx, &a, &a_file).map(outcome);
+                drop(release);
+                let joined = y.join();
+                WALK_WAITS.with(|hook| hook.borrow_mut().take());
+                joined.expect("Y ends");
+                assert!(
+                    !unreleased.load(std::sync::atomic::Ordering::SeqCst),
+                    "Y was released within the bound"
+                );
+                restored
+            })
+        })
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 5 — a
+    // restore's walk waits for a claimed dependency's claim to end and then
+    // requires its table, before the restored module's object load is
+    // released; the load then fills every restored slot.
+    #[test]
+    fn a_restore_walk_waits_for_a_claimed_dependency_table() {
+        let root = cached_abc_project();
+        let s = session(root.path());
+        let a = ModuleFullPath::from("a");
+        let released = record_load_released();
+
+        let restored = restore_a_beside_a_claimed_b(&s, root.path(), ClaimantEnd::Completes);
+        assert_eq!(
+            restored.expect("the restore of `a` succeeds"),
+            Outcome::Satisfied
+        );
+        let record = released
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("precondition: `a`'s object load was held and released");
+        assert!(
+            table_of(&record, "b"),
+            "`b`'s table exists when `a`'s load is released: {record:?}"
+        );
+        assert!(table_of(&record, "c"), "{record:?}");
+        assert!(!record.restored_failed, "{record:?}");
+
+        s.shared
+            .scheduler
+            .wait_execution_ready()
+            .expect("every load in flight settles");
+        let words = restored_slot_words(&s, &a);
+        assert!(
+            !words.is_empty(),
+            "precondition: `a` has a restored callable"
+        );
+        assert!(
+            words.iter().all(|(_, word)| *word != 0),
+            "every restored callable of `a` has its slot filled: {words:?}"
+        );
+        s.shared.scheduler.shutdown();
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 6 — a
+    // claimed dependency whose claimant fails fails the walk with its cause:
+    // the restored module fails before its load is released, and its load is
+    // never claimable. Row 5 is the negative leg.
+    #[test]
+    fn a_failed_claimant_fails_the_restore_walk() {
+        let root = cached_abc_project();
+        let s = session(root.path());
+        let a = ModuleFullPath::from("a");
+        let released = record_load_released();
+
+        let restored = restore_a_beside_a_claimed_b(&s, root.path(), ClaimantEnd::Panics);
+        let error = restored.expect_err("the restore of `a` fails with `b`");
+        assert!(error.to_string().contains("'b'"), "{error}");
+        assert!(s.shared.scheduler.is_failed(&a), "`a` stands Failed");
+        let record = released
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("precondition: `a`'s object load was held and released");
+        assert!(
+            record.restored_failed,
+            "`a` failed before its load released: {record:?}"
+        );
+        assert!(matches!(
+            s.shared.scheduler.try_claim_cached_load(&a),
+            CachedLoadAnswer::Refused(_)
+        ));
+        s.shared.scheduler.shutdown();
+    }
+
+    /// What a restore and a Pass-0 import of `b` answered on another thread.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct ImportProbe {
+        restore: Outcome,
+        blocked_on_b: bool,
+        continued: bool,
+        g_installed: bool,
+    }
+
+    /// From `ctx`'s session, on another thread: `try_cache_hit_load(b)`, then
+    /// a Pass-0 `(import [b [g]])` for module `d`.
+    fn probe_import_of_b(ctx: &ModuleCompiler<'_>, b_file: &Path) -> ImportProbe {
+        let (b, d) = (ModuleFullPath::from("b"), ModuleFullPath::from("d"));
+        let mut probe_ctx = sibling(ctx, &d);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    probe_ctx.symbol_tables.entry(d.clone()).or_insert_with(|| {
+                        crate::code::SessionSymbolTable::new_with_params(d.clone())
+                    });
+                    let restore =
+                        outcome(try_cache_hit_load(&mut probe_ctx, &b, b_file).unwrap());
+                    let spec = cranelisp_types::ImportSpec {
+                        module_path: b.clone(),
+                        alias: None,
+                        names: cranelisp_types::ImportNames::Specific(vec![
+                            cranelisp_types::ImportEntry::Name {
+                                source: "g".into(),
+                                local: "g".into(),
+                            },
+                        ]),
+                        span: cranelisp_types::Span::SYNTHETIC,
+                    };
+                    let declared = crate::imports::DeclaredChildren::of(&d, std::iter::empty());
+                    let action = super::super::dependency::handle_import(
+                        &mut probe_ctx,
+                        &d,
+                        vec![spec],
+                        &declared,
+                    )
+                    .expect("the import does not fail");
+                    use super::super::dependency::BlockAction;
+                    ImportProbe {
+                        restore,
+                        blocked_on_b: matches!(&action, BlockAction::Block { dep_module } if *dep_module == b),
+                        continued: matches!(action, BlockAction::Continue),
+                        g_installed: probe_ctx
+                            .symbol_tables
+                            .get(&d)
+                            .is_some_and(|table| !table.name_candidates(&"g".into()).is_empty()),
+                    }
+                })
+                .join()
+                .expect("the probe ends")
+        })
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 7 —
+    // *satisfied* means published: a restore asked for a module whose table
+    // exists before its publication answers in flight, and an import of it
+    // blocks; once it publishes, the same calls answer satisfied and install
+    // the name, and an untracked module is satisfied at once.
+    #[test]
+    fn an_unpublished_table_answers_in_flight() {
+        let (b, user) = (ModuleFullPath::from("b"), ModuleFullPath::from("user"));
+        let root = tempfile::tempdir().unwrap();
+        let b_file = root.path().join("b.cl");
+        std::fs::write(&b_file, "(defn g [] 2)\n").unwrap();
+        let s = session(root.path());
+
+        let seen = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&seen);
+        let hook_file = b_file.clone();
+        let watched = b.clone();
+        *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |ctx, dep| {
+                if *dep == watched && sink.lock().unwrap().is_none() {
+                    *sink.lock().unwrap() = Some(probe_import_of_b(ctx, &hook_file));
+                }
+            }));
+        s.with_eval_compiler(&user, |ctx| {
+            super::load_fresh(ctx, None, &b, &b_file, None, |e| {
+                cranelisp_types::CranelispError::ModuleError {
+                    message: e.to_string(),
+                    location: cranelisp_types::ErrorLocation::unknown(),
+                }
+            })
+        })
+        .expect("the fresh load of `b` registers");
+        *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let unpublished = seen
+            .lock()
+            .unwrap()
+            .expect("precondition: the probe ran while `b`'s table was unpublished");
+        assert_eq!(unpublished.restore, Outcome::InFlight, "{unpublished:?}");
+        assert!(unpublished.blocked_on_b, "{unpublished:?}");
+
+        s.shared
+            .scheduler
+            .wait_module_inmem_complete_blocking(&b)
+            .expect("`b` completes");
+        let published = s.with_eval_compiler(&user, |ctx| probe_import_of_b(ctx, &b_file));
+        assert_eq!(published.restore, Outcome::Satisfied, "{published:?}");
+        assert!(
+            published.continued && published.g_installed,
+            "{published:?}"
+        );
+
+        let primitives = ModuleFullPath::from("primitives");
+        let untracked = s.with_eval_compiler(&user, |ctx| {
+            try_cache_hit_load(ctx, &primitives, &b_file).map(outcome)
+        });
+        assert_eq!(untracked.unwrap(), Outcome::Satisfied);
+        s.shared.scheduler.shutdown();
+    }
+
+    /// The answer of a claim request, without the claim.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Answered {
+        Claimed,
+        Loaded,
+        Pending,
+        NoCachedLoad,
+        Refused,
+    }
+
+    /// The bound on every wait in row 8: a regression fails the row rather
+    /// than hangs it. It does not order the interleaving.
+    const ROW_8_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Releases and joins row 8's waiter on every exit, failing ones
+    /// included: shutdown answers a parked claim as refused, so the join
+    /// is bounded.
+    struct ReleasedWaiter {
+        shared: Arc<crate::session_v4::SharedState>,
+        waiter: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    }
+
+    impl Drop for ReleasedWaiter {
+        fn drop(&mut self) {
+            self.shared.scheduler.shutdown();
+            let waiter = self.waiter.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(waiter) = waiter {
+                let _ = waiter.join();
+            }
+        }
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, Evidence row 8 — a
+    // walk that unwinds fails its published restore through the scheduler's
+    // failure path before the hold releases: the module stands Failed with
+    // the restore-abandoned error, its load is refused, a waiter parked
+    // before the unwind returns with the failure, and the inner restore that
+    // panicked fails too. Row 4 is the negative leg. No wait is unbounded:
+    // the waiter's answer is read under `ROW_8_BOUND` before any state is
+    // read, and the state reads never wait.
+    #[test]
+    fn a_walk_that_unwinds_fails_its_restore() {
+        let root = cached_abc_project();
+        let s = session(root.path());
+        let (a, c) = (ModuleFullPath::from("a"), ModuleFullPath::from("c"));
+        let user = ModuleFullPath::from("user");
+        let a_file = root.path().join("a.cl");
+
+        let released = ReleasedWaiter {
+            shared: Arc::clone(&s.shared),
+            waiter: Arc::new(Mutex::new(None)),
+        };
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let parked = Arc::new(Mutex::new(None));
+        let (shared, waiter_slot, parked_sink) = (
+            Arc::clone(&s.shared),
+            Arc::clone(&released.waiter),
+            Arc::clone(&parked),
+        );
+        let (watched, waited) = (c.clone(), a.clone());
+        *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |ctx, dep| {
+                if *dep != watched {
+                    return;
+                }
+                let (shared, waited, answer_tx) =
+                    (Arc::clone(&shared), waited.clone(), answer_tx.clone());
+                let waiter = std::thread::spawn(move || {
+                    let answered = match shared.scheduler.claim_or_await_cached_load(&waited) {
+                        CachedLoadAnswer::Claimed(_) => Answered::Claimed,
+                        CachedLoadAnswer::Loaded => Answered::Loaded,
+                        CachedLoadAnswer::Pending => Answered::Pending,
+                        CachedLoadAnswer::NoCachedLoad => Answered::NoCachedLoad,
+                        CachedLoadAnswer::Refused(_) => Answered::Refused,
+                    };
+                    let _ = answer_tx.send(answered);
+                });
+                *waiter_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(waiter);
+                *parked_sink.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(ctx.scheduler.await_claim_waits_parked(1, ROW_8_BOUND));
+                panic!("planted: the walk of `a` unwinds inside the restore of `c`");
+            }));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.with_eval_compiler(&user, |ctx| {
+                let _ = try_cache_hit_load(ctx, &a, &a_file);
+            })
+        }));
+        *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(unwound.is_err(), "precondition: the walk of `a` unwound");
+        assert_eq!(
+            *parked.lock().unwrap(),
+            Some(true),
+            "precondition: the waiter parked on `a` before the unwind"
+        );
+
+        let answered = answer_rx
+            .recv_timeout(ROW_8_BOUND)
+            .expect("the waiter parked on `a` wakes");
+        assert_eq!(answered, Answered::Refused);
+        let failure = s
+            .shared
+            .scheduler
+            .module_failure(&a)
+            .expect("`a` stands Failed");
+        assert!(
+            failure
+                .to_string()
+                .contains("restore of module 'a' was abandoned"),
+            "{failure}"
+        );
+        assert!(matches!(
+            s.shared.scheduler.try_claim_cached_load(&a),
+            CachedLoadAnswer::Refused(_)
+        ));
+        assert!(s.shared.scheduler.is_failed(&c), "`c` stands Failed");
+        drop(released);
+    }
+
+    /// A project whose cache holds a valid entry for the writer `w`, which
+    /// implements the trait of its home `h` for its own type.
+    fn cached_trait_writer_project() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("h.cl"),
+            "(import [primitives [Int]])\n(deftrait Show (show [self] Int))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("w.cl"),
+            "(import [primitives [Int]])\n(import [h [Show]])\n(deftype W [:Int n])\n\
+             (impl Show W (defn show [w] (match w [(W n) n])))\n",
+        )
+        .unwrap();
+        let mut warm = session(root.path());
+        warm.eval("(import [w [W]])").unwrap();
+        warm.wait_object_complete().unwrap();
+        warm.shutdown();
+        root
+    }
+
+    /// From `ctx`'s session, on another thread: whether `w`'s cached writer
+    /// records find their trait homes ready, so the writer may restore.
+    fn writer_homes_prepared(ctx: &ModuleCompiler<'_>, w_file: &Path) -> bool {
+        let (w, h) = (ModuleFullPath::from("w"), ModuleFullPath::from("h"));
+        let mut probe_ctx = sibling(ctx, &w);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let entry = super::cache_validity_check(&probe_ctx, &w, w_file)
+                        .expect("precondition: `w`'s cache entry is valid");
+                    let specs =
+                        super::extract_cached_specs(&w, &entry.cached, probe_ctx.symbol_tables);
+                    assert!(
+                        specs
+                            .written_trait_impls
+                            .iter()
+                            .any(|record| record.trait_name.module == h),
+                        "precondition: `w` writes an impl of a trait homed in `h`"
+                    );
+                    super::prepare_cached_trait_homes(
+                        &mut probe_ctx,
+                        &w,
+                        &specs.written_trait_impls,
+                    )
+                    .expect("the records are well formed")
+                })
+                .join()
+                .expect("the probe ends")
+        })
+    }
+
+    // spec: design/int/int.md §7.1 One claim per load, *Satisfied means
+    // published* — a cached writer whose foreign trait home has a table and
+    // has not published misses, rather than enrolling its impls into the
+    // home; once the home publishes, the same writer's homes are prepared.
+    #[test]
+    fn a_writer_with_an_unpublished_trait_home_misses() {
+        let (h, user) = (ModuleFullPath::from("h"), ModuleFullPath::from("user"));
+        let root = cached_trait_writer_project();
+        let (h_file, w_file) = (root.path().join("h.cl"), root.path().join("w.cl"));
+        let s = session(root.path());
+
+        let seen = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&seen);
+        let hook_file = w_file.clone();
+        let watched = h.clone();
+        *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |ctx, dep| {
+                if *dep == watched && sink.lock().unwrap().is_none() {
+                    let unpublished = ctx.symbol_tables.contains_key(dep)
+                        && !ctx.scheduler.is_ready_for_declaration(dep);
+                    *sink.lock().unwrap() =
+                        Some((unpublished, writer_homes_prepared(ctx, &hook_file)));
+                }
+            }));
+        s.with_eval_compiler(&user, |ctx| {
+            super::load_fresh(ctx, None, &h, &h_file, None, |e| {
+                cranelisp_types::CranelispError::ModuleError {
+                    message: e.to_string(),
+                    location: cranelisp_types::ErrorLocation::unknown(),
+                }
+            })
+        })
+        .expect("the fresh load of `h` registers");
+        *TABLE_VISIBLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let (unpublished, prepared) = seen
+            .lock()
+            .unwrap()
+            .expect("precondition: the probe ran while `h`'s table was visible");
+        assert!(
+            unpublished,
+            "precondition: `h` has a table and has not published"
+        );
+        assert!(
+            !prepared,
+            "a writer whose trait home has not published misses"
+        );
+
+        s.shared
+            .scheduler
+            .wait_module_inmem_complete_blocking(&h)
+            .expect("`h` completes");
+        let published = s.with_eval_compiler(&user, |ctx| writer_homes_prepared(ctx, &w_file));
+        assert!(published, "once `h` publishes, `w`'s homes are prepared");
+        s.shared.scheduler.shutdown();
     }
 }

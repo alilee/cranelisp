@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cranelisp_types::{ImportNames, ModuleName, Span, Visibility};
 
 use super::*;
-use crate::cache::ObjectCache;
+use crate::cache::{ObjectCache, RestorableMeta};
 use crate::session_setup::CacheState;
 
 fn m(path: &str) -> ModuleFullPath {
@@ -186,10 +186,10 @@ impl Session {
             introspection: None,
             importable_indices: crate::session_v4::ImportableIndices::default(),
             retained_code: Mutex::new(Vec::new()),
+            owed_trace_recompiles: Default::default(),
             fresh_jit_drop_glues: dashmap::DashMap::new(),
             run_mode: crate::session_v4::RunMode::Run,
             entry_module: cranelisp_types::ModuleFullPath::from("user"),
-            definition_origins: dashmap::DashMap::new(),
             entered_forms: std::sync::atomic::AtomicU64::new(0),
             test_runner_state: Box::new(crate::session_v4::TestRunnerState::stub()),
         };
@@ -888,9 +888,20 @@ mod slot_layout {
             project
         }
 
+        /// `dep`'s current key in a query over a manifest with no entries.
         fn current_key(&self) -> Option<String> {
             let cache = ObjectCache::new(Some(self.cache_dir.path().to_path_buf()), None);
-            ModuleSources::new(self.root.path(), &[], &self.tables, &cache).current_key(&m("dep"))
+            let sources = ModuleSources::new(self.root.path(), &[], &self.tables, &cache);
+            let manifest = cranelisp_backend::cache::manifest::CacheManifest::new_for_host();
+            ValidityQuery::new(&manifest, &sources).current_key(&m("dep"))
+        }
+
+        /// Give `dep`'s stored `.meta` an object, so it passes the restore
+        /// gates.
+        pub(super) fn store_object(&self) {
+            let (_, object) =
+                cranelisp_backend::cache::module_cache_path(self.cache_dir.path(), &m("dep"));
+            std::fs::write(object, "an object").unwrap();
         }
     }
 
@@ -993,20 +1004,20 @@ mod slot_layout {
         let (meta, _) =
             cranelisp_backend::cache::module_cache_path(project.cache_dir.path(), &m("dep"));
         std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
-        let sources = ModuleSources::new(project.root.path(), &[], &project.tables, &cache);
         for moves in [0, 2] {
             let table = table_with_f_after(moves);
             cache.write_meta(&m("dep"), &table).unwrap();
+            project.store_object();
             assert_eq!(
-                sources.current_key(&m("dep")),
-                Some(AuthoredSlotLayout::of(&table).derivation_key(&hash())),
+                cache.restorable_layout(&m("dep")),
+                Some(AuthoredSlotLayout::of(&table)),
                 "after {moves} moves"
             );
         }
     }
 
-    /// A cache holding `dep`'s stored `.meta` written from `table`, and the
-    /// path of that file.
+    /// A cache holding `dep`'s stored `.meta` written from `table`, with no
+    /// object, and the path of that file.
     pub(super) fn cache_storing(
         project: &Project,
         table: &SessionSymbolTable,
@@ -1019,10 +1030,8 @@ mod slot_layout {
         (cache, meta)
     }
 
-    fn stored_layout_of(
-        module: Option<cranelisp_backend::cache::CachedModule>,
-    ) -> AuthoredSlotLayout {
-        AuthoredSlotLayout::of(&module.expect("a stored module").symbol_table)
+    fn restorable_layout_of(restorable: Option<RestorableMeta>) -> AuthoredSlotLayout {
+        AuthoredSlotLayout::of(&restorable.expect("a restorable module").module.symbol_table)
     }
 
     // spec: design/int/int.md §7.6.3 — validation's read of a member's stored
@@ -1033,15 +1042,15 @@ mod slot_layout {
     fn a_validated_member_restores_from_the_decode_validation_made() {
         let project = Project::new();
         let (cache, meta) = cache_storing(&project, &table_with_f_after(1));
-        let sources = ModuleSources::new(project.root.path(), &[], &project.tables, &cache);
-        assert!(sources.current_key(&m("dep")).is_some());
+        project.store_object();
+        assert!(cache.restorable_layout(&m("dep")).is_some());
 
         std::fs::remove_file(&meta).unwrap();
         assert_eq!(
-            stored_layout_of(cache.stored_module(&m("dep"))),
+            restorable_layout_of(cache.take_restorable(&m("dep"))),
             AuthoredSlotLayout::of(&table_with_f_after(1))
         );
-        assert!(cache.stored_module(&m("dep")).is_none());
+        assert!(cache.take_restorable(&m("dep")).is_none());
     }
 
     // spec: design/int/int.md §7.6.3 — a rewrite of the `.meta` between
@@ -1051,11 +1060,13 @@ mod slot_layout {
     fn a_meta_rewritten_after_validation_is_what_the_restore_reads() {
         let project = Project::new();
         let (cache, _) = cache_storing(&project, &table_with_f_after(0));
-        assert!(cache.stored_layout(&m("dep")).is_some());
+        project.store_object();
+        assert!(cache.restorable_layout(&m("dep")).is_some());
 
         cache.write_meta(&m("dep"), &table_with_f_after(2)).unwrap();
+        project.store_object();
         assert_eq!(
-            stored_layout_of(cache.stored_module(&m("dep"))),
+            restorable_layout_of(cache.take_restorable(&m("dep"))),
             AuthoredSlotLayout::of(&table_with_f_after(2))
         );
     }
@@ -1066,11 +1077,12 @@ mod slot_layout {
     fn a_member_loaded_fresh_after_validation_holds_no_decode() {
         let project = Project::new();
         let (cache, meta) = cache_storing(&project, &table_with_f_after(0));
-        assert!(cache.stored_layout(&m("dep")).is_some());
+        project.store_object();
+        assert!(cache.restorable_layout(&m("dep")).is_some());
 
         cache.record_source_hash(&m("dep"), hash());
         std::fs::remove_file(&meta).unwrap();
-        assert!(cache.stored_module(&m("dep")).is_none());
+        assert!(cache.take_restorable(&m("dep")).is_none());
     }
 
     // spec: design/int/int.md §7.6.3 — minted instances and `__expr` are
@@ -1125,8 +1137,12 @@ mod one_generation {
         cranelisp_backend::cache::module_cache_path(project.cache_dir.path(), &m("dep")).1
     }
 
-    fn restored_object(cache: &ObjectCache) -> StoredObject {
-        StoredObject::of(&cache.stored_module(&m("dep")).expect("a stored module"))
+    fn stored_object(project: &Project) -> StoredObject {
+        let stored =
+            cranelisp_backend::cache::try_load_cached_module(project.cache_dir.path(), &m("dep"))
+                .unwrap()
+                .expect("a stored module");
+        StoredObject::of(&stored)
     }
 
     // spec: design/int/int.md §7.7 — every `.meta` write retires the module's
@@ -1136,7 +1152,7 @@ mod one_generation {
         let project = Project::new();
         let (cache, _) = cache_storing(&project, &table_with_f_after(0));
         std::fs::write(object_path(&project), "the earlier generation's object").unwrap();
-        assert_eq!(restored_object(&cache), StoredObject::Load);
+        assert_eq!(stored_object(&project), StoredObject::Load);
 
         cache.write_meta(&m("dep"), &table_with_f_after(0)).unwrap();
         assert!(!object_path(&project).exists());
@@ -1153,7 +1169,9 @@ mod one_generation {
         std::fs::write(object_path(&project), "the earlier generation's object").unwrap();
 
         cache.write_meta(&m("dep"), &table_with_f_after(2)).unwrap();
-        assert_eq!(restored_object(&cache), StoredObject::Missing);
+        assert_eq!(stored_object(&project), StoredObject::Missing);
+        assert!(cache.restorable_layout(&m("dep")).is_none());
+        assert!(cache.take_restorable(&m("dep")).is_none());
     }
 
     // spec: design/int/int.md §7.7 — an object that cannot be removed stops
@@ -1170,6 +1188,183 @@ mod one_generation {
             AuthoredSlotLayout::of(&table_with_f_after(0)),
             "the earlier `.meta` stands"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A member that will not restore (`design/int/int.md` §7.6.5, condition 33)
+// ---------------------------------------------------------------------------
+
+mod restore_verdict {
+    use super::callee_modules::concrete;
+    use super::*;
+    use crate::cache::regeneration_key;
+    use crate::session_setup::CacheValidity;
+    use cranelisp_backend::cache::manifest::{self, CacheManifest};
+    use std::collections::HashMap;
+
+    /// A project whose cache stores a `.meta` (and, unless removed, an
+    /// object) for each module, and whose manifest is written by the row.
+    struct Stored {
+        root: tempfile::TempDir,
+        cache_dir: tempfile::TempDir,
+        manifest: CacheManifest,
+        tables: dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
+    }
+
+    fn source(module: &str) -> String {
+        format!("(defn f [] \"{module}\")\n")
+    }
+
+    fn plain_hash(module: &str) -> String {
+        manifest::hash_source(&source(module))
+    }
+
+    /// `module`'s table: one authored callable, so its `.meta` has a codegen
+    /// target and needs an object.
+    fn table(module: &str) -> SessionSymbolTable {
+        let mut table = SessionSymbolTable::new_with_params(m(module));
+        concrete(&mut table, "f", &[]);
+        table
+    }
+
+    /// The key an importer records for `module` from its file and stored
+    /// layout.
+    fn recorded_key(module: &str) -> String {
+        AuthoredSlotLayout::of(&table(module)).derivation_key(&plain_hash(module))
+    }
+
+    impl Stored {
+        /// Each of `modules` has a file, a stored `.meta` and an object.
+        fn new(modules: &[&str]) -> Self {
+            let stored = Stored {
+                root: tempfile::tempdir().unwrap(),
+                cache_dir: tempfile::tempdir().unwrap(),
+                manifest: CacheManifest::new_for_host(),
+                tables: dashmap::DashMap::new(),
+            };
+            let writer = ObjectCache::new(Some(stored.cache_dir.path().to_path_buf()), None);
+            for module in modules {
+                std::fs::write(
+                    stored.root.path().join(format!("{module}.cl")),
+                    source(module),
+                )
+                .unwrap();
+                let (meta, object) = cranelisp_backend::cache::module_cache_path(
+                    stored.cache_dir.path(),
+                    &m(module),
+                );
+                std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+                writer.write_meta(&m(module), &table(module)).unwrap();
+                std::fs::write(object, "an object").unwrap();
+            }
+            stored
+        }
+
+        /// Record `module`'s entry under `own_key` with `members` recorded
+        /// against their files and stored layouts.
+        fn entry(&mut self, module: &str, own_key: String, members: &[&str]) {
+            let record = members
+                .iter()
+                .map(|member| (member.to_string(), recorded_key(member)))
+                .collect::<HashMap<_, _>>();
+            self.manifest.upsert_module(&m(module), own_key, record);
+        }
+
+        fn valid_entry(&mut self, module: &str, members: &[&str]) {
+            self.entry(module, plain_hash(module), members);
+        }
+
+        fn remove_object(&self, module: &str) {
+            let (_, object) =
+                cranelisp_backend::cache::module_cache_path(self.cache_dir.path(), &m(module));
+            std::fs::remove_file(object).unwrap();
+        }
+
+        fn validate(&self, module: &str) -> CacheValidity {
+            manifest::write_manifest(self.cache_dir.path(), &self.manifest).unwrap();
+            let dir = self.cache_dir.path().to_path_buf();
+            let cache = ObjectCache::new(Some(dir.clone()), Some(CacheState::new(dir)));
+            let sources = ModuleSources::new(self.root.path(), &[], &self.tables, &cache);
+            cache.validate(&m(module), &plain_hash(module), &sources)
+        }
+
+        fn restores(&self, module: &str) -> bool {
+            matches!(self.validate(module), CacheValidity::Valid { .. })
+        }
+    }
+
+    /// `q` imports `dep`, and `q`'s entry records `dep` against its file and
+    /// stored layout.
+    fn importer() -> Stored {
+        let mut stored = Stored::new(&["q", "dep"]);
+        stored.valid_entry("q", &["dep"]);
+        stored
+    }
+
+    // spec: design/int/int.md §7.6.5 (A member that will not restore) — a
+    // member whose own entry holds a regeneration key does not restore, so
+    // its stored layout predicts nothing and the importer misses.
+    #[test]
+    fn a_member_whose_entry_holds_a_regeneration_key_fails_its_importer() {
+        let mut stored = importer();
+        stored.entry("dep", regeneration_key(&plain_hash("dep")), &[]);
+        assert!(!stored.restores("q"));
+    }
+
+    // spec: design/int/int.md §7.6.5 — a `.meta` with no manifest entry, as a
+    // deferred-and-dropped entry leaves it, does not restore.
+    #[test]
+    fn a_member_with_a_meta_and_no_entry_fails_its_importer() {
+        let stored = importer();
+        assert!(!stored.restores("q"));
+    }
+
+    // spec: design/int/int.md §7.6.5; §7.7 — a member whose `.meta` has
+    // codegen targets and no object misses at the object gate, so its
+    // importer misses.
+    #[test]
+    fn a_member_whose_object_is_missing_fails_its_importer() {
+        let mut stored = importer();
+        stored.valid_entry("dep", &[]);
+        stored.remove_object("dep");
+        assert!(!stored.restores("q"));
+    }
+
+    // spec: design/int/int.md §7.6.5 — the negative leg: a member that will
+    // restore keeps its importer valid.
+    #[test]
+    fn a_member_that_restores_keeps_its_importer_valid() {
+        let mut stored = importer();
+        stored.valid_entry("dep", &[]);
+        assert!(stored.restores("dep"));
+        assert!(stored.restores("q"));
+    }
+
+    // spec: design/int/int.md §7.6.3 rule 1 — a member with a live table is
+    // keyed by that table, whatever its own entry says.
+    #[test]
+    fn a_member_with_a_matching_live_table_is_keyed_by_it_alone() {
+        let mut stored = importer();
+        stored.entry("dep", regeneration_key(&plain_hash("dep")), &[]);
+        stored.tables.insert(m("dep"), table("dep"));
+        assert!(stored.restores("q"));
+    }
+
+    // spec: design/int/int.md §7.6.5 (Recursion) — mutual imports terminate:
+    // a module met again while its verdict is in progress counts as
+    // restoring, so the cycle restores exactly when each member's own
+    // conditions hold.
+    #[test]
+    fn mutual_imports_terminate_and_restore_only_together() {
+        let mut stored = Stored::new(&["a", "b"]);
+        stored.valid_entry("a", &["b"]);
+        stored.valid_entry("b", &["a"]);
+        assert!(stored.restores("a"));
+        assert!(stored.restores("b"));
+
+        stored.entry("b", regeneration_key(&plain_hash("b")), &["a"]);
+        assert!(!stored.restores("a"));
     }
 }
 
@@ -1351,6 +1546,40 @@ mod covered_set {
             published,
             covered(&["p", "prelude", "primitives", "u", "x"])
         );
+    }
+
+    fn derive_e(
+        tables: &dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
+        fallback: &cranelisp_typecheck::PreludeFallback,
+        published: impl Fn(&ModuleFullPath) -> bool,
+    ) -> CoveredBatch {
+        match CoveredBatch::derive(&m("e"), Vec::new(), tables, fallback, PLANNING, published) {
+            Covered::Covered(batch) => batch,
+            Covered::Unpublished(member) => panic!("unexpected unpublished member {member}"),
+        }
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 item 1 — a batch reports that
+    // its set read an unpublished prelude as it stands; a published prelude,
+    // or one the walk never reaches, is not reported.
+    #[test]
+    fn a_batch_reports_an_unpublished_prelude_read_as_it_stands() {
+        let tables = chain();
+        let mut prelude = table("prelude");
+        prelude.imports = vec![named_import("p")];
+        tables.insert(m("prelude"), prelude);
+        tables.insert(m("p"), table("p"));
+        let fallback = cranelisp_typecheck::PreludeFallback::default();
+        fallback.insert(m("e"), true);
+        let unpublished = derive_e(&tables, &fallback, |module| {
+            !matches!(module.as_ref(), "prelude" | "p")
+        });
+        assert!(unpublished.read_an_unpublished_prelude());
+        assert!(!derive_e(&tables, &fallback, |_| true).read_an_unpublished_prelude());
+        let unreached = derive_e(&tables, &Default::default(), |module| {
+            module.as_ref() != "prelude"
+        });
+        assert!(!unreached.read_an_unpublished_prelude());
     }
 
     // spec: design/int/int.md §7.6.4 *The object pass waits* — the walk the

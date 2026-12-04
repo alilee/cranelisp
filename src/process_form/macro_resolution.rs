@@ -5,19 +5,19 @@
 //! recognition driver for `expand_sexp_recursive`, with the prelude outer-scope
 //! fallback), `try_expand_sexp` (scopes the resolver borrows to the expansion
 //! phase; cross-module hygiene is the expander's), source checkpoint
-//! compilation (`compile_macro_if_needed`), and the exact-clause compiled-owner
-//! probe (`has_code_ptr`). Single concern: recognize a macro
+//! compilation (`compile_macro_if_needed`). Single concern: recognize a macro
 //! head and ensure its clause code is in memory, then expand. The clause
 //! *codegen* lives in `macro_clause.rs`; this module drives it.
 
 use std::collections::BTreeSet;
 
 use cranelisp_types::{
-    CranelispError, Decl, FQSymbol, Life, ModuleFullPath, Realization, Sexp, Span,
+    CranelispError, Decl, ErrorLocation, FQSymbol, MacroInvokeError, ModuleFullPath, Sexp, Span,
 };
 
+use crate::cache::dependency_record::{PreludeEdge, reference_edges};
 use crate::expander::{self, MacroResolver};
-use crate::scheduler::{CachedLoadAnswer, CompileScheduler};
+use crate::scheduler::{CachedLoadAnswer, CompileScheduler, SchedulerError};
 use crate::session_v4::MacroCall;
 use crate::worker::{ModuleCompiler, handle_cached_codegen};
 
@@ -31,10 +31,11 @@ use super::macro_clause::{MacroCheckpoint, MacroClauseEnv, compile_macro_checkpo
 /// (`expand_sexp_recursive`).
 ///
 /// `recognize` recognizes a macro head through `expander::recognize_macro_head`.
-/// It never compiles clauses from source. Its one side effect: when the
-/// macro's home module was restored from cache and its object is not yet
-/// loaded, it claims and runs that load, or waits for the restore or another
-/// claimant to finish it, before returning.
+/// It never compiles clauses from source. Its one side effect: before
+/// returning a macro, it settles the cached-object load of every module the
+/// macro's clauses can reach, claiming and running a load or waiting for the
+/// restore or another claimant to finish it, and refuses the expansion when a
+/// reached load failed (`design/int/int.md` §7.1).
 /// Execution is the walk's single `JitMacroExpander`
 /// (`design/int/int.md` §6.8).
 pub(super) struct SymbolTableMacroResolver<'a> {
@@ -48,10 +49,10 @@ pub(super) struct SymbolTableMacroResolver<'a> {
     /// prelude-provided macro (`cond`/`when`/`str`/…) is recognized from a user
     /// module via the implicit outer scope (S78 §2; public-only per I-1).
     pub(super) prelude_fallback: &'a cranelisp_typecheck::PreludeFallback,
-    /// Scheduler — identifies a cache-restored home module and receives the
-    /// completion of its object load.
+    /// Scheduler — answers each reached module's cached-object load.
     pub(super) scheduler: &'a CompileScheduler,
-    /// Shared state for the cached-object load. `None` disables that load.
+    /// Shared state for running a claimed cached-object load. A session always
+    /// supplies it; `None` serves only fixtures in which no load is claimable.
     pub(super) shared_state: Option<&'a crate::session_v4::SharedState>,
     /// FQ auto-loading (FIXME 0268, spec §9.3.6): set when `recognize`
     /// encounters an FQ macro head `mod/macro` whose `mod` is not yet loaded.
@@ -142,56 +143,116 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
             Some(fq) => fq,
             None => return Ok(None),
         };
-        // The home module + canonical symbol the primitive resolved to. Read
-        // the clause metadata directly from the canonical entry.
-        let defining_module = fq.module.clone();
-        let clauses = match read_macro_meta(self.symbol_tables, &fq) {
-            Some((clauses, _docstring)) => clauses,
-            None => return Ok(None),
-        };
+        if !is_macro_entry(self.symbol_tables, &fq) {
+            return Ok(None);
+        }
         self.macro_lookup_dependencies.extend(qualifier);
         if self.form_call.is_none() && self.form_head == Some(span) {
             self.form_call = Some(fq.clone());
         }
         self.recognised_macros.insert(fq.clone());
 
-        // Step 2: the executor reads clause code from the home module's GOT.
-        // A published checkpoint compiled every clause, but a home module
-        // restored from cache has no bodies until its object loads. Take that
-        // load through the scheduler's one claim, or wait for the restore or
-        // the claimed load to finish (`design/int/int.md` §7.1). Any clause
-        // still missing fails execution with `MacroInvokeError::Aborted`;
-        // resolution never recompiles a clause from source.
-        let all_compiled = (0..clauses).all(|idx| has_code_ptr(self.symbol_tables, &fq, idx));
-        if !all_compiled
-            && defining_module != self.current_module
-            && let Some(shared) = self.shared_state
-            && self.scheduler.cached_module_contains(&defining_module)
-            && let CachedLoadAnswer::Claimed(claim) =
-                self.scheduler.claim_or_await_cached_load(&defining_module)
-        {
-            handle_cached_codegen(claim, shared);
-        }
+        // Step 2: a clause runs compiled code from its home's GOT and from
+        // every module that code can call. Settle each of their cached loads
+        // first. A clause still missing afterwards fails execution with
+        // `MacroInvokeError::Aborted`; resolution never recompiles a clause
+        // from source.
+        self.settle_clause_reach(&fq, span)?;
 
         Ok(Some(fq))
     }
 }
 
-/// Read a macro's clause metadata + docstring from its **already-resolved**
-/// canonical entry. `fq` addresses the home module + canonical symbol that
-/// `cranelisp_types::ResolutionScope::resolve_macro_head` chain-followed to (imports/aliases/
-/// visibility already applied) — so this is a single direct lookup, no
-/// chain-walk. Returns `None` when the entry is absent or not a `DefKind::Macro`
-/// (a forward reference or a non-macro shadowing the name).
-fn read_macro_meta(
+impl SymbolTableMacroResolver<'_> {
+    /// Settle the cached-object load of every module `fq`'s clauses can
+    /// reach: its home and, transitively, each reached module's reference
+    /// edges (`design/int/int.md` §7.1, *Load before clause execution*).
+    ///
+    /// One load at a time, and a module's load settles before its edges are
+    /// read, because a module still held may not have registered its own. The
+    /// expanding module is fresh and is never asked, but its edges are
+    /// followed. No symbol-table guard is held across a claim request, a wait
+    /// or a load, because a load writes the tables.
+    fn settle_clause_reach(&self, fq: &FQSymbol, span: Span) -> Result<(), CranelispError> {
+        if !self.scheduler.has_unsettled_cached_load() {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::from([fq.module.clone()]);
+        let mut reach = vec![fq.module.clone()];
+        while let Some(module) = reach.pop() {
+            if module != self.current_module {
+                self.settle_cached_load(&module)
+                    .map_err(|refusal| aborted_expansion(fq, span, &refusal))?;
+            }
+            for edge in self.reference_edges_of(&module) {
+                if seen.insert(edge.clone()) {
+                    reach.push(edge);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Claim and run `module`'s cached load, or wait while it is held or
+    /// claimed elsewhere, until it is loaded or there is none to run.
+    fn settle_cached_load(&self, module: &ModuleFullPath) -> Result<(), SchedulerError> {
+        loop {
+            match self.scheduler.claim_or_await_cached_load(module) {
+                CachedLoadAnswer::Loaded | CachedLoadAnswer::NoCachedLoad => return Ok(()),
+                CachedLoadAnswer::Refused(refusal) => return Err(refusal),
+                CachedLoadAnswer::Claimed(claim) => match self.shared_state {
+                    Some(shared) => handle_cached_codegen(claim, shared),
+                    None => unreachable!(
+                        "invariant: a cached load is registered only by a session's restore \
+                         walk, and a session's recogniser carries its shared state"
+                    ),
+                },
+                CachedLoadAnswer::Pending => {
+                    unreachable!("invariant: claim_or_await_cached_load never answers Pending")
+                }
+            }
+        }
+    }
+
+    /// `module`'s reference edges, read from its live table.
+    fn reference_edges_of(&self, module: &ModuleFullPath) -> BTreeSet<ModuleFullPath> {
+        let fallback = self.prelude_fallback.get(module).is_some_and(|bit| *bit);
+        let prelude = PreludeEdge::of(fallback, self.symbol_tables);
+        self.symbol_tables
+            .get(module)
+            .map(|table| reference_edges(module, &table, prelude))
+            .unwrap_or_default()
+    }
+}
+
+/// The aborted-expansion error for a clause whose reach could not load.
+fn aborted_expansion(fq: &FQSymbol, span: Span, refusal: &SchedulerError) -> CranelispError {
+    let aborted = MacroInvokeError::Aborted {
+        fq: fq.clone(),
+        message: format!("its clause cannot run: {refusal}"),
+        span,
+    };
+    CranelispError::MacroError {
+        message: aborted.to_string(),
+        location: ErrorLocation::from_span(span),
+    }
+}
+
+/// Whether the **already-resolved** canonical entry `fq` is a macro. `fq`
+/// addresses the home module + canonical symbol that
+/// `cranelisp_types::ResolutionScope::resolve_macro_head` chain-followed to
+/// (imports/aliases/visibility already applied), so this is a single direct
+/// lookup. It is not when the entry is absent or another kind (a forward
+/// reference or a non-macro shadowing the name).
+fn is_macro_entry(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     fq: &FQSymbol,
-) -> Option<(usize, Option<String>)> {
-    let table = symbol_tables.get(&fq.module)?;
-    let Decl::Macro(declaration) = &table.get(fq.symbol.as_ref())?.declaration else {
-        return None;
-    };
-    Some((declaration.clauses.len(), declaration.docstring.clone()))
+) -> bool {
+    symbol_tables.get(&fq.module).is_some_and(|table| {
+        table
+            .get(fq.symbol.as_ref())
+            .is_some_and(|entry| matches!(entry.declaration, Decl::Macro(_)))
+    })
 }
 
 /// Outcome of attempting macro expansion on a single Pass-2 form.
@@ -307,6 +368,7 @@ pub(super) fn compile_macro_if_needed(
     module: &ModuleFullPath,
     info: &cranelisp_frontend::DefmacroInfo,
     macro_sexp: &Sexp,
+    written_origin: Option<cranelisp_types::Span>,
     facts: &super::AuthoredFacts,
     attempt: &super::AttemptFacts,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
@@ -338,38 +400,11 @@ pub(super) fn compile_macro_if_needed(
         prelude_fallback: ctx.prelude_fallback,
         shared_state: ctx.shared_state,
     };
-    match compile_macro_checkpoint(&env, module, info, macro_sexp, attempt)? {
+    match compile_macro_checkpoint(&env, module, info, macro_sexp, written_origin, attempt)? {
         MacroCheckpoint::Published => Ok(None),
         MacroCheckpoint::Gap(gap) => {
-            super::macro_checkpoint_gap_target(ctx, &gap, macro_sexp.span()).map(Some)
+            super::macro_checkpoint_gap_target(ctx, attempt, &gap, macro_sexp.span()).map(Some)
         }
         MacroCheckpoint::AwaitMember(member) => Ok(Some(member)),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Macro entry helpers
-// ---------------------------------------------------------------------------
-
-/// Check if an exact owned clause has a compiled body owner.
-pub(crate) fn has_code_ptr(
-    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    macro_fq: &FQSymbol,
-    clause_index: usize,
-) -> bool {
-    symbol_tables
-        .get(&macro_fq.module)
-        .and_then(|t| {
-            let Decl::Macro(declaration) = &t.get(macro_fq.symbol.as_ref())?.declaration else {
-                return Some(false);
-            };
-            match &declaration.clauses.get(clause_index)?.callable.life {
-                Life::Concrete {
-                    realization: Realization::Body { code, .. },
-                    ..
-                } => Some(code.is_some()),
-                _ => Some(false),
-            }
-        })
-        .unwrap_or(false)
 }

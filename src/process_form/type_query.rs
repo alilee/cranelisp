@@ -12,13 +12,14 @@ use cranelisp_types::{
 use crate::scheduler::OriginatedForm;
 use crate::worker::{ModuleCompiler, build_program_compat, check_cluster_to_staging};
 
-use super::dependency::{fq_module_is_loaded, gap_member, gap_target_module};
+use super::dependency::{GapVerdict, gap_member, gap_target_module, gap_verdict};
 use super::form_dispatch::wrap_exprs_as_defns;
 use super::macro_resolution::{ExpandOutcome, try_expand_sexp};
 use super::{
     GapReference, gap_reference_span, module_has_no_member_error, reanchor_expansion_diagnostic,
     reanchor_finalize_error,
 };
+use crate::scheduler::ReadinessObservation;
 
 /// The type `sexp` would have if `module` evaluated it, without evaluating,
 /// defining or loading anything. A definition, `defmacro` or structural form,
@@ -28,6 +29,8 @@ pub(crate) fn type_of_expression(
     module: &ModuleFullPath,
     sexp: &Sexp,
 ) -> Result<Type, CranelispError> {
+    // Observed before the check reads any table (`design/int/int.md` §6.3.2).
+    let readiness = ctx.scheduler.readiness_observation();
     refuse_definition_head(sexp)?;
     let (expanded, is_expansion) = match try_expand_sexp(ctx, module, sexp)? {
         ExpandOutcome::Expanded {
@@ -76,7 +79,16 @@ pub(crate) fn type_of_expression(
             .and_then(|binding| binding.callable())
             .map(|callable| crate::pipeline::zero_arg_result(&callable.arm.scheme.ty).clone())
             .ok_or_else(|| missing_expr_error(sexp.span())),
-        Some(Err(gap)) => Err(gap_error(ctx, module, &program, &gap, sexp.span())),
+        Some(Err(gap)) => Err(gap_error(
+            ctx,
+            &readiness,
+            module,
+            &GapSite {
+                program: &program,
+                gap: &gap,
+                form_span: sexp.span(),
+            },
+        )),
         None => Err(missing_expr_error(sexp.span())),
     }
 }
@@ -136,16 +148,28 @@ fn module_not_loaded_error(module: &ModuleFullPath, span: Span) -> CranelispErro
     }
 }
 
+/// The gap `/type`'s check returned, with what locates it.
+struct GapSite<'p> {
+    program: &'p [TopLevel],
+    gap: &'p ResolutionGap,
+    form_span: Span,
+}
+
 /// A gap the evaluated turn would load and retry. `/type` reports it at the
-/// reference site instead: a loaded module lacks the member, any other is not
-/// loaded.
+/// reference site instead: a module loaded when the check began, and still,
+/// lacks the member; any other is not loaded, which is true of what the check
+/// read (`design/int/int.md` §6.3.2).
 fn gap_error(
     ctx: &ModuleCompiler,
+    readiness: &ReadinessObservation,
     module: &ModuleFullPath,
-    program: &[TopLevel],
-    gap: &ResolutionGap,
-    form_span: Span,
+    site: &GapSite<'_>,
 ) -> CranelispError {
+    let GapSite {
+        program,
+        gap,
+        form_span,
+    } = *site;
     let Some(dep) = gap_target_module(gap) else {
         return CranelispError::TypeError {
             message: super::unresolved_reference_message(gap),
@@ -167,7 +191,7 @@ fn gap_error(
     } else {
         reference_span
     };
-    if fq_module_is_loaded(ctx, &dep) {
+    if gap_verdict(ctx, readiness, &dep) == GapVerdict::Absent {
         module_has_no_member_error(&dep, &member, span)
     } else {
         module_not_loaded_error(&dep, span)

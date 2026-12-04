@@ -9,8 +9,9 @@ fn id(name: &str) -> FQSymbol {
     }
 }
 
-fn panic_line(message: &str) -> Option<String> {
-    Some(format!("{PANIC_REPORT_PREFIX}{message}"))
+/// A fault report as the terminator writes it; its wording is not fixed.
+fn report_line(message: &str) -> Option<String> {
+    Some(format!("fault: {message}"))
 }
 
 /// A child that ran `tests`, passing each, then ended with the last one open.
@@ -24,10 +25,7 @@ fn open_child(passed: &[&str], open: &str, exit: ChildExit, line: Option<String>
     ChildEnding {
         records,
         exit,
-        stderr: StderrTail {
-            last_line: line.clone(),
-            last_panic_line: line,
-        },
+        stderr: StderrTail { last_line: line },
     }
 }
 
@@ -84,43 +82,32 @@ fn report_lines(report: &TestRunReport) -> Vec<String> {
 }
 
 // spec: design/int/test-runner.md §10 test-child row 1 — each row of the §6.5
-// table: `end` completes the run; an open test with the panic status and a
-// prefixed stderr line is a panic carrying the rest of that line; the panic
-// status without a prefixed line, another status, and a signal are failures;
-// neither an open test nor `end` stops the run.
+// table: `end` completes the run; an open test is a failure whatever the
+// status, signal or final stderr line; neither an open test nor `end` stops
+// the run. spec: repl/spec/16-test-discovery.md — the runner has no
+// language-panic outcome.
 #[test]
 fn classification_maps_each_row_of_the_ending_table() {
     let done = classify(&completed_child(&["test-a"])).unwrap();
     assert_eq!(done.next, Next::Done);
     assert_eq!(done.completed, [(id("test-a"), TestOutcome::Pass)]);
 
-    let panicked = open_child(
-        &[],
-        "test-b",
-        ChildExit::Status(PANIC_EXIT_STATUS),
-        panic_line("division by zero"),
-    );
-    assert_eq!(
-        classify(&panicked).unwrap().next,
-        Next::RestartAfter(
-            id("test-b"),
-            TestOutcome::Panic {
-                reason: "division by zero".to_string()
-            }
-        )
-    );
-
     for (exit, line) in [
-        (ChildExit::Status(PANIC_EXIT_STATUS), None),
-        (ChildExit::Status(PANIC_EXIT_STATUS + 1), panic_line("late")),
-        (ChildExit::Signal(9), panic_line("late")),
+        (ChildExit::Status(1), report_line("division by zero")),
+        (
+            ChildExit::Status(1),
+            Some("PANIC: division by zero".to_string()),
+        ),
+        (ChildExit::Status(1), None),
+        (ChildExit::Status(2), report_line("late")),
+        (ChildExit::Signal(9), report_line("late")),
     ] {
         let next = classify(&open_child(&[], "test-c", exit, line))
             .unwrap()
             .next;
         assert!(
             matches!(&next, Next::RestartAfter(open, TestOutcome::Fail { .. }) if *open == id("test-c")),
-            "{exit:?} is a failure of the open test, not a panic: {next:?}"
+            "{exit:?} is a failure of the open test: {next:?}"
         );
     }
 
@@ -133,16 +120,16 @@ fn classification_maps_each_row_of_the_ending_table() {
 }
 
 // spec: design/int/test-runner.md §10 test-child row 2 — the endings pass,
-// panic, pass, signal, pass give five outcomes in FQ order from three
-// children, restarted after the panicking and the signalled test.
+// fault, pass, signal, pass give five outcomes in FQ order from three
+// children, restarted after the faulted and the signalled test.
 #[test]
 fn scripted_endings_restart_after_each_open_test() {
     let mut launcher = Scripted::new(vec![
         open_child(
             &["test-a"],
             "test-b",
-            ChildExit::Status(PANIC_EXIT_STATUS),
-            panic_line("division by zero"),
+            ChildExit::Status(1),
+            report_line("division by zero"),
         ),
         open_child(&["test-c"], "test-d", ChildExit::Signal(11), None),
         completed_child(&["test-e"]),
@@ -152,7 +139,7 @@ fn scripted_endings_restart_after_each_open_test() {
         report_lines(&report),
         [
             "user/test-a ok",
-            "user/test-b PANIC: division by zero",
+            "user/test-b FAILED: test process exited with status 1 without a result: fault: division by zero",
             "user/test-c ok",
             "user/test-d FAILED: test process was killed by signal 11",
             "user/test-e ok",
@@ -180,12 +167,7 @@ fn scripted_endings_restart_after_each_open_test() {
 #[test]
 fn a_child_that_makes_no_progress_stops_the_run() {
     let mut silent = Scripted::new(vec![
-        open_child(
-            &[],
-            "test-a",
-            ChildExit::Status(PANIC_EXIT_STATUS),
-            panic_line("boom"),
-        ),
+        open_child(&[], "test-a", ChildExit::Status(1), report_line("boom")),
         ChildEnding {
             records: Vec::new(),
             exit: ChildExit::Status(1),
@@ -227,9 +209,6 @@ fn record_codec_round_trips_a_reason_spanning_lines() {
         Record::Outcome(TestOutcome::Fail {
             reason: "line one\nline two \\n end\\".to_string(),
         }),
-        Record::Outcome(TestOutcome::Panic {
-            reason: "p".to_string(),
-        }),
         Record::End,
     ];
     for record in &records {
@@ -240,7 +219,13 @@ fn record_codec_round_trips_a_reason_spanning_lines() {
             Some(record)
         );
     }
-    for malformed in ["start nomodule", "pass extra", "fail bad\\escape", "bogus"] {
+    for malformed in [
+        "start nomodule",
+        "pass extra",
+        "fail bad\\escape",
+        "panic p",
+        "bogus",
+    ] {
         assert_eq!(Record::decode(malformed), None, "{malformed}");
     }
 }
@@ -259,8 +244,8 @@ fn warnings_come_from_the_first_child_only() {
         with_warning(open_child(
             &[],
             "test-a",
-            ChildExit::Status(PANIC_EXIT_STATUS),
-            panic_line("boom"),
+            ChildExit::Status(1),
+            report_line("boom"),
         )),
         with_warning(completed_child(&["test-b"])),
     ]);
@@ -352,9 +337,9 @@ fn open_outcome(ending: &ChildEnding) -> TestOutcome {
 }
 
 // spec: design/int/test-runner.md §10 test-child row 9 — the cause of a fail:
-// an open test, status 1, no prefixed line, and stderr of DLL panic-hook lines
-// followed by a dispatch fault report is a fail whose reason carries the status
-// and that final line, and it is not a panic.
+// an open test, status 1, and stderr of DLL panic-hook lines followed by a
+// dispatch fault report is a fail whose reason carries the status and that
+// final line.
 #[test]
 fn a_status_fail_names_the_final_stderr_line() {
     let ending = faulted_child(
@@ -375,8 +360,8 @@ fn a_status_fail_names_the_final_stderr_line() {
 
 // spec: design/int/test-runner.md §10 test-child row 9 — negative legs: with no
 // stderr the reason names only the status; a signal names only the signal
-// though stderr has lines; the panic row is unchanged when a later line follows
-// the prefixed one.
+// though stderr has lines; a line that once marked a panic is not singled out,
+// so the final line is named even when it follows one.
 #[test]
 fn a_fail_names_only_what_the_ending_supports() {
     assert_eq!(
@@ -394,26 +379,22 @@ fn a_fail_names_only_what_the_ending_supports() {
             reason: "test process was killed by signal 11".to_string()
         }
     );
-    let prefixed = format!("{PANIC_REPORT_PREFIX}division by zero");
     assert_eq!(
         open_outcome(&faulted_child(
-            ChildExit::Status(PANIC_EXIT_STATUS),
-            &[&prefixed, "a later line"],
+            ChildExit::Status(1),
+            &["PANIC: division by zero", "a later line"],
         )),
-        TestOutcome::Panic {
-            reason: "division by zero".to_string()
+        TestOutcome::Fail {
+            reason: "test process exited with status 1 without a result: a later line".to_string()
         }
     );
 }
 
 // spec: design/int/test-runner.md §10 test-child row 9 — the stderr relay
-// copies every line through and keeps the final line and, separately, the last
-// prefixed line.
+// copies every line through and keeps the final line.
 #[test]
-fn relay_keeps_the_final_line_and_the_last_prefixed_line_separately() {
-    let early = format!("{PANIC_REPORT_PREFIX}first");
-    let late = format!("{PANIC_REPORT_PREFIX}second");
-    let input = format!("hook\n{early}\n{late}\ntrailing report\n");
+fn relay_copies_every_line_and_keeps_the_final_line() {
+    let input = "hook\nPANIC: first\ntrailing report\n";
     let mut relayed = Vec::new();
     let tail = relay_stderr(input.as_bytes(), &mut relayed);
     assert_eq!(String::from_utf8(relayed).unwrap(), input);
@@ -421,7 +402,6 @@ fn relay_keeps_the_final_line_and_the_last_prefixed_line_separately() {
         tail,
         StderrTail {
             last_line: Some("trailing report".to_string()),
-            last_panic_line: Some(late),
         }
     );
 }
@@ -482,4 +462,114 @@ fn record_sink_refuses_an_existing_file() {
     let mut sink = RecordSink::create(&fresh).unwrap();
     sink.write(&Record::End).unwrap();
     assert_eq!(read_records(&fresh).unwrap(), [Record::End]);
+}
+
+/// A stand-in for the compiler executable: a shell script that reads its
+/// record-file argument the way the real child does, then runs `body` with the
+/// path in `$records`.
+#[cfg(unix)]
+fn stand_in(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("stand-in");
+    let text = format!(
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+         \x20 if [ \"$1\" = {RECORDS_FLAG} ]; then records=\"$2\"; shift; fi\n\
+         \x20 shift\n\
+         done\n\
+         {body}\n"
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// One child of the production launcher, with `exe` in place of this binary:
+/// spawn, stderr relay, wait and `exit_of` all run for real.
+#[cfg(unix)]
+fn launch_once(exe: PathBuf) -> ChildEnding {
+    let mut launcher = ProcessLauncher {
+        exe,
+        client_args: &[],
+        modules: None,
+        dir: RunDir::create().unwrap(),
+        children: 0,
+    };
+    launcher.run_child(None).unwrap()
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 Child ending without a result —
+// a real child that exits with a non-zero status, a test open, names the status
+// and its final stderr line (S126 C-CHILD-STATUS clause 1). Rejects `exit_of`
+// reading a status as a signal, stderr left unpiped (no cause in the reason),
+// and a relay that keeps the first line rather than the last.
+#[cfg(unix)]
+#[test]
+fn a_real_child_exiting_with_a_status_names_its_final_stderr_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = stand_in(
+        dir.path(),
+        "printf 'start user/test-f\\n' > \"$records\"\n\
+         echo 'first stderr line' >&2\n\
+         echo 'second stderr line' >&2\n\
+         exit 3",
+    );
+    let ending = launch_once(exe);
+    assert_eq!(ending.exit, ChildExit::Status(3));
+    assert_eq!(
+        open_outcome(&ending),
+        TestOutcome::Fail {
+            reason: "test process exited with status 3 without a result: second stderr line"
+                .to_string()
+        }
+    );
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 Child ending without a result —
+// a real child killed by a signal, a test open, names that signal and no
+// stderr line (S126 C-CHILD-STATUS clause 2). Rejects `exit_of` reading a
+// signal as a status.
+#[cfg(unix)]
+#[test]
+fn a_real_child_killed_by_a_signal_names_the_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = stand_in(
+        dir.path(),
+        "printf 'start user/test-f\\n' > \"$records\"\n\
+         echo 'a line before the signal' >&2\n\
+         kill -KILL $$",
+    );
+    let ending = launch_once(exe);
+    assert_eq!(ending.exit, ChildExit::Signal(SIGKILL));
+    assert_eq!(
+        open_outcome(&ending),
+        TestOutcome::Fail {
+            reason: format!("test process was killed by signal {SIGKILL}")
+        }
+    );
+}
+
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+// spec: repl/spec/16-test-discovery.md §16.2 — control for the two real-child
+// rows: the same launch path with a stand-in that completes its test and the
+// run, exit 0, yields the recorded pass and no open-test failure. Rejects a
+// launch path whose fail reasons come from the stand-in harness, not the
+// ending.
+#[cfg(unix)]
+#[test]
+fn a_real_child_that_completes_reports_its_records_and_no_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = stand_in(
+        dir.path(),
+        "printf 'start user/test-f\\npass\\nend\\n' > \"$records\"\n\
+         echo 'a passing line' >&2\n\
+         exit 0",
+    );
+    let ending = launch_once(exe);
+    assert_eq!(ending.exit, ChildExit::Status(0));
+    let classified = classify(&ending).unwrap();
+    assert_eq!(classified.next, Next::Done);
+    assert_eq!(classified.completed, [(id("test-f"), TestOutcome::Pass)]);
 }

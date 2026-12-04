@@ -1828,47 +1828,6 @@ fn priority_worker_batch_via_codegen_targets_filter() {
     assert!(!compiled.contains(&binding_target(&module, "imported")));
 }
 
-// spec: BC §3 invariant 3 — batch CompilationArtifacts routing to Introspection
-//
-// S76 W-Collapse: `compile_to_module` now returns batch-level
-// `CompilationArtifacts` (concatenated `clif_ir` + summed `code_size`),
-// attributed to each compiled name; per-symbol disasm is on-demand via
-// `cranelisp_backend::produce_disasm` (the backend's `FunctionArtifacts`
-// per-fn map is `pub(crate)` and no longer crosses the boundary). This test
-// mirrors the routing loop in `inline_jit_codegen_for_names` step 7.
-#[test]
-fn priority_worker_routes_batch_artifacts_to_introspection() {
-    let module = ModuleFullPath::from("user");
-    let clif_ir = "function %foo() -> i64 { ... }\nfunction %bar() -> i64 { ... }";
-    let code_size: usize = 19;
-    let names = [Symbol::from("foo"), Symbol::from("bar")];
-
-    let introspection: dashmap::DashMap<FQSymbol, crate::session_v4::Introspection> =
-        dashmap::DashMap::new();
-
-    // Mirror the exact batch routing loop: each compiled name gets the
-    // batch clif_ir + code_size; disasm is on-demand (not stored).
-    for name in &names {
-        let fq = FQSymbol {
-            module: module.clone(),
-            symbol: name.clone(),
-        };
-        let mut entry = introspection.entry(fq).or_default();
-        entry.clif_ir = Some(clif_ir.to_string());
-        entry.code_size = Some(code_size);
-    }
-
-    for name in &names {
-        let fq = FQSymbol {
-            module: module.clone(),
-            symbol: name.clone(),
-        };
-        let e = introspection.get(&fq).expect("introspection entry present");
-        assert!(e.clif_ir.as_deref().unwrap_or("").contains("%foo"));
-        assert_eq!(e.code_size, Some(code_size));
-    }
-}
-
 // spec: design/int/int.md §7.1 — GOT slot contents are filled on compile
 // completion (typecheck pins the layout; codegen fills the slot)
 #[test]
@@ -2006,7 +1965,8 @@ fn inline_jit_codegen_for_names_compiles_single_defn() {
         "GOT slot must hold the pointer returned from the unified codegen path"
     );
 
-    // Assert: introspection entry carries CLIF IR and a code_size.
+    // Assert: the owner's record holds exactly this clause's own piece, and
+    // its address is the slot's word.
     let fq = FQSymbol {
         module: module.clone(),
         symbol: macro_name.clone(),
@@ -2014,18 +1974,53 @@ fn inline_jit_codegen_for_names_compiles_single_defn() {
     let intro = introspection
         .get(&fq)
         .expect("introspection entry populated for compiled defn");
+    assert_eq!(intro.pieces.keys().collect::<Vec<_>>(), [&target]);
+    let piece = &intro.pieces[&target];
     assert!(
-        intro
-            .clif_ir
-            .as_deref()
-            .unwrap_or("")
-            .contains("__macro_demo"),
+        piece.clif_ir().unwrap_or("").contains("__macro_demo"),
         "CLIF IR should mention the compiled function name"
     );
-    assert!(
-        intro.code_size.is_some_and(|n| n > 0),
-        "code_size must be populated from FunctionArtifacts"
+    assert!(piece.code_size() > 0, "the piece carries its own code size");
+    assert_eq!(piece.jit_address(), Some(code_ptr as usize));
+}
+
+/// One real compiled piece, from a single-clause fixture compiled through
+/// `inline_jit_codegen_for_names`. The binary cannot construct a
+/// `FunctionArtifacts` itself.
+fn compiled_piece() -> (CallableTarget, cranelisp_backend::FunctionArtifacts) {
+    let module = ModuleFullPath::from("user");
+    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
+        dashmap::DashMap::new();
+    let introspection: dashmap::DashMap<FQSymbol, crate::session_v4::Introspection> =
+        dashmap::DashMap::new();
+    let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
+    let owner = FQSymbol {
+        module: module.clone(),
+        symbol: Symbol::from("__macro_piece"),
+    };
+    crate::repl::test_support::install_macro_fixture(
+        &mut st,
+        owner.symbol.as_ref(),
+        Sexp::Symbol("__macro_piece".to_string(), Span::SYNTHETIC),
+        vec![Vec::new()],
+        Visibility::Public,
     );
+    symbol_tables.insert(module.clone(), st);
+    let target = CallableTarget::MacroClause {
+        owner: owner.clone(),
+        clause: CallableArmId::from_ordinal(0).expect("clause 0 is valid"),
+    };
+    inline_jit_codegen_for_names(
+        &module,
+        std::slice::from_ref(&target),
+        &symbol_tables,
+        Some(&introspection),
+        None,
+    )
+    .unwrap();
+    let (_, mut record) = introspection.remove(&owner).unwrap();
+    let piece = record.pieces.remove(&target).unwrap();
+    (target, piece)
 }
 
 // spec: design/int/int.md §4.2 — the priority worker is the sole writer: it
@@ -3286,10 +3281,10 @@ fn test_shared_state() -> crate::session_v4::SharedState {
         introspection: Some(dashmap::DashMap::new()),
         importable_indices: crate::session_v4::ImportableIndices::default(),
         retained_code: Mutex::new(Vec::new()),
+        owed_trace_recompiles: Default::default(),
         fresh_jit_drop_glues: dashmap::DashMap::new(),
         run_mode: crate::session_v4::RunMode::Repl,
         entry_module: ModuleFullPath::from("user"),
-        definition_origins: dashmap::DashMap::new(),
         entered_forms: std::sync::atomic::AtomicU64::new(0),
         test_runner_state: Box::new(crate::session_v4::TestRunnerState::stub()),
     }
@@ -4012,6 +4007,7 @@ fn live_record(
 
 /// A live record for `g` from a macro-produced generation, with codegen facts.
 fn seed_expanded_record(shared: &crate::session_v4::SharedState) {
+    let (target, piece) = compiled_piece();
     shared.introspection.as_ref().unwrap().insert(
         record_key("g"),
         crate::session_v4::Introspection {
@@ -4019,8 +4015,7 @@ fn seed_expanded_record(shared: &crate::session_v4::SharedState) {
             sexp: Some(parsed("(mkg)")),
             expanded: Some(parsed("(defn g [] 1)")),
             ast: None,
-            clif_ir: Some("seeded clif".to_string()),
-            code_size: Some(7),
+            pieces: [(target, piece)].into_iter().collect(),
             ..Default::default()
         },
     );
@@ -4035,8 +4030,6 @@ fn staged_direct_replacement() -> Vec<(FQSymbol, crate::session_v4::Introspectio
             sexp: Some(parsed("(defn g [] 2)")),
             expanded: None,
             ast: None,
-            clif_ir: None,
-            code_size: None,
             ..Default::default()
         },
     )]
@@ -4069,8 +4062,11 @@ fn publication_installs_staged_records_field_wise_once() {
         Some(parsed("(defn g [] 2)").format_flat())
     );
     assert!(record.expanded.is_none(), "the prior expansion is cleared");
-    assert_eq!(record.clif_ir.as_deref(), Some("seeded clif"));
-    assert_eq!(record.code_size, Some(7));
+    let (_, kept) = record.pieces.iter().next().expect("the codegen facts stay");
+    assert!(
+        kept.clif_ir()
+            .is_some_and(|clif| clif.contains("__macro_piece"))
+    );
     assert!(processed.introspection_records().is_empty());
 
     shared
@@ -4763,6 +4759,789 @@ mod covered_set_at_planning {
         (session, prepared)
     }
 
+    fn binding(name: &str) -> CallableTarget {
+        CallableTarget::Binding(cranelisp_types::FQSymbol {
+            module: m("main"),
+            symbol: Symbol::from(name),
+        })
+    }
+
+    fn owed_modules(session: &crate::session_v4::CompilerSession) -> Vec<ModuleFullPath> {
+        session.shared.owed_trace_recompiles.owed_modules()
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 items 1–2 — a batch planned
+    // over an unpublished prelude owes only its trace-bearing targets.
+    #[test]
+    fn only_trace_bearing_targets_of_a_prelude_blind_batch_are_owed() {
+        let root = tempfile::tempdir().unwrap();
+        let (_session, mut prepared) = checked_session(root.path());
+        assert!(
+            crate::trace_recompile::owed_targets(
+                &prepared.module,
+                &prepared.batch,
+                &prepared.tables
+            )
+            .is_empty(),
+            "a batch that read no unpublished prelude owes nothing"
+        );
+        prepared.batch.mark_read_an_unpublished_prelude();
+        assert_eq!(
+            crate::trace_recompile::owed_targets(
+                &prepared.module,
+                &prepared.batch,
+                &prepared.tables
+            ),
+            [binding("g")],
+            "k holds no trace form"
+        );
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 items 2–3 — publication records
+    // the owed module, and the drain recompiles it in place: the displaced
+    // owner is retained and nothing stays owed.
+    #[test]
+    fn a_published_prelude_blind_batch_is_owed_until_drained() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, mut prepared) = checked_session(root.path());
+        prepared.batch.mark_read_an_unpublished_prelude();
+        let mut processed = crate::cluster::ProcessedCluster::empty();
+        processed.set_prepared(prepared);
+        compile_and_publish_prepared(&mut processed, &session.shared, false).unwrap();
+        assert_eq!(owed_modules(&session), [m("main")]);
+        let slot_before = session
+            .shared
+            .symbol_tables
+            .get(&m("main"))
+            .map(|table| table.got.load_slot(slot_of(&table, &binding("g"))) as usize)
+            .unwrap();
+        let retained_before = session.shared.retained_code.lock().unwrap().len();
+        let hook_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ran = std::rc::Rc::clone(&hook_ran);
+        crate::trace_recompile::BEFORE_DRAIN_GUARD
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(move || ran.set(true))));
+
+        crate::trace_recompile::drain(&session.shared).unwrap();
+
+        assert!(
+            hook_ran.get(),
+            "the drain runs the hooked path (condition 27's control)"
+        );
+        assert!(
+            owed_modules(&session).is_empty(),
+            "the drain settles the owed set"
+        );
+        assert_eq!(
+            session.shared.retained_code.lock().unwrap().len(),
+            retained_before + 1,
+            "g's displaced owner is retained"
+        );
+        let slot_after = session
+            .shared
+            .symbol_tables
+            .get(&m("main"))
+            .map(|table| table.got.load_slot(slot_of(&table, &binding("g"))) as usize)
+            .unwrap();
+        assert_ne!(
+            slot_after, slot_before,
+            "g's slot holds the recompiled body"
+        );
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2, negative control — a batch
+    // planned over a published prelude owes nothing, and the drain is a no-op.
+    #[test]
+    fn a_batch_that_read_a_published_prelude_owes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (session, prepared) = checked_session(root.path());
+        let mut processed = crate::cluster::ProcessedCluster::empty();
+        processed.set_prepared(prepared);
+        compile_and_publish_prepared(&mut processed, &session.shared, false).unwrap();
+        assert!(owed_modules(&session).is_empty());
+        let retained_before = session.shared.retained_code.lock().unwrap().len();
+        crate::trace_recompile::drain(&session.shared).unwrap();
+        assert_eq!(
+            session.shared.retained_code.lock().unwrap().len(),
+            retained_before
+        );
+    }
+
+    const TWO_TRACE_TARGETS: &str = "(defn g [] (trace 1))\n(defn h [] (trace 2))\n";
+
+    /// A session with each of `modules` registered, without a prelude.
+    fn trace_session(
+        root: &std::path::Path,
+        modules: &[&str],
+    ) -> crate::session_v4::CompilerSession {
+        trace_session_in(root, modules, crate::session_v4::RunMode::Run)
+    }
+
+    /// `trace_session` launched as `run_mode`.
+    fn trace_session_in(
+        root: &std::path::Path,
+        modules: &[&str],
+        run_mode: crate::session_v4::RunMode,
+    ) -> crate::session_v4::CompilerSession {
+        use crate::session_v4::{CompilerSession, SessionSettings};
+        use cranelisp_types::CodegenBehaviour;
+        let mut session = CompilerSession::new(
+            SessionSettings {
+                no_color: true,
+                no_cache: true,
+                codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+                priority_workers: 1,
+                nice_workers: 0,
+                run_mode,
+            },
+            root.to_path_buf(),
+            "main",
+        )
+        .unwrap();
+        session.set_lib_dirs(Vec::new());
+        for module in modules {
+            session
+                .register_module_with_source(
+                    module,
+                    "(defn seed [] 0)\n",
+                    &root.join(format!("{module}.cl")),
+                )
+                .unwrap();
+        }
+        session
+    }
+
+    fn prepare_source(
+        session: &crate::session_v4::CompilerSession,
+        module: &str,
+        source: &str,
+    ) -> PreparedCommit {
+        let program = build_program_compat(&cranelisp_frontend::parse(source).unwrap()).unwrap();
+        let (prepared, _check) = prepare_cluster_commit(
+            &session.shared.symbol_tables,
+            &session.shared.module_aliases,
+            &session.shared.prelude_fallback,
+            &m(module),
+            &program,
+            &session.shared,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        prepared
+    }
+
+    /// Prepare and publish `source` into `module`; `flagged` marks the batch
+    /// as planned over an unpublished prelude.
+    fn publish_source(
+        session: &crate::session_v4::CompilerSession,
+        module: &str,
+        source: &str,
+        flagged: bool,
+    ) {
+        let mut prepared = prepare_source(session, module, source);
+        if flagged {
+            prepared.batch.mark_read_an_unpublished_prelude();
+        }
+        let mut processed = crate::cluster::ProcessedCluster::empty();
+        processed.set_prepared(prepared);
+        let capture_clif = session.shared.introspection.is_some();
+        compile_and_publish_prepared(&mut processed, &session.shared, capture_clif).unwrap();
+    }
+
+    fn slot_word(
+        session: &crate::session_v4::CompilerSession,
+        module: &str,
+        target: &CallableTarget,
+    ) -> usize {
+        let table = session.shared.symbol_tables.get(&m(module)).unwrap();
+        table.got.load_slot(slot_of(&table, target)) as usize
+    }
+
+    fn retained_names(session: &crate::session_v4::CompilerSession) -> Vec<(String, String)> {
+        session
+            .shared
+            .retained_code
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|retained| {
+                (
+                    retained.fq.module.to_string(),
+                    retained.fq.symbol.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 item 3, failure semantics — a
+    // drain whose recompile fails partway through its second module keeps
+    // that module and every unfinished one owed, retains each owner it had
+    // displaced, settles the module it finished, and refuses the run.
+    #[test]
+    fn a_failed_drain_keeps_unfinished_modules_owed_and_retains_displaced_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let session = trace_session(root.path(), &["a", "b", "c"]);
+        for module in ["a", "b", "c"] {
+            publish_source(&session, module, TWO_TRACE_TARGETS, true);
+        }
+        let owed = &session.shared.owed_trace_recompiles;
+        assert_eq!(owed_modules(&session), [m("a"), m("b"), m("c")]);
+        let b_targets = owed.owed_targets_of(&m("b"));
+        assert_eq!(b_targets.len(), 2, "b owes g and h");
+        let (refused, b_displaced) = (&b_targets[1], &b_targets[0]);
+        let refused_word = slot_word(&session, "b", refused);
+        let retained_before = retained_names(&session);
+        crate::trace_recompile::REFUSE_RECOMPILED_OWNER
+            .with(|hook| *hook.borrow_mut() = Some(refused.clone()));
+
+        let error = crate::trace_recompile::drain(&session.shared);
+        crate::trace_recompile::REFUSE_RECOMPILED_OWNER.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(error.is_err(), "the failed recompile refuses the run");
+        assert_eq!(
+            owed_modules(&session),
+            [m("b"), m("c")],
+            "the failed and the unfinished modules stay owed; a is settled"
+        );
+        assert_eq!(owed.owed_targets_of(&m("b")), b_targets);
+        let retained = retained_names(&session);
+        let added: Vec<_> = retained[retained_before.len()..].to_vec();
+        let symbol =
+            |target: &CallableTarget| callable_target_owner(target).unwrap().symbol.to_string();
+        for (module, name) in [
+            ("a", "g".to_string()),
+            ("a", "h".to_string()),
+            ("b", symbol(b_displaced)),
+        ] {
+            assert!(
+                added.contains(&(module.to_string(), name.clone())),
+                "{module}/{name}'s displaced owner is retained: {added:?}"
+            );
+        }
+        assert_eq!(
+            slot_word(&session, "b", refused),
+            refused_word,
+            "the refused target's slot runs the code its installed owner keeps"
+        );
+
+        crate::trace_recompile::drain(&session.shared).unwrap();
+        assert!(owed_modules(&session).is_empty(), "the next drain finishes");
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 item 2, settling rule — a
+    // republication from an unflagged batch settles exactly the targets it
+    // published as not owed, so a persistent fault can be cleared.
+    #[test]
+    fn a_republication_from_an_unflagged_batch_settles_its_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let session = trace_session(root.path(), &["a"]);
+        publish_source(&session, "a", TWO_TRACE_TARGETS, true);
+        let owed = &session.shared.owed_trace_recompiles;
+        assert_eq!(owed.owed_targets_of(&m("a")).len(), 2);
+
+        publish_source(&session, "a", "(defn g [] (trace 1))\n", false);
+        let remaining = owed.owed_targets_of(&m("a"));
+        assert_eq!(remaining.len(), 1, "only h stays owed: {remaining:?}");
+        assert_eq!(
+            callable_target_owner(&remaining[0])
+                .unwrap()
+                .symbol
+                .as_ref(),
+            "h"
+        );
+
+        publish_source(&session, "a", "(defn h [] (trace 2))\n", false);
+        assert!(
+            owed_modules(&session).is_empty(),
+            "the module leaves the set"
+        );
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 item 2, settling rule,
+    // negative — a flagged republication keeps its trace-bearing targets owed.
+    #[test]
+    fn a_republication_from_a_flagged_batch_stays_owed() {
+        let root = tempfile::tempdir().unwrap();
+        let session = trace_session(root.path(), &["a"]);
+        publish_source(&session, "a", TWO_TRACE_TARGETS, true);
+        publish_source(&session, "a", "(defn g [] (trace 1))\n", true);
+        assert_eq!(
+            session
+                .shared
+                .owed_trace_recompiles
+                .owed_targets_of(&m("a"))
+                .len(),
+            2
+        );
+    }
+
+    /// A trace-bearing `a/g` whose value is `value`.
+    fn traced_g(value: i64) -> String {
+        format!("(defn g [] (let [t (trace 0)] {value}))\n")
+    }
+
+    fn owner_of(
+        session: &crate::session_v4::CompilerSession,
+        module: &str,
+        target: &CallableTarget,
+    ) -> *const cranelisp_backend::jit::Jit {
+        let table = session.shared.symbol_tables.get(&m(module)).unwrap();
+        match table.callable_target(target).map(|arm| &arm.life) {
+            Some(Life::Concrete {
+                realization:
+                    Realization::Body {
+                        code: Some(crate::code::Code::Jit(jit)),
+                        ..
+                    },
+                ..
+            }) => std::sync::Arc::as_ptr(jit),
+            other => panic!("{target:?} has no JIT owner: {other:?}"),
+        }
+    }
+
+    /// What the in-place republication left, read inside the drain's window.
+    #[derive(Debug, Clone, Copy)]
+    struct Republished {
+        slot: usize,
+        word: usize,
+        owner: *const cranelisp_backend::jit::Jit,
+        retained: usize,
+    }
+
+    /// Owe `a/g`, then drain while the hook republishes `g` in place with a
+    /// different value between the drain's generation read and its guard.
+    /// `flagged` marks the republication's batch as planned over an
+    /// unpublished prelude.
+    fn drain_across_an_in_place_republication(
+        session: &std::rc::Rc<crate::session_v4::CompilerSession>,
+        flagged: bool,
+    ) -> (Republished, usize, Result<(), CranelispError>) {
+        let g = CallableTarget::Binding(cranelisp_types::FQSymbol {
+            module: m("a"),
+            symbol: Symbol::from("g"),
+        });
+        publish_source(session, "a", &traced_g(1), true);
+        assert_eq!(owed_modules(session), [m("a")]);
+        let slot_before = {
+            let table = session.shared.symbol_tables.get(&m("a")).unwrap();
+            slot_of(&table, &g)
+        };
+        let republished = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (hooked_session, hooked_g, seen) = (
+            std::rc::Rc::clone(session),
+            g.clone(),
+            std::rc::Rc::clone(&republished),
+        );
+        crate::trace_recompile::BEFORE_DRAIN_GUARD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                publish_source(&hooked_session, "a", &traced_g(2), flagged);
+                let table = hooked_session.shared.symbol_tables.get(&m("a")).unwrap();
+                let slot = slot_of(&table, &hooked_g);
+                drop(table);
+                seen.set(Some(Republished {
+                    slot,
+                    word: slot_word(&hooked_session, "a", &hooked_g),
+                    owner: owner_of(&hooked_session, "a", &hooked_g),
+                    retained: hooked_session.shared.retained_code.lock().unwrap().len(),
+                }));
+            }))
+        });
+
+        let result = crate::trace_recompile::drain(&session.shared);
+        crate::trace_recompile::BEFORE_DRAIN_GUARD.with(|hook| *hook.borrow_mut() = None);
+
+        let republished = republished.get().expect("the hook ran inside the drain");
+        assert_eq!(
+            republished.slot, slot_before,
+            "the fixture republishes g in place: only the word differs"
+        );
+        (republished, slot_before, result)
+    }
+
+    /// Clauses 1–3 and 5 of condition 27: the slot, owner and retention pool
+    /// stand as the republication left them, and the slot runs its body.
+    fn assert_the_republication_stands(
+        session: &crate::session_v4::CompilerSession,
+        republished: Republished,
+        result: &Result<(), CranelispError>,
+    ) {
+        let g = CallableTarget::Binding(cranelisp_types::FQSymbol {
+            module: m("a"),
+            symbol: Symbol::from("g"),
+        });
+        assert!(
+            result.is_ok(),
+            "the drain returns without an error: {result:?}"
+        );
+        assert_eq!(
+            slot_word(session, "a", &g),
+            republished.word,
+            "g's slot holds the republication's word"
+        );
+        assert_eq!(
+            owner_of(session, "a", &g),
+            republished.owner,
+            "g's attached owner is the republication's"
+        );
+        assert_eq!(
+            session.shared.retained_code.lock().unwrap().len(),
+            republished.retained,
+            "the drain displaced no owner into the retention pool"
+        );
+        // SAFETY: the slot holds a zero-argument `Int` body whose owner is
+        // attached to the live table for the duration of the call.
+        let value = unsafe {
+            let body: extern "C" fn() -> i64 = std::mem::transmute(slot_word(session, "a", &g));
+            body()
+        };
+        assert_eq!(value, 2, "the slot runs the republished body");
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 item 3, generation binding
+    // (condition 27, C-DRAIN-GEN, unflagged leg) — a drain across an in-place
+    // republication from an unflagged batch installs nothing, and the
+    // republication's settlement leaves the module not owed.
+    #[test]
+    fn a_drain_across_an_unflagged_republication_installs_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let session = std::rc::Rc::new(trace_session(root.path(), &["a"]));
+        let (republished, _, result) = drain_across_an_in_place_republication(&session, false);
+        assert_the_republication_stands(&session, republished, &result);
+        assert!(
+            owed_modules(&session).is_empty(),
+            "the unflagged republication settled g as not owed"
+        );
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.2 item 3, generation binding
+    // (condition 27, C-DRAIN-GEN, flagged leg) — a drain across an in-place
+    // republication from a flagged batch installs nothing and leaves the
+    // module owed; the next drain recompiles the republished body.
+    #[test]
+    fn a_drain_across_a_flagged_republication_leaves_it_owed() {
+        let root = tempfile::tempdir().unwrap();
+        let session = std::rc::Rc::new(trace_session(root.path(), &["a"]));
+        let (republished, _, result) = drain_across_an_in_place_republication(&session, true);
+        assert_the_republication_stands(&session, republished, &result);
+        assert_eq!(owed_modules(&session), [m("a")], "g stays owed");
+
+        crate::trace_recompile::drain(&session.shared).unwrap();
+        let g = CallableTarget::Binding(cranelisp_types::FQSymbol {
+            module: m("a"),
+            symbol: Symbol::from("g"),
+        });
+        assert!(
+            owed_modules(&session).is_empty(),
+            "the next drain settles g"
+        );
+        assert_ne!(
+            slot_word(&session, "a", &g),
+            republished.word,
+            "the next drain installs code"
+        );
+        assert_eq!(
+            session.shared.retained_code.lock().unwrap().len(),
+            republished.retained + 1,
+            "the next drain retains the republication's owner"
+        );
+        // SAFETY: as in `assert_the_republication_stands`.
+        let value = unsafe {
+            let body: extern "C" fn() -> i64 = std::mem::transmute(slot_word(&session, "a", &g));
+            body()
+        };
+        assert_eq!(value, 2, "the next drain recompiles the republished body");
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.3 step 3, existing-behaviour
+    // pin — a refused publication retains every compiled owner it was handed,
+    // restores each snapshotted slot, returns the canonical slab, and settles
+    // nothing in the owed set.
+    #[test]
+    fn a_refused_publication_retains_its_owners_and_restores_the_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let session = trace_session(root.path(), &["a"]);
+        publish_source(&session, "a", TWO_TRACE_TARGETS, true);
+        let targets = session
+            .shared
+            .owed_trace_recompiles
+            .owed_targets_of(&m("a"));
+        let words: Vec<_> = targets
+            .iter()
+            .map(|target| slot_word(&session, "a", target))
+            .collect();
+        let slab = session
+            .shared
+            .symbol_tables
+            .get(&m("a"))
+            .unwrap()
+            .got
+            .base_ptr();
+        let retained_before = session.shared.retained_code.lock().unwrap().len();
+        let mut prepared = prepare_source(&session, "a", TWO_TRACE_TARGETS);
+        assert!(
+            !prepared.decisions.is_empty(),
+            "the redefinition reuses slots"
+        );
+        let duplicate = prepared.decisions[0].clone();
+        prepared.decisions.push(duplicate);
+        let mut processed = crate::cluster::ProcessedCluster::empty();
+        processed.set_prepared(prepared);
+
+        let error = compile_and_publish_prepared(&mut processed, &session.shared, false)
+            .expect_err("a duplicate decision refuses publication");
+
+        assert!(format!("{error:?}").contains("compiled publication refused"));
+        let restored: Vec<_> = targets
+            .iter()
+            .map(|target| slot_word(&session, "a", target))
+            .collect();
+        assert_eq!(restored, words, "every snapshotted slot is restored");
+        assert_eq!(
+            session
+                .shared
+                .symbol_tables
+                .get(&m("a"))
+                .unwrap()
+                .got
+                .base_ptr(),
+            slab,
+            "the canonical slab is back in the live table"
+        );
+        assert_eq!(
+            session.shared.retained_code.lock().unwrap().len(),
+            retained_before + targets.len(),
+            "each refused compiled owner is retained"
+        );
+        assert_eq!(
+            session
+                .shared
+                .owed_trace_recompiles
+                .owed_targets_of(&m("a")),
+            targets,
+            "a refused publication settles nothing"
+        );
+        assert!(processed.pending_codegen_notification.is_none());
+    }
+
+    /// A REPL-mode `trace_session`, which populates introspection.
+    fn repl_trace_session(
+        root: &std::path::Path,
+        modules: &[&str],
+    ) -> crate::session_v4::CompilerSession {
+        trace_session_in(root, modules, crate::session_v4::RunMode::Repl)
+    }
+
+    fn target_in(module: &str, name: &str) -> CallableTarget {
+        CallableTarget::Binding(cranelisp_types::FQSymbol {
+            module: m(module),
+            symbol: Symbol::from(name),
+        })
+    }
+
+    /// The owner's record's pieces.
+    fn pieces_of(
+        session: &crate::session_v4::CompilerSession,
+        owner: &cranelisp_types::FQSymbol,
+    ) -> crate::code_facts::Pieces {
+        session
+            .shared
+            .introspection
+            .as_ref()
+            .unwrap()
+            .get(owner)
+            .map(|record| record.pieces.clone())
+            .unwrap_or_default()
+    }
+
+    fn owner_in(module: &str, name: &str) -> cranelisp_types::FQSymbol {
+        cranelisp_types::FQSymbol {
+            module: m(module),
+            symbol: Symbol::from(name),
+        }
+    }
+
+    /// The piece recorded for `target`, filed under its owner.
+    fn piece_of(
+        session: &crate::session_v4::CompilerSession,
+        target: &CallableTarget,
+    ) -> Option<cranelisp_backend::FunctionArtifacts> {
+        pieces_of(session, callable_target_owner(target).unwrap()).remove(target)
+    }
+
+    fn function_headers(piece: &cranelisp_backend::FunctionArtifacts) -> Vec<String> {
+        piece
+            .clif_ir()
+            .expect("a REPL session captures CLIF")
+            .lines()
+            .filter(|line| line.starts_with("function "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether `target`'s live slot holds `piece`'s address.
+    fn is_current(
+        session: &crate::session_v4::CompilerSession,
+        target: &CallableTarget,
+        piece: &cranelisp_backend::FunctionArtifacts,
+    ) -> bool {
+        let module = callable_target_owner(target).unwrap().module.to_string();
+        piece.jit_address() == Some(slot_word(session, &module, target))
+    }
+
+    const AA: &str = "(defn aa [:primitives/Int n] (primitives/add-i64 n 1))\n";
+    const BB: &str = "(defn bb [:primitives/Int n] (primitives/mul-i64 n 7))\n";
+
+    // spec: design/int/int.md §4.3.3 row 1 — a publication files each target's
+    // own artifact under its owner, never the whole compile.
+    #[test]
+    fn a_publication_records_each_target_its_own_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let session = repl_trace_session(root.path(), &["a", "p", "q"]);
+        publish_source(&session, "a", &format!("{AA}{BB}"), false);
+        publish_source(&session, "p", AA, false);
+        publish_source(&session, "q", BB, false);
+        let mut sizes = Vec::new();
+        for (name, alone) in [("aa", "p"), ("bb", "q")] {
+            let target = target_in("a", name);
+            let pieces = pieces_of(&session, &owner_in("a", name));
+            assert_eq!(
+                pieces.keys().collect::<Vec<_>>(),
+                [&target],
+                "{name}'s record holds one piece, keyed by its binding"
+            );
+            let piece = &pieces[&target];
+            let headers = function_headers(piece);
+            assert_eq!(headers.len(), 1, "{name}: {headers:?}");
+            assert!(
+                headers[0].starts_with(&format!("function %{name}(")),
+                "{name}: {headers:?}"
+            );
+            assert!(is_current(&session, &target, piece), "{name} is current");
+            let published_alone = piece_of(&session, &target_in(alone, name)).unwrap();
+            assert_eq!(
+                piece.code_size(),
+                published_alone.code_size(),
+                "{name}'s size is its own body's"
+            );
+            sizes.push(piece.code_size());
+        }
+        assert_ne!(sizes[0], sizes[1], "the two bodies' sizes differ");
+    }
+
+    const FAMILY: &str = "(defn f ([:primitives/Int n] n) \
+         ([:primitives/Int a :primitives/Int b] (primitives/add-i64 a b)))\n\
+         (defn t [:primitives/Int n] (primitives/add-i64 n 2))\n\
+         (defn k [:primitives/Int n] (primitives/mul-i64 n 3))\n";
+
+    // spec: design/int/int.md §4.3.3 row 2 — a republication replaces each
+    // arm's piece in place and removes the piece of a body it displaced
+    // without installing one; an owner it did not republish keeps its own.
+    // The session refuses a change to an overload's arm roster
+    // (`ChangeAbi`/`PreserveAbi` gate), so the displaced-only movement is a
+    // concrete body republished as a template.
+    #[test]
+    fn a_republication_moves_an_owners_pieces() {
+        let root = tempfile::tempdir().unwrap();
+        let session = repl_trace_session(root.path(), &["a"]);
+        publish_source(&session, "a", FAMILY, false);
+        let arms_before = pieces_of(&session, &owner_in("a", "f"));
+        assert_eq!(arms_before.len(), 2, "one piece per arm");
+        assert_eq!(pieces_of(&session, &owner_in("a", "t")).len(), 1);
+        let k = target_in("a", "k");
+        let k_before = piece_of(&session, &k).unwrap();
+
+        publish_source(
+            &session,
+            "a",
+            "(defn f ([:primitives/Int n] n) \
+             ([:primitives/Int a :primitives/Int b] (primitives/add-i64 a b)))\n\
+             (defn t [x] x)\n",
+            false,
+        );
+
+        let arms = pieces_of(&session, &owner_in("a", "f"));
+        assert_eq!(
+            arms.keys().collect::<Vec<_>>(),
+            arms_before.keys().collect::<Vec<_>>(),
+            "each arm keeps exactly one piece"
+        );
+        for (target, piece) in &arms {
+            assert_ne!(piece.jit_address(), arms_before[target].jit_address());
+            assert!(is_current(&session, target, piece), "{target:?} is current");
+        }
+        assert!(
+            pieces_of(&session, &owner_in("a", "t")).is_empty(),
+            "the displaced body's piece is removed"
+        );
+
+        let k_after = piece_of(&session, &k).unwrap();
+        assert_eq!(
+            k_after.jit_address(),
+            k_before.jit_address(),
+            "k keeps its piece"
+        );
+        assert_eq!(k_after.clif_ir(), k_before.clif_ir());
+        assert_eq!(k_after.code_size(), k_before.code_size());
+        assert!(
+            is_current(&session, &k, &k_after),
+            "k's piece is still current"
+        );
+    }
+
+    // spec: design/int/int.md §4.3.3 row 3; design/int/s125-binary-clean.md
+    // §6.2 — the drain records the code it installed; a refused target and
+    // those after it keep their old, still-current pieces.
+    #[test]
+    fn a_drain_records_the_code_it_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let session = repl_trace_session(root.path(), &["a"]);
+        publish_source(&session, "a", TWO_TRACE_TARGETS, true);
+        let targets = session
+            .shared
+            .owed_trace_recompiles
+            .owed_targets_of(&m("a"));
+        assert_eq!(targets.len(), 2, "a owes g and h");
+        let (first, second) = (&targets[0], &targets[1]);
+        let kept: Vec<_> = targets
+            .iter()
+            .map(|target| piece_of(&session, target).unwrap())
+            .collect();
+        crate::trace_recompile::REFUSE_RECOMPILED_OWNER
+            .with(|hook| *hook.borrow_mut() = Some(second.clone()));
+
+        let error = crate::trace_recompile::drain(&session.shared);
+        crate::trace_recompile::REFUSE_RECOMPILED_OWNER.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(error.is_err(), "the refused install fails the drain");
+        let first_piece = piece_of(&session, first).unwrap();
+        assert_ne!(
+            first_piece.jit_address(),
+            kept[0].jit_address(),
+            "the first target's piece is the recompile's"
+        );
+        assert!(is_current(&session, first, &first_piece));
+        assert_eq!(function_headers(&first_piece).len(), 1);
+        let second_piece = piece_of(&session, second).unwrap();
+        assert_eq!(second_piece.jit_address(), kept[1].jit_address());
+        assert_eq!(second_piece.clif_ir(), kept[1].clif_ir());
+        assert!(
+            is_current(&session, second, &second_piece),
+            "the refused target's piece is current against its restored word"
+        );
+
+        crate::trace_recompile::drain(&session.shared).unwrap();
+        let second_piece = piece_of(&session, second).unwrap();
+        assert_ne!(second_piece.jit_address(), kept[1].jit_address());
+        assert!(is_current(&session, second, &second_piece));
+    }
+
+    fn slot_of(table: &crate::code::SessionSymbolTable, target: &CallableTarget) -> usize {
+        match table.callable_target(target).map(|arm| &arm.life) {
+            Some(Life::Concrete { slot, .. }) => slot.index(),
+            _ => panic!("{target:?} has no slot"),
+        }
+    }
+
     // spec: design/int/int.md §7.6.4 *The finished module at a JIT batch* — a
     // binding later in the cluster than the trace form contributes its callee
     // module to the stored set.
@@ -4828,6 +5607,55 @@ mod covered_set_at_planning {
         shared.scheduler.mark_generation_published(&m("x"));
         let prepared = plan(&shared, "user").expect("x has published");
         assert_eq!(stored(&prepared), ["primitives", "r", "user", "x"]);
+    }
+
+    // spec: design/int/s125-binary-clean.md §6.1 (defect 1090) — a member that
+    // publishes after planning copied its table counts as unpublished: the copy
+    // predates its publication, so walking it would drop its own dependencies.
+    #[test]
+    fn a_member_publishing_after_the_table_copy_is_a_gap() {
+        let shared = std::sync::Arc::new(test_shared_state());
+        let mut user = crate::code::SessionSymbolTable::new_with_params(m("user"));
+        user.imports = vec![named_import("x")];
+        shared.symbol_tables.insert(m("user"), user);
+        insert_table(&shared, "x");
+        insert_table(&shared, "y");
+        register_unpublished(&shared, "x");
+        let publisher = std::sync::Arc::clone(&shared);
+        AFTER_PLANNING_TABLE_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // The publisher writes the live table, then marks the module.
+                let mut x = crate::code::SessionSymbolTable::new_with_params(m("x"));
+                x.imports = vec![named_import("y")];
+                publisher.symbol_tables.insert(m("x"), x);
+                publisher.scheduler.mark_generation_published(&m("x"));
+            }))
+        });
+
+        assert_eq!(
+            plan(&shared, "user").err(),
+            Some(UnpublishedMember(m("x"))),
+            "x was unpublished when its table was copied"
+        );
+        let prepared = plan(&shared, "user").expect("x has published");
+        assert_eq!(stored(&prepared), ["primitives", "user", "x", "y"]);
+    }
+
+    // spec: design/int/int.md §7.6.4 *Settled members* item 1, negative — a
+    // member already published when planning copies its table is covered.
+    #[test]
+    fn a_member_published_before_the_table_copy_is_covered() {
+        let shared = test_shared_state();
+        let mut user = crate::code::SessionSymbolTable::new_with_params(m("user"));
+        user.imports = vec![named_import("x")];
+        shared.symbol_tables.insert(m("user"), user);
+        insert_table(&shared, "x");
+        register_unpublished(&shared, "x");
+        shared.scheduler.mark_generation_published(&m("x"));
+        AFTER_PLANNING_TABLE_COPY.with(|hook| *hook.borrow_mut() = Some(Box::new(|| {})));
+
+        let prepared = plan(&shared, "user").expect("x had published");
+        assert_eq!(stored(&prepared), ["primitives", "user", "x"]);
     }
 
     // spec: design/int/int.md §7.6.4 *Settled members*, No deadlock — a parent

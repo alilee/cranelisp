@@ -560,23 +560,27 @@ fn build_startup_func(
 /// The entry module binds no `main` (an absent table counts): the unlocated
 /// [`BatchError::MissingMain`] naming `entry_file`. Every refusal about a
 /// bound `main` — its shape, or a binding that is not a single function — is
-/// located at `main_origin`, the written top-level form that declared it
-/// (`design/int/io-integration.md` §1, Location). An unresolved return
-/// dispatch in `main`'s body keeps its own site.
+/// located at `main`'s written origin in the entry table, the written
+/// top-level form that declared it (`design/int/io-integration.md` §1,
+/// Location; §1.4). An unresolved return dispatch in `main`'s body keeps its
+/// own site.
 pub(crate) fn validate_main(
     entry_symbols: Option<&crate::code::SessionSymbolTable>,
     unresolved_dispatch: &[cranelisp_typecheck::UnresolvedDispatchSite],
-    main_origin: Option<Span>,
     entry_file: &Path,
 ) -> Result<(), crate::session_v4::BatchError> {
-    let Some(entry) = entry_symbols.and_then(|table| table.get("main")) else {
+    let Some((table, entry)) =
+        entry_symbols.and_then(|table| table.get("main").map(|entry| (table, entry)))
+    else {
         return Err(crate::session_v4::BatchError::MissingMain {
             entry_file: entry_file.to_path_buf(),
         });
     };
-    let origin = main_origin.unwrap_or_else(|| {
-        unreachable!("invariant: a published `main` has a recorded definition origin")
-    });
+    let origin = table
+        .written_origin(&cranelisp_types::Symbol::from("main"))
+        .unwrap_or_else(|| {
+            unreachable!("invariant: a published `main` has a recorded definition origin")
+        });
     let at_origin = ErrorLocation::from_span_file(origin, Some(entry_file.to_path_buf()));
 
     match entry.callable() {
@@ -700,12 +704,12 @@ pub fn first_dispatch_within(
 /// Every other host-promised primitive, such as `bind`, resolves in `--link`
 /// and is never rejected here.
 ///
-/// Bodies restored from the module cache are scanned too: a restored entry
-/// keeps its `ast`, whose declaration span locates the refusal where the
-/// restore recorded no definition origin.
+/// Each referencing function is located at its written origin in the table
+/// being scanned (`design/int/io-integration.md` §1.4). Bodies restored from
+/// the module cache are scanned too, and a restored table carries its
+/// origins. A function with no origin falls back to its declaration span.
 pub(crate) fn refuse_dev_session_externs(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    definition_origins: &dashmap::DashMap<FQSymbol, Span>,
     module_file: impl Fn(&ModuleFullPath) -> Option<std::path::PathBuf>,
 ) -> Result<(), CranelispError> {
     // Is FQ `fq` a dev-session-only `PrimitiveExtern` (the structural
@@ -726,7 +730,8 @@ pub(crate) fn refuse_dev_session_externs(
     let mut named: Option<DevSessionReference> = None;
     for st_entry in symbol_tables.iter() {
         let module = st_entry.key();
-        for (caller, entry) in st_entry.value().all_symbols() {
+        let table = st_entry.value();
+        for (caller, entry) in table.all_symbols() {
             if let Some(callable) = entry.callable()
                 && let Life::Concrete {
                     ast: Some(variant), ..
@@ -740,9 +745,8 @@ pub(crate) fn refuse_dev_session_externs(
                     module: module.clone(),
                     symbol: caller.clone(),
                 };
-                let span = definition_origins
-                    .get(&function)
-                    .map(|origin| *origin)
+                let span = table
+                    .written_origin(caller)
                     .or((variant.span != Span::SYNTHETIC).then_some(variant.span));
                 let candidate = DevSessionReference {
                     function,
@@ -1783,11 +1787,13 @@ mod tests {
     /// The definition origin the gate fixtures record for `main`.
     const MAIN_ORIGIN: Span = Span { start: 2, end: 37 };
 
-    /// The `main` gate over `st` with a recorded origin, where a missing
-    /// `main` is not expected.
+    /// The `main` gate over `st`, with `main`'s written origin recorded in
+    /// the entry table, where a missing `main` is not expected.
     #[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
     fn gate(st: &crate::code::SessionSymbolTable) -> Result<(), CranelispError> {
-        match validate_main(Some(st), &[], Some(MAIN_ORIGIN), Path::new("p.cl")) {
+        let mut st = st.clone();
+        st.record_written_origin(Symbol::from("main"), MAIN_ORIGIN);
+        match validate_main(Some(&st), &[], Path::new("p.cl")) {
             Ok(()) => Ok(()),
             Err(crate::session_v4::BatchError::Compiler(error)) => Err(error),
             Err(other) => panic!("expected a compiler refusal, got {other:?}"),
@@ -1801,7 +1807,7 @@ mod tests {
     fn validate_main_missing_is_the_unlocated_refusal() {
         let st = crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from("user"));
         for table in [Some(&st), None] {
-            match validate_main(table, &[], None, Path::new("p.cl")) {
+            match validate_main(table, &[], Path::new("p.cl")) {
                 Err(crate::session_v4::BatchError::MissingMain { entry_file }) => {
                     assert_eq!(entry_file, Path::new("p.cl"));
                 }
@@ -2077,8 +2083,7 @@ mod tests {
         install_user_fn_with_body(&mut runner, "run-all", body);
         tables.insert(ModuleFullPath::from("runner"), runner);
 
-        let err =
-            refuse_dev_session_externs(&tables, &dashmap::DashMap::new(), |_| None).unwrap_err();
+        let err = refuse_dev_session_externs(&tables, |_| None).unwrap_err();
         match err {
             CranelispError::CodegenError { message, .. } => {
                 for token in ["discover-tests", "runner/run-all", "REPL", "--test"] {
@@ -2134,7 +2139,7 @@ mod tests {
         );
         tables.insert(ModuleFullPath::from("runner"), runner);
         assert!(
-            refuse_dev_session_externs(&tables, &dashmap::DashMap::new(), |_| None).is_ok(),
+            refuse_dev_session_externs(&tables, |_| None).is_ok(),
             "an unused import of discover-tests does not drag it into the link"
         );
     }
@@ -2170,8 +2175,7 @@ mod tests {
         install_user_fn_with_body(&mut user, "main", body);
         tables.insert(ModuleFullPath::from("user"), user);
 
-        let err =
-            refuse_dev_session_externs(&tables, &dashmap::DashMap::new(), |_| None).unwrap_err();
+        let err = refuse_dev_session_externs(&tables, |_| None).unwrap_err();
         assert!(
             matches!(&err, CranelispError::CodegenError { message, .. } if message.contains("discover-tests")),
             "FQ body reference must be rejected naming the symbol: {err:?}"
@@ -2206,7 +2210,7 @@ mod tests {
         install_user_fn_with_body(&mut safe, "guarded", body);
         tables.insert(ModuleFullPath::from("safe"), safe);
         assert!(
-            refuse_dev_session_externs(&tables, &dashmap::DashMap::new(), |_| None).is_ok(),
+            refuse_dev_session_externs(&tables, |_| None).is_ok(),
             "an extern that links must not be rejected"
         );
     }
@@ -2236,7 +2240,7 @@ mod tests {
         install_user_fn_with_body(&mut user, "main", body);
         tables.insert(ModuleFullPath::from("user"), user);
         assert!(
-            refuse_dev_session_externs(&tables, &dashmap::DashMap::new(), |_| None).is_ok(),
+            refuse_dev_session_externs(&tables, |_| None).is_ok(),
             "a user FQ symbol (user/discover-tests, a UserFn) is not a dev-session extern"
         );
     }
@@ -2263,7 +2267,7 @@ mod tests {
             crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from("user"));
         install_user_fn_with_body(&mut user, "main", body);
         tables.insert(ModuleFullPath::from("user"), user);
-        assert!(refuse_dev_session_externs(&tables, &dashmap::DashMap::new(), |_| None).is_ok());
+        assert!(refuse_dev_session_externs(&tables, |_| None).is_ok());
     }
 
     /// `(discover-tests [])`, the body of every referencing fixture below.
@@ -2281,32 +2285,36 @@ mod tests {
         }
     }
 
-    /// Install into `tables` a module `module` whose functions `(name,
-    /// declared)` each call `discover-tests`, beside the `primitives` table.
+    /// One function of a referencing module: its name, its declaration span,
+    /// and the written origin its table records, if any.
+    struct Referencing<'a> {
+        name: &'a str,
+        declared: Span,
+        origin: Option<Span>,
+    }
+
+    /// Install into `tables` a module `module` whose `functions` each call
+    /// `discover-tests`, beside the `primitives` table.
     fn referencing_module(
         tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
         module: &str,
-        functions: &[(&str, Span)],
+        functions: &[Referencing<'_>],
     ) {
         let mut table =
             crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from(module));
-        for (name, declared) in functions {
+        for function in functions {
             install_user_fn_declared_at(
                 &mut table,
-                name,
+                function.name,
                 Type::Fn(vec![], Box::new(Type::Int)),
                 discover_tests_call(),
-                *declared,
+                function.declared,
             );
+            if let Some(origin) = function.origin {
+                table.record_written_origin(Symbol::from(function.name), origin);
+            }
         }
         tables.insert(ModuleFullPath::from(module), table);
-    }
-
-    fn fq(module: &str, symbol: &str) -> FQSymbol {
-        FQSymbol {
-            module: ModuleFullPath::from(module),
-            symbol: Symbol::from(symbol),
-        }
     }
 
     fn module_file(module: &ModuleFullPath) -> Option<std::path::PathBuf> {
@@ -2315,9 +2323,8 @@ mod tests {
 
     fn refusal(
         tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-        origins: &dashmap::DashMap<FQSymbol, Span>,
     ) -> (String, ErrorLocation) {
-        match refuse_dev_session_externs(tables, origins, module_file) {
+        match refuse_dev_session_externs(tables, module_file) {
             Err(CranelispError::CodegenError { message, location }) => (message, location),
             other => panic!("expected the §16.6 refusal, got {other:?}"),
         }
@@ -2334,11 +2341,17 @@ mod tests {
             ModuleFullPath::from("primitives"),
             primitives_table_with_extern("discover-tests"),
         );
-        referencing_module(&tables, "runner", &[("run-all", Span::new(3, 9))]);
-        let origins = dashmap::DashMap::new();
-        origins.insert(fq("runner", "run-all"), Span::new(20, 64));
+        referencing_module(
+            &tables,
+            "runner",
+            &[Referencing {
+                name: "run-all",
+                declared: Span::new(3, 9),
+                origin: Some(Span::new(20, 64)),
+            }],
+        );
 
-        let (message, location) = refusal(&tables, &origins);
+        let (message, location) = refusal(&tables);
         assert!(message.contains("runner/run-all"), "{message}");
         assert_eq!(location.span, Span::new(20, 64));
         assert_eq!(
@@ -2357,9 +2370,17 @@ mod tests {
             ModuleFullPath::from("primitives"),
             primitives_table_with_extern("discover-tests"),
         );
-        referencing_module(&tables, "restored", &[("probe", Span::new(7, 51))]);
+        referencing_module(
+            &tables,
+            "restored",
+            &[Referencing {
+                name: "probe",
+                declared: Span::new(7, 51),
+                origin: None,
+            }],
+        );
 
-        let (_, location) = refusal(&tables, &dashmap::DashMap::new());
+        let (_, location) = refusal(&tables);
         assert_eq!(location.span, Span::new(7, 51));
         assert_eq!(
             location.file,
@@ -2373,11 +2394,11 @@ mod tests {
     // refusal row 4).
     #[test]
     fn refusal_names_a_function_independent_of_table_order() {
-        let origins = dashmap::DashMap::new();
-        origins.insert(fq("m-b", "late"), Span::new(90, 99));
-        origins.insert(fq("m-b", "early"), Span::new(10, 19));
-        origins.insert(fq("m-c", "only"), Span::new(1, 9));
-        origins.insert(fq("m-d", "only"), Span::new(1, 9));
+        let at = |name, origin: Option<Span>| Referencing {
+            name,
+            declared: Span::SYNTHETIC,
+            origin,
+        };
         // `m-a` sorts first but its one function is unlocated.
         let build = |order: &[&str]| {
             let tables = dashmap::DashMap::new();
@@ -2386,12 +2407,15 @@ mod tests {
                 primitives_table_with_extern("discover-tests"),
             );
             for module in order {
-                let functions: &[(&str, Span)] = match *module {
-                    "m-a" => &[("unlocated", Span::SYNTHETIC)],
-                    "m-b" => &[("late", Span::SYNTHETIC), ("early", Span::SYNTHETIC)],
-                    _ => &[("only", Span::SYNTHETIC)],
+                let functions = match *module {
+                    "m-a" => vec![at("unlocated", None)],
+                    "m-b" => vec![
+                        at("late", Some(Span::new(90, 99))),
+                        at("early", Some(Span::new(10, 19))),
+                    ],
+                    _ => vec![at("only", Some(Span::new(1, 9)))],
                 };
-                referencing_module(&tables, module, functions);
+                referencing_module(&tables, module, &functions);
             }
             tables
         };
@@ -2400,7 +2424,7 @@ mod tests {
             ["m-d", "m-c", "m-b", "m-a"],
             ["m-c", "m-a", "m-d", "m-b"],
         ] {
-            let (message, location) = refusal(&build(&order), &origins);
+            let (message, location) = refusal(&build(&order));
             assert!(
                 message.contains("`m-b/early`"),
                 "order {order:?}: {message}"

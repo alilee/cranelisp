@@ -28,8 +28,9 @@ pub(super) fn isolated_session() -> (CompilerSession, PathBuf) {
 }
 
 /// Stage a slotted concrete `UserFn` Def named `name` in `user`, plus an
-/// introspection record carrying its `source` text and `code_size`.
-fn stage_fn_with_source(s: &CompilerSession, name: &str, source: &str, code_size: Option<usize>) {
+/// introspection record carrying its `source` text. Nothing compiles it, so
+/// `/info` gives its not-recorded size.
+fn stage_fn_with_source(s: &CompilerSession, name: &str, source: &str) {
     let user = ModuleFullPath::from("user");
     s.shared
         .symbol_tables
@@ -49,7 +50,6 @@ fn stage_fn_with_source(s: &CompilerSession, name: &str, source: &str, code_size
             },
             Introspection {
                 source: Some(source.to_string()),
-                code_size,
                 ..Default::default()
             },
         );
@@ -62,7 +62,7 @@ fn stage_fn_with_source(s: &CompilerSession, name: &str, source: &str, code_size
 #[test]
 fn handle_info_healthy_includes_definition_source_before_stats() {
     let (mut s, root) = isolated_session();
-    stage_fn_with_source(&s, "double", "(defn double [x] (mul-i64 x 2))", Some(8));
+    stage_fn_with_source(&s, "double", "(defn double [x] (mul-i64 x 2))");
 
     let out = s.handle_info("double");
     assert!(
@@ -71,11 +71,11 @@ fn handle_info_healthy_includes_definition_source_before_stats() {
              line (repl/spec.md §3.6); got:\n{out}"
     );
     assert!(
-        out.contains("8 bytes"),
+        out.contains("? bytes"),
         "code stats still shown; got:\n{out}"
     );
     let src_pos = out.find("(defn double").expect("source present");
-    let bytes_pos = out.find("8 bytes").expect("stats present");
+    let bytes_pos = out.find("? bytes").expect("stats present");
     assert!(
         src_pos < bytes_pos,
         "source precedes stats (§3.6 layout); got:\n{out}"

@@ -11,7 +11,7 @@ use super::*;
 // expanded artifact rides `.expanded`, and the entry's compile-path
 // `macro_sexp` keeps the expanded defmacro (clause recompilation).
 #[test]
-fn record_macro_origin_is_regen_authority_for_expansion_artifact() {
+fn record_macro_introspection_is_regen_authority_for_expansion_artifact() {
     let module = ModuleFullPath::from("user");
     let introspection: dashmap::DashMap<FQSymbol, crate::session_v4::Introspection> =
         dashmap::DashMap::new();
@@ -465,6 +465,227 @@ fn recognize_skips_colon_prefixed_type_annotation() {
         .expect("a bare `:`-prefixed annotation is Ok(None)");
     assert!(r.is_none());
     assert_eq!(resolver.blocked_on_fq_module, None);
+}
+
+/// Load before clause execution (`design/int/int.md` §7.1, R-MACRO-WARM):
+/// `recognize` settles the cached load of every module a clause can reach
+/// before returning the macro. The recogniser runs on its own thread, so a
+/// row whose wait never ends fails at its bound instead of hanging.
+mod clause_reach {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::expander::MacroResolver;
+    use crate::scheduler::{CachedLoadAnswer, CachedLoadClaim};
+    use cranelisp_types::{
+        ErrorLocation, ImportNames, ImportSpec, MacroParam, Sexp, Symbol, Visibility,
+    };
+
+    const BOUND: Duration = Duration::from_secs(5);
+
+    type Tables = dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>;
+
+    fn m(name: &str) -> ModuleFullPath {
+        ModuleFullPath::from(name)
+    }
+
+    /// Tables for `user`, the expanding module; `c`, the home of macro `tm`;
+    /// and each `(module, imports)` pair, whose glob imports are its
+    /// reference edges.
+    fn tables(edges: &[(&str, &[&str])]) -> Arc<Tables> {
+        let tables = Tables::new();
+        let user = m("user");
+        tables.insert(
+            user.clone(),
+            crate::code::SessionSymbolTable::new_with_params(user),
+        );
+        for (module, imports) in edges {
+            let mut table = crate::code::SessionSymbolTable::new_with_params(m(module));
+            table.imports = imports
+                .iter()
+                .map(|target| ImportSpec {
+                    module_path: m(target),
+                    alias: None,
+                    names: ImportNames::Glob,
+                    span: Span::SYNTHETIC,
+                })
+                .collect();
+            if *module == "c" {
+                crate::repl::test_support::install_macro_fixture(
+                    &mut table,
+                    "tm",
+                    Sexp::List(vec![], Span::SYNTHETIC),
+                    vec![Vec::<MacroParam>::new()],
+                    Visibility::Public,
+                );
+            }
+            tables.insert(m(module), table);
+        }
+        Arc::new(tables)
+    }
+
+    /// Register `module` restored from cache, with its restore ended and its
+    /// object load released.
+    fn restored(sched: &CompileScheduler, module: &str) {
+        let hold = sched.register_module_cached(m(module), HashSet::new(), Vec::new());
+        sched.end_restore(&m(module), &Ok(()));
+        drop(hold);
+    }
+
+    /// `module` restored, with its object load claimed by the test.
+    fn claimed<'s>(sched: &'s CompileScheduler, module: &str) -> CachedLoadClaim<'s> {
+        restored(sched, module);
+        let CachedLoadAnswer::Claimed(claim) = sched.try_claim_cached_load(&m(module)) else {
+            panic!("precondition: `{module}`'s load is claimable");
+        };
+        claim
+    }
+
+    fn loaded(sched: &CompileScheduler, module: &str) {
+        claimed(sched, module).complete_loaded(&[]);
+    }
+
+    fn failed(sched: &CompileScheduler, module: &str) {
+        claimed(sched, module).complete_failed(CranelispError::CodegenError {
+            message: format!("planted object fault in {module}"),
+            location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+        });
+    }
+
+    /// `module` registered fresh: it has no cached load.
+    fn fresh(sched: &CompileScheduler, module: &str) {
+        sched.register_module(m(module), Arc::from(Vec::<Sexp>::new()), false);
+    }
+
+    /// Recognise `c/tm` from `user` on its own thread; the answer arrives on
+    /// the returned channel.
+    fn recognize_on_thread(
+        tables: &Arc<Tables>,
+        sched: &Arc<CompileScheduler>,
+    ) -> mpsc::Receiver<Result<Option<FQSymbol>, String>> {
+        let (tx, rx) = mpsc::channel();
+        let (tables, sched) = (Arc::clone(tables), Arc::clone(sched));
+        std::thread::spawn(move || {
+            let module_aliases = cranelisp_types::ModuleAliases::default();
+            let prelude_fallback = cranelisp_typecheck::PreludeFallback::default();
+            let mut resolver = SymbolTableMacroResolver {
+                symbol_tables: &tables,
+                current_module: m("user"),
+                module_aliases: &module_aliases,
+                prelude_fallback: &prelude_fallback,
+                scheduler: &sched,
+                shared_state: None,
+                blocked_on_fq_module: None,
+                macro_lookup_dependencies: Default::default(),
+                form_head: None,
+                form_call: None,
+                recognised_macros: Default::default(),
+            };
+            let answer = resolver
+                .recognize("c/tm", Span::SYNTHETIC)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
+    fn tm() -> FQSymbol {
+        FQSymbol {
+            module: m("c"),
+            symbol: Symbol::from("tm"),
+        }
+    }
+
+    // spec: design/int/int.md §7.1 — Load before clause execution, row 1: a
+    // clause's home references a restored module whose load is claimed
+    // elsewhere; recognition waits for that load before returning the macro.
+    #[test]
+    fn recognize_awaits_a_referenced_restored_load() {
+        let tables = tables(&[("c", &["p"]), ("p", &[])]);
+        let sched = Arc::new(CompileScheduler::new());
+        loaded(&sched, "c");
+        let p_load = claimed(&sched, "p");
+
+        let answer = recognize_on_thread(&tables, &sched);
+        assert!(
+            sched.await_claim_waits_parked(1, BOUND),
+            "recognition parks on `p`'s claimed load"
+        );
+        assert!(answer.try_recv().is_err(), "no answer while `p` loads");
+        p_load.complete_loaded(&[]);
+        assert_eq!(
+            answer.recv_timeout(BOUND).expect("recognition returns"),
+            Ok(Some(tm()))
+        );
+    }
+
+    // spec: design/int/int.md §7.1 — Load before clause execution, row 2: the
+    // reach is transitive, `c` to `p` to `q`; recognition waits on `q`.
+    #[test]
+    fn recognize_awaits_a_transitively_referenced_restored_load() {
+        let tables = tables(&[("c", &["p"]), ("p", &["q"]), ("q", &[])]);
+        let sched = Arc::new(CompileScheduler::new());
+        loaded(&sched, "c");
+        loaded(&sched, "p");
+        let q_load = claimed(&sched, "q");
+
+        let answer = recognize_on_thread(&tables, &sched);
+        assert!(
+            sched.await_claim_waits_parked(1, BOUND),
+            "recognition parks on `q`'s claimed load"
+        );
+        assert!(answer.try_recv().is_err(), "no answer while `q` loads");
+        q_load.complete_loaded(&[]);
+        assert_eq!(
+            answer.recv_timeout(BOUND).expect("recognition returns"),
+            Ok(Some(tm()))
+        );
+    }
+
+    // spec: design/int/int.md §7.1 — Load before clause execution, row 3: a
+    // reached module whose cached load failed refuses the expansion with the
+    // aborted-expansion error naming that module; the clause does not run.
+    #[test]
+    fn recognize_refuses_a_clause_whose_reach_failed_to_load() {
+        let tables = tables(&[("c", &["p"]), ("p", &[])]);
+        let sched = Arc::new(CompileScheduler::new());
+        loaded(&sched, "c");
+        failed(&sched, "p");
+
+        let answer = recognize_on_thread(&tables, &sched)
+            .recv_timeout(BOUND)
+            .expect("recognition returns");
+        let error = answer.expect_err("the expansion is refused");
+        assert!(error.contains("macro `c/tm` aborted"), "{error}");
+        assert!(error.contains("module 'p'"), "{error}");
+        assert!(error.contains("planted object fault in p"), "{error}");
+    }
+
+    // spec: design/int/int.md §7.1 — Load before clause execution, row 4 (the
+    // negative leg): every reached module is loaded, fresh or installed by the
+    // session, so recognition returns without parking, although an unrelated
+    // load outside the reach is still claimed elsewhere.
+    #[test]
+    fn recognize_does_not_wait_on_a_settled_or_fresh_reach() {
+        let tables = tables(&[("c", &["p", "s"]), ("p", &["q"]), ("q", &[]), ("s", &[])]);
+        let sched = Arc::new(CompileScheduler::new());
+        fresh(&sched, "c");
+        loaded(&sched, "p");
+        fresh(&sched, "q");
+        let _unrelated = claimed(&sched, "z");
+
+        let answer = recognize_on_thread(&tables, &sched)
+            .recv_timeout(BOUND)
+            .expect("recognition returns without waiting");
+        assert_eq!(answer, Ok(Some(tm())));
+        assert!(
+            !sched.await_claim_waits_parked(1, Duration::ZERO),
+            "nothing parked"
+        );
+    }
 }
 
 // §8.6.6 longest-prefix module-alias substitution is now exercised at its
@@ -1775,6 +1996,7 @@ fn attempt_with(provenance: SourceProvenance) -> AttemptFacts {
     AttemptFacts {
         macro_lookup_dependencies: BTreeSet::new(),
         provenance,
+        readiness: CompileScheduler::new().readiness_observation(),
     }
 }
 
@@ -1818,4 +2040,236 @@ fn the_generated_redefinition_predicate_refuses_passes_and_skips_a_rebuild() {
     assert_eq!(refused.span(), at, "located at the redefining form");
     assert!(refuse_generated_redefinition(Some(&live), &increment, &key, &same_call, at).is_ok());
     assert!(refuse_generated_redefinition(Some(&live), &rebuild, &key, &written, at).is_ok());
+}
+
+// -----------------------------------------------------------------------
+// §6.3.2 — the gap verdict reads readiness before the tables
+// (design/int/int.md §6.3.2, Evidence rows G1 to G4)
+// -----------------------------------------------------------------------
+
+mod gap_verdict {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::gap_hooks::GAP_DECIDED;
+    use crate::scheduler::{LoadClaimAnswer, LoadRoute, ModuleLoadClaim};
+    use crate::session_v4::{CompilerSession, RunMode, SessionSettings, SharedState};
+    use cranelisp_types::{CodegenBehaviour, CranelispError, ErrorLocation, ModuleFullPath, Sexp};
+
+    /// Two priority workers: one may sit in the hook while the other
+    /// publishes `d`.
+    fn session(root: &Path) -> CompilerSession {
+        let settings = SessionSettings {
+            no_color: true,
+            no_cache: true,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 2,
+            nice_workers: 0,
+            run_mode: RunMode::Repl,
+        };
+        let mut s = CompilerSession::new(settings, root.to_path_buf(), "user").unwrap();
+        s.set_lib_dirs(Vec::new());
+        s
+    }
+
+    fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for (name, source) in files {
+            std::fs::write(root.path().join(name), source).unwrap();
+        }
+        root
+    }
+
+    fn d() -> ModuleFullPath {
+        ModuleFullPath::from("d")
+    }
+
+    /// The fixture: `d` registered fresh, its table created from `d.cl`, and
+    /// not published: a fresh load held between its table and its queueing.
+    struct UnpublishedD {
+        shared: &'static SharedState,
+        claim: ModuleLoadClaim<'static>,
+        sexps: Arc<[Sexp]>,
+    }
+
+    fn unpublished_d(s: &CompilerSession, root: &Path) -> UnpublishedD {
+        // Leaked so the claim can ride a `'static` hook.
+        let shared: &'static SharedState = Box::leak(Box::new(Arc::clone(&s.shared)));
+        let LoadClaimAnswer::Won(claim) =
+            shared.scheduler.claim_module_load(&d(), LoadRoute::Fresh)
+        else {
+            panic!("precondition: `d` is unregistered");
+        };
+        let file = root.join("d.cl");
+        let sexps = s
+            .with_eval_compiler(&ModuleFullPath::from("user"), |ctx| {
+                super::super::dependency::register_dep(ctx, None, &d(), &file, |e| {
+                    CranelispError::ModuleError {
+                        message: e.to_string(),
+                        location: ErrorLocation::unknown(),
+                    }
+                })
+            })
+            .expect("`d` reads and parses");
+        assert!(s.shared.symbol_tables.contains_key(&d()));
+        assert!(!s.shared.scheduler.is_ready_for_declaration(&d()));
+        UnpublishedD {
+            shared,
+            claim,
+            sexps,
+        }
+    }
+
+    /// Install *gap decided*: count every gap decided on `d`, and on the
+    /// first publish `d` through the pool's publisher (its table, then its
+    /// generation marked published) when `pending` holds it.
+    fn on_gap_publish(pending: Option<UnpublishedD>) -> Arc<AtomicUsize> {
+        let decided = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&decided);
+        let mut pending = pending;
+        *GAP_DECIDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |dep| {
+            if *dep != d() {
+                return;
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            if let Some(fixture) = pending.take() {
+                fixture.claim.register_fresh(fixture.sexps, true);
+                fixture
+                    .shared
+                    .scheduler
+                    .wait_module_inmem_complete_blocking(&d())
+                    .expect("`d` publishes");
+            }
+        }));
+        decided
+    }
+
+    fn clear_hook() {
+        *GAP_DECIDED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn eval_int(s: &mut CompilerSession, source: &str) -> Result<i64, String> {
+        let mut result = s
+            .eval(source)
+            .map_err(|error| error.to_string())?
+            .expect("the expression has a value");
+        let value = result.value();
+        result.release_program_result();
+        Ok(value)
+    }
+
+    // spec: design/int/int.md §6.3.2, row G1 — a module that publishes
+    // between an attempt's typecheck and its verdict takes the load arm: the
+    // eval attempt gaps rather than refuses, and its retry evaluates.
+    #[test]
+    fn g1_a_module_published_since_the_observation_is_retried() {
+        let root = project(&[("d.cl", "(defn f [] 1)\n")]);
+        let mut s = session(root.path());
+        let fixture = unpublished_d(&s, root.path());
+        let decided = on_gap_publish(Some(fixture));
+
+        let evaluated = eval_int(&mut s, "(d/f)");
+        clear_hook();
+        assert!(
+            decided.load(Ordering::SeqCst) >= 1,
+            "precondition: a gap on `d` was decided"
+        );
+        assert_eq!(evaluated, Ok(1), "the retry evaluates `(d/f)`");
+        assert!(!s.shared.scheduler.is_failed(&d()));
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §6.3.2, row G2 — a member genuinely absent
+    // from a module published before the attempt is refused on that
+    // attempt; one published during the attempt is refused on its single
+    // retry, so the retry ends.
+    #[test]
+    fn g2_a_genuinely_absent_member_is_refused() {
+        let root = project(&[("d.cl", "(defn f [] 1)\n")]);
+
+        let mut published = session(root.path());
+        published.eval("(import [d [f]])").expect("`d` loads");
+        let decided = on_gap_publish(None);
+        let refused = eval_int(&mut published, "(d/g)");
+        clear_hook();
+        let refused = refused.expect_err("`(d/g)` is refused");
+        assert!(refused.contains("has no member 'g'"), "{refused}");
+        assert_eq!(
+            decided.load(Ordering::SeqCst),
+            1,
+            "refused on the first attempt"
+        );
+        published.shutdown();
+
+        let mut during = session(root.path());
+        let fixture = unpublished_d(&during, root.path());
+        let decided = on_gap_publish(Some(fixture));
+        let refused = eval_int(&mut during, "(d/g)");
+        clear_hook();
+        let refused = refused.expect_err("`(d/g)` is refused");
+        assert!(refused.contains("has no member 'g'"), "{refused}");
+        assert_eq!(
+            decided.load(Ordering::SeqCst),
+            2,
+            "the first attempt gaps and its one retry refuses"
+        );
+        during.shutdown();
+    }
+
+    // spec: design/int/int.md §6.3.2, row G3 — a pool referrer whose gap's
+    // module publishes before the verdict is requeued, not failed, and
+    // reaches `Done`.
+    #[test]
+    fn g3_a_pool_referrer_is_requeued() {
+        let root = project(&[
+            ("d.cl", "(defn f [] 1)\n"),
+            ("r.cl", "(defn rr [] (d/f))\n"),
+        ]);
+        let mut s = session(root.path());
+        let fixture = unpublished_d(&s, root.path());
+        let decided = on_gap_publish(Some(fixture));
+
+        let imported = s.eval("(import [r [rr]])").map(|_| ());
+        clear_hook();
+        assert!(
+            decided.load(Ordering::SeqCst) >= 1,
+            "precondition: a gap on `d` was decided"
+        );
+        imported.expect("the referrer `r` loads");
+        let r = ModuleFullPath::from("r");
+        assert!(!s.shared.scheduler.is_failed(&r));
+        assert!(s.shared.scheduler.is_typechecked(&r), "`r` reaches Done");
+        assert_eq!(eval_int(&mut s, "(rr)"), Ok(1));
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §6.3.2, row G4 — `/type` loads nothing: a
+    // module that publishes during its check is reported not loaded, which
+    // is true of what the check read, never as lacking the member.
+    #[test]
+    fn g4_type_reports_a_module_published_during_its_check_as_not_loaded() {
+        let root = project(&[("d.cl", "(defn f [] 1)\n")]);
+        let mut s = session(root.path());
+        let fixture = unpublished_d(&s, root.path());
+        let decided = on_gap_publish(Some(fixture));
+
+        let user = ModuleFullPath::from("user");
+        let sexp = cranelisp_frontend::parse("(d/f)").unwrap().remove(0);
+        let answer = s.with_eval_compiler(&user, |ctx| {
+            super::super::type_query::type_of_expression(ctx, &user, &sexp)
+        });
+        clear_hook();
+        assert_eq!(
+            decided.load(Ordering::SeqCst),
+            1,
+            "precondition: a gap on `d` was decided"
+        );
+        let error = answer
+            .expect_err("`/type` answers with an error")
+            .to_string();
+        assert!(error.contains("is not loaded"), "{error}");
+        assert!(!error.contains("has no member"), "{error}");
+        s.shutdown();
+    }
 }

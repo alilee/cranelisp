@@ -381,22 +381,7 @@ impl CompilerSession {
         if !looks_like_type {
             return None;
         }
-        let expr = cranelisp_frontend::parse_type_expr(query).ok()?;
-        let module = self.current_module_path();
-        let mut ctx = cranelisp_typecheck::SymbolTableAccess::live(
-            &self.shared.symbol_tables,
-            module.clone(),
-        );
-        let ty = cranelisp_typecheck::check_type_expr(
-            &expr,
-            &mut ctx,
-            &self.shared.symbol_tables,
-            &self.shared.module_aliases,
-            &self.shared.prelude_fallback,
-            &module,
-            Span::SYNTHETIC,
-        )
-        .ok()?;
+        let ty = self.written_type(query)?;
         Some(self.shared.importable_indices.search_by_scheme(&ty))
     }
 

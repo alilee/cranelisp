@@ -213,11 +213,11 @@ impl Unmarshal {
                 Sexp::Bool(unsafe { read_i64(raw, FIELD0_OFFSET) } != 0, (self.span)())
             }
             TAG_SEXP_STR => {
-                let s = read_runtime_string(unsafe { borrowed_field(val, FIELD0_OFFSET) });
+                let s = read_runtime_string(unsafe { val.field(FIELD0_OFFSET) });
                 Sexp::Str(s, (self.span)())
             }
             TAG_SEXP_SYM => {
-                let name = unsafe { borrowed_field(val, FIELD0_OFFSET) };
+                let name = unsafe { val.field(FIELD0_OFFSET) };
                 let span = (self.span)();
                 if self.caller_names.contains(&name.raw_for_read()) {
                     self.caller_text.insert(span);
@@ -225,16 +225,16 @@ impl Unmarshal {
                 Sexp::Symbol(read_runtime_string(name), span)
             }
             TAG_SEXP_LIST => {
-                let children = self.read_slist(unsafe { borrowed_field(val, FIELD0_OFFSET) });
+                let children = self.read_slist(unsafe { val.field(FIELD0_OFFSET) });
                 Sexp::List(children, (self.span)())
             }
             TAG_SEXP_BRACKET => {
-                let children = self.read_slist(unsafe { borrowed_field(val, FIELD0_OFFSET) });
+                let children = self.read_slist(unsafe { val.field(FIELD0_OFFSET) });
                 Sexp::Bracket(children, (self.span)())
             }
             TAG_SEXP_ANNOTATED => Sexp::Annotated {
-                annotation: Box::new(self.read(unsafe { borrowed_field(val, FIELD0_OFFSET) })),
-                subject: Box::new(self.read(unsafe { borrowed_field(val, FIELD1_OFFSET) })),
+                annotation: Box::new(self.read(unsafe { val.field(FIELD0_OFFSET) })),
+                subject: Box::new(self.read(unsafe { val.field(FIELD1_OFFSET) })),
                 span: (self.span)(),
             },
             _ => {
@@ -262,8 +262,8 @@ impl Unmarshal {
             // [header | tag | head | tail].
             let tag = unsafe { read_i64(slist.raw_for_read(), TAG_OFFSET) };
             debug_assert_eq!(tag, TAG_SCONS, "expected SCons tag, got {tag}");
-            let head = unsafe { borrowed_field(slist, FIELD0_OFFSET) };
-            let tail = unsafe { borrowed_field(slist, FIELD1_OFFSET) };
+            let head = unsafe { slist.field(FIELD0_OFFSET) };
+            let tail = unsafe { slist.field(FIELD1_OFFSET) };
             result.push(self.read(head));
             slist = tail;
         }
@@ -351,31 +351,17 @@ fn alloc_scons(head: Owned, tail: Owned) -> Owned {
 // String helpers
 // ---------------------------------------------------------------------------
 
-/// Allocate a runtime string from a Rust &str. Returns the base pointer as i64.
+/// Allocate a runtime string from a Rust &str.
 fn alloc_runtime_string(s: &str) -> Owned {
     let bytes = s.as_bytes();
-    let base =
-        cranelisp_intrinsics::heap_string::heap_alloc_string(bytes.as_ptr(), bytes.len() as i64);
-    // SAFETY: the intrinsic returned a fully initialized fresh RC=1 string.
-    unsafe { Owned::from_abi(base) }
+    cranelisp_intrinsics::heap_string::heap_alloc_string(bytes.as_ptr(), bytes.len())
 }
 
 /// Read a runtime string (HeapString) back into a Rust String.
-fn read_runtime_string(str_ptr: Borrowed<'_>) -> String {
-    let mut out_ptr: *const u8 = std::ptr::null();
-    let mut out_len: i64 = 0;
-    // SAFETY: str_ptr is a valid HeapString base pointer.
-    cranelisp_intrinsics::heap_string::string_read(
-        str_ptr.raw_for_read(),
-        &mut out_ptr,
-        &mut out_len,
-    );
-    if out_ptr.is_null() || out_len == 0 {
-        return String::new();
-    }
-    // SAFETY: out_ptr points to valid UTF-8 bytes of length out_len.
-    let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) };
-    String::from_utf8_lossy(bytes).into_owned()
+fn read_runtime_string(string: Borrowed<'_>) -> String {
+    // SAFETY: every caller reaches `string` through a String-typed field of a
+    // live Sexp value.
+    unsafe { cranelisp_intrinsics::heap_string::read_string_as_str(string) }.to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -400,19 +386,6 @@ unsafe fn read_i64(base: i64, offset: usize) -> i64 {
 /// the allocation and aligned to 8 bytes.
 unsafe fn write_i64(base: i64, offset: usize, value: i64) {
     unsafe { *((base as *mut u8).add(offset) as *mut i64) = value }
-}
-
-/// Project a reference-bearing child through its live parent borrow.
-///
-/// # Safety
-///
-/// `offset` must identify a retained reference field in the parent's runtime
-/// layout.
-unsafe fn borrowed_field<'a>(parent: Borrowed<'a>, offset: usize) -> Borrowed<'a> {
-    let raw = unsafe { read_i64(parent.raw_for_read(), offset) };
-    // SAFETY: the caller established that the field is retained by `parent`;
-    // the returned borrow is narrowed to the parent's lifetime.
-    unsafe { Borrowed::from_abi(raw) }
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +451,7 @@ mod tests {
         cranelisp_intrinsics::drop::consume_sexp(list);
     }
 
-    // spec: design/arch/fixmes/0498 — the tag constants this file imports carry
+    // spec: design/arch/interfaces.md §Reader Output — the tag constants this file imports carry
     // the discriminant values the marshaller's match arms are written against.
     // (The canonical values also have their own guard in
     // `crates/cranelisp-types/src/marshal/tests.rs`; this is the point-of-use
@@ -882,7 +855,7 @@ mod tests {
         // SAFETY: each name is live: the argument tree and the hold own it.
         let probes = names
             .iter()
-            .map(|&name| unsafe { Borrowed::from_abi(name) }.to_owned())
+            .map(|name| unsafe { Borrowed::from_abi(name) }.to_owned())
             .collect();
         (call, names, probes)
     }
@@ -908,9 +881,7 @@ mod tests {
 
         // The clause: keep the first argument, consume the list.
         // SAFETY: `call.args` is a live SCons whose head is the first argument.
-        let first =
-            unsafe { Borrowed::from_abi(read_i64(call.args.raw_for_read(), FIELD0_OFFSET)) }
-                .to_owned();
+        let first = unsafe { call.args.as_borrowed().field(FIELD0_OFFSET) }.to_owned();
         cranelisp_intrinsics::drop::consume_slist(call.args);
         let expansion = take_clause_result(first.into_raw(), call.held).unwrap();
 

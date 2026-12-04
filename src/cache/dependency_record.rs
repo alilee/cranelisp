@@ -278,6 +278,10 @@ pub(crate) struct CoveredBatch {
     /// Parallel to `targets`; every entry is a key of `sets`.
     origins: Vec<ModuleFullPath>,
     sets: BTreeMap<ModuleFullPath, BTreeSet<ModuleFullPath>>,
+    /// Some set reached the prelude while it had not published and read it
+    /// as it stands, without its edges (`design/int/s125-binary-clean.md`
+    /// §6.2).
+    read_an_unpublished_prelude: bool,
 }
 
 impl CoveredBatch {
@@ -324,11 +328,21 @@ impl CoveredBatch {
             set.insert(origin.clone());
             sets.insert(origin.clone(), set);
         }
+        let prelude = ModuleFullPath::from(PRELUDE);
+        let read_an_unpublished_prelude = unpublished_prelude == UnpublishedPrelude::ReadAsItStands
+            && sets.values().any(|set| set.contains(&prelude))
+            && !(tables.contains_key(&prelude) && published(&prelude));
         Covered::Covered(CoveredBatch {
             targets,
             origins,
             sets,
+            read_an_unpublished_prelude,
         })
+    }
+
+    /// Whether some set read an unpublished prelude as it stands.
+    pub(crate) fn read_an_unpublished_prelude(&self) -> bool {
+        self.read_an_unpublished_prelude
     }
 
     pub(crate) fn targets(&self) -> &[CallableTarget] {
@@ -370,6 +384,12 @@ impl CoveredBatch {
     #[cfg(test)]
     pub(crate) fn origins(&self) -> impl Iterator<Item = &ModuleFullPath> {
         self.sets.keys()
+    }
+
+    /// Mark the batch as one planned over an unpublished prelude.
+    #[cfg(test)]
+    pub(crate) fn mark_read_an_unpublished_prelude(&mut self) {
+        self.read_an_unpublished_prelude = true;
     }
 
     #[cfg(test)]
@@ -649,11 +669,9 @@ impl LoadedSource {
     }
 }
 
-/// The current derivation key of each recorded member: the source it would
-/// load from now, resolved exactly as the loading handlers resolve it, and
-/// the authored slot layout of the version the session would link an
-/// importer against (`design/int/int.md` §7.6.3). Every validity query reads
-/// it; no caller compares layouts itself.
+/// The current sources and stored files a validity query reads: each
+/// module's file, resolved exactly as the loading handlers resolve it, the
+/// session's live tables and the stored `.meta` decodes.
 pub(crate) struct ModuleSources<'a> {
     project_root: &'a Path,
     lib_dirs: &'a [PathBuf],
@@ -678,27 +696,164 @@ impl<'a> ModuleSources<'a> {
         }
     }
 
-    /// `None` when the member cannot be resolved or read, or has neither a
-    /// live table nor a stored `.meta`, which is a miss.
-    pub(crate) fn current_key(&self, module: &ModuleFullPath) -> Option<String> {
+    /// The hash of the file `module` would load from now; `None` when it
+    /// cannot be resolved or read.
+    fn plain_hash(&self, module: &ModuleFullPath) -> Option<String> {
         let file = if module.as_ref() == PRELUDE {
             crate::session_setup::resolve_prelude(self.project_root, self.lib_dirs)
         } else {
             crate::pipeline::resolve_module_file(module, self.project_root, self.lib_dirs)
         }?;
         let source = std::fs::read_to_string(file).ok()?;
-        let source_hash = cranelisp_backend::cache::manifest::hash_source(&source);
-        Some(self.layout(module)?.derivation_key(&source_hash))
+        Some(cranelisp_backend::cache::manifest::hash_source(&source))
     }
 
-    /// The layout of the member's live table when the session holds one (a
-    /// terminal, restored or preloaded table, or a fresh build's incomplete
-    /// one, which matches nothing); otherwise that of its stored `.meta`.
-    fn layout(&self, module: &ModuleFullPath) -> Option<AuthoredSlotLayout> {
-        if let Some(table) = self.tables.get(module) {
-            return Some(AuthoredSlotLayout::of(&table));
+    /// The layout of `module`'s live table: a terminal, restored or
+    /// preloaded table, or a fresh build's incomplete one, which matches
+    /// nothing.
+    fn live_layout(&self, module: &ModuleFullPath) -> Option<AuthoredSlotLayout> {
+        self.tables
+            .get(module)
+            .map(|table| AuthoredSlotLayout::of(&table))
+    }
+}
+
+/// A module's restore verdict within one query (`design/int/int.md` §7.6.5).
+/// A restoring module carries its current key under its stored layout.
+enum Verdict {
+    /// Being decided; met again, the module counts as restoring, so mutual
+    /// imports terminate.
+    InProgress {
+        stored_key: String,
+    },
+    Restores {
+        stored_key: String,
+    },
+    DoesNotRestore,
+}
+
+/// One validity query: the current-key source every validity reader goes
+/// through (`design/int/int.md` §7.6.3), and the restore verdict a member's
+/// stored layout depends on (§7.6.5). It reads the manifest its caller
+/// already holds, never the cache state, and computes each module's verdict,
+/// plain hash and live-table key once. It has no session effect.
+pub(crate) struct ValidityQuery<'q, 'a> {
+    manifest: &'q cranelisp_backend::cache::manifest::CacheManifest,
+    sources: &'q ModuleSources<'a>,
+    plain_hashes: HashMap<ModuleFullPath, Option<String>>,
+    verdicts: HashMap<ModuleFullPath, Verdict>,
+    live_keys: HashMap<ModuleFullPath, String>,
+}
+
+impl<'q, 'a> ValidityQuery<'q, 'a> {
+    pub(crate) fn new(
+        manifest: &'q cranelisp_backend::cache::manifest::CacheManifest,
+        sources: &'q ModuleSources<'a>,
+    ) -> Self {
+        ValidityQuery {
+            manifest,
+            sources,
+            plain_hashes: HashMap::new(),
+            verdicts: HashMap::new(),
+            live_keys: HashMap::new(),
         }
-        self.cache.stored_layout(module)
+    }
+
+    /// `module`'s validated record when its manifest entry matches: the
+    /// global keys, `current_source_hash`, and the current key of exactly
+    /// the members its entry records. A member with no current key is a
+    /// miss.
+    pub(crate) fn validate_entry(
+        &mut self,
+        module: &ModuleFullPath,
+        current_source_hash: &str,
+    ) -> Option<DependencyRecord> {
+        let manifest = self.manifest;
+        let entry = manifest.get_module(module)?;
+        let record = DependencyRecord::from_manifest(&entry.dependency_hashes);
+        let mut current = HashMap::new();
+        for (member, _) in record.members() {
+            current.insert(member.clone(), self.current_key(member)?);
+        }
+        match cranelisp_backend::cache::manifest::check_manifest(
+            manifest,
+            module,
+            current_source_hash,
+            &current,
+        ) {
+            Ok(true) => Some(record),
+            Ok(false) | Err(_) => None,
+        }
+    }
+
+    /// `module`'s validated record when `try_cache_hit_load` would restore
+    /// it from the stored files: its stored `.meta` passes the restore gates
+    /// and its entry validates.
+    pub(crate) fn restore_verdict(
+        &mut self,
+        module: &ModuleFullPath,
+        current_source_hash: &str,
+    ) -> Option<DependencyRecord> {
+        // The decode map's guard is released before the entry's members are
+        // decided.
+        let Some(layout) = self.sources.cache.restorable_layout(module) else {
+            self.verdicts
+                .insert(module.clone(), Verdict::DoesNotRestore);
+            return None;
+        };
+        let stored_key = layout.derivation_key(current_source_hash);
+        self.verdicts.insert(
+            module.clone(),
+            Verdict::InProgress {
+                stored_key: stored_key.clone(),
+            },
+        );
+        let record = self.validate_entry(module, current_source_hash);
+        let verdict = match record {
+            Some(_) => Verdict::Restores { stored_key },
+            None => Verdict::DoesNotRestore,
+        };
+        self.verdicts.insert(module.clone(), verdict);
+        record
+    }
+
+    /// `member`'s current derivation key: its file's plain hash and the
+    /// layout of the version the session would link an importer against —
+    /// its live table's when the session holds one (§7.6.3 rule 1),
+    /// otherwise its stored layout's when it restores (rule 2). `None` is a
+    /// miss.
+    pub(crate) fn current_key(&mut self, member: &ModuleFullPath) -> Option<String> {
+        let hash = self.plain_hash(member)?;
+        if let Some(key) = self.live_key(member, &hash) {
+            return Some(key);
+        }
+        if !self.verdicts.contains_key(member) {
+            self.restore_verdict(member, &hash);
+        }
+        match self.verdicts.get(member) {
+            Some(Verdict::InProgress { stored_key } | Verdict::Restores { stored_key }) => {
+                Some(stored_key.clone())
+            }
+            Some(Verdict::DoesNotRestore) | None => None,
+        }
+    }
+
+    fn live_key(&mut self, member: &ModuleFullPath, hash: &str) -> Option<String> {
+        if let Some(key) = self.live_keys.get(member) {
+            return Some(key.clone());
+        }
+        let key = self.sources.live_layout(member)?.derivation_key(hash);
+        self.live_keys.insert(member.clone(), key.clone());
+        Some(key)
+    }
+
+    fn plain_hash(&mut self, module: &ModuleFullPath) -> Option<String> {
+        if let Some(hash) = self.plain_hashes.get(module) {
+            return hash.clone();
+        }
+        let hash = self.sources.plain_hash(module);
+        self.plain_hashes.insert(module.clone(), hash.clone());
+        hash
     }
 }
 

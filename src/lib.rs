@@ -22,6 +22,8 @@ pub mod observability;
 pub mod session_v4;
 pub mod style;
 pub(crate) mod styled;
+// trace_recompile — the owed trace recompiles of defect 1087.
+pub(crate) mod trace_recompile;
 // trace_ring — the exit-safe per-thread ring the three trace sinks share.
 pub(crate) mod trace_ring;
 
@@ -54,6 +56,9 @@ pub(crate) mod bootstrap;
 // §S76-addendum (2) + bounded-contexts.md §2 invariants 2+8.
 pub(crate) mod callee_edges;
 pub(crate) mod code;
+// code_facts — the compiled pieces an introspection record holds: one writer
+// for both install paths and one read (design/int/int.md §4.3.1–§4.3.2).
+pub(crate) mod code_facts;
 pub(crate) mod display;
 pub(crate) mod exe;
 pub(crate) mod expander;

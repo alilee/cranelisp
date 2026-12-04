@@ -49,6 +49,19 @@ impl PreparedCommit {
             self.staging.record_lookup_dependency(module.clone());
         }
     }
+
+    /// Record the written origins of this cluster's definitions, keyed by
+    /// bare name in the cluster's module (`design/int/io-integration.md`
+    /// §1.4). They reach the live table only if the prepared staging is
+    /// published.
+    pub(crate) fn record_written_origins(
+        &mut self,
+        origins: impl IntoIterator<Item = (Symbol, Span)>,
+    ) {
+        for (name, origin) in origins {
+            self.staging.record_written_origin(name, origin);
+        }
+    }
 }
 
 /// A member of a prepared turn's covered set that has not yet published a
@@ -85,8 +98,7 @@ impl OwedFacts<'_> {
 
 struct PreparedCompilation {
     jit: std::sync::Arc<cranelisp_backend::jit::Jit>,
-    clif_ir: String,
-    code_size: usize,
+    functions: std::collections::HashMap<CallableTarget, cranelisp_backend::FunctionArtifacts>,
     drop_glues: std::collections::HashMap<
         cranelisp_types::ConcreteType,
         cranelisp_backend::DropGlueArtifact,
@@ -124,7 +136,7 @@ fn binding_first_slot(binding: &Binding<crate::code::Code>) -> Option<usize> {
     }
 }
 
-fn callable_target_owner(target: &CallableTarget) -> Option<&cranelisp_types::FQSymbol> {
+pub(crate) fn callable_target_owner(target: &CallableTarget) -> Option<&cranelisp_types::FQSymbol> {
     match target {
         CallableTarget::Binding(owner)
         | CallableTarget::OverloadArm { owner, .. }
@@ -1319,10 +1331,13 @@ fn plan_staging_commit_inner(
     refuse_failed_dependency_target(shared, module, &staging, cycle_check)?;
     refuse_publication_cycle(shared, module, &staging, cycle_check)?;
 
+    let unpublished = shared.scheduler.unpublished_snapshot();
     let tables = dashmap::DashMap::new();
     for row in symbol_tables.iter() {
         tables.insert(row.key().clone(), row.value().clone());
     }
+    #[cfg(test)]
+    run_after_planning_table_copy();
     let declared = shared.declared_exports.get(module).map(|d| d.clone());
     let Some(mut candidate) = tables.get_mut(module) else {
         return Err(CranelispError::ModuleError {
@@ -1372,7 +1387,8 @@ fn plan_staging_commit_inner(
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         })?;
     drop(candidate);
-    let batch = match covered_batch(&tables, module, derive_codegen_batch(&staging), shared) {
+    let targets = derive_codegen_batch(&staging);
+    let batch = match covered_batch(&tables, module, targets, &unpublished, shared) {
         Covered::Covered(batch) => batch,
         Covered::Unpublished(member) => return Ok(Err(UnpublishedMember(member))),
     };
@@ -1386,13 +1402,49 @@ fn plan_staging_commit_inner(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test action run once on the planning thread just after the live
+    /// tables are copied, to publish a member inside the planning window.
+    pub(crate) static AFTER_PLANNING_TABLE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test action every priority worker runs with the module it is about to
+/// typecheck, before the work starts, so a row can hold one module in flight.
+/// Process-wide, because the work runs on a pool thread.
+#[cfg(test)]
+pub(crate) static BEFORE_TYPECHECK_WORK: std::sync::Mutex<
+    Option<std::sync::Arc<dyn Fn(&ModuleFullPath) + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_before_typecheck_work(module: &ModuleFullPath) {
+    let action = BEFORE_TYPECHECK_WORK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(action) = action {
+        action(module);
+    }
+}
+
+#[cfg(test)]
+fn run_after_planning_table_copy() {
+    if let Some(action) = AFTER_PLANNING_TABLE_COPY.with(|hook| hook.borrow_mut().take()) {
+        action();
+    }
+}
+
 /// The covered sets of `module`'s batch in a prepared view
 /// (`design/int/int.md` §7.6.4). An unpublished prelude is read as it stands:
-/// waiting on it here could deadlock.
+/// waiting on it here could deadlock. A member counts as published only if
+/// it had published when `view` was copied (`unpublished`, taken first).
 fn covered_batch(
     view: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     module: &ModuleFullPath,
     targets: Vec<CallableTarget>,
+    unpublished: &crate::scheduler::UnpublishedSnapshot,
     shared: &crate::session_v4::SharedState,
 ) -> Covered<CoveredBatch> {
     CoveredBatch::derive(
@@ -1401,7 +1453,7 @@ fn covered_batch(
         view,
         &shared.prelude_fallback,
         UnpublishedPrelude::ReadAsItStands,
-        |member| shared.scheduler.has_published(member),
+        |member| unpublished.has_published(&shared.scheduler, member),
     )
 }
 
@@ -1890,9 +1942,8 @@ fn refuse_unstaged_codegen_targets(
 ///    trait). `compile_to_module` writes `code: Some(_)` onto each
 ///    `ModuleEntry::Def`. This function mirrors the finalised pointer into
 ///    the GOT slot and retains the `Arc<Jit>` on `SharedState.kept_jits`.
-/// 5. Routes per-symbol `FunctionArtifacts` from `CompilationResult.artifacts`
-///    into `SharedState.introspection` keyed by `FQSymbol` (`pipeline-v4.md`
-///    §9.6).
+/// 5. Records each installed target's `FunctionArtifacts` through the one
+///    code-facts writer (`design/int/int.md` §4.3.1).
 /// 6. Notifies the scheduler per compiled symbol.
 ///
 /// The JIT is wrapped in `Arc<Jit>` so a single compile call producing N
@@ -1943,8 +1994,7 @@ pub fn inline_jit_codegen_for_names(
     // 4. Unified codegen entry — S75 5-arg shape (BC §3 invariant 3).
     //    `compile_to_module` writes the GOT slot internally for each compiled
     //    name (D41 #2) and finalises definitions via the `CodeFinalizer`
-    //    trait. It returns batch-level `CompilationArtifacts` (clif_ir,
-    //    code_size, compile_duration) for introspection.
+    //    trait. It returns each target's own `FunctionArtifacts`.
     // FIXME 0325: capture the CLIF-IR text only when introspection is live.
     // The presence of the introspection map IS the mode discriminator (REPL /
     // trace → Some; `--run`/`--link` batch → None — pipeline-v4 §1, Decision
@@ -1978,6 +2028,7 @@ pub fn inline_jit_codegen_for_names(
     //    The GOT slot is already populated by `compile_to_module` (backend's
     //    own write); int's only job is lifecycle-owner installation +
     //    redefinition observability.
+    let mut installed = Vec::with_capacity(targets.len());
     for target in targets {
         let prior_ptr: Option<*const u8> = read_got_addr(tc_modules, module, target);
 
@@ -2011,6 +2062,7 @@ pub fn inline_jit_codegen_for_names(
                 location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
             }
         })?;
+        installed.push(crate::code_facts::BodyMovement::in_place(target));
         if let Some(prior) = prior_ptr {
             let new_ptr = st.got.load_slot(slot);
             drop(st);
@@ -2020,18 +2072,8 @@ pub fn inline_jit_codegen_for_names(
         }
     }
 
-    // 7. Route batch-level artifacts into introspection (REPL-only). The S75
-    //    `CompilationArtifacts` is batch-grained (concatenated clif_ir +
-    //    summed code_size); attribute it to each compiled name. Per-symbol
-    //    disasm is on-demand via `cranelisp_backend::produce_disasm` (the
-    //    `/disasm` handler reads it lazily).
-    if let Some(intr_map) = introspection {
-        for owner in targets.iter().filter_map(callable_target_owner) {
-            let mut entry = intr_map.entry(owner.clone()).or_default();
-            entry.clif_ir = Some(result.clif_ir.clone());
-            entry.code_size = Some(result.code_size);
-        }
-    }
+    // 7. Record each installed target's own piece (REPL-only).
+    crate::code_facts::record_installed_code(introspection, installed, result.functions);
 
     Ok(())
 }
@@ -2075,10 +2117,14 @@ where
     ) -> Result<cranelisp_backend::CompilationArtifacts, CranelispError>,
 {
     publish_prepared_generation_with(processed, shared, capture_clif, compile)?;
-    processed.install_published_records(shared.introspection.as_ref(), &shared.definition_origins);
+    processed.install_published_records(shared.introspection.as_ref());
     Ok(())
 }
 
+/// Publish the cluster's prepared generation (`design/int/s125-binary-clean.md`
+/// §6.3). The target module's write guard is held from the slot snapshot
+/// until the canonical slab returns to the live table; steps 1 to 3 run under
+/// it and step 4 after it is released.
 #[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
 fn publish_prepared_generation_with<Compile>(
     processed: &mut crate::cluster::ProcessedCluster,
@@ -2103,7 +2149,7 @@ where
     // guard. Its GOT data symbols therefore name the canonical session slabs,
     // including dependency-module slabs. The target slab itself is moved into
     // the prepared target table below without changing its base address.
-    let mut jit = if prepared.batch.targets().is_empty() {
+    let jit = if prepared.batch.targets().is_empty() {
         None
     } else {
         Some(build_session_jit(&shared.symbol_tables)?)
@@ -2118,46 +2164,96 @@ where
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         });
     };
+    let snapshots = snapshot_prepared_slots(&prepared, &live)?;
+    let compiled =
+        compile_under_swapped_slab(&prepared, &mut live, &snapshots, jit, capture_clif, compile)?;
+    let PreparedCommit {
+        module,
+        staging,
+        decisions,
+        tables,
+        batch,
+        unresolved_dispatch,
+    } = prepared;
+    let slot_words = publish_and_retain(
+        shared,
+        &mut live,
+        PublicationInputs {
+            module: &module,
+            staging,
+            decisions: &decisions,
+            tables: &tables,
+        },
+        &snapshots,
+        compiled.as_ref(),
+    )?;
+    drop(live);
 
-    // Resolve every backend member to its final prepared slot before codegen.
-    // Snapshot that cell from the canonical slab: reused cells carry the old
-    // pointer, while fresh cells are null. The snapshots are the compensation
-    // set if compiled publication later refuses.
-    let mut got_snapshots = Vec::new();
-    {
-        let table =
-            prepared
-                .tables
-                .get(&prepared.module)
-                .ok_or_else(|| CranelispError::ModuleError {
-                    message: format!("prepared module '{}' disappeared", prepared.module),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                })?;
-        for target in prepared.batch.targets() {
-            let Some(arm) = table.callable_target(target) else {
-                return Err(CranelispError::ModuleError {
-                    message: format!("prepared target '{target:?}' is missing or not executable"),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                });
-            };
-            let slot = match &arm.life {
-                Life::Concrete {
-                    slot,
-                    realization: Realization::Body { .. },
-                    ..
-                } => slot.index(),
-                _ => {
-                    return Err(CranelispError::ModuleError {
-                        message: format!("prepared target '{target:?}' has no concrete body slot"),
-                        location: ErrorLocation::from_span(Span::SYNTHETIC),
-                    });
-                }
-            };
-            got_snapshots.push((target.clone(), slot, live.got.load_slot(slot) as usize));
-        }
+    record_publication(
+        shared,
+        processed,
+        PublishedGeneration {
+            module,
+            tables,
+            batch,
+            unresolved_dispatch,
+            compiled,
+            slot_words,
+        },
+    );
+    Ok(())
+}
+
+/// Step 1's snapshots: the compensation set for a failed or refused
+/// publication, and each staged target's prior slot word for GOT tracing.
+struct PreparedSlotSnapshots {
+    /// Each batch target's concrete body slot and its current GOT word.
+    got: Vec<(CallableTarget, usize, usize)>,
+    /// Each staged target's slot and the word it held before publication.
+    prior: std::collections::HashMap<CallableTarget, (usize, *const u8)>,
+}
+
+/// Step 1: snapshot the slots. Every backend member is resolved to its final
+/// prepared slot before codegen, and that cell is read from the canonical
+/// slab: a reused cell carries the old pointer, a fresh one is null. Every
+/// batch target must be a concrete body.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+fn snapshot_prepared_slots(
+    prepared: &PreparedCommit,
+    live: &crate::code::SessionSymbolTable,
+) -> Result<PreparedSlotSnapshots, CranelispError> {
+    let table = prepared
+        .tables
+        .get(&prepared.module)
+        .ok_or_else(|| prepared_module_disappeared(&prepared.module))?;
+    let mut got = Vec::new();
+    for target in prepared.batch.targets() {
+        let Some(arm) = table.callable_target(target) else {
+            return Err(CranelispError::ModuleError {
+                message: format!("prepared target '{target:?}' is missing or not executable"),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            });
+        };
+        let Life::Concrete {
+            slot,
+            realization: Realization::Body { .. },
+            ..
+        } = &arm.life
+        else {
+            return Err(CranelispError::ModuleError {
+                message: format!("prepared target '{target:?}' has no concrete body slot"),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            });
+        };
+        got.push((
+            target.clone(),
+            slot.index(),
+            live.got.load_slot(slot.index()) as usize,
+        ));
     }
+    drop(table);
 
-    let prior_ptrs: std::collections::HashMap<_, _> = prepared
+    let prior = prepared
         .staging
         .codegen_targets()
         .filter_map(|(target, arm)| {
@@ -2165,7 +2261,7 @@ where
                 Life::Concrete { slot, .. } => slot.index(),
                 _ => return None,
             };
-            let ptr = got_snapshots
+            let ptr = got
                 .iter()
                 .find(|(snapshot_target, snapshot_slot, _)| {
                     snapshot_target == &target && *snapshot_slot == slot
@@ -2175,52 +2271,102 @@ where
             Some((target, (slot, ptr)))
         })
         .collect();
+    Ok(PreparedSlotSnapshots { got, prior })
+}
 
-    // Backend must patch the canonical slab only after it has finalized the
-    // complete batch, while this writer guard prevents a macro reader from
-    // pairing the old binding/owner with a new reused-slot pointer. Moving the
-    // slab preserves its base address, so code emitted by `jit` continues to
-    // name the same cells after it is moved back into `live`.
-    if jit.is_some() {
-        let mut table = prepared.tables.get_mut(&prepared.module).ok_or_else(|| {
-            CranelispError::ModuleError {
-                message: format!("prepared module '{}' disappeared", prepared.module),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            }
-        })?;
+/// Step 2: compile under the swapped slab. The canonical slab moves into the
+/// prepared table and `compile` runs on `jit`; a compile failure restores
+/// every snapshotted slot and returns the slab before it returns. `None` is
+/// an empty batch.
+///
+/// Backend patches the canonical slab only after it has finalized the
+/// complete batch, while the caller's write guard prevents a macro reader
+/// from pairing the old binding and owner with a new reused-slot pointer.
+/// Moving the slab preserves its base address, so code emitted by `jit`
+/// continues to name the same cells after it moves back into `live`.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+fn compile_under_swapped_slab<Compile>(
+    prepared: &PreparedCommit,
+    live: &mut crate::code::SessionSymbolTable,
+    snapshots: &PreparedSlotSnapshots,
+    jit: Option<cranelisp_backend::jit::Jit>,
+    capture_clif: bool,
+    compile: Compile,
+) -> Result<Option<PreparedCompilation>, CranelispError>
+where
+    Compile: FnOnce(
+        &PreparedCommit,
+        &mut cranelisp_backend::jit::Jit,
+        bool,
+    ) -> Result<cranelisp_backend::CompilationArtifacts, CranelispError>,
+{
+    let Some(mut jit) = jit else {
+        return Ok(None);
+    };
+    {
+        let mut table = prepared
+            .tables
+            .get_mut(&prepared.module)
+            .ok_or_else(|| prepared_module_disappeared(&prepared.module))?;
         std::mem::swap(&mut live.got, &mut table.got);
     }
-
-    let compiled = if let Some(mut jit) = jit.take() {
-        let result = compile(&prepared, &mut jit, capture_clif);
-        let artifacts = match result {
-            Ok(artifacts) => artifacts,
-            Err(error) => {
-                restore_prepared_got(
-                    &prepared.module,
-                    &prepared.tables,
-                    &mut live,
-                    &got_snapshots,
-                )?;
-                return Err(error);
-            }
-        };
-        #[allow(clippy::arc_with_non_send_sync)]
-        let jit = std::sync::Arc::new(jit);
-        Some(PreparedCompilation {
-            jit,
-            clif_ir: artifacts.clif_ir,
-            code_size: artifacts.code_size,
-            drop_glues: artifacts.drop_glues,
-        })
-    } else {
-        None
+    let artifacts = match compile(prepared, &mut jit, capture_clif) {
+        Ok(artifacts) => artifacts,
+        Err(error) => {
+            restore_prepared_got(&prepared.module, &prepared.tables, live, &snapshots.got)?;
+            return Err(error);
+        }
     };
+    #[allow(clippy::arc_with_non_send_sync)]
+    let jit = std::sync::Arc::new(jit);
+    Ok(Some(PreparedCompilation {
+        jit,
+        functions: artifacts.functions,
+        drop_glues: artifacts.drop_glues,
+    }))
+}
+
+/// What step 3 consumes from the prepared commit.
+struct PublicationInputs<'p> {
+    module: &'p ModuleFullPath,
+    staging: crate::code::SessionSymbolTable,
+    decisions: &'p [StagedPublicationDecision],
+    tables: &'p dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+}
+
+/// One published body's slot words, read under the write guard for GOT
+/// tracing after it is released.
+struct PublishedSlotWords {
+    symbol: Symbol,
+    /// The targets this body movement displaced and installed.
+    movement: crate::code_facts::BodyMovement,
+    /// The slot and word the body's prior target held before publication.
+    prior: Option<(usize, *const u8)>,
+    /// The slot the body published to and the word it holds now.
+    published: Option<(usize, *const u8)>,
+}
+
+/// Step 3: publish and retain. On refusal the compiled owners are retained
+/// and the slots restored; on success every displaced owner enters the
+/// retention pool. Either way the canonical slab is back in the live table
+/// before the caller releases the guard, and no displaced owner is dropped.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+fn publish_and_retain(
+    shared: &crate::session_v4::SharedState,
+    live: &mut crate::code::SessionSymbolTable,
+    inputs: PublicationInputs<'_>,
+    snapshots: &PreparedSlotSnapshots,
+    compiled: Option<&PreparedCompilation>,
+) -> Result<Vec<PublishedSlotWords>, CranelispError> {
+    let PublicationInputs {
+        module,
+        staging,
+        decisions,
+        tables,
+    } = inputs;
     let compiled_owners = compiled
-        .as_ref()
         .map(|compiled| {
-            prepared
-                .staging
+            staging
                 .codegen_targets()
                 .map(|(target, _)| {
                     (
@@ -2232,30 +2378,22 @@ where
         })
         .unwrap_or_default();
 
-    let mut records = match live.publish_compiled_staged(
-        prepared.staging,
-        &prepared.decisions,
-        compiled_owners,
-    ) {
+    let mut records = match live.publish_compiled_staged(staging, decisions, compiled_owners) {
         Ok(records) => records,
         Err(rejection) => {
             let (reason, owners) = rejection.into_parts();
             retain_and_restore_rejected_compilation(
                 shared,
-                &prepared.module,
+                module,
                 owners,
-                &got_snapshots,
-                &prepared
-                    .tables
-                    .get(&prepared.module)
-                    .ok_or_else(|| CranelispError::ModuleError {
-                        message: format!("prepared module '{}' disappeared", prepared.module),
-                        location: ErrorLocation::from_span(Span::SYNTHETIC),
-                    })?
+                &snapshots.got,
+                &tables
+                    .get(module)
+                    .ok_or_else(|| prepared_module_disappeared(module))?
                     .got,
             );
             if compiled.is_some() {
-                restore_prepared_got(&prepared.module, &prepared.tables, &mut live, &[])?;
+                restore_prepared_got(module, tables, live, &[])?;
             }
             return Err(CranelispError::ModuleError {
                 message: format!("compiled publication refused: {reason}"),
@@ -2271,7 +2409,7 @@ where
         for body in &mut record.bodies {
             if let Some(owner) = body.displaced_owner.take() {
                 retained.push(crate::redefine::RetainedCode::frozen(
-                    &prepared.module,
+                    module,
                     &record.symbol,
                     body.prior_slot.map(|slot| slot.index()),
                     owner,
@@ -2284,97 +2422,141 @@ where
         // The canonical slab returns to the now-published live table before the
         // write guard is released. The prepared table receives the temporary
         // empty slab and can be dropped without invalidating emitted GOT bases.
-        restore_prepared_got(&prepared.module, &prepared.tables, &mut live, &[])?;
+        restore_prepared_got(module, tables, live, &[])?;
     }
-    let trace_facts: Vec<_> = records
+    Ok(records
         .iter()
         .flat_map(|record| {
-            record.bodies.iter().map(|body| {
-                let prior = body
+            record.bodies.iter().map(|body| PublishedSlotWords {
+                symbol: record.symbol.clone(),
+                movement: crate::code_facts::BodyMovement {
+                    displaced: body.prior_target.clone(),
+                    installed: body.published_target.clone(),
+                },
+                prior: body
                     .prior_target
                     .as_ref()
-                    .and_then(|target| prior_ptrs.get(target))
-                    .map(|(slot, ptr)| (*slot, *ptr));
-                let published = body
+                    .and_then(|target| snapshots.prior.get(target))
+                    .copied(),
+                published: body
                     .published_slot
-                    .map(|slot| (slot.index(), live.got.load_slot(slot.index())));
-                (record.symbol.clone(), prior, published)
+                    .map(|slot| (slot.index(), live.got.load_slot(slot.index()))),
             })
         })
-        .collect();
-    drop(live);
+        .collect())
+}
 
-    for (name, prior, published) in trace_facts {
-        if let (Some((old_slot, _)), Some((new_slot, _))) = (prior, published)
-            && old_slot != new_slot
-        {
-            crate::got_trace::emit_slot_freeze(&prepared.module, &name, old_slot, new_slot);
-        }
-        if let (Some((old_slot, prior_ptr)), Some((_, new_ptr))) = (prior, published)
-            && !prior_ptr.is_null()
-        {
-            crate::got_trace::emit_redefinition(
-                &prepared.module,
-                &name,
-                old_slot,
-                new_ptr,
-                prior_ptr,
-            );
-        }
-    }
-    if let Some(compiled) = compiled {
-        let owner = crate::code::Code::jit(std::sync::Arc::clone(&compiled.jit));
-        for (ty, artifact) in compiled.drop_glues {
-            shared.fresh_jit_drop_glues.insert(
-                (prepared.module.clone(), ty),
-                FreshJitDropGlue {
-                    artifact,
-                    owner: owner.clone(),
-                },
-            );
-        }
-        if let Some(introspection) = shared.introspection.as_ref() {
-            let names: std::collections::BTreeSet<_> = prepared
-                .batch
-                .targets()
-                .iter()
-                .filter_map(callable_target_owner)
-                .map(|owner| owner.symbol.clone())
-                .collect();
-            for name in names {
-                let fq = cranelisp_types::FQSymbol {
-                    module: prepared.module.clone(),
-                    symbol: name,
-                };
-                let mut record = introspection.entry(fq).or_default();
-                record.clif_ir = Some(compiled.clif_ir.clone());
-                record.code_size = Some(compiled.code_size);
-            }
-        }
-    }
+/// What step 4 records, handed on once the write guard is released.
+struct PublishedGeneration {
+    module: ModuleFullPath,
+    tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    batch: CoveredBatch,
+    unresolved_dispatch: Vec<cranelisp_typecheck::UnresolvedDispatchSite>,
+    compiled: Option<PreparedCompilation>,
+    slot_words: Vec<PublishedSlotWords>,
+}
+
+/// Step 4: record what was published, after the write guard is released:
+/// GOT trace events, the fresh-JIT drop-glue rows, each owner's compiled
+/// pieces (`design/int/int.md` §4.3.1),
+/// unresolved dispatch, the owed trace targets (§6.2 item 2) and the
+/// codegen notification.
+fn record_publication(
+    shared: &crate::session_v4::SharedState,
+    processed: &mut crate::cluster::ProcessedCluster,
+    generation: PublishedGeneration,
+) {
+    let PublishedGeneration {
+        module,
+        tables,
+        batch,
+        unresolved_dispatch,
+        compiled,
+        slot_words,
+    } = generation;
+    trace_published_slots(&module, &slot_words);
+    let movements = slot_words.into_iter().map(|words| words.movement).collect();
+    let names: std::collections::BTreeSet<Symbol> = batch
+        .targets()
+        .iter()
+        .filter_map(callable_target_owner)
+        .map(|owner| owner.symbol.clone())
+        .collect();
+    let functions = compiled
+        .map(|compiled| record_drop_glues(shared, &module, compiled))
+        .unwrap_or_default();
+    crate::code_facts::record_installed_code(shared.introspection.as_ref(), movements, functions);
     shared
         .typecheck_products
-        .entry(prepared.module.clone())
+        .entry(module.clone())
         .or_insert_with(|| crate::session_v4::TypecheckProduct {
             file_path: None,
             source_text: None,
             unresolved_dispatch: Vec::new(),
         })
-        .unresolved_dispatch = prepared.unresolved_dispatch;
-    let notification_names = prepared
-        .batch
-        .targets()
-        .iter()
-        .filter_map(callable_target_owner)
-        .map(|owner| owner.symbol.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    processed.pending_codegen_notification = Some((prepared.module.clone(), notification_names));
-    Ok(())
+        .unresolved_dispatch = unresolved_dispatch;
+    // The batch and the prepared tables are unchanged by publication, so the
+    // owed targets read here are those the batch published.
+    let owed = crate::trace_recompile::owed_targets(&module, &batch, &tables);
+    shared
+        .owed_trace_recompiles
+        .settle(&module, batch.targets(), owed);
+    processed.pending_codegen_notification = Some((module, names.into_iter().collect()));
 }
 
-fn restore_prepared_got(
+fn trace_published_slots(module: &ModuleFullPath, slot_words: &[PublishedSlotWords]) {
+    for PublishedSlotWords {
+        symbol,
+        prior,
+        published,
+        ..
+    } in slot_words
+    {
+        let (prior, published) = (*prior, *published);
+        if let (Some((old_slot, _)), Some((new_slot, _))) = (prior, published)
+            && old_slot != new_slot
+        {
+            crate::got_trace::emit_slot_freeze(module, symbol, old_slot, new_slot);
+        }
+        if let (Some((old_slot, prior_ptr)), Some((_, new_ptr))) = (prior, published)
+            && !prior_ptr.is_null()
+        {
+            crate::got_trace::emit_redefinition(module, symbol, old_slot, new_ptr, prior_ptr);
+        }
+    }
+}
+
+/// Insert one `{artifact, owner}` drop-glue row per type, returning the
+/// compile's per-target artifacts.
+fn record_drop_glues(
+    shared: &crate::session_v4::SharedState,
+    module: &ModuleFullPath,
+    compiled: PreparedCompilation,
+) -> std::collections::HashMap<CallableTarget, cranelisp_backend::FunctionArtifacts> {
+    let owner = crate::code::Code::jit(std::sync::Arc::clone(&compiled.jit));
+    for (ty, artifact) in compiled.drop_glues {
+        shared.fresh_jit_drop_glues.insert(
+            (module.clone(), ty),
+            FreshJitDropGlue {
+                artifact,
+                owner: owner.clone(),
+            },
+        );
+    }
+    compiled.functions
+}
+
+fn prepared_module_disappeared(module: &ModuleFullPath) -> CranelispError {
+    CranelispError::ModuleError {
+        message: format!("prepared module '{module}' disappeared"),
+        location: ErrorLocation::from_span(Span::SYNTHETIC),
+    }
+}
+
+/// Write each of `snapshots`' words into `module`'s slab in `tables`, then
+/// swap that slab back into `live`: the canonical slab returns, and `tables`
+/// keeps the empty one it lent.
+pub(crate) fn restore_prepared_got(
     module: &ModuleFullPath,
     tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     live: &mut crate::code::SessionSymbolTable,
@@ -3022,6 +3204,8 @@ pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
                 // (no notification ever fires) → a hang, not an error+exit.
                 // Catch the unwind, convert it to a module failure, and notify
                 // so `wait_inmem_complete_blocking` returns `ModuleFailed`.
+                #[cfg(test)]
+                run_before_typecheck_work(&module);
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     handle_typecheck_work_shared(shared, &module, &continuation, generation_started)
                 }));

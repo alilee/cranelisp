@@ -188,6 +188,23 @@ impl ModulePool {
     pub(crate) fn is_terminal_typecheck(self) -> bool {
         matches!(self, ModulePool::TypecheckDone | ModulePool::Complete)
     }
+
+    /// Whether a module in this pool is a load in flight, which can still run
+    /// compiled code, such as its declared children's macro clauses, for its
+    /// current generation (`design/int/int.md` §7.1, *No load in flight*). A
+    /// module leaves the typecheck pools only after it has stopped: a fresh
+    /// one notifies in-memory completion before it turns terminal, and a
+    /// failure ends its attempt. Every pool is named, so a pool added later
+    /// does not compile until it is classified.
+    pub(crate) fn is_in_flight(self) -> bool {
+        match self {
+            ModulePool::TypecheckFirst
+            | ModulePool::TypecheckNext
+            | ModulePool::TypecheckWorking
+            | ModulePool::TypecheckBlocked => true,
+            ModulePool::TypecheckDone | ModulePool::Complete | ModulePool::Failed => false,
+        }
+    }
 }
 
 /// Per-module coordination state tracked by the scheduler.
@@ -325,6 +342,11 @@ pub struct ModuleState {
     /// than requeueing it, because a restored parent has no source left to
     /// process. `None` for every other module.
     awaited_children: Option<Vec<ModuleFullPath>>,
+
+    /// Whether a [`ModuleLoadClaim`] registered this generation and has not
+    /// yet ended it by publication, a fresh queueing or a failure
+    /// (`design/int/int.md` §7.1, *One claim per load*).
+    load_claim_open: bool,
 }
 
 impl ModuleState {
@@ -351,6 +373,7 @@ impl ModuleState {
             cycle_failure: false,
             generation_published: false,
             awaited_children: None,
+            load_claim_open: false,
         }
     }
 
@@ -381,6 +404,7 @@ impl ModuleState {
             cycle_failure: false,
             generation_published: false,
             awaited_children: None,
+            load_claim_open: false,
         }
     }
 
@@ -414,6 +438,7 @@ impl ModuleState {
             cycle_failure: false,
             generation_published: false,
             awaited_children: None,
+            load_claim_open: false,
         }
     }
 
@@ -449,6 +474,46 @@ pub(crate) struct PublicationRead {
     pub(crate) pools: std::collections::HashMap<ModuleFullPath, ModulePool>,
     /// The modules that have reached a terminal typecheck pool this session.
     pub(crate) ever_terminal: HashSet<ModuleFullPath>,
+}
+
+/// The registered modules that had not published at one instant
+/// ([`CompileScheduler::unpublished_snapshot`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UnpublishedSnapshot(HashSet<ModuleFullPath>);
+
+impl UnpublishedSnapshot {
+    /// Whether `member` had published at the snapshot and still has: a
+    /// member reset since then answers as it stands now.
+    pub(crate) fn has_published(
+        &self,
+        scheduler: &CompileScheduler,
+        member: &ModuleFullPath,
+    ) -> bool {
+        !self.0.contains(member) && scheduler.has_published(member)
+    }
+}
+
+/// Which modules were ready for declaration at one instant, taken at the
+/// start of an attempt before it reads any table (`design/int/int.md`
+/// §6.3.2). Only [`CompileScheduler::readiness_observation`] constructs it.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadinessObservation {
+    /// Each registered module, with whether it was ready for declaration.
+    registered: std::collections::HashMap<ModuleFullPath, bool>,
+    /// The modules that had reached a terminal typecheck pool.
+    ever_terminal: HashSet<ModuleFullPath>,
+}
+
+impl ReadinessObservation {
+    /// The scheduler's part of whether `module` was loaded at the
+    /// observation: a registered module was ready for declaration, and an
+    /// untracked one had reached a terminal typecheck.
+    pub(crate) fn was_ready(&self, module: &ModuleFullPath) -> bool {
+        match self.registered.get(module) {
+            Some(ready) => *ready,
+            None => self.ever_terminal.contains(module),
+        }
+    }
 }
 
 /// Ownership of a module's cached-object load.
@@ -543,9 +608,12 @@ pub enum CachedLoadAnswer<'s> {
     Loaded,
     /// The load is held by its restorer or claimed by another caller.
     Pending,
-    /// No load will run: the module is unregistered, has no cached object,
-    /// or has failed, or the scheduler is shutting down.
-    Unavailable,
+    /// There is no cached load: the module is unregistered, fresh, or has no
+    /// cached object.
+    NoCachedLoad,
+    /// The load will never run: it failed, or the scheduler is shutting down.
+    /// The error names the module and why.
+    Refused(SchedulerError),
 }
 
 /// Exclusive ownership of one module's cached-object load, granted only by
@@ -597,10 +665,18 @@ impl Drop for CachedLoadClaim<'_> {
     }
 }
 
-/// Proof that no cached-object load was outstanding or failed when the REPL
-/// last waited (`design/int/int.md` §7.1, *load before execution*). Only
-/// [`CompileScheduler::wait_cached_loads_settled`] constructs it, and every
-/// REPL step that runs compiled code requires it.
+/// Proof that, when the eval thread last waited, no load was in flight that
+/// could still run compiled code: no cached-object load was held, claimable or
+/// claimed, none had failed, and no module sat in a typecheck pool
+/// (`design/int/int.md` §7.1, *No load in flight*). Only
+/// [`CompileScheduler::wait_execution_ready`] constructs it, and every step
+/// that runs compiled code requires it, a REPL turn and the test child's
+/// `prepare` alike, so no such step reaches the program driver while a
+/// priority worker can run a macro clause.
+///
+/// The proof holds until the eval thread registers another load: only the eval
+/// thread registers one, so a step that runs code straight after the wait
+/// keeps it.
 #[derive(Debug)]
 pub struct ExecutionReadiness {
     _private: (),
@@ -617,6 +693,152 @@ pub struct CachedLoadHold<'s> {
 impl Drop for CachedLoadHold<'_> {
     fn drop(&mut self) {
         self.scheduler.release_cached_load(&self.module);
+    }
+}
+
+/// How a load that claims a module will build it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadRoute {
+    /// From source.
+    Fresh,
+    /// From the cache, with an object to load into memory.
+    RestoreWithObject,
+    /// From the cache, with no object (a generic-only module).
+    RestoreWithoutObject,
+}
+
+/// The answer to [`CompileScheduler::claim_module_load`].
+#[derive(Debug)]
+pub(crate) enum LoadClaimAnswer<'s> {
+    /// The caller is the module's one loader.
+    Won(ModuleLoadClaim<'s>),
+    /// The module is already registered: another load owns it, and the
+    /// caller waits on it as on any module in flight.
+    Lost,
+}
+
+/// Exclusive ownership of loading one module, granted only by the scheduler
+/// when the module was not registered (`design/int/int.md` §7.1, *One claim
+/// per load*). The module is registered, claimed and unpublished from the
+/// grant: no table exists for it until the holder installs one.
+///
+/// The claim ends exactly once: it publishes a restore, queues a fresh
+/// typecheck, or fails. Dropping it unended fails the module, so no waiter
+/// on it is stranded.
+#[must_use = "dropping the claim fails the module's load"]
+#[derive(Debug)]
+pub(crate) struct ModuleLoadClaim<'s> {
+    scheduler: &'s CompileScheduler,
+    module: ModuleFullPath,
+    ended: bool,
+}
+
+impl<'s> ModuleLoadClaim<'s> {
+    /// Publish the restored module, whose table the holder has installed:
+    /// its signatures are ready for declaration. Returns the restore's
+    /// remaining obligation, which owns the object-load hold and the
+    /// module's end (`design/int/int.md` §7.1, *A published restore owns its
+    /// end*).
+    pub(crate) fn publish_restored(
+        mut self,
+        symbols: HashSet<Symbol>,
+        declared_children: Vec<ModuleFullPath>,
+    ) -> PublishedRestore<'s> {
+        self.ended = true;
+        let hold = self
+            .scheduler
+            .publish_restored_claim(&self.module, symbols, declared_children);
+        PublishedRestore {
+            scheduler: self.scheduler,
+            module: self.module.clone(),
+            hold,
+            ended: false,
+        }
+    }
+
+    /// Queue the module for a typecheck from `sexps`, its source.
+    pub(crate) fn register_fresh(mut self, sexps: std::sync::Arc<[Sexp]>, delays_other: bool) {
+        self.ended = true;
+        self.scheduler.queue_fresh_claim(
+            &self.module,
+            SourceContinuation::source(sexps),
+            delays_other,
+        );
+    }
+
+    /// The load failed with `error`.
+    pub(crate) fn fail(mut self, error: CranelispError) {
+        self.ended = true;
+        self.scheduler.fail_load_claim(&self.module, error);
+    }
+}
+
+impl Drop for ModuleLoadClaim<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let error = CranelispError::ModuleError {
+                message: format!(
+                    "the load of module '{}' was abandoned before it completed",
+                    self.module
+                ),
+                location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+            };
+            self.scheduler.fail_load_claim(&self.module, error);
+        }
+    }
+}
+
+/// A published restore's remaining obligation: its object-load hold and the
+/// module's end (`design/int/int.md` §7.1, *A published restore owns its
+/// end*). From the won claim to the restore's end exactly one value owns the
+/// module's outcome; publication passes it from the claim to this value.
+///
+/// The walk borrows it, and the restore ends it by value with the walk's
+/// result. Dropping it unended, including while unwinding out of the walk,
+/// fails the module through the scheduler's failure path and then releases
+/// the hold, so the load is never claimable against a missing table.
+#[must_use = "dropping the restore unended fails the module"]
+pub(crate) struct PublishedRestore<'s> {
+    scheduler: &'s CompileScheduler,
+    module: ModuleFullPath,
+    hold: Option<CachedLoadHold<'s>>,
+    ended: bool,
+}
+
+impl<'s> PublishedRestore<'s> {
+    /// End the restore with its walk's result (`design/int/int.md` §6.11,
+    /// *A restored parent*). Returns the object-load hold, for a restore with
+    /// an object, which releases the load when dropped: after the end, so a
+    /// failed walk fails the module before its load could become claimable.
+    #[must_use = "dropping the hold releases the object load at once"]
+    pub(crate) fn end(mut self, walk: &Result<(), CranelispError>) -> Option<CachedLoadHold<'s>> {
+        self.ended = true;
+        self.scheduler.finish_restore(&self.module, walk);
+        self.hold.take()
+    }
+
+    /// Detach the hold without ending the restore, for scheduler tests that
+    /// drive [`CompileScheduler::end_restore`] themselves.
+    #[cfg(test)]
+    fn into_unended_hold(mut self) -> Option<CachedLoadHold<'s>> {
+        self.ended = true;
+        self.hold.take()
+    }
+}
+
+impl Drop for PublishedRestore<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let abandoned = CranelispError::ModuleError {
+                message: format!(
+                    "the restore of module '{}' was abandoned before it ended",
+                    self.module
+                ),
+                location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+            };
+            self.scheduler.finish_restore(&self.module, &Err(abandoned));
+        }
+        // `hold`, a field, drops after this body: the module fails first.
     }
 }
 
@@ -688,6 +910,18 @@ struct SchedulerState {
     /// an unpublished member stops rather than holds.
     objects_awaited: bool,
 
+    /// How many calls to [`CompileScheduler::claim_or_await_cached_load`]
+    /// have parked at least once, so a test can tell that a waiter is parked
+    /// without a timeout.
+    #[cfg(test)]
+    claim_waits_parked: usize,
+
+    /// How many calls to [`CompileScheduler::wait_execution_ready`] have
+    /// parked at least once, so a test can make a transition only after its
+    /// wait is parked.
+    #[cfg(test)]
+    execution_waits_parked: usize,
+
     shutdown: bool,
 }
 
@@ -702,6 +936,10 @@ impl SchedulerState {
             ever_terminal: HashSet::new(),
             settled_restorations: Vec::new(),
             objects_awaited: false,
+            #[cfg(test)]
+            claim_waits_parked: 0,
+            #[cfg(test)]
+            execution_waits_parked: 0,
             shutdown: false,
         }
     }
@@ -860,19 +1098,39 @@ impl CompileScheduler {
         self.priority_work_available.notify_all();
     }
 
-    /// Register a module loaded from cache, with type info available but
-    /// in-memory code not yet loaded. Object codegen is pre-satisfied.
-    /// It is published, and turns terminal after its walk and its
-    /// `declared_children`, from [`Self::end_restore`].
-    /// Satisfies any pending typecheck waiters on this module's symbols.
-    ///
-    /// The object load is held until the returned hold drops
-    /// (`design/int/int.md` §7.1, *restore before load*). `None` means the
-    /// module was already registered, so this call placed no hold.
-    #[must_use = "dropping the hold releases the object load at once"]
-    pub fn register_module_cached(
+    /// Claim `module`'s load, the one entry every load route takes before
+    /// it creates or installs a table for the module (`design/int/int.md`
+    /// §7.1, *One claim per load*). Under the scheduler lock, registers the
+    /// module as claimed and unpublished, with its object load held for a
+    /// restore with an object, if and only if it is not registered.
+    pub(crate) fn claim_module_load(
         &self,
-        module: ModuleFullPath,
+        module: &ModuleFullPath,
+        route: LoadRoute,
+    ) -> LoadClaimAnswer<'_> {
+        let mut state = self.lock();
+        if state.modules.contains_key(module) {
+            return LoadClaimAnswer::Lost;
+        }
+        let mut ms = ModuleState::new(ModulePool::TypecheckWorking, None);
+        ms.load_claim_open = true;
+        if route == LoadRoute::RestoreWithObject {
+            ms.cached_object_load = CachedObjectLoad::Held;
+        }
+        state.modules.insert(module.clone(), ms);
+        LoadClaimAnswer::Won(ModuleLoadClaim {
+            scheduler: self,
+            module: module.clone(),
+            ended: false,
+        })
+    }
+
+    /// Publish a claimed restore ([`ModuleLoadClaim::publish_restored`]):
+    /// the module enters its restored pool with the waiters that gathered
+    /// on the claim, and every waiter its publication satisfies is released.
+    fn publish_restored_claim(
+        &self,
+        module: &ModuleFullPath,
         symbols: HashSet<Symbol>,
         declared_children: Vec<ModuleFullPath>,
     ) -> Option<CachedLoadHold<'_>> {
@@ -881,43 +1139,117 @@ impl CompileScheduler {
             module.as_ref(),
         );
         let mut state = self.lock();
-
-        // Idempotency guard (F-1): if the module is already registered
-        // (e.g., another worker registered it via register_module or a
-        // concurrent cache-hit load), skip to avoid overwriting state.
-        if state.modules.contains_key(&module) {
-            return None;
-        }
-
-        let mut ms = ModuleState::new_cached(symbols.clone());
-        ms.cached_object_load = CachedObjectLoad::Held;
+        let claimed = state
+            .modules
+            .get_mut(module)
+            .filter(|ms| ms.load_claim_open)?;
+        let has_object = claimed.cached_object_load == CachedObjectLoad::Held;
+        let waiters = std::mem::take(&mut claimed.waiters);
+        let mut ms = if has_object {
+            let mut ms = ModuleState::new_cached(symbols.clone());
+            ms.cached_object_load = CachedObjectLoad::Held;
+            ms
+        } else {
+            ModuleState::new_cached_no_object(symbols.clone())
+        };
+        ms.waiters = waiters;
         state.modules.insert(module.clone(), ms);
         state.cached_modules.insert(module.clone());
-        Self::enter_restored_locked(&mut state, &module, declared_children);
+        Self::enter_restored_locked(&mut state, module, declared_children);
 
-        // Satisfy any pending typecheck waiters on symbols from this module.
-        Self::satisfy_typecheck_waiters_for_all_symbols_locked(&mut state, &module, &symbols);
+        Self::satisfy_typecheck_waiters_for_all_symbols_locked(&mut state, module, &symbols);
+        Self::release_declaration_waiters_locked(&mut state, module);
+        if !has_object {
+            // Already in memory: satisfy any codegen waiters and run the
+            // completion transition so a `wait_*_inmem_complete` caller wakes.
+            Self::satisfy_codegen_waiters_batch_locked(&mut state, module, &[]);
+            Self::try_complete_locked(&mut state, module);
+        }
 
-        // Wake BOTH worker classes. Nice workers get the new TypecheckDone
-        // module (already object_done for cached, but wake for consistency).
-        // Priority workers MUST also be woken: a cache-restored module enters
-        // with `inmem_done == false` and its in-memory `.o` load is a Level-4
-        // `JitCodegen` priority work item (`try_take_work_locked`); and the
-        // `satisfy_typecheck_waiters` sweep above may have requeued blocked
-        // waiter modules into `typecheck_first`/`typecheck_next` via
-        // `try_unblock_locked`. Both are priority work — signalling only
-        // `object_work_available` leaves a priority worker parked and the
-        // queued work undrained (lost wakeup → a `wait_*_inmem_complete`
-        // caller parks on `completion` forever). The guarded-condvar discipline
-        // requires every state mutation that enqueues priority work to signal
-        // `priority_work_available` under the established lock order.
+        // Priority workers must wake as well as nice workers: the object load
+        // is Level-4 priority work once released, and the waiter sweeps above
+        // may have requeued blocked modules (lost wakeup otherwise).
+        drop(state);
+        self.notify_settled();
+        has_object.then(|| CachedLoadHold {
+            scheduler: self,
+            module: module.clone(),
+        })
+    }
+
+    /// Queue a claimed module for a typecheck from `continuation`
+    /// ([`ModuleLoadClaim::register_fresh`]). The waiters that gathered on the
+    /// claim stay and are released at its publication.
+    fn queue_fresh_claim(
+        &self,
+        module: &ModuleFullPath,
+        continuation: SourceContinuation,
+        delays_other: bool,
+    ) {
+        observability::record_module_event(
+            SchedulerTraceTag::RegisterModuleRegister,
+            module.as_ref(),
+        );
+        let mut state = self.lock();
+        let Some(ms) = state
+            .modules
+            .get_mut(module)
+            .filter(|ms| ms.load_claim_open)
+        else {
+            return;
+        };
+        ms.load_claim_open = false;
+        ms.cached_object_load = CachedObjectLoad::Absent;
+        ms.continuation = Some(continuation);
+        let pool = if delays_other {
+            ModulePool::TypecheckFirst
+        } else {
+            ModulePool::TypecheckNext
+        };
+        Self::set_pool_locked(&mut state, module, pool);
+        if delays_other {
+            state.typecheck_first.push_back(module.clone());
+        } else {
+            state.typecheck_next.push_back(module.clone());
+        }
+        // `completion` too: a restore claim converted to a fresh load no
+        // longer holds an object load the execution wait is parked on.
         drop(state);
         self.priority_work_available.notify_all();
-        self.object_work_available.notify_all();
-        Some(CachedLoadHold {
-            scheduler: self,
-            module,
-        })
+        self.completion.notify_all();
+    }
+
+    /// End a claim as failed, unless something has already ended it.
+    fn fail_load_claim(&self, module: &ModuleFullPath, error: CranelispError) {
+        let mut state = self.lock();
+        if !state
+            .modules
+            .get(module)
+            .is_some_and(|ms| ms.load_claim_open)
+        {
+            return;
+        }
+        Self::notify_module_failed_locked(&mut state, module, error);
+        drop(state);
+        self.notify_settled();
+    }
+
+    /// Register a module restored from cache with its object load held, as
+    /// one claimed restore published at once.
+    #[cfg(test)]
+    #[must_use = "dropping the hold releases the object load at once"]
+    pub fn register_module_cached(
+        &self,
+        module: ModuleFullPath,
+        symbols: HashSet<Symbol>,
+        declared_children: Vec<ModuleFullPath>,
+    ) -> Option<CachedLoadHold<'_>> {
+        match self.claim_module_load(&module, LoadRoute::RestoreWithObject) {
+            LoadClaimAnswer::Won(claim) => claim
+                .publish_restored(symbols, declared_children)
+                .into_unended_hold(),
+            LoadClaimAnswer::Lost => None,
+        }
     }
 
     /// Lift the restorer's hold on a cached object load. Wakes priority
@@ -944,14 +1276,15 @@ impl CompileScheduler {
     ) -> CachedLoadAnswer<'s> {
         let shutdown = state.shutdown;
         let Some(ms) = state.modules.get_mut(module) else {
-            return CachedLoadAnswer::Unavailable;
+            return CachedLoadAnswer::NoCachedLoad;
         };
         match ms.cached_load_state() {
             CachedLoadState::Loaded => CachedLoadAnswer::Loaded,
-            _ if shutdown => CachedLoadAnswer::Unavailable,
-            CachedLoadState::NotCachedObject | CachedLoadState::Failed => {
-                CachedLoadAnswer::Unavailable
-            }
+            CachedLoadState::NotCachedObject => CachedLoadAnswer::NoCachedLoad,
+            CachedLoadState::Failed => CachedLoadAnswer::Refused(module_failed_error(module, ms)),
+            _ if shutdown => CachedLoadAnswer::Refused(SchedulerError::InmemIncomplete {
+                module: module.clone(),
+            }),
             CachedLoadState::Held | CachedLoadState::Claimed => CachedLoadAnswer::Pending,
             CachedLoadState::Claimable => {
                 ms.cached_object_load = CachedObjectLoad::Claimed;
@@ -977,9 +1310,17 @@ impl CompileScheduler {
     /// and a claim ends when its load does, neither waiting on this caller.
     pub fn claim_or_await_cached_load(&self, module: &ModuleFullPath) -> CachedLoadAnswer<'_> {
         let mut state = self.lock();
+        #[cfg(test)]
+        let mut counted = false;
         loop {
             match self.claim_cached_load_locked(&mut state, module) {
                 CachedLoadAnswer::Pending => {
+                    #[cfg(test)]
+                    if !counted {
+                        counted = true;
+                        state.claim_waits_parked += 1;
+                        self.completion.notify_all();
+                    }
                     state = self
                         .completion
                         .wait(state)
@@ -987,6 +1328,65 @@ impl CompileScheduler {
                 }
                 settled => return settled,
             }
+        }
+    }
+
+    /// Whether some cached-object load is still outstanding or has failed, by
+    /// the classification the claim and the execution wait read. When it is
+    /// not, no claim request can wait or refuse, so the macro recogniser
+    /// skips its walk (`design/int/int.md` §7.1, *Load before clause
+    /// execution*).
+    pub(crate) fn has_unsettled_cached_load(&self) -> bool {
+        self.lock().modules.values().any(|ms| {
+            let load = ms.cached_load_state();
+            load.is_outstanding() || load == CachedLoadState::Failed
+        })
+    }
+
+    /// Wait at most `bound` for `parked` calls to
+    /// [`Self::claim_or_await_cached_load`] to have parked, so a test knows
+    /// its waiter is parked. Answers whether they did; a test row that needs
+    /// the waiter parked fails rather than hangs when it never parks.
+    #[cfg(test)]
+    pub(crate) fn await_claim_waits_parked(
+        &self,
+        parked: usize,
+        bound: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut state = self.lock();
+        while state.claim_waits_parked < parked {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            state = self
+                .completion
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// Wait until no load claim is open on `module`: it ended by the
+    /// publication of a restore, a fresh load's queueing or a failure, or the
+    /// module was never claimed (`design/int/int.md` §7.1, *The walk waits
+    /// for a claimed table*). Every end of a claim wakes `completion`. The
+    /// wait is bounded by the claimant section, which itself never waits; at
+    /// shutdown it returns at once. The caller holds no symbol-table guard,
+    /// because the claimant section takes table entries.
+    pub(crate) fn wait_load_claim_ended(&self, module: &ModuleFullPath) {
+        let mut state = self.lock();
+        while !state.shutdown
+            && state
+                .modules
+                .get(module)
+                .is_some_and(|ms| ms.load_claim_open)
+        {
+            state = self
+                .completion
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -1007,27 +1407,42 @@ impl CompileScheduler {
         self.completion.notify_all();
     }
 
-    /// Wait until no cached-object load is held, claimable or claimed, then
+    /// Wait until no load is in flight that can still run compiled code, then
     /// return the readiness that running compiled code requires
-    /// (`design/int/int.md` §7.1, *load before execution*).
+    /// (`design/int/int.md` §7.1, *No load in flight*): no cached-object load
+    /// is held, claimable or claimed, and no module is queued, worked or
+    /// blocked in a typecheck pool ([`ModulePool::is_in_flight`]).
     ///
-    /// Returns the failure of a failed cached load, which stands until that
-    /// module is re-registered or a failed-module reset forgets it. At shutdown,
-    /// an outstanding load is returned as incomplete rather than waited for.
-    /// The caller must hold no
-    /// symbol-table guard or REPL check-state lock: the loads it waits for
-    /// take them.
-    pub fn wait_cached_loads_settled(&self) -> Result<ExecutionReadiness, SchedulerError> {
+    /// The one refusal is a failed cached load anywhere in the table, checked
+    /// before anything in flight is waited for. It stands until that module is
+    /// re-registered or a failed-module reset forgets it. A fresh module that
+    /// fails, before or during the wait, has settled and refuses nothing. At
+    /// shutdown, an outstanding load or a module in flight is returned as
+    /// incomplete rather than waited for.
+    ///
+    /// The wait ends: a module in flight is driven by a priority worker or
+    /// released by the sweep of the module it waits on, the eval thread's own
+    /// module never leaves its terminal pool, and every transition out of an
+    /// in-flight pool wakes `completion`. It lasts as long as the longest
+    /// compile in flight. The caller must hold no symbol-table guard or REPL
+    /// check-state lock: the loads it waits for take them.
+    pub fn wait_execution_ready(&self) -> Result<ExecutionReadiness, SchedulerError> {
         let mut state = self.lock();
+        #[cfg(test)]
+        let mut counted = false;
         loop {
-            let mut outstanding = None;
-            for (path, ms) in &state.modules {
-                match ms.cached_load_state() {
-                    CachedLoadState::Failed => return Err(module_failed_error(path, ms)),
-                    load if load.is_outstanding() => outstanding = Some(path),
-                    _ => {}
-                }
+            if let Some((path, ms)) = state
+                .modules
+                .iter()
+                .find(|(_, ms)| ms.cached_load_state() == CachedLoadState::Failed)
+            {
+                return Err(module_failed_error(path, ms));
             }
+            let outstanding = state
+                .modules
+                .iter()
+                .find(|(_, ms)| ms.cached_load_state().is_outstanding() || ms.pool.is_in_flight())
+                .map(|(path, _)| path);
             match outstanding {
                 None => return Ok(ExecutionReadiness { _private: () }),
                 Some(module) if state.shutdown => {
@@ -1036,6 +1451,12 @@ impl CompileScheduler {
                     });
                 }
                 Some(_) => {
+                    #[cfg(test)]
+                    if !counted {
+                        counted = true;
+                        state.execution_waits_parked += 1;
+                        self.completion.notify_all();
+                    }
                     state = self
                         .completion
                         .wait(state)
@@ -1045,47 +1466,58 @@ impl CompileScheduler {
         }
     }
 
-    /// Register a cache-hit module that has NO codegen object (S84 Phase 4B,
-    /// FIXME 0387). Mirrors [`Self::register_module_cached`] but installs the
-    /// module with `inmem_done = true` (via [`ModuleState::new_cached_no_object`]),
-    /// once it is terminal, so the Level-4 `JitCodegen` scan never tries to
-    /// mmap a non-existent `.o`.
-    /// A generic-only module's schemes are already installed into the symbol
-    /// table by the caller (`try_cache_hit_load`); they are mono SOURCES with no
-    /// callable code to load.
+    /// How many calls to [`Self::wait_execution_ready`] have parked so far.
+    #[cfg(test)]
+    pub(crate) fn execution_waits_parked(&self) -> usize {
+        self.lock().execution_waits_parked
+    }
+
+    /// Wait at most `bound` until `parked` calls to
+    /// [`Self::wait_execution_ready`] have parked. Answers whether they did.
+    /// The count rises under the lock that the parking wait releases, so a
+    /// transition made after a `true` answer happens while the wait is parked
+    /// and must wake it.
+    #[cfg(test)]
+    pub(crate) fn await_execution_waits_parked(
+        &self,
+        parked: usize,
+        bound: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut state = self.lock();
+        while state.execution_waits_parked < parked {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            state = self
+                .completion
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// [`Self::register_module_cached`] for a restored module with no object
+    /// (FIXME 0387).
+    #[cfg(test)]
     pub fn register_module_cached_no_object(
         &self,
         module: ModuleFullPath,
         symbols: HashSet<Symbol>,
         declared_children: Vec<ModuleFullPath>,
     ) {
-        observability::record_module_event(
-            SchedulerTraceTag::RegisterModuleCached,
-            module.as_ref(),
-        );
-        let mut state = self.lock();
-
-        // Idempotency guard (F-1): mirror register_module_cached.
-        if state.modules.contains_key(&module) {
-            return;
+        if let LoadClaimAnswer::Won(claim) =
+            self.claim_module_load(&module, LoadRoute::RestoreWithoutObject)
+        {
+            let none = claim
+                .publish_restored(symbols, declared_children)
+                .into_unended_hold();
+            debug_assert!(
+                none.is_none(),
+                "invariant: a restore with no object has no hold"
+            );
         }
-
-        let ms = ModuleState::new_cached_no_object(symbols.clone());
-        state.modules.insert(module.clone(), ms);
-        state.cached_modules.insert(module.clone());
-        Self::enter_restored_locked(&mut state, &module, declared_children);
-
-        // Satisfy pending typecheck waiters on this module's symbols.
-        Self::satisfy_typecheck_waiters_for_all_symbols_locked(&mut state, &module, &symbols);
-        // The module is already inmem_done; satisfy any codegen waiters and run
-        // the completion transition so a `wait_*_inmem_complete` caller wakes.
-        Self::satisfy_codegen_waiters_batch_locked(&mut state, &module, &[]);
-        Self::try_complete_locked(&mut state, &module);
-
-        drop(state);
-        self.priority_work_available.notify_all();
-        self.object_work_available.notify_all();
-        self.completion.notify_all();
     }
 
     /// Enter a just-registered cache-restored `module` into its pool
@@ -1107,14 +1539,22 @@ impl CompileScheduler {
         }
     }
 
+    /// [`PublishedRestore::end`] for a scheduler test that registers a
+    /// restore without a restore value.
+    #[cfg(test)]
+    pub(crate) fn end_restore(&self, module: &ModuleFullPath, walk: &Result<(), CranelispError>) {
+        self.finish_restore(module, walk);
+    }
+
     /// End `module`'s restore once its walk has returned
     /// (`design/int/int.md` §6.11, *A restored parent*). After a walk that
     /// enrolled every declared child, the module completes when no child is
     /// still in flight and otherwise waits on them. After a failed walk, it
     /// fails with `walk`'s cause: a child the walk did not enrol is not
     /// registered, so its readiness cannot be read. A no-op for a module that
-    /// is not a restored parent awaiting its walk.
-    pub(crate) fn end_restore(&self, module: &ModuleFullPath, walk: &Result<(), CranelispError>) {
+    /// is not a restored parent awaiting its walk. Only a
+    /// [`PublishedRestore`] ends a restore.
+    fn finish_restore(&self, module: &ModuleFullPath, walk: &Result<(), CranelispError>) {
         let mut state = self.lock();
         let awaiting_walk = state.modules.get(module).is_some_and(|ms| {
             ms.pool == ModulePool::TypecheckBlocked
@@ -1310,6 +1750,7 @@ impl CompileScheduler {
                 cycle_failure: false,
                 generation_published: false,
                 awaited_children: None,
+                load_claim_open: false,
             };
         }
 
@@ -2009,6 +2450,45 @@ impl CompileScheduler {
         Self::has_published_locked(&self.lock(), member)
     }
 
+    /// The registered modules that had not published at this instant. Commit
+    /// planning takes it before it copies the live tables, so a member
+    /// counts as published only if it had published when its table was
+    /// copied (`design/int/s125-binary-clean.md` §6.1): the publisher writes
+    /// the live table before it marks the module published.
+    pub(crate) fn unpublished_snapshot(&self) -> UnpublishedSnapshot {
+        let state = self.lock();
+        UnpublishedSnapshot(
+            state
+                .modules
+                .keys()
+                .filter(|module| !Self::has_published_locked(&state, module))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Observe, under one lock, which modules are ready for declaration now
+    /// (`design/int/int.md` §6.3.2). An attempt takes it before it reads any
+    /// table: the publisher writes a live table before it marks the module
+    /// published, so a module ready here was complete in every table the
+    /// attempt reads.
+    pub(crate) fn readiness_observation(&self) -> ReadinessObservation {
+        let state = self.lock();
+        ReadinessObservation {
+            registered: state
+                .modules
+                .keys()
+                .map(|module| {
+                    (
+                        module.clone(),
+                        Self::ready_for_declaration_locked(&state, module),
+                    )
+                })
+                .collect(),
+            ever_terminal: state.ever_terminal.clone(),
+        }
+    }
+
     fn has_published_locked(state: &SchedulerState, member: &ModuleFullPath) -> bool {
         Self::ready_for_declaration_locked(state, member)
             || state
@@ -2351,6 +2831,16 @@ impl CompileScheduler {
             .and_then(|ms| ms.refusing_dependency.clone())
     }
 
+    /// `module`'s recorded failure, if it stands `Failed`, without waiting.
+    #[cfg(test)]
+    pub(crate) fn module_failure(&self, module: &ModuleFullPath) -> Option<SchedulerError> {
+        self.lock()
+            .modules
+            .get(module)
+            .filter(|ms| ms.pool == ModulePool::Failed)
+            .map(|ms| module_failed_error(module, ms))
+    }
+
     /// Where `module`'s recorded failure is located, if it stands `Failed`.
     #[cfg(test)]
     pub(crate) fn failure_location(&self, module: &ModuleFullPath) -> Option<ErrorLocation> {
@@ -2496,8 +2986,17 @@ impl CompileScheduler {
             return;
         };
         ms.generation_published = true;
+        Self::release_declaration_waiters_locked(&mut state, module);
+        drop(state);
+        self.priority_work_available.notify_all();
+        self.completion.notify_all();
+    }
+
+    /// Release every module waiting on `module` through a whole-module
+    /// dependency edge, now that its generation has published.
+    fn release_declaration_waiters_locked(state: &mut SchedulerState, module: &ModuleFullPath) {
         let released = Self::take_waiters_for_symbol_locked(
-            &mut state,
+            state,
             module,
             &Symbol::from("*"),
             WaitKind::Typecheck,
@@ -2506,11 +3005,8 @@ impl CompileScheduler {
             if let Some(ws) = state.modules.get_mut(&waiter) {
                 ws.blocked_on = None;
             }
-            Self::try_unblock_locked(&mut state, &waiter);
+            Self::try_unblock_locked(state, &waiter);
         }
-        drop(state);
-        self.priority_work_available.notify_all();
-        self.completion.notify_all();
     }
 
     /// The eval thread's wait on a dependency it declared or referenced: it
@@ -3071,11 +3567,6 @@ impl CompileScheduler {
         state.cached_modules.insert(module);
     }
 
-    /// `is_cached_module` alias — facade name for the lookup.
-    pub fn cached_module_contains(&self, module: &ModuleFullPath) -> bool {
-        self.is_cached_module(module)
-    }
-
     /// Check if the scheduler is in shutdown state.
     pub fn is_shutdown(&self) -> bool {
         let state = self.lock();
@@ -3329,6 +3820,7 @@ impl CompileScheduler {
         Self::set_pool_locked(state, module, ModulePool::Failed);
         if let Some(ms) = state.modules.get_mut(module) {
             ms.error = Some(error);
+            ms.load_claim_open = false;
             if ms.awaited_children.take().is_some() {
                 state.settled_restorations.push(module.clone());
             }

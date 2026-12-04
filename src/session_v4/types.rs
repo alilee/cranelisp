@@ -849,8 +849,10 @@ pub struct Introspection {
     pub sexp: Option<Sexp>,
     pub expanded: Option<Sexp>,
     pub ast: Option<cranelisp_types::Defn>,
-    pub clif_ir: Option<String>,
-    pub code_size: Option<usize>,
+    /// The owner's compiled pieces, written only by
+    /// `code_facts::record_installed_code` and read only through
+    /// `code_facts::read_owner_code` (`design/int/int.md` §4.3).
+    pub(crate) pieces: crate::code_facts::Pieces,
     /// Where the authored form stands in its module's authorship order
     /// (repl §15.4 rule 2; `design/int/s125-binary-clean.md` §4.2). `None`
     /// for an entry with no authored form recorded.

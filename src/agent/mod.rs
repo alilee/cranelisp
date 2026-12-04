@@ -766,8 +766,6 @@ mod tests {
                         sexp: None,
                         expanded: None,
                         ast: None,
-                        clif_ir: None,
-                        code_size: None,
                         ..Default::default()
                     },
                 )
@@ -863,8 +861,6 @@ mod tests {
                     sexp: None,
                     expanded: None,
                     ast: None,
-                    clif_ir: None,
-                    code_size: None,
                     ..Default::default()
                 },
             );
@@ -971,8 +967,6 @@ mod tests {
                     sexp: None,
                     expanded: None,
                     ast: None,
-                    clif_ir: None,
-                    code_size: None,
                     ..Default::default()
                 },
             );

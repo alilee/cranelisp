@@ -4,6 +4,160 @@
 
 use super::format::*;
 use super::*;
+use crate::code_facts::{BodyCode, NamedBody, OwnerCode};
+use cranelisp_backend::FunctionArtifacts;
+use cranelisp_types::{ConcreteType, Life, Realization};
+
+/// A command that shows one concrete compiled body (REPL §3.10).
+#[derive(Clone, Copy)]
+enum BodyCommand {
+    Clif,
+    Disasm,
+}
+
+impl BodyCommand {
+    fn spelling(self) -> &'static str {
+        match self {
+            Self::Clif => "/clif",
+            Self::Disasm => "/disasm",
+        }
+    }
+
+    /// What the command shows, as its refusals name it.
+    fn shows(self) -> &'static str {
+        match self {
+            Self::Clif => "CLIF IR",
+            Self::Disasm => "disassembly",
+        }
+    }
+
+    fn usage(self) -> String {
+        format!("usage: {} [:Type] <name>", self.spelling())
+    }
+
+    fn refusal(self, arg: &str, reason: &str) -> String {
+        crate::style::error_line(&format!("no {} for '{arg}': {reason}", self.shows()))
+    }
+
+    /// The not-recorded refusal, and the no-code refusal of a name that is
+    /// none of the kinds `no_body_reason` names.
+    fn unavailable(self, arg: &str) -> String {
+        crate::style::error_line(&format!("no {} available for '{arg}'", self.shows()))
+    }
+
+    /// A refusal followed by one pasteable command per body: its type
+    /// qualifier and `name`, or its owner's qualified name where another
+    /// body has the same type.
+    fn listing(self, refusal: String, name: &str, bodies: &[OwnedBody]) -> String {
+        let mut out = refusal;
+        for body in bodies {
+            let shared_type = bodies
+                .iter()
+                .filter(|other| other.concrete == body.concrete)
+                .count()
+                > 1;
+            let spelled = if shared_type {
+                body.owner.to_string()
+            } else {
+                name.to_string()
+            };
+            out.push_str(&format!(
+                "\n  {} :{} {spelled}",
+                self.spelling(),
+                format_type_qualified(&body.body.ty)
+            ));
+        }
+        out
+    }
+}
+
+/// One concrete body of a definition the argument's name denotes.
+struct OwnedBody {
+    owner: FQSymbol,
+    /// The body's type as the qualifier compares it; `None` for a type with
+    /// no concrete form, which no qualifier selects.
+    concrete: Option<ConcreteType>,
+    body: NamedBody,
+}
+
+impl OwnedBody {
+    fn new(owner: &FQSymbol, body: NamedBody) -> Self {
+        Self {
+            owner: owner.clone(),
+            concrete: ConcreteType::from_type(&body.ty).ok(),
+            body,
+        }
+    }
+}
+
+/// A `/clif` or `/disasm` argument: a name, optionally preceded by a `:Type`
+/// qualifier. The reader folds the pair as it folds an annotated form.
+struct BodyArg<'a> {
+    qualifier: Option<&'a str>,
+    name: &'a str,
+}
+
+fn parse_body_arg(arg: &str) -> Option<BodyArg<'_>> {
+    if !arg.starts_with(':') {
+        return Some(BodyArg {
+            qualifier: None,
+            name: arg,
+        });
+    }
+    let sexps = cranelisp_frontend::parse(arg).ok()?;
+    let [
+        Sexp::Annotated {
+            annotation,
+            subject,
+            ..
+        },
+    ] = sexps.as_slice()
+    else {
+        return None;
+    };
+    let Sexp::Symbol(_, name_span) = subject.as_ref() else {
+        return None;
+    };
+    let source = |span: Span| arg.get(span.start as usize..span.end as usize);
+    Some(BodyArg {
+        qualifier: Some(source(annotation.span())?),
+        name: source(*name_span)?,
+    })
+}
+
+/// Why a declaration has no compiled body to show, for a declaration that
+/// never has one; `None` for one whose bodies the code read decides.
+fn declaration_without_body(entry: &Binding<Code>) -> Option<&'static str> {
+    match &entry.declaration {
+        Decl::Macro(_) => Some(
+            "it is a macro, which expands rather than compiles, so it has no compiled body; \
+             the symbols its expansion defines are inspected by their own names",
+        ),
+        Decl::Type(_) => Some("it is a type, which has no compiled body"),
+        Decl::Trait(_) => Some("it is a trait, which has no compiled body"),
+        _ => None,
+    }
+}
+
+/// Why a callable with no live concrete body has none to show.
+fn no_body_reason(entry: &Binding<Code>) -> Option<&'static str> {
+    const TEMPLATE: &str = "it is generic and no instance of it has been compiled this session";
+    const PRIMITIVE: &str = "it is a primitive, which has no compiled body";
+    match &entry.declaration {
+        Decl::Callable(callable) => match &callable.arm.life {
+            Life::Template { .. } => Some(TEMPLATE),
+            Life::Inline { .. } | Life::HostPromised => Some(PRIMITIVE),
+            Life::Concrete { realization, .. }
+                if !matches!(realization, Realization::Body { .. }) =>
+            {
+                Some(PRIMITIVE)
+            }
+            _ => None,
+        },
+        Decl::Overloaded(_) => Some(TEMPLATE),
+        _ => None,
+    }
+}
 
 /// What `/mod` reports beyond the switch itself (`design/int/int.md` §8.5.1).
 #[derive(Debug, PartialEq, Eq)]
@@ -508,44 +662,193 @@ impl CompilerSession {
         crate::style::error_line(&format!("no AST available for '{name}'"))
     }
 
-    /// /clif handler: show Cranelift IR of a definition.
-    pub(crate) fn handle_clif(&self, name: &str) -> String {
-        if name.is_empty() {
-            return "usage: /clif <name>".to_string();
+    /// /clif handler: the CLIF of the one concrete body the argument
+    /// selects (REPL §3.10, `design/int/int.md` §4.3.2).
+    pub(crate) fn handle_clif(&self, arg: &str) -> String {
+        let body = match self.select_body(BodyCommand::Clif, arg) {
+            Ok(body) => body,
+            Err(refusal) => return refusal,
+        };
+        match body.clif_ir() {
+            Some(clif) => format!("; clif ir for {arg}\n{clif}"),
+            None => BodyCommand::Clif.unavailable(arg),
         }
-        if let Some(intr) = self.get_introspection(name)
-            && let Some(ref clif) = intr.clif_ir
-        {
-            return format!("; clif ir for {name}\n{}", clif);
-        }
-        crate::style::error_line(&format!("no CLIF IR available for '{name}'"))
     }
 
-    /// /disasm handler: show disassembled native code of a definition.
-    ///
-    /// Per Decision 41 (`design/int/int.md` §8.2.1) disasm is NOT a stored
-    /// field — it is re-derived on the keystroke. The handler resolves the
-    /// symbol in the current module (same resolution as `/clif`'s
-    /// `get_introspection`), reads the eagerly-captured `code_size` (the bridge
-    /// `produce_disasm` needs), and forwards both to the already-public
-    /// `cranelisp_backend::produce_disasm`, which resolves the GOT slot and
-    /// reads the live code bytes. A symbol with no `code_size` (never compiled,
-    /// or batch mode with no introspection map) or a backend `Err` (slot empty
-    /// / not compilable) yields the graceful "no disassembly available" line.
-    pub(crate) fn handle_disasm(&self, name: &str) -> String {
-        if name.is_empty() {
-            return "usage: /disasm <name>".to_string();
+    /// /disasm handler: disassemble the one concrete body the argument
+    /// selects, on request (Decision 41). `produce_disasm` reads the code only
+    /// while the body's own slot holds the piece's address
+    /// (`design/int/int.md` §4.3.2).
+    pub(crate) fn handle_disasm(&self, arg: &str) -> String {
+        let body = match self.select_body(BodyCommand::Disasm, arg) {
+            Ok(body) => body,
+            Err(refusal) => return refusal,
+        };
+        match cranelisp_backend::produce_disasm(&body, &self.shared.symbol_tables) {
+            Ok(text) => format!("; disasm for {arg}\n{text}"),
+            Err(_) => BodyCommand::Disasm.unavailable(arg),
         }
-        let fq = FQSymbol {
-            module: self.current_module_path(),
-            symbol: Symbol::from(name),
+    }
+
+    /// The one concrete compiled body `arg` selects: the name's only body,
+    /// or, with a `:Type` qualifier, the one compiled at that type among the
+    /// bodies of every definition the name denotes. The name resolves as
+    /// every introspection command resolves it, and only the selected body's
+    /// availability is judged. Every other case is a refusal giving its
+    /// reason (REPL §3.10).
+    fn select_body(&self, command: BodyCommand, arg: &str) -> Result<FunctionArtifacts, String> {
+        if arg.is_empty() {
+            return Err(command.usage());
+        }
+        let Some(BodyArg { qualifier, name }) = parse_body_arg(arg) else {
+            return Err(command.usage());
         };
-        let Some(code_size) = self.get_introspection(name).and_then(|intr| intr.code_size) else {
-            return crate::style::error_line(&format!("no disassembly available for '{name}'"));
+        let candidates = self.resolve_candidates(name, SpecialFormTail::Skipped);
+        let bodies = match candidates.as_slice() {
+            [] => return Err(command.unavailable(arg)),
+            [owner] => self.owner_bodies(command, arg, owner)?,
+            several => self.several_owners_bodies(command, arg, name, several)?,
         };
-        match cranelisp_backend::produce_disasm(&fq, code_size, &self.shared.symbol_tables) {
-            Ok(text) => format!("; disasm for {name}\n{text}"),
-            Err(_) => crate::style::error_line(&format!("no disassembly available for '{name}'")),
+        let ambiguous = candidates.len() > 1;
+        let selected = self.select_by_type(command, arg, name, qualifier, ambiguous, bodies)?;
+        match selected.body.code {
+            BodyCode::Current(piece) => Ok(piece),
+            BodyCode::Restored(module) => Err(command.refusal(
+                arg,
+                &format!(
+                    "its code was restored from the object cache, and no compile was \
+                     recorded this session; /mod {module} recompiles it"
+                ),
+            )),
+            BodyCode::NotRecorded => Err(command.unavailable(arg)),
+        }
+    }
+
+    /// The concrete bodies of the one definition the name denotes, or the
+    /// reason it has none.
+    fn owner_bodies(
+        &self,
+        command: BodyCommand,
+        arg: &str,
+        owner: &FQSymbol,
+    ) -> Result<Vec<OwnedBody>, String> {
+        let entry = self.entry_at(owner);
+        if let Some(reason) = entry.as_ref().and_then(declaration_without_body) {
+            return Err(command.refusal(arg, reason));
+        }
+        let bodies = crate::code_facts::read_name_code(&self.shared, owner);
+        if bodies.is_empty() {
+            return Err(match entry.as_ref().and_then(no_body_reason) {
+                Some(reason) => command.refusal(arg, reason),
+                None => command.unavailable(arg),
+            });
+        }
+        Ok(bodies
+            .into_iter()
+            .map(|body| OwnedBody::new(owner, body))
+            .collect())
+    }
+
+    /// The concrete bodies of every definition a name denotes, gathered so
+    /// the qualifier applies across all of them (S126 "Introspection
+    /// selection"). A definition with no compiled body contributes none;
+    /// when none has one, the refusal names the definitions.
+    fn several_owners_bodies(
+        &self,
+        command: BodyCommand,
+        arg: &str,
+        name: &str,
+        owners: &[FQSymbol],
+    ) -> Result<Vec<OwnedBody>, String> {
+        let bodies: Vec<OwnedBody> = owners
+            .iter()
+            .filter(|owner| {
+                self.entry_at(owner)
+                    .as_ref()
+                    .and_then(declaration_without_body)
+                    .is_none()
+            })
+            .flat_map(|owner| {
+                crate::code_facts::read_name_code(&self.shared, owner)
+                    .into_iter()
+                    .map(move |body| OwnedBody::new(owner, body))
+            })
+            .collect();
+        if bodies.is_empty() {
+            let mut out = command.refusal(
+                arg,
+                &format!(
+                    "'{name}' names {} definitions, none with a compiled body:",
+                    owners.len()
+                ),
+            );
+            for owner in owners {
+                out.push_str(&format!("\n  {owner}"));
+            }
+            return Err(out);
+        }
+        Ok(bodies)
+    }
+
+    /// The body a `:Type` qualifier selects among all the gathered bodies,
+    /// or the only body of a name denoting one definition without one.
+    fn select_by_type(
+        &self,
+        command: BodyCommand,
+        arg: &str,
+        name: &str,
+        qualifier: Option<&str>,
+        ambiguous: bool,
+        mut bodies: Vec<OwnedBody>,
+    ) -> Result<OwnedBody, String> {
+        let Some(qualifier) = qualifier else {
+            if !ambiguous && bodies.len() == 1 {
+                return Ok(bodies.remove(0));
+            }
+            let reason = if ambiguous {
+                let owners: Vec<String> = bodies.iter().map(|body| body.owner.to_string()).fold(
+                    Vec::new(),
+                    |mut owners, owner| {
+                        if !owners.contains(&owner) {
+                            owners.push(owner);
+                        }
+                        owners
+                    },
+                );
+                format!(
+                    "'{name}' names several definitions ({}), with {} compiled bodies; \
+                     select one by its type:",
+                    owners.join(", "),
+                    bodies.len()
+                )
+            } else {
+                format!(
+                    "it has {} compiled bodies; select one by its type:",
+                    bodies.len()
+                )
+            };
+            return Err(command.listing(command.refusal(arg, &reason), name, &bodies));
+        };
+        let Some(selected) = self
+            .written_type(qualifier)
+            .and_then(|ty| ConcreteType::from_type(&ty).ok())
+        else {
+            return Err(
+                command.refusal(arg, &format!("'{qualifier}' does not name a concrete type"))
+            );
+        };
+        let mut matching: Vec<usize> = (0..bodies.len())
+            .filter(|&index| bodies[index].concrete.as_ref() == Some(&selected))
+            .collect();
+        match matching.pop() {
+            Some(index) if matching.is_empty() => Ok(bodies.swap_remove(index)),
+            _ => {
+                let refusal = command.refusal(
+                    arg,
+                    &format!("'{name}' has no single compiled body of that type; its bodies are:"),
+                );
+                Err(command.listing(refusal, name, &bodies))
+            }
         }
     }
 
@@ -591,12 +894,22 @@ impl CompilerSession {
                 Decl::Macro(_) | Decl::Type(_) | Decl::Trait(_)
             )
         });
-        if shows_code_size && let Some(record) = self.introspection_at(symbol) {
-            let size = record
-                .code_size
-                .map(|bytes| format!("{bytes} bytes"))
-                .unwrap_or_else(|| "? bytes".to_string());
-            out.push_str(&format!("\n  {size}"));
+        if shows_code_size {
+            let size = match crate::code_facts::read_owner_code(&self.shared, symbol) {
+                OwnerCode::Current(pieces) => Some(format!(
+                    "{} bytes",
+                    pieces
+                        .iter()
+                        .map(FunctionArtifacts::code_size)
+                        .sum::<usize>()
+                )),
+                OwnerCode::Restored => Some("? bytes (restored from the object cache)".to_string()),
+                OwnerCode::NotRecorded => Some("? bytes".to_string()),
+                OwnerCode::NoCode => None,
+            };
+            if let Some(size) = size {
+                out.push_str(&format!("\n  {size}"));
+            }
         }
         out
     }
@@ -1351,6 +1664,29 @@ mod fq_arg_commands_tests {
     use crate::repl::test_support::*;
 
     use cranelisp_types::{ModuleAliasEntry, ModuleFullPath, Span, Symbol, Visibility};
+
+    // spec: repl/spec/03-slash-commands.md §3.10, §3.1 — C-DISASM-QUALIFIED
+    // (condition 46): the one symbol `/disasm` reads both its recorded size and
+    // its live code at is the written argument's home, so a qualified name
+    // reaches its own module and two modules' `aa` stay apart.
+    #[test]
+    fn disasm_key_is_the_qualified_argument_home() {
+        let s = session();
+        let key = |module: &str, symbol: &str| FQSymbol {
+            module: ModuleFullPath::from(module),
+            symbol: Symbol::from(symbol),
+        };
+        let other = s.introspection_key("one/aa");
+        let own = s.introspection_key("user/aa");
+        assert_eq!(other, key("one", "aa"), "a name in another module");
+        assert_eq!(own, key("user", "aa"), "a qualified name in user");
+        assert_ne!(other, own, "the two modules' aa are distinct");
+        assert_eq!(
+            s.introspection_key("aa"),
+            own,
+            "a bare name is the current module's"
+        );
+    }
 
     // A bare argument keeps the current module as its home; the FQ split leaves
     // it untouched. spec: §17.6.1

@@ -2887,9 +2887,9 @@ mod tests {
     }
 
     // spec: design/int/session-persistence.md §2.4.2 absence — a record
-    // written by codegen alone carries no authored form and is filled.
+    // with no authored form, such as one codegen alone wrote, is filled.
     #[test]
-    fn rehydrate_fills_clif_only_record() {
+    fn rehydrate_fills_a_record_with_no_authored_form() {
         let (module, st) = rehydration_fixture();
         let introspection: DashMap<FQSymbol, Introspection> = DashMap::new();
         introspection
@@ -2897,8 +2897,7 @@ mod tests {
                 module: module.clone(),
                 symbol: "hidden".into(),
             })
-            .or_default()
-            .clif_ir = Some("function u0:0() {}".to_string());
+            .or_default();
         rehydrate(&st, &introspection, &module, REHYDRATION_BACKING);
 
         assert_eq!(

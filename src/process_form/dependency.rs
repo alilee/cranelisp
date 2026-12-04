@@ -23,7 +23,8 @@ use cranelisp_types::{
 use crate::imports::{DeclaredChildren, ModuleRoutes, names_load};
 use crate::worker::{ModuleCompiler, ensure_typecheck_product};
 
-use super::cache_restore::try_cache_hit_load;
+use super::cache_restore::{CacheRestore, try_cache_hit_load};
+use crate::scheduler::{LoadClaimAnswer, LoadRoute, ModuleLoadClaim};
 
 // ---------------------------------------------------------------------------
 // BlockAction — import/mod handler result
@@ -223,38 +224,39 @@ pub(super) fn handle_import(
         }
 
         // Cache check: try to load from disk cache before parsing.
-        if try_cache_hit_load(ctx, dep, &dep_file)? {
-            crate::imports::install_imports(
-                ctx.symbol_tables,
-                &ctx.current_module,
-                ctx.module_aliases,
-                &mut routes,
-                std::slice::from_ref(&resolved),
-            )?;
-            continue;
-        }
-
-        // Run the shared per-dep prologue (read source, parse, record
-        // source hash, stash source text, update file_to_module, publish
-        // dep_sexps). Sprint 59 Workstream A §7 Step 1/2.
-        let dep_file_for_err = dep_file.clone();
-        let dep_clone_for_err = dep.clone();
         let spec_span = spec.span;
-        let dep_sexps = register_dep(ctx, Some(module), dep, &dep_file, |e| {
-            CranelispError::ModuleError {
-                message: format!(
-                    "cannot read module '{}' from '{}': {}",
-                    dep_clone_for_err,
-                    dep_file_for_err.display(),
-                    e
-                ),
-                location: ErrorLocation::from_span_file(spec_span, Some(dep_file_for_err.clone())),
+        match try_cache_hit_load(ctx, dep, &dep_file)? {
+            CacheRestore::Satisfied => {
+                crate::imports::install_imports(
+                    ctx.symbol_tables,
+                    &ctx.current_module,
+                    ctx.module_aliases,
+                    &mut routes,
+                    std::slice::from_ref(&resolved),
+                )?;
+                continue;
             }
-        })?;
-
-        // Register dep with scheduler (idempotent — skips if already
-        // registered). The sexps ride the dep's work packet (S78).
-        ctx.scheduler.register_module(dep.clone(), dep_sexps, true);
+            // Another load claimed it: wait on it as on any module in flight.
+            CacheRestore::InFlight => {}
+            CacheRestore::Miss(claim) => {
+                let dep_file_for_err = dep_file.clone();
+                let dep_clone_for_err = dep.clone();
+                load_fresh(ctx, Some(module), dep, &dep_file, claim, |e| {
+                    CranelispError::ModuleError {
+                        message: format!(
+                            "cannot read module '{}' from '{}': {}",
+                            dep_clone_for_err,
+                            dep_file_for_err.display(),
+                            e
+                        ),
+                        location: ErrorLocation::from_span_file(
+                            spec_span,
+                            Some(dep_file_for_err.clone()),
+                        ),
+                    }
+                })?;
+            }
+        }
 
         // Record the dependency edge (F1: called inside handle_import).
         // Pool path blocks + requeues; eval path records a cycle-check edge only
@@ -275,7 +277,7 @@ pub(super) fn handle_import(
 /// generation has published (`design/int/int.md` §6.11). A module still in
 /// flight holds a seeded table without its definitions (the Sprint 60 Round 4
 /// shape), so a declaration of it takes the dependency path and waits.
-fn dependency_table_is_ready(ctx: &ModuleCompiler, dep: &ModuleFullPath) -> bool {
+pub(super) fn dependency_table_is_ready(ctx: &ModuleCompiler, dep: &ModuleFullPath) -> bool {
     ctx.symbol_tables.contains_key(dep) && ctx.scheduler.is_ready_for_declaration(dep)
 }
 
@@ -349,6 +351,38 @@ pub(super) fn fq_module_is_loaded(ctx: &ModuleCompiler, dep: &ModuleFullPath) ->
     }
     ctx.scheduler.was_ever_terminal(dep)
         || crate::bootstrap::seeded_importable_modules().contains(dep)
+}
+
+/// What a gap's module answers ([`gap_verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GapVerdict {
+    /// The module was loaded before the attempt read any table and still is:
+    /// the member is genuinely absent.
+    Absent,
+    /// The module was not loaded when the attempt began, or no longer is: the
+    /// caller takes the load path.
+    Load,
+}
+
+/// The one verdict on a gap's module (`design/int/int.md` §6.3.2). It
+/// answers [`GapVerdict::Absent`] only when `dep` was loaded at `observed`,
+/// taken before the attempt read any table, and is loaded now; a module that
+/// became ready since then is retried. Every gap site decides through it, so
+/// none decides without an observation.
+pub(super) fn gap_verdict(
+    ctx: &ModuleCompiler,
+    observed: &crate::scheduler::ReadinessObservation,
+    dep: &ModuleFullPath,
+) -> GapVerdict {
+    #[cfg(test)]
+    super::gap_hooks::gap_decided(dep);
+    let was_loaded =
+        observed.was_ready(dep) || crate::bootstrap::seeded_importable_modules().contains(dep);
+    if was_loaded && fq_module_is_loaded(ctx, dep) {
+        GapVerdict::Absent
+    } else {
+        GapVerdict::Load
+    }
 }
 
 /// Drive a dependency module to readiness — the register-edge half of the
@@ -469,35 +503,38 @@ pub(crate) fn drive_module_dep(
     // Cache check: try to load from disk cache before parsing (parity with
     // import). On a cache hit `dep` is registered `TypecheckDone` synchronously
     // — block-then-immediately-unblock to re-queue the referencing module.
-    if try_cache_hit_load(ctx, dep, &dep_file)? {
-        if !ctx.eval_driven {
-            ctx.scheduler
-                .block_for_typecheck(module, dep, &Symbol::from("*"), span)?;
-            ctx.scheduler.unblock_module(module);
+    match try_cache_hit_load(ctx, dep, &dep_file)? {
+        CacheRestore::Satisfied => {
+            if !ctx.eval_driven {
+                ctx.scheduler
+                    .block_for_typecheck(module, dep, &Symbol::from("*"), span)?;
+                ctx.scheduler.unblock_module(module);
+            }
+            return Ok(dep.clone());
         }
-        return Ok(dep.clone());
+        // Another load claimed it: wait on it as on any module in flight.
+        CacheRestore::InFlight => {}
+        CacheRestore::Miss(claim) => {
+            let dep_file_for_err = dep_file.clone();
+            let dep_clone_for_err = dep.clone();
+            load_fresh(ctx, Some(module), dep, &dep_file, claim, |e| {
+                CranelispError::ModuleError {
+                    message: format!(
+                        "cannot read module '{}' from '{}': {}",
+                        dep_clone_for_err,
+                        dep_file_for_err.display(),
+                        e
+                    ),
+                    location: ErrorLocation::from_span_file(span, Some(dep_file_for_err.clone())),
+                }
+            })?;
+        }
     }
 
-    // Read + parse dep sexps (shared per-dep prologue).
-    let dep_file_for_err = dep_file.clone();
-    let dep_clone_for_err = dep.clone();
-    let dep_sexps = register_dep(ctx, Some(module), dep, &dep_file, |e| {
-        CranelispError::ModuleError {
-            message: format!(
-                "cannot read module '{}' from '{}': {}",
-                dep_clone_for_err,
-                dep_file_for_err.display(),
-                e
-            ),
-            location: ErrorLocation::from_span_file(span, Some(dep_file_for_err.clone())),
-        }
-    })?;
-
-    // Register dep with scheduler (sexps ride the packet) and record the edge.
-    // `block_dep` runs the acyclicity check, so a transitive cycle back to
-    // `module` is rejected with the standard error (pool path blocks+requeues;
-    // eval path records a cycle-check edge only — S93 Invariant SW).
-    ctx.scheduler.register_module(dep.clone(), dep_sexps, true);
+    // Record the edge. `block_dep` runs the acyclicity check, so a transitive
+    // cycle back to `module` is rejected with the standard error (pool path
+    // blocks+requeues; eval path records a cycle-check edge only — S93
+    // Invariant SW).
     block_dep(ctx, module, dep, span)?;
 
     Ok(dep.clone())
@@ -606,6 +643,8 @@ pub(super) fn register_dep(
     //     (Cache-hit deps skip this path entirely — they restore the preamble via
     //     serde, so no re-capture occurs on a cache hit.)
     crate::save::apply_module_preamble(ctx.symbol_tables, dep, &source);
+    #[cfg(test)]
+    super::cache_restore::hooks::table_visible(ctx, dep);
 
     // 3. record source hash for manifest generation. Sprint 67 Cluster B
     //    sub-fire 3: ObjectCache facade.
@@ -632,6 +671,34 @@ pub(super) fn register_dep(
     );
 
     Ok(dep_sexps)
+}
+
+/// Load `dep` from source under `claim`, or under a claim taken now
+/// (`design/int/int.md` §7.1, *One claim per load*), so the table
+/// [`register_dep`] creates belongs to a registered module. When another load
+/// already owns `dep`, nothing is read or registered. Either way the caller
+/// then waits on `dep` as on any module in flight.
+pub(super) fn load_fresh<'a>(
+    ctx: &mut ModuleCompiler<'a>,
+    loader: Option<&ModuleFullPath>,
+    dep: &ModuleFullPath,
+    dep_file: &Path,
+    claim: Option<ModuleLoadClaim<'a>>,
+    prologue_err: impl FnOnce(std::io::Error) -> CranelispError,
+) -> Result<(), CranelispError> {
+    let claim = match claim {
+        Some(claim) => claim,
+        None => match ctx.scheduler.claim_module_load(dep, LoadRoute::Fresh) {
+            LoadClaimAnswer::Won(claim) => claim,
+            LoadClaimAnswer::Lost => return Ok(()),
+        },
+    };
+    // A read or parse failure fails `dep` in `register_dep`, ending the claim.
+    let sexps = register_dep(ctx, loader, dep, dep_file, prologue_err)?;
+    // Every dependency site passes `delays_other = true`
+    // (`design/int/int.md` §6.1, queue-priority rule).
+    claim.register_fresh(sexps, true);
+    Ok(())
 }
 
 /// Record `dep`'s read or parse failure as its failed generation, located in
@@ -1514,31 +1581,31 @@ pub(super) fn handle_export(
                 .insert(canonical, dep.clone());
         }
 
-        // Cache check.
-        if try_cache_hit_load(ctx, dep, &dep_file)? {
-            continue;
+        // Cache check, then the load from source unless another load owns it.
+        let spec_span = spec.span;
+        match try_cache_hit_load(ctx, dep, &dep_file)? {
+            CacheRestore::Satisfied => continue,
+            CacheRestore::InFlight => {}
+            CacheRestore::Miss(claim) => {
+                let dep_file_for_err = dep_file.clone();
+                let dep_clone_for_err = dep.clone();
+                load_fresh(ctx, Some(module), dep, &dep_file, claim, |e| {
+                    CranelispError::ModuleError {
+                        message: format!(
+                            "cannot read module '{}' from '{}': {}",
+                            dep_clone_for_err,
+                            dep_file_for_err.display(),
+                            e
+                        ),
+                        location: ErrorLocation::from_span_file(
+                            spec_span,
+                            Some(dep_file_for_err.clone()),
+                        ),
+                    }
+                })?;
+            }
         }
 
-        // Run the shared per-dep prologue (read source, parse, record
-        // source hash, stash source text, update file_to_module, publish
-        // dep_sexps). Sprint 59 Workstream A §7 Step 1/2.
-        let dep_file_for_err = dep_file.clone();
-        let dep_clone_for_err = dep.clone();
-        let spec_span = spec.span;
-        let dep_sexps = register_dep(ctx, Some(module), dep, &dep_file, |e| {
-            CranelispError::ModuleError {
-                message: format!(
-                    "cannot read module '{}' from '{}': {}",
-                    dep_clone_for_err,
-                    dep_file_for_err.display(),
-                    e
-                ),
-                location: ErrorLocation::from_span_file(spec_span, Some(dep_file_for_err.clone())),
-            }
-        })?;
-
-        // Register dep with scheduler (sexps ride the packet) and record edge.
-        ctx.scheduler.register_module(dep.clone(), dep_sexps, true);
         block_dep(ctx, module, dep, spec_span)?;
 
         return Ok(BlockAction::Block {
@@ -1713,32 +1780,30 @@ pub(super) fn enrol_declared_submodule(
             .insert(canonical, sub_path.clone());
     }
 
-    // Cache check: try to load from disk cache before parsing.
-    if try_cache_hit_load(ctx, &sub_path, &dep_file)? {
-        return Ok(DeclaredSubmoduleEnrollment::Ready);
-    }
-
-    // Run the shared per-dep prologue (read source, parse, record source
-    // hash, stash source text, update file_to_module, publish dep_sexps).
-    // Sprint 59 Workstream A §7 Step 1/2.
-    let dep_file_for_err = dep_file.clone();
-    let sub_path_for_err = sub_path.clone();
-    let decl_span = decl.span;
-    let dep_sexps = register_dep(ctx, Some(module), &sub_path, &dep_file, |e| {
-        CranelispError::ModuleError {
-            message: format!(
-                "cannot read submodule '{}' from '{}': {}",
-                sub_path_for_err,
-                dep_file_for_err.display(),
-                e
-            ),
-            location: ErrorLocation::from_span_file(decl_span, Some(dep_file_for_err.clone())),
+    // Cache check, then the load from source unless another load owns it.
+    match try_cache_hit_load(ctx, &sub_path, &dep_file)? {
+        CacheRestore::Satisfied => return Ok(DeclaredSubmoduleEnrollment::Ready),
+        CacheRestore::InFlight => {}
+        CacheRestore::Miss(claim) => {
+            let dep_file_for_err = dep_file.clone();
+            let sub_path_for_err = sub_path.clone();
+            let decl_span = decl.span;
+            load_fresh(ctx, Some(module), &sub_path, &dep_file, claim, |e| {
+                CranelispError::ModuleError {
+                    message: format!(
+                        "cannot read submodule '{}' from '{}': {}",
+                        sub_path_for_err,
+                        dep_file_for_err.display(),
+                        e
+                    ),
+                    location: ErrorLocation::from_span_file(
+                        decl_span,
+                        Some(dep_file_for_err.clone()),
+                    ),
+                }
+            })?;
         }
-    })?;
-
-    // Register dep with scheduler (sexps ride the packet) and record edge.
-    ctx.scheduler
-        .register_module(sub_path.clone(), dep_sexps, true);
+    }
     Ok(DeclaredSubmoduleEnrollment::Registered(sub_path))
 }
 
@@ -2109,31 +2174,31 @@ pub(super) fn inject_prelude_if_needed(
         if let Some(prelude_file) = prelude_file {
             // Cache check: load prelude from disk cache (so the fallback has a
             // table to consult). No flatten — the bit was set above.
-            if try_cache_hit_load(ctx, &prelude_path, &prelude_file)? {
-                return Ok(None);
+            match try_cache_hit_load(ctx, &prelude_path, &prelude_file)? {
+                CacheRestore::Satisfied => return Ok(None),
+                CacheRestore::InFlight => {}
+                CacheRestore::Miss(claim) => {
+                    let prelude_file_for_err = prelude_file.clone();
+                    load_fresh(
+                        ctx,
+                        Some(module),
+                        &prelude_path,
+                        &prelude_file,
+                        claim,
+                        |e| CranelispError::ModuleError {
+                            message: format!(
+                                "cannot read prelude '{}': {}",
+                                prelude_file_for_err.display(),
+                                e
+                            ),
+                            location: ErrorLocation::from_span_file(
+                                Span::SYNTHETIC,
+                                Some(prelude_file_for_err.clone()),
+                            ),
+                        },
+                    )?;
+                }
             }
-
-            // Run the shared per-dep prologue (read source, parse, record
-            // source hash, stash source text, update file_to_module). The
-            // sexps ride the prelude's work packet (S78).
-            let prelude_file_for_err = prelude_file.clone();
-            let prelude_sexps =
-                register_dep(ctx, Some(module), &prelude_path, &prelude_file, |e| {
-                    CranelispError::ModuleError {
-                        message: format!(
-                            "cannot read prelude '{}': {}",
-                            prelude_file_for_err.display(),
-                            e
-                        ),
-                        location: ErrorLocation::from_span_file(
-                            Span::SYNTHETIC,
-                            Some(prelude_file_for_err.clone()),
-                        ),
-                    }
-                })?;
-
-            ctx.scheduler
-                .register_module(prelude_path.clone(), prelude_sexps, true);
             block_dep(ctx, module, &prelude_path, Span::SYNTHETIC)?;
 
             return Ok(Some(prelude_path));
@@ -2328,6 +2393,7 @@ mod bare_module_name_tests {
             }
             let prefix = super::super::ExpandedPrefix::resuming(
                 &crate::scheduler::SourceContinuation::source(sexps.clone()),
+                self.ctx(&root).scheduler.readiness_observation(),
             );
             super::super::fail_whole_source_attempt(
                 &self.ctx(&root),

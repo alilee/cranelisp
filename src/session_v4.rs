@@ -61,10 +61,10 @@ impl From<cranelisp_types::CranelispError> for BatchError {
 // cluster.rs / platform.rs.
 pub(crate) use self::types::{
     AuthoredPosition, BuiltIdentity, DefinitionOrigin, EntryKey, FailedModule, FailureCause,
-    ImplIdentities,
-    ImplRecordMatch, MacroCall, TurnDefinitions, dedup_platform_names_preserving_order,
-    definition_identity, file_display_name, impl_identity, intrinsic_type_from_name,
-    is_comment_only, match_impl_record, parens_balanced, resolve_priority_worker_count,
+    ImplIdentities, ImplRecordMatch, MacroCall, TurnDefinitions,
+    dedup_platform_names_preserving_order, definition_identity, file_display_name, impl_identity,
+    intrinsic_type_from_name, is_comment_only, match_impl_record, parens_balanced,
+    resolve_priority_worker_count,
 };
 pub use self::types::{
     CommandResult, EvalResult, Introspection, ModuleIntroductionOutcome, RunMode, SessionSettings,
@@ -356,14 +356,6 @@ pub struct SharedState {
     /// (`spec/10-io.md` §10.9.1).
     pub(crate) entry_module: ModuleFullPath,
 
-    /// The written top-level form each published definition came from, by its
-    /// span, in every mode (`design/int/io-integration.md` §1, The
-    /// definition-origin span). An ordinary definition's span publishes with
-    /// its generation; a macro's at its checkpoint. A macro-produced
-    /// definition is attributed to the macro call the user wrote. The batch
-    /// `main` gate locates its refusals here.
-    pub(crate) definition_origins: dashmap::DashMap<FQSymbol, cranelisp_types::Span>,
-
     /// The entry sequence the next REPL-entered authored form takes
     /// (`design/int/s125-binary-clean.md` §4.2).
     pub(crate) entered_forms: std::sync::atomic::AtomicU64,
@@ -379,6 +371,11 @@ pub struct SharedState {
     /// page-free hazard on the Replace/reload paths (design §6.3).
     pub(crate) retained_code: crate::redefine::RetentionPool,
 
+    /// Modules whose trace-bearing targets were compiled while the prelude
+    /// had not published, owed a recompile before compiled code next runs
+    /// (`design/int/s125-binary-clean.md` §6.2).
+    pub(crate) owed_trace_recompiles: crate::trace_recompile::OwedTraceRecompiles,
+
     /// Fresh-JIT type-directed result-release targets. Each address is paired
     /// with the `Code` owner that keeps its JIT allocation live. Prepared
     /// turns replace these rows only after their exact batch compiles.
@@ -387,8 +384,7 @@ pub struct SharedState {
         crate::worker::FreshJitDropGlue,
     >,
 
-    /// Test runner state used by the `run-test` / `discover-tests` intrinsics
-    /// (Sprint 66 Wave 3a-γ).
+    /// Test runner state read by the host-promised `discover-tests` extern.
     ///
     /// Boxed so the pointer is stable for the session's lifetime. The
     /// `TEST_RUNNER` thread-local stores `*const TestRunnerState` derived from
@@ -397,10 +393,8 @@ pub struct SharedState {
     /// thread-local pointer is always safe to dereference while
     /// `CompilerSession` is alive.
     ///
-    /// Lifted from per-compilation init to session-wide init so that the test
-    /// intrinsics may be registered unconditionally at JIT setup (the
-    /// architectural answer to FIXME 0177's "conditionally-registered
-    /// intrinsics" wart).
+    /// The state is session-wide, not per-compilation, so the extern is
+    /// promised unconditionally at JIT setup.
     pub test_runner_state: Box<TestRunnerState>,
     // Sprint 58 Step 5a (Decision 33): `module_structures` was a parallel
     // store for `(import …)`/`(export …)`/`(platform …)`/`(mod …)` decls in
@@ -537,22 +531,6 @@ pub struct CompilerSession {
 
 #[cfg(test)]
 mod platform_enumeration_dedup_tests;
-
-// ---------------------------------------------------------------------------
-// Trace format support (repl/spec.md §4.12)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Trace display support (repl/spec.md §4.12)
-// ---------------------------------------------------------------------------
-
-// `TraceDisplayState` / `TRACE_DISPLAY` / `set_trace_display_state` /
-// `clear_trace_display_state` / `repl_trace_format` — DELETED S76 (FIXME 0256,
-// trace ruling 2026-06-04). The trace value-formatter is now the pure
-// descriptor-driven `cranelisp_intrinsics::trace::cranelisp_trace_format`
-// (codegen bakes a self-contained `DisplayDescriptor`; no session state). int
-// hosts no trace-display state. `src/display.rs::format_result_value` (REPL
-// result display) is untouched and stays.
 
 // ---------------------------------------------------------------------------
 // Sprint 57 Wave 4 G9 — persistent worker lifecycle tests

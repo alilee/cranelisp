@@ -30,7 +30,7 @@ pub enum Style {
     /// Bright Magenta (SGR 95) — the embedded-agent prose-frame gutter
     /// (`repl/spec.md §10.3` "Agent prose frame" role). Reserved exclusively for
     /// the agent's *prose* gutter marker; agent-issued commands + their results
-    /// use their normal deterministic roles (§17.2). [S88]
+    /// use their normal deterministic roles (§17.2). (S88)
     BrightMagenta,
 }
 

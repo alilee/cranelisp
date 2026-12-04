@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use cranelisp_intrinsics::alloc::HeapAdt;
+use cranelisp_intrinsics::handle::Borrowed;
 use cranelisp_types::{
     CranelispError, FQSymbol, Life, ModuleFullPath, NULLARY_TAG_THRESHOLD, Realization, Type,
     Warning,
@@ -31,9 +32,8 @@ pub struct TestRunReport {
 
 impl TestRunReport {
     /// The report in the `/run-tests` format (`repl/spec/16-test-discovery.md`
-    /// §16.2): one line per test with its fully qualified name, ending `ok`,
-    /// `FAILED: <reason>` or `PANIC: <message>`, then a blank line and the
-    /// summary. With no eligible test the text is exactly `No tests found`.
+    /// §16.2): one line per test with its fully qualified name, ending `ok` or
+    /// `FAILED: <reason>`, then a blank line and the summary. With no eligible test the text is exactly `No tests found`.
     /// Every client prints this same text.
     pub fn text(&self) -> &str {
         &self.text
@@ -46,7 +46,7 @@ impl TestRunReport {
         &self.warnings
     }
 
-    /// `0` when no selected test failed or panicked, including an empty run;
+    /// `0` when no selected test failed, including an empty run;
     /// otherwise `1`.
     pub fn exit_code(&self) -> i32 {
         self.exit_code
@@ -72,7 +72,6 @@ impl TestRunReport {
             let result = match outcome {
                 TestOutcome::Pass => "ok".to_string(),
                 TestOutcome::Fail { reason } => format!("FAILED: {reason}"),
-                TestOutcome::Panic { reason } => format!("PANIC: {reason}"),
             };
             if !matches!(outcome, TestOutcome::Pass) {
                 failed += 1;
@@ -101,13 +100,12 @@ const REPORT_NAME_WIDTH: usize = 40;
 /// The reason reported for an eligible test with no callable code.
 const UNAVAILABLE_REASON: &str = "test function not found";
 
-/// One test's outcome. The child records `Pass` and `Fail`; only the
-/// supervisor, which sees a child end at a panic, produces `Panic`.
+/// One test's outcome. The child records both; the supervisor records a
+/// `Fail` for a test whose child ended without a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TestOutcome {
     Pass,
     Fail { reason: String },
-    Panic { reason: String },
 }
 
 /// One test after preparation. `call` is `None` when the test has no callable
@@ -130,7 +128,7 @@ impl CompilerSession {
     /// The test child's engine (`design/int/test-runner.md` §6.5): run the
     /// selected tests in this process and append one record per test to
     /// `records`. The supervisor, `supervise_tests`, reads them and builds
-    /// the report; a runtime panic ends this process with the test open.
+    /// the report; a fault ends this process with the test open.
     ///
     /// **Precondition:** the entry module has compiled and is loaded in
     /// memory: `register_module` and `wait_inmem_complete` both returned `Ok`.
@@ -144,8 +142,10 @@ impl CompilerSession {
     /// chain.
     ///
     /// **Execution:** every eligible test (§16.1) that sorts after
-    /// `resume_after` runs on the calling thread in FQ order. A failing test
-    /// does not stop the run. `main` is never called.
+    /// `resume_after` runs on the calling thread in FQ order, through the
+    /// program driver, once no load is in flight; the run starts no load
+    /// after that wait. A failing test does not stop the run. `main` is never
+    /// called.
     ///
     /// **Errors:** `Err` before any test has run means the run could not
     /// start: a program that references `discover-tests` (§16.6), a load or
@@ -169,7 +169,8 @@ impl CompilerSession {
             None => self.selection_inputs().chain_modules()?,
         };
         self.refuse_dev_session_externs()?;
-        let ready = self.shared.scheduler.wait_cached_loads_settled()?;
+        crate::trace_recompile::drain(&self.shared)?;
+        let ready = self.shared.scheduler.wait_execution_ready()?;
         let Discovery { tests, warnings } =
             discovery::scan_modules(&self.shared.symbol_tables, &modules);
         let tests = tests
@@ -214,8 +215,9 @@ impl CompilerSession {
     }
 }
 
-/// Prepare every test before any runs. `_ready` shows that every cached
-/// object load a test could call has ended (`design/int/int.md` §7.1).
+/// Prepare every test before any runs. `_ready` shows that no load a test
+/// could call or overlap is in flight (`design/int/int.md` §7.1, *No load in
+/// flight*).
 fn prepare(
     shared: &SharedState,
     tests: Vec<FQSymbol>,
@@ -308,7 +310,12 @@ fn execute(prepared: Vec<PreparedTest>, sink: &mut RecordSink) -> Result<(), Cra
     Ok(())
 }
 
-/// Call one test. A runtime panic ends the process inside the call, so a
+/// Call one test through the program driver, which returns only once every
+/// spark task the test left has ended, so its tails end before its result is
+/// released, before `code_owner` drops and before the next test starts
+/// (`design/int/test-runner.md` §6.2). The caller is the child's main thread,
+/// and no load is in flight (§6.1), so no other host thread runs compiled code
+/// during the call. A fault ends the process inside the call, so a
 /// return always carries a result to observe and release.
 fn run_one(call: PreparedCall) -> TestOutcome {
     let PreparedCall {
@@ -316,14 +323,11 @@ fn run_one(call: PreparedCall) -> TestOutcome {
         code_owner,
         release,
     } = call;
-    // SAFETY: `code` is the non-null GOT slot value of a concrete zero-argument
+    // `code` is the non-null GOT slot value of a concrete zero-argument
     // callable whose scheme is exactly `(Fn [] (Option String))`, so it has the
-    // `extern "C" fn() -> i64` convention. `code_owner` keeps its code mapped
-    // until this function returns.
-    let value = unsafe {
-        let test: extern "C" fn() -> i64 = std::mem::transmute(code);
-        test()
-    };
+    // driver's non-IO entry shape, `extern "C" fn() -> i64`. `code_owner` keeps
+    // its code mapped until this function returns.
+    let value = cranelisp_intrinsics::panic::cranelisp_run_program(code, false);
     let result = release.own(value);
     let outcome = observe(&result);
     result.release();
@@ -343,7 +347,8 @@ fn observe(result: &OwnedProgramResult) -> TestOutcome {
     let reason = unsafe {
         let base = value as *const u8;
         let string = *(base.add(HeapAdt::field_offset(0) as usize) as *const i64);
-        cranelisp_intrinsics::heap_string::read_string_as_str(string).to_string()
+        cranelisp_intrinsics::heap_string::read_string_as_str(Borrowed::from_abi(&string))
+            .to_string()
     };
     TestOutcome::Fail { reason }
 }

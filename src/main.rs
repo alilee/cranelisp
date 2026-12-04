@@ -175,6 +175,9 @@ const USAGE: &str = "usage: cranelisp [target] [--run | --test | --link] [-o <pa
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // The trap handler is in place before any thread or language frame, so a
+    // stack exhaustion on any thread reports one line (interfaces row SD-1).
+    cranelisp_intrinsics::panic::install_trap_handlers();
     // Argument parsing is pure; the environment supply follows it and precedes
     // every environment read and every thread, because `set_var` is sound
     // only then (`design/int/environment.md` §2.1).
@@ -186,8 +189,8 @@ fn main() {
 
     // Observability (`design/int/observability.md` §7.1): the guards flush on
     // `main()` return, the panic hooks on a Rust unwind, and the exit hook on
-    // every `exit`, including a runtime panic's, which ends the process inside
-    // the runtime.
+    // every `exit`, including the runtime terminator's, which ends the process
+    // on a fault.
     register_trace_exit_hook();
     io_trace::install_panic_hook();
     got_trace::install_panic_hook();

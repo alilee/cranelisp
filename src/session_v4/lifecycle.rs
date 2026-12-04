@@ -363,10 +363,10 @@ impl CompilerSession {
             // `--run`/`--link`/`--release` the worklist is never enumerated.
             importable_indices: crate::session_v4::ImportableIndices::default(),
             retained_code: Mutex::new(Vec::new()),
+            owed_trace_recompiles: Default::default(),
             fresh_jit_drop_glues: dashmap::DashMap::new(),
             run_mode,
             entry_module: entry_module.clone(),
-            definition_origins: dashmap::DashMap::new(),
             entered_forms: std::sync::atomic::AtomicU64::new(0),
             test_runner_state,
         });
@@ -779,15 +779,14 @@ impl CompilerSession {
             .and_then(|intr| intr.sexp.clone())
     }
 
-    /// REPL `/clif` — CLIF IR text of a symbol's compiled body, or `None`.
-    /// Populated only when `CRANELISP_CODEGEN_TRACE` or REPL-trace mode is
-    /// active. Reads `shared.introspection[fq]`.
+    /// REPL `/clif` — the CLIF of the code `fq` currently runs, one
+    /// `function` per compiled body, or `None` when the owner-code read does
+    /// not answer current (`design/int/int.md` §4.3.2).
     pub fn symbol_clif(&self, fq: &FQSymbol) -> Option<String> {
-        self.shared
-            .introspection
-            .as_ref()
-            .and_then(|m| m.get(fq))
-            .and_then(|intr| intr.clif_ir.clone())
+        match crate::code_facts::read_owner_code(&self.shared, fq) {
+            crate::code_facts::OwnerCode::Current(pieces) => crate::code_facts::clif_text(&pieces),
+            _ => None,
+        }
     }
 }
 
@@ -2159,17 +2158,12 @@ impl CompilerSession {
                 .insert(canonical, module.clone());
         }
 
-        // S101 R18 fix — deterministic per-turn persist (spine §5.6 pin (ii)).
-        // (a) Refresh the cache's source-hash stash to the JUST-WRITTEN
-        //     backing source, so the nice worker's manifest record matches the
-        //     on-disk `.cl` and the next session's cache-hit check converges
-        //     (previously the stash kept the STARTUP hash forever, so a
-        //     restart always missed and renumbered persisted GOT slots).
-        // (b) Re-enqueue the module for object codegen so the `.o`/`.meta`
-        //     pair is rewritten from the current live table; `/quit`'s
-        //     `wait_object_complete` drains this deterministically instead of
-        //     abandoning the last defining turns at shutdown.
-        self.shared.cache.record_source_hash(module, hash.clone());
+        // The table's positions are not the written file's, so the module is
+        // keyed so that only the entry's slot preload accepts its entry
+        // (`design/int/int.md` §7.6.5). The `.o`/`.meta` pair is still
+        // rewritten from the live table, and `/quit`'s `wait_object_complete`
+        // drains it (session-transaction.md §8.2).
+        self.shared.cache.record_regenerated_source(module, &hash);
         self.shared.scheduler.mark_object_stale(module);
 
         // S78: the former `module_sexps[module]` republish is gone — there is
@@ -2595,6 +2589,9 @@ impl CompilerSession {
         // §16.6: refuse a program that references `discover-tests` before any
         // of it runs (`design/int/test-runner.md` §7.3).
         self.refuse_dev_session_externs()?;
+        // A trace body compiled before the prelude published is recompiled
+        // before the program runs (`design/int/s125-binary-clean.md` §6.2).
+        crate::trace_recompile::drain(&self.shared)?;
 
         // Look up main's compiled code on its symbol-table entry (G6). ONE read
         // yields the callable address, the declared result type, AND the code
@@ -2606,7 +2603,7 @@ impl CompilerSession {
         let result_type = main.result_type.clone();
 
         // Run the program through the C-ABI driver the linked startup stub
-        // also uses. A runtime panic or a platform dispatch fault ends the
+        // also uses. A fault, a platform dispatch fault included, ends the
         // process inside it, so it returns only the clean result word
         // (`design/int/io-integration.md` §1.2).
         //
@@ -2650,14 +2647,6 @@ impl CompilerSession {
             .get(module)
             .map(|tp| tp.unresolved_dispatch.clone())
             .unwrap_or_default();
-        let main_origin = self
-            .shared
-            .definition_origins
-            .get(&FQSymbol {
-                module: module.clone(),
-                symbol: Symbol::from("main"),
-            })
-            .map(|origin| *origin);
         let entry_file = self
             .shared
             .typecheck_products
@@ -2666,23 +2655,19 @@ impl CompilerSession {
             .unwrap_or_else(|| {
                 unreachable!("invariant: batch registration resolved the entry module's file")
             });
-        crate::exe::validate_main(table.as_deref(), &dispatch, main_origin, &entry_file)
+        crate::exe::validate_main(table.as_deref(), &dispatch, &entry_file)
     }
 
     /// The §16.6 batch refusal of a dev-session-only extern, located through
-    /// the session's definition origins and each module's file
+    /// each module table's written origins and each module's file
     /// (`design/int/test-runner.md` §7.3).
     pub(crate) fn refuse_dev_session_externs(&self) -> Result<(), CranelispError> {
-        crate::exe::refuse_dev_session_externs(
-            &self.shared.symbol_tables,
-            &self.shared.definition_origins,
-            |module| {
-                self.shared
-                    .typecheck_products
-                    .get(module)
-                    .and_then(|product| product.file_path.clone())
-            },
-        )
+        crate::exe::refuse_dev_session_externs(&self.shared.symbol_tables, |module| {
+            self.shared
+                .typecheck_products
+                .get(module)
+                .and_then(|product| product.file_path.clone())
+        })
     }
 
     /// One read of the entry module's `main` entry, yielding everything the
@@ -3125,10 +3110,16 @@ impl CompilerSession {
             &self.shared.symbol_tables,
             &self.shared.cache,
         );
-        if !matches!(
-            self.shared.cache.validate(module, &hash, &sources),
-            crate::session_setup::CacheValidity::Valid { .. }
-        ) {
+        // A REPL-regenerated entry is keyed by its regeneration key; the
+        // recompile below re-records every position from the file
+        // (`design/int/int.md` §7.6.5).
+        let valid = |key: &str| {
+            matches!(
+                self.shared.cache.validate(module, key, &sources),
+                crate::session_setup::CacheValidity::Valid { .. }
+            )
+        };
+        if !valid(&hash) && !valid(&crate::cache::regeneration_key(&hash)) {
             return;
         }
         let Ok(Some(cached)) = cache::try_load_cached_module(&cache_dir, module) else {

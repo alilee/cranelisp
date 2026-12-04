@@ -8,7 +8,7 @@
 //!   inline editing (default Emacs bindings), and per-project history persistence
 //!   to `<project_root>/.cranelisp_history` (loaded at start, each accepted line
 //!   appended before its turn runs, bounded at [`HISTORY_CAP`]). Appending per
-//!   line keeps a line whose turn ends the process, such as a runtime panic
+//!   line keeps a line whose turn ends the process, such as a fault
 //!   (`design/int/io-integration.md` §1.2). Graceful-degrade: an unreadable/unwritable
 //!   history file is a non-fatal warning, and a failed editor construction falls
 //!   back to the non-TTY reader (no line editing, but the REPL still runs).

@@ -129,7 +129,7 @@ pub(crate) trait ResultGlueResolver {
 /// Construction consumes the clean driver outcome and its program's static
 /// type; observation borrows the value; finalization
 /// consumes the owner. There is exactly one finalization chokepoint
-/// ([`OwnedProgramResult::finalize`]), shared by the explicit release and the
+/// (the private `finalize`), shared by the explicit release and the
 /// defensive `Drop` backstop, so the glue can never run twice.
 pub struct OwnedProgramResult {
     value: i64,

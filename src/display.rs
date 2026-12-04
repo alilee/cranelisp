@@ -15,6 +15,7 @@ use cranelisp_types::{
 };
 
 use cranelisp_intrinsics::alloc::HeapAdt;
+use cranelisp_intrinsics::handle::Borrowed;
 use cranelisp_intrinsics::vec_runtime;
 
 use crate::styled::{Role, StyledDoc, render};
@@ -635,7 +636,11 @@ fn push_field_value<C, L>(
             } else {
                 // SAFETY: value is a heap pointer to a valid HeapString (produced by JIT code);
                 // the guard above rejects null and small (nullary tag) values.
-                let s = unsafe { cranelisp_intrinsics::heap_string::read_string_as_str(value) };
+                let s = unsafe {
+                    cranelisp_intrinsics::heap_string::read_string_as_str(Borrowed::from_abi(
+                        &value,
+                    ))
+                };
                 doc.push(Role::LitStr, format!("\"{s}\""));
             }
         }

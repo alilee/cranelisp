@@ -1,8 +1,8 @@
 //! The test child and its supervisor (`design/int/test-runner.md` §6.5).
 //!
-//! A runtime panic ends the process running the test, so the runner runs its
-//! tests in a child process of this binary and restarts the child after a
-//! panic. The supervisor never compiles or runs a test. It reads the records
+//! A fault ends the process running the test, so the runner runs its tests in
+//! a child process of this binary and restarts the child after a test that
+//! ended it. The supervisor never compiles or runs a test. It reads the records
 //! the child streams to a file, classifies how each child ended and builds the
 //! one `TestRunReport`. The record format is private to this module.
 
@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use cranelisp_intrinsics::panic::{PANIC_EXIT_STATUS, PANIC_REPORT_PREFIX};
 use cranelisp_types::{
     CranelispError, ErrorLocation, FQSymbol, ModuleFullPath, Span, Symbol, Warning, WarningKind,
 };
@@ -54,9 +53,6 @@ impl Record {
             Record::Start(id) => format!("start {id}\n"),
             Record::Outcome(TestOutcome::Pass) => "pass\n".to_string(),
             Record::Outcome(TestOutcome::Fail { reason }) => format!("fail {}\n", escape(reason)),
-            Record::Outcome(TestOutcome::Panic { reason }) => {
-                format!("panic {}\n", escape(reason))
-            }
             Record::End => "end\n".to_string(),
         }
     }
@@ -68,9 +64,6 @@ impl Record {
             "start" => Record::Start(parse_fq(rest)?),
             "pass" if rest.is_empty() => Record::Outcome(TestOutcome::Pass),
             "fail" => Record::Outcome(TestOutcome::Fail {
-                reason: unescape(rest)?,
-            }),
-            "panic" => Record::Outcome(TestOutcome::Panic {
                 reason: unescape(rest)?,
             }),
             "end" if rest.is_empty() => Record::End,
@@ -112,7 +105,7 @@ fn parse_fq(text: &str) -> Option<FQSymbol> {
 
 /// The child's append-only record file, which it creates: a file already at
 /// the path is refused, so every record read back is this child's. Each record
-/// is one `write`, so a record written before the process ends at a panic
+/// is one `write`, so a record written before the process ends at a fault
 /// survives it.
 pub(super) struct RecordSink {
     file: std::fs::File,
@@ -171,11 +164,9 @@ pub(super) struct ChildEnding {
 /// What the supervisor keeps of a child's stderr after relaying it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct StderrTail {
-    /// The final line, whatever it begins with. When the runtime's terminator
-    /// ended the child this is its fault report.
+    /// The final line. When the runtime's terminator ended the child this is
+    /// its fault report.
     pub(super) last_line: Option<String>,
-    /// The last line that began with the panic report prefix.
-    pub(super) last_panic_line: Option<String>,
 }
 
 /// Starts one child and waits for it to end. The production launcher spawns
@@ -236,32 +227,21 @@ fn malformed(what: &str) -> CranelispError {
     internal_error(format!("test child record file is malformed: {what}"))
 }
 
-/// The outcome of the test that was open when its child ended. A panic is
-/// classified by the panic status AND a prefixed stderr line together; the
-/// status alone is shared with other failures. Any other status names the
-/// child's final stderr line, which is the terminator's fault report when the
-/// runtime ended the child; a signal leaves no report.
+/// The outcome of the test that was open when its child ended: always a fail.
+/// A status names the child's final stderr line, which is the terminator's
+/// fault report when the runtime ended the child; a signal leaves no report.
 fn open_test_outcome(ending: &ChildEnding) -> TestOutcome {
-    match (ending.exit, &ending.stderr.last_panic_line) {
-        (ChildExit::Status(PANIC_EXIT_STATUS), Some(line)) => TestOutcome::Panic {
-            reason: line
-                .strip_prefix(PANIC_REPORT_PREFIX)
-                .unwrap_or(line)
-                .to_string(),
-        },
-        (ChildExit::Status(code), _) => {
+    let reason = match ending.exit {
+        ChildExit::Status(code) => {
             let status = format!("test process exited with status {code} without a result");
-            TestOutcome::Fail {
-                reason: match &ending.stderr.last_line {
-                    Some(cause) => format!("{status}: {cause}"),
-                    None => status,
-                },
+            match &ending.stderr.last_line {
+                Some(cause) => format!("{status}: {cause}"),
+                None => status,
             }
         }
-        (ChildExit::Signal(signal), _) => TestOutcome::Fail {
-            reason: format!("test process was killed by signal {signal}"),
-        },
-    }
+        ChildExit::Signal(signal) => format!("test process was killed by signal {signal}"),
+    };
+    TestOutcome::Fail { reason }
 }
 
 /// Run children until the run completes, restarting after each open test.
@@ -399,11 +379,7 @@ fn relay_stderr(stderr: impl std::io::Read, mut out: impl Write) -> StderrTail {
         let _ = out.write_all(&bytes);
         let _ = out.write_all(b"\n");
         let _ = out.flush();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        if text.starts_with(PANIC_REPORT_PREFIX) {
-            tail.last_panic_line = Some(text.clone());
-        }
-        tail.last_line = Some(text);
+        tail.last_line = Some(String::from_utf8_lossy(&bytes).into_owned());
     }
     tail
 }
@@ -518,7 +494,7 @@ impl Drop for RunDir {
 }
 
 /// Supervise one test run: start the test child of this binary with
-/// `client_args`, restart it after each panicking test, and report.
+/// `client_args`, restart it after each test that ended it, and report.
 ///
 /// `client_args` are the client's command-line arguments without the program
 /// name and without `--test`, so the child resolves the same target with the

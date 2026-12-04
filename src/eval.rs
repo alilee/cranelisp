@@ -136,17 +136,18 @@ impl CompilerSession {
         // for the guard to suppress. The H5-replay gate confirms the parity
         // outcome stays deterministic under stress after this deletion.
 
-        // Ensure the dep has a CheckState slot the persistent worker can
-        // populate via `ensure_module_exists` — idempotent.
-        cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, dep_module);
+        // No table is created here: a table exists only for a registered
+        // module, and the load that claims `dep_module` creates it
+        // (`design/int/int.md` §7.1, *One claim per load*).
 
         // Block on the persistent worker pool driving THIS dep (and every
         // transitive dep it blocks on) to `until`. Decision 37 §3.1 — the
         // single synchronisation primitive, scoped to the target dep. We cannot
-        // use `wait_inmem_complete_blocking` (whole-world wait) here: the caller
-        // (user module) is in TypecheckBlocked state and can only be resumed by
-        // the eval thread's retry loop, not by a persistent worker — so a
-        // whole-world wait would deadlock on the user module.
+        // use `wait_inmem_complete_blocking` (whole-world wait) here: the
+        // caller's module stays in its terminal pool while the eval thread
+        // drives it (Invariant SW), and its in-memory completion need not be
+        // set, so a whole-world wait could wait on the turn's own module, and
+        // it would report any module standing failed as this load's failure.
         let scheduler = &self.shared.scheduler;
         let result = match until {
             DependencyReadiness::Declaration => {
@@ -590,20 +591,10 @@ impl CompilerSession {
             return Err(crate::exe::unresolved_dispatch_error(site));
         }
 
-        // Sprint 66 Wave 3a-γ: the `discover-tests` / `run-test` /
-        // `cranelisp_trace_format` intrinsics are registered unconditionally
-        // at JIT setup inside `inline_jit_codegen_for_names` (and inside the
-        // expression-eval JIT in `pipeline.rs`). No per-program scan, no
-        // conditional plumbing. See FIXME 0178 for the architectural
-        // principle (no conditional registration of intrinsics — uniform
-        // dispatch through `JITBuilder::symbol()`).
-        //
-        // The intrinsics dereference `TestRunnerState` / `TraceDisplayState`
-        // at call time. The `TestRunnerState` allocation lives on
-        // `SharedState` (built once in `CompilerSession::new`); the
-        // thread-local pointer is set just-in-time below before invoking
-        // compiled code. The trace-display state is set per-eval when
-        // `(trace ...)` is present in the expression.
+        // The host-promised `discover-tests` extern dereferences
+        // `TestRunnerState` at call time; its allocation lives on
+        // `SharedState`, and the thread-local pointer is set just before
+        // compiled code runs.
         set_test_runner_state(&self.shared.test_runner_state);
 
         let has_expr = program.iter().any(|tl| matches!(tl, TopLevel::Expr(_)));
@@ -619,8 +610,12 @@ impl CompilerSession {
             // deleted.) The `Arc<Jit>` retention lives on the `__expr` entry's
             // `Code::Jit`, so the code stays mapped for the duration of the
             // call + the IO trampoline below.
-            // A failed cached load refuses the turn (`design/int/int.md` §7.1).
-            let ready = self.shared.scheduler.wait_cached_loads_settled()?;
+            // The turn runs only once no load is in flight, so no priority
+            // worker runs a macro clause during the driver call; a failed
+            // cached load refuses it (`design/int/int.md` §7.1, *No load in
+            // flight*).
+            crate::trace_recompile::drain(&self.shared)?;
+            let ready = self.shared.scheduler.wait_execution_ready()?;
             let result = crate::pipeline::execute_compiled_expr(
                 check.display.as_ref(),
                 &self.shared,
@@ -790,6 +785,9 @@ fn lists_at_lookup(entry: &Binding<Code>, candidates: usize) -> bool {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod execution_wait_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_v4::Introspection;
@@ -867,7 +865,9 @@ mod tests {
         m.entry(fq("user", "f")).or_default().sexp = Some(members[0].clone());
         m.entry(fq("user", "g")).or_default().sexp = Some(members[1].clone());
         m.entry(fq("user", "h")).or_default().sexp = Some(
-            cranelisp_frontend::parse("(defn h [] 3)").unwrap().remove(0),
+            cranelisp_frontend::parse("(defn h [] 3)")
+                .unwrap()
+                .remove(0),
         );
         let turn = EvalResult::Definitions {
             symbols: vec![fq("user", "f"), fq("user", "g"), fq("user", "h")],
@@ -921,12 +921,7 @@ mod tests {
         );
         assert_eq!(m.len(), 1, "Val results never write");
         // Batch mode (store absent): a defining result is a silent no-op.
-        record_defining_turn_source(
-            None,
-            &defining_turn("user", "solo"),
-            "(defn solo [x] x)",
-            0,
-        );
+        record_defining_turn_source(None, &defining_turn("user", "solo"), "(defn solo [x] x)", 0);
     }
 
     // -----------------------------------------------------------------------

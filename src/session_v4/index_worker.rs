@@ -2237,10 +2237,10 @@ mod tests {
             introspection: Some(dashmap::DashMap::new()),
             importable_indices: ImportableIndices::default(),
             retained_code: Mutex::new(Vec::new()),
+            owed_trace_recompiles: Default::default(),
             fresh_jit_drop_glues: dashmap::DashMap::new(),
             run_mode: crate::session_v4::RunMode::Repl,
             entry_module: cranelisp_types::ModuleFullPath::from("user"),
-            definition_origins: dashmap::DashMap::new(),
             entered_forms: std::sync::atomic::AtomicU64::new(0),
             test_runner_state: Box::new(crate::session_v4::TestRunnerState::stub()),
         }

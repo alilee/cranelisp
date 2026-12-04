@@ -206,7 +206,10 @@ fn accepted_replacement_replaces_every_authored_carrier() {
     assert_eq!(replaced.source.as_deref(), Some("(mkg)"));
     assert!(replaced.ast.is_some());
     assert_ne!(format!("{:?}", replaced.ast), format!("{:?}", expanded.ast));
-    assert!(replaced.clif_ir.is_some() && replaced.code_size.is_some());
+    assert!(
+        !replaced.pieces.is_empty(),
+        "the codegen facts publication wrote stay"
+    );
     assert_eq!(s.eval("(g)").unwrap().unwrap().value(), 2);
     s.shutdown();
 }
@@ -2621,24 +2624,484 @@ fn definition_origin_survives_a_dependency_retry() {
     let (mut s, report) = started_session(root.path());
     assert_eq!(report, None);
     for (name, written) in [("early", "(mk early)"), ("after", "(mk after)")] {
-        let start = user.find(written).unwrap();
-        let origin = s
-            .shared
-            .definition_origins
-            .get(&FQSymbol {
-                module: ModuleFullPath::from("user"),
-                symbol: Symbol::from(name),
-            })
-            .map(|span| *span);
         assert_eq!(
-            origin,
-            Some(cranelisp_types::Span::new(
-                start as u32,
-                (start + written.len()) as u32
-            )),
+            written_origin(&s, "user", name),
+            Some(span_in(user, written)),
             "{name}"
         );
     }
+    s.shutdown();
+}
+
+/// The written origin `module`'s live table records for `name`
+/// (`design/int/io-integration.md` §1.4).
+fn written_origin(s: &CompilerSession, module: &str, name: &str) -> Option<cranelisp_types::Span> {
+    s.module_table(&ModuleFullPath::from(module))
+        .and_then(|table| table.written_origin(&Symbol::from(name)))
+}
+
+/// The span of the first occurrence of `written` in `text`.
+fn span_in(text: &str, written: &str) -> cranelisp_types::Span {
+    let start = text.find(written).unwrap();
+    cranelisp_types::Span::new(start as u32, (start + written.len()) as u32)
+}
+
+/// A session in `run_mode` over `root`, with the project cache on or off.
+fn session_in(root: &Path, run_mode: RunMode, no_cache: bool) -> CompilerSession {
+    let mut s = CompilerSession::new(
+        SessionSettings {
+            no_color: true,
+            no_cache,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 1,
+            run_mode,
+        },
+        root.to_path_buf(),
+        "user",
+    )
+    .expect("test session bootstrap");
+    s.set_lib_dirs(Vec::new());
+    s
+}
+
+const ORIGINS_USER: &str = "(import [primitives [*]])\n\
+                            (defmacro mk [n] `(defn ~n [] 1))\n\
+                            (defn direct [] 2)\n\
+                            (mk made)\n\
+                            (deftype T [:Int v])\n\
+                            (deftrait Disp (dp [x] Int))\n\
+                            (impl Disp T (defn dp [t] 42))\n";
+
+// spec: repl/spec/05-error-presentation.md §5.5; spec/09-macros.md §9.3.5;
+// design/int/io-integration.md §1.4 (Producers) — a cold batch session's
+// table carries the written origin of a direct `defn`, of a `defn` a macro
+// call produced (the call), of a written `defmacro`, and of a written `impl`
+// under its `trait_impl_key`.
+#[test]
+fn a_cold_batch_table_carries_each_written_origin() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("user.cl", ORIGINS_USER)]);
+    let mut s = session_in(root.path(), RunMode::Run, true);
+    s.register_module("user").unwrap();
+    s.wait_inmem_complete().unwrap();
+    let user = ModuleFullPath::from("user");
+    let impl_key = cranelisp_types::trait_impl_key(
+        &cranelisp_types::FQTypeName::new(user.clone(), "T".into()),
+        &cranelisp_types::FQTraitName::new(user, "Disp".into()),
+    );
+    for (name, written) in [
+        ("direct", "(defn direct [] 2)"),
+        ("made", "(mk made)"),
+        ("mk", "(defmacro mk [n] `(defn ~n [] 1))"),
+        (impl_key.as_ref(), "(impl Disp T (defn dp [t] 42))"),
+    ] {
+        assert_eq!(
+            written_origin(&s, "user", name),
+            Some(span_in(ORIGINS_USER, written)),
+            "{name}"
+        );
+    }
+    s.shutdown();
+}
+
+const T1036_M: &str =
+    "(defmacro make [] `(defn bad [] (primitives/discover-tests [])))\n\n(make)\n";
+
+// spec: repl/spec/05-error-presentation.md §5.5; design/int/io-integration.md
+// §1.4 (Restore: no step) — the unit twin of
+// tests/spec_09_macros.rs::s125_1036_cached_written_location: a module
+// restored from the cache carries the written origin of the function its
+// macro call produced.
+#[test]
+fn a_cache_restored_table_carries_the_macro_call_origin() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("m.cl", T1036_M), ("user.cl", "")]);
+    let mut warm = session_in(root.path(), RunMode::Repl, false);
+    warm.eval("(import [m [bad]])").unwrap();
+    warm.wait_object_complete().unwrap();
+    warm.shutdown();
+
+    let mut s = session_in(root.path(), RunMode::Repl, false);
+    s.eval("(import [m [bad]])").unwrap();
+    assert!(
+        s.shared
+            .scheduler
+            .is_cached_module(&ModuleFullPath::from("m")),
+        "precondition: `m` is restored from the cache"
+    );
+    assert_eq!(
+        written_origin(&s, "m", "bad"),
+        Some(span_in(T1036_M, "(make)"))
+    );
+    s.shutdown();
+}
+
+/// The R-META-SPAN fixture: blank lines before `(make)` put the call where no
+/// regeneration renders it.
+const META_SPAN_M: &str =
+    "(defmacro make [] `(defn bad [] (primitives/discover-tests [])))\n\n\n\n\n\n\n\n(make)\n";
+
+/// What a REPL session left after defining in `m`, which rewrote `m.cl`.
+struct RewrittenM {
+    text: String,
+    cache_dir: PathBuf,
+}
+
+/// Session 1: a REPL turn imports `m`, `/mod m` enters it, each of `turns`
+/// is defined there and the file is regenerated; then, from `user`, each of
+/// `then_import` is imported. Objects are drained before shutdown.
+fn rewrite_m_at_the_repl(root: &Path, turns: &[&str], then_import: &[&str]) -> RewrittenM {
+    let mut s = session_in(root, RunMode::Repl, false);
+    s.eval("(import [m [bad]])").unwrap();
+    assert_eq!(s.handle_mod("m"), None);
+    for turn in turns {
+        s.eval(turn).unwrap();
+    }
+    s.regenerate_backing_file();
+    assert_eq!(s.handle_mod("user"), None);
+    for import in then_import {
+        s.eval(import).unwrap();
+    }
+    s.wait_object_complete().unwrap();
+    let cache_dir = s.shared.cache.cache_dir().unwrap();
+    s.shutdown();
+
+    let text = std::fs::read_to_string(root.join("m.cl")).unwrap();
+    assert_ne!(text, META_SPAN_M, "precondition: the REPL rewrote m.cl");
+    let (meta, _) =
+        cranelisp_backend::cache::module_cache_path(&cache_dir, &ModuleFullPath::from("m"));
+    assert!(meta.exists(), "precondition: m's .meta is written");
+    RewrittenM { text, cache_dir }
+}
+
+/// Session 2: a batch session that registers `entry` from its file.
+fn batch_registering(root: &Path, entry: &str) -> CompilerSession {
+    let mut s = session_in(root, RunMode::Run, false);
+    s.register_module(entry).unwrap();
+    s.wait_inmem_complete().unwrap();
+    s
+}
+
+fn is_cached(s: &CompilerSession, module: &str) -> bool {
+    s.shared
+        .scheduler
+        .is_cached_module(&ModuleFullPath::from(module))
+}
+
+// spec: design/int/int.md §7.6.5 (A wholesale restore refuses it);
+// design/int/io-integration.md §1.4 — after a REPL definition rewrites a
+// dependency's file, the next batch run compiles it from that file, so its
+// written origins are positions in the rewritten text.
+#[test]
+fn a_regenerated_dependency_is_compiled_from_its_rewritten_file() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("m.cl", META_SPAN_M),
+            ("user.cl", ""),
+            (
+                "p.cl",
+                "(import [m [bad]])\n(defn main [] (primitives/pure 0))\n",
+            ),
+        ],
+    );
+    let m = rewrite_m_at_the_repl(root.path(), &["(defn extra [] 1)"], &[]);
+
+    let mut s = batch_registering(root.path(), "p");
+    assert_eq!(
+        written_origin(&s, "m", "bad"),
+        Some(span_in(&m.text, "(make)"))
+    );
+    assert!(!is_cached(&s, "m"), "a regenerated module is not restored");
+    s.shutdown();
+}
+
+// spec: design/int/int.md §7.6.5 (Importers miss) — a module that imported
+// `m` after the REPL rewrote it keys `m` by the regeneration key, so the next
+// batch run does not restore it either.
+#[test]
+fn an_importer_of_a_regenerated_module_is_not_restored() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("m.cl", META_SPAN_M),
+            ("user.cl", ""),
+            ("q.cl", "(import [m [extra]])\n(defn qf [] (extra))\n"),
+            (
+                "p.cl",
+                "(import [q [qf]])\n(defn main [] (primitives/pure (qf)))\n",
+            ),
+        ],
+    );
+    let m = rewrite_m_at_the_repl(root.path(), &["(defn extra [] 1)"], &["(import [q [qf]])"]);
+    let (q_meta, _) =
+        cranelisp_backend::cache::module_cache_path(&m.cache_dir, &ModuleFullPath::from("q"));
+    assert!(q_meta.exists(), "precondition: q's .meta is written");
+
+    let mut s = batch_registering(root.path(), "p");
+    assert!(
+        !is_cached(&s, "q"),
+        "an importer of a regenerated module is not restored"
+    );
+    s.shutdown();
+}
+
+/// Condition 33's fixture: `q` calls `m`'s `f`, and `p` runs `q`.
+const C33_M: &str = "(defn a [] 10)\n(defn f [] 20)\n";
+
+/// A REPL session whose entry is `m`, started as `main.rs` starts it.
+fn repl_entered_at_m(root: &Path) -> CompilerSession {
+    let mut s = CompilerSession::new(
+        SessionSettings {
+            no_color: true,
+            no_cache: false,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 1,
+            run_mode: RunMode::Repl,
+        },
+        root.to_path_buf(),
+        "m",
+    )
+    .expect("test session bootstrap");
+    s.set_lib_dirs(Vec::new());
+    s.register_module("m").unwrap();
+    s.wait_inmem_complete().unwrap();
+    s.mark_entry_eval_owned();
+    s
+}
+
+fn stored_slot_of_f(cache_dir: &Path) -> Option<usize> {
+    cranelisp_backend::cache::try_load_cached_module(cache_dir, &ModuleFullPath::from("m"))
+        .unwrap()
+        .expect("m's .meta loads")
+        .symbol_table
+        .get("f")
+        .and_then(Binding::callable_got_slot)
+}
+
+/// Sessions A and B of condition 33. Session B regenerates `m` after a
+/// byte-identical definition only when `regenerate` holds.
+fn importer_recorded_before_regeneration(root: &Path, regenerate: bool) {
+    let mut a = repl_entered_at_m(root);
+    a.eval("(defn f [] \"s\")").unwrap();
+    a.eval("(defn f [] 20)").unwrap();
+    a.regenerate_backing_file();
+    a.wait_object_complete().unwrap();
+    let cache_dir = a.shared.cache.cache_dir().unwrap();
+    a.shutdown();
+    let persisted = stored_slot_of_f(&cache_dir);
+
+    let mut b = repl_entered_at_m(root);
+    assert_eq!(
+        table_of(&b, "m")
+            .get("f")
+            .and_then(Binding::callable_got_slot),
+        persisted,
+        "precondition: the entry preload kept f's persisted slot"
+    );
+    assert_eq!(b.handle_mod("w"), None);
+    b.eval("(import [q [qf]])").unwrap();
+    if regenerate {
+        let before = std::fs::read_to_string(root.join("m.cl")).unwrap();
+        assert_eq!(b.handle_mod("m"), None);
+        b.eval("(defn f [] 20)").unwrap();
+        b.regenerate_backing_file();
+        assert_eq!(
+            std::fs::read_to_string(root.join("m.cl")).unwrap(),
+            before,
+            "precondition: the regeneration is byte-identical"
+        );
+    }
+    b.wait_object_complete().unwrap();
+    b.shutdown();
+
+    let q = ModuleFullPath::from("q");
+    let (q_meta, _) = cranelisp_backend::cache::module_cache_path(&cache_dir, &q);
+    assert!(q_meta.exists(), "precondition: q's .meta is written");
+    let manifest = cranelisp_backend::cache::manifest::read_manifest(&cache_dir).unwrap();
+    assert!(
+        manifest
+            .get_module(&q)
+            .is_some_and(|entry| entry.dependency_hashes.contains_key("m")),
+        "precondition: q's entry records m"
+    );
+}
+
+/// Every member of a restored module's validated record that the session
+/// neither restored nor holds with the recorded layout (`design/int/int.md`
+/// §7.6.5, test 5's invariant).
+fn members_linked_against_another_layout(s: &CompilerSession, root: &Path) -> Vec<String> {
+    let restored: Vec<ModuleFullPath> = s
+        .shared
+        .symbol_tables
+        .iter()
+        .map(|entry| entry.key().clone())
+        .filter(|module| s.shared.scheduler.is_cached_module(module))
+        .collect();
+    let mut wrong = Vec::new();
+    for module in restored {
+        let Some(crate::cache::dependency_record::LoadedSource::Restored { record, .. }) =
+            s.shared.cache.loaded_source(&module)
+        else {
+            unreachable!("invariant: a restored module records its validated record");
+        };
+        for (member, recorded) in record.members() {
+            if s.shared.scheduler.is_cached_module(member) {
+                continue;
+            }
+            let file = root.join(format!("{member}.cl"));
+            let hash = cranelisp_backend::cache::manifest::hash_source(
+                &std::fs::read_to_string(file).unwrap(),
+            );
+            let live = s.shared.symbol_tables.get(member).map(|table| {
+                crate::cache::dependency_record::AuthoredSlotLayout::of(&table)
+                    .derivation_key(&hash)
+            });
+            if live.as_deref() != Some(recorded) {
+                wrong.push(format!("{module} -> {member}"));
+            }
+        }
+    }
+    wrong
+}
+
+fn condition_33_project() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("m.cl", C33_M),
+            ("w.cl", ""),
+            ("q.cl", "(import [m [f]])\n(defn qf [] (f))\n"),
+            (
+                "p.cl",
+                "(import [q [qf]])\n(defn main [] (primitives/pure (qf)))\n",
+            ),
+        ],
+    );
+    root
+}
+
+// spec: design/int/int.md §7.6.5 (A member that will not restore, condition
+// 33) — an importer recorded before a byte-identical regeneration of its
+// member is not restored over that member's fresh build: every restored
+// module links only against members restored too or held with the recorded
+// layout. The control, without the regeneration, restores both.
+#[test]
+fn an_importer_recorded_before_a_regeneration_is_not_restored_over_a_fresh_member() {
+    let root = condition_33_project();
+    importer_recorded_before_regeneration(root.path(), true);
+    let mut s = batch_registering(root.path(), "p");
+    assert_eq!(
+        members_linked_against_another_layout(&s, root.path()),
+        Vec::<String>::new()
+    );
+    assert!(!is_cached(&s, "q"), "q is not restored");
+    s.shutdown();
+
+    let control = condition_33_project();
+    importer_recorded_before_regeneration(control.path(), false);
+    let mut s = batch_registering(control.path(), "p");
+    assert!(
+        is_cached(&s, "q") && is_cached(&s, "m"),
+        "control: q and m restore"
+    );
+    assert_eq!(
+        members_linked_against_another_layout(&s, control.path()),
+        Vec::<String>::new()
+    );
+    s.shutdown();
+}
+
+// spec: design/int/int.md §7.6.5 (The entry slot preload accepts it) — a
+// regenerated module registered as the entry keeps its persisted slots and is
+// recompiled from its file. `extra` was redefined at a new slot, so a fresh
+// numbering of the rewritten file would give it a different one.
+#[test]
+fn a_regenerated_entry_preloads_its_slots_and_relocates_from_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("m.cl", META_SPAN_M), ("user.cl", "")]);
+    let m = rewrite_m_at_the_repl(
+        root.path(),
+        &["(defn extra [] 1)", "(defn extra [] \"one\")"],
+        &[],
+    );
+    let persisted =
+        cranelisp_backend::cache::try_load_cached_module(&m.cache_dir, &ModuleFullPath::from("m"))
+            .unwrap()
+            .expect("m's .meta loads")
+            .symbol_table;
+    let persisted_slot = |name: &str| {
+        persisted
+            .get(name)
+            .and_then(Binding::callable_got_slot)
+            .unwrap()
+    };
+
+    let mut fresh = session_in(root.path(), RunMode::Run, true);
+    fresh.register_module("m").unwrap();
+    fresh.wait_inmem_complete().unwrap();
+    let fresh_extra = table_of(&fresh, "m")
+        .get("extra")
+        .and_then(Binding::callable_got_slot);
+    fresh.shutdown();
+    assert_ne!(
+        fresh_extra,
+        Some(persisted_slot("extra")),
+        "control: a fresh numbering differs"
+    );
+
+    let mut s = batch_registering(root.path(), "m");
+    let table = table_of(&s, "m");
+    for name in ["bad", "extra"] {
+        assert_eq!(
+            table.get(name).and_then(Binding::callable_got_slot),
+            Some(persisted_slot(name)),
+            "{name} keeps its persisted slot"
+        );
+    }
+    assert_eq!(
+        written_origin(&s, "m", "bad"),
+        Some(span_in(&m.text, "(make)"))
+    );
+    s.shutdown();
+}
+
+// spec: design/int/io-integration.md §1.4 (Which forms record) — a form the
+// REPL enters records no written origin: an entered `defn`, `defmacro` and
+// macro call leave none in the session module's table, while a module loaded
+// from its file records one.
+#[test]
+fn an_entered_form_records_no_written_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let user = "(defmacro mk [n] `(defn ~n [] 1))\n";
+    let lib = "(defn f [] 7)\n";
+    write_files(root.path(), &[("user.cl", user), ("lib.cl", lib)]);
+    let (mut s, report) = started_session(root.path());
+    assert_eq!(report, None);
+    for entered in [
+        "(defn typed [] 2)",
+        "(defmacro mk2 [n] `(defn ~n [] 3))",
+        "(mk made)",
+        "(import [lib [f]])",
+    ] {
+        s.eval(entered).unwrap();
+    }
+    for name in ["typed", "mk2", "made"] {
+        assert_eq!(written_origin(&s, "user", name), None, "entered `{name}`");
+    }
+    assert_eq!(
+        written_origin(&s, "user", "mk"),
+        Some(span_in(user, "(defmacro mk [n] `(defn ~n [] 1))"))
+    );
+    assert_eq!(
+        written_origin(&s, "lib", "f"),
+        Some(span_in(lib, "(defn f [] 7)"))
+    );
     s.shutdown();
 }
 

@@ -12,7 +12,7 @@ use cranelisp_types::{CranelispError, ErrorLocation, ModuleFullPath, Program, Sp
 use cranelisp_backend::cache::manifest as cache_manifest;
 
 use crate::cache::dependency_record::{
-    DeferredEntry, DependencyRecord, LoadedSource, ModuleSources,
+    DeferredEntry, DependencyRecord, LoadedSource, ModuleSources, ValidityQuery,
 };
 
 // ---------------------------------------------------------------------------
@@ -65,6 +65,14 @@ pub(crate) enum CacheValidity {
         record: DependencyRecord,
     },
     Stale,
+}
+
+impl CacheValidity {
+    fn of(record: Option<DependencyRecord>) -> Self {
+        record.map_or(CacheValidity::Stale, |record| CacheValidity::Valid {
+            record,
+        })
+    }
 }
 
 impl CacheState {
@@ -194,35 +202,33 @@ impl CacheState {
     }
 
     /// Validate a module's manifest entry: the global keys, its own source
-    /// hash, and the current hash of exactly the dependencies its entry
-    /// records. A recorded dependency that cannot be resolved or read is
-    /// stale. Global invalidation is stale, not an error.
+    /// hash, and the current key of exactly the dependencies its entry
+    /// records (`design/int/int.md` §7.6.3). Global invalidation is stale,
+    /// not an error.
     pub(crate) fn validate(
         &self,
         module_path: &ModuleFullPath,
         current_source_hash: &str,
         sources: &ModuleSources<'_>,
     ) -> CacheValidity {
-        let Some(entry) = self.manifest.get_module(module_path) else {
-            return CacheValidity::Stale;
-        };
-        let record = DependencyRecord::from_manifest(&entry.dependency_hashes);
-        let Some(current) = record
-            .members()
-            .map(|(member, _)| Some((member.clone(), sources.current_key(member)?)))
-            .collect::<Option<HashMap<ModuleFullPath, String>>>()
-        else {
-            return CacheValidity::Stale;
-        };
-        match cache_manifest::check_manifest(
-            &self.manifest,
-            module_path,
-            current_source_hash,
-            &current,
-        ) {
-            Ok(true) => CacheValidity::Valid { record },
-            Ok(false) | Err(_) => CacheValidity::Stale,
-        }
+        CacheValidity::of(
+            ValidityQuery::new(&self.manifest, sources)
+                .validate_entry(module_path, current_source_hash),
+        )
+    }
+
+    /// A module's restore verdict: its entry validates and its stored
+    /// `.meta` passes the restore gates (`design/int/int.md` §7.6.5).
+    pub(crate) fn restore_verdict(
+        &self,
+        module_path: &ModuleFullPath,
+        current_source_hash: &str,
+        sources: &ModuleSources<'_>,
+    ) -> CacheValidity {
+        CacheValidity::of(
+            ValidityQuery::new(&self.manifest, sources)
+                .restore_verdict(module_path, current_source_hash),
+        )
     }
 
     /// Record the source version and validated record of a module restored

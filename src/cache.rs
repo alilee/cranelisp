@@ -39,6 +39,16 @@ use dependency_record::{
     AuthoredSlotLayout, DeferredEntry, DependencyRecord, LoadedSource, ModuleSources,
 };
 
+/// The loaded-source key of a module whose file a regeneration wrote: its
+/// table's positions describe the text the session read or entered, not the
+/// written file, so the key must never equal a plain source hash or a
+/// derivation key built from one (`design/int/int.md` §7.6.5).
+pub(crate) fn regeneration_key(written_hash: &str) -> String {
+    // A plain hash is hex and a derivation key begins with one, so neither
+    // begins with this prefix.
+    format!("regenerated:{written_hash}")
+}
+
 /// The on-disk object cache, owned by `SharedState`.
 ///
 /// Wraps the three pre-S67 SharedState cache fields (`cache_dir`,
@@ -273,10 +283,56 @@ pub(crate) enum MetaWrite {
     Diverged,
 }
 
-/// A decoded stored `.meta` and the authored slot layout read from it.
+/// What a restore loads for a stored module that passes its `.meta`'s
+/// restore gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectLoad {
+    Load,
+    NothingToLoad,
+}
+
+impl ObjectLoad {
+    /// The `.meta` conjuncts of a restore verdict (`design/int/int.md`
+    /// §7.6.5): every macro clause keeps the clause ABI, and the object gate
+    /// does not answer missing. `None` when either refuses.
+    fn of_restorable(cached: &cranelisp_backend::cache::CachedModule) -> Option<Self> {
+        if !crate::process_form::cached_clauses_keep_the_abi(&cached.symbol_table) {
+            return None;
+        }
+        match StoredObject::of(cached) {
+            StoredObject::Load => Some(ObjectLoad::Load),
+            StoredObject::NothingToLoad => Some(ObjectLoad::NothingToLoad),
+            StoredObject::Missing => None,
+        }
+    }
+}
+
+/// A stored module that passed its `.meta`'s restore gates.
+pub(crate) struct RestorableMeta {
+    pub(crate) module: cranelisp_backend::cache::CachedModule,
+    pub(crate) object: ObjectLoad,
+}
+
+/// A decoded stored `.meta`, the authored slot layout read from it and its
+/// restore gates' answer.
 struct StoredMeta {
     layout: AuthoredSlotLayout,
+    object: Option<ObjectLoad>,
     module: cranelisp_backend::cache::CachedModule,
+}
+
+impl StoredMeta {
+    fn read(module: cranelisp_backend::cache::CachedModule) -> Self {
+        StoredMeta {
+            layout: AuthoredSlotLayout::of(&module.symbol_table),
+            object: ObjectLoad::of_restorable(&module),
+            module,
+        }
+    }
+
+    fn restorable_layout(&self) -> Option<AuthoredSlotLayout> {
+        self.object.map(|_| self.layout.clone())
+    }
 }
 
 impl ObjectCache {
@@ -320,36 +376,33 @@ impl ObjectCache {
             .take();
     }
 
-    /// The authored slot layout of `module`'s stored `.meta`; `None` when
-    /// caching is disabled or no valid `.meta` is stored. The decode is held
-    /// for the member's restore.
-    pub(crate) fn stored_layout(&self, module: &ModuleFullPath) -> Option<AuthoredSlotLayout> {
+    /// The authored slot layout of `module`'s stored `.meta` when it passes
+    /// the `.meta`'s restore gates; `None` when caching is disabled, no valid
+    /// `.meta` is stored or a gate refuses it. The decode is held for the
+    /// module's restore; the caller holds no guard on it after the return.
+    pub(crate) fn restorable_layout(&self, module: &ModuleFullPath) -> Option<AuthoredSlotLayout> {
         if let Some(held) = self.stored.get(module) {
-            return held.as_ref().map(|stored| stored.layout.clone());
+            return held.as_ref().and_then(StoredMeta::restorable_layout);
         }
         self.stored
             .entry(module.clone())
-            .or_insert_with(|| {
-                let module = self.decode(module)?;
-                Some(StoredMeta {
-                    layout: AuthoredSlotLayout::of(&module.symbol_table),
-                    module,
-                })
-            })
+            .or_insert_with(|| self.decode(module).map(StoredMeta::read))
             .as_ref()
-            .map(|stored| stored.layout.clone())
+            .and_then(StoredMeta::restorable_layout)
     }
 
-    /// `module`'s stored module for its metadata restore: the decode
-    /// validation holds, taken, or else a decode of the file.
-    pub(crate) fn stored_module(
-        &self,
-        module: &ModuleFullPath,
-    ) -> Option<cranelisp_backend::cache::CachedModule> {
-        match self.stored.remove(module) {
-            Some((_, held)) => held.map(|stored| stored.module),
-            None => self.decode(module),
-        }
+    /// `module`'s stored module for its metadata restore, when it passes the
+    /// `.meta`'s restore gates: the decode validation holds, taken, or else
+    /// a decode of the file.
+    pub(crate) fn take_restorable(&self, module: &ModuleFullPath) -> Option<RestorableMeta> {
+        let stored = match self.stored.remove(module) {
+            Some((_, held)) => held,
+            None => self.decode(module).map(StoredMeta::read),
+        }?;
+        Some(RestorableMeta {
+            object: stored.object?,
+            module: stored.module,
+        })
     }
 
     /// End any decode held for `module`: the session now holds its table.
@@ -490,6 +543,14 @@ impl ObjectCache {
         }
     }
 
+    /// Record that a regeneration wrote `module`'s file with `written_hash`.
+    /// The module's loaded source becomes [`regeneration_key`], which no
+    /// file's hash matches, until a read records the plain hash again
+    /// (`design/int/int.md` §7.6.5).
+    pub(crate) fn record_regenerated_source(&self, module: &ModuleFullPath, written_hash: &str) {
+        self.record_source_hash(module, regeneration_key(written_hash));
+    }
+
     /// Validate `module`'s manifest entry against the current sources.
     /// Always stale when caching is disabled.
     pub(crate) fn validate(
@@ -501,6 +562,23 @@ impl ObjectCache {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(cs) => cs.validate(module, current_source_hash, sources),
+            None => CacheValidity::Stale,
+        }
+    }
+
+    /// `module`'s restore verdict against the current sources
+    /// (`design/int/int.md` §7.6.5): `Valid` only when its entry validates
+    /// and its stored `.meta` passes the restore gates. Always stale when
+    /// caching is disabled.
+    pub(crate) fn restore_verdict(
+        &self,
+        module: &ModuleFullPath,
+        current_source_hash: &str,
+        sources: &ModuleSources<'_>,
+    ) -> CacheValidity {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(cs) => cs.restore_verdict(module, current_source_hash, sources),
             None => CacheValidity::Stale,
         }
     }
@@ -891,6 +969,52 @@ mod tests {
         );
     }
 
+    // spec: design/int/int.md §7.6.5 — an entry recorded under a regeneration
+    // key is stale against the plain hash of the same text, and valid under
+    // the key itself.
+    #[test]
+    fn an_entry_recorded_under_a_regeneration_key_is_stale_against_the_plain_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ObjectCache::new(
+            Some(tmp.path().to_path_buf()),
+            Some(cache_state_for(tmp.path())),
+        );
+        let m = ModuleFullPath::from("m");
+        let plain = cranelisp_backend::cache::manifest::hash_source("(defn extra [] 1)\n");
+        cache.record_regenerated_source(&m, &plain);
+        let key = cache.source_hash(&m).unwrap();
+        cache.record_compiled(&m, key.clone(), DependencyRecord::default());
+
+        let tables = dashmap::DashMap::new();
+        let sources = ModuleSources::new(tmp.path(), &[], &tables, &cache);
+        assert_eq!(cache.validate(&m, &plain, &sources), CacheValidity::Stale);
+        assert!(matches!(
+            cache.validate(&m, &key, &sources),
+            CacheValidity::Valid { .. }
+        ));
+    }
+
+    // spec: design/int/int.md §7.6.5 (A read restores the plain key).
+    #[test]
+    fn a_read_after_a_regeneration_restores_the_plain_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ObjectCache::new(
+            Some(tmp.path().to_path_buf()),
+            Some(cache_state_for(tmp.path())),
+        );
+        let m = ModuleFullPath::from("m");
+        cache.record_regenerated_source(&m, "written");
+        assert_ne!(cache.source_hash(&m).as_deref(), Some("written"));
+
+        cache.record_source_hash(&m, "written".to_string());
+        assert_eq!(
+            cache.loaded_source(&m),
+            Some(LoadedSource::Fresh {
+                source_hash: "written".to_string()
+            })
+        );
+    }
+
     // Validity seam (`design/int/int.md` §7.6; S122 CL-E). An importer `user`
     // is cached against dependency `dep` and the prelude; each case changes
     // what the loading handler would read now.
@@ -992,6 +1116,28 @@ mod tests {
                 manifest::hash_source(DEP_SOURCE),
                 manifest::hash_source(PRELUDE_SOURCE),
             );
+            assert_eq!(fixture.validate_user(), CacheValidity::Stale);
+        }
+
+        // spec: design/int/int.md §7.6.5 (Importers miss) — a member keyed by
+        // a regeneration key does not match the key its unchanged file gives
+        // now, and the key is no derivation key built from the plain hash.
+        #[test]
+        fn a_member_keyed_by_a_regeneration_key_is_stale() {
+            let plain = manifest::hash_source(DEP_SOURCE);
+            let table =
+                crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from("dep"));
+            let layout = crate::cache::dependency_record::AuthoredSlotLayout::of(&table);
+            let regenerated = regeneration_key(&plain);
+            assert_ne!(regenerated, plain);
+            assert_ne!(regenerated, layout.derivation_key(&plain));
+            assert_ne!(
+                layout.derivation_key(&regenerated),
+                layout.derivation_key(&plain)
+            );
+
+            let fixture =
+                Fixture::recorded_as(layout.derivation_key(&regenerated), key(PRELUDE_SOURCE));
             assert_eq!(fixture.validate_user(), CacheValidity::Stale);
         }
 
