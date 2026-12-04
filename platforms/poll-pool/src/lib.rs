@@ -180,64 +180,6 @@ pub unsafe extern "C" fn poll_log_pollfn(
     poll
 }
 
-// The host-exported runtime-error-slot setter (`runtime/panic`,
-// `crates/cranelisp-intrinsics/src/panic.rs`). A poll-fn CANNOT signal a fault by
-// `panic!`ing: `PollFn` is `extern "C"`, so a Rust panic ABORTS at the FFI
-// boundary (`(this.poll_fn)(…)` in `reactor.rs::EffectPoll::poll`) BEFORE the
-// supervisor's `catch_unwind` could see it. Instead a faulting leaf SETS the
-// runtime-error slot, which the supervisor captures with `take_runtime_error()`
-// at the strand's completion boundary (`reactor.rs::supervised`) — this is the
-// exact mechanism the unit-proven supervisor tests use
-// (`io/tests.rs::supervisor_catches_runtime_error_strand_records_failed…`, which
-// drives a strand via `set_runtime_error`). Resolved against the host at dlopen
-// (RTLD_GLOBAL / `-rdynamic`), exactly like the synthetic `macros`-module
-// primitive externs the cache `Linker` dlsym-resolves.
-unsafe extern "C" {
-    #[link_name = "runtime/panic"]
-    fn runtime_panic(msg_ptr: *const u8, msg_len: usize);
-}
-
-/// The fault message the runtime-error slot carries.
-const POLL_FAULT_MSG: &str =
-    "poll-fault: deliberate fault for the supervisor panic-survival e2e (FIXME 0468)";
-
-/// Signal a deliberate fault via the runtime-error slot (no unwind — see the
-/// `runtime_panic` extern above). Factored so the unit test can provide a stub
-/// `runtime/panic` symbol and witness the call.
-fn signal_poll_fault() {
-    // SAFETY: `runtime/panic` is host-exported and resolved at dlopen; it sets a
-    // thread-local slot and returns without unwinding.
-    unsafe { runtime_panic(POLL_FAULT_MSG.as_ptr(), POLL_FAULT_MSG.len()) };
-}
-
-/// `poll-fault` — a `ResourceSerial` poll-shape armed-timer leaf that, once its
-/// timer fires, deliberately FAULTS by setting the runtime-error slot (then
-/// returns `Poll::Ready` with the armed-timer result). The supervisor's
-/// "catch + drop, the launch loop lives" policy (`reactor.rs`
-/// `supervised`/`apply_policy`) is then witnessable end-to-end without any
-/// web/HTTP machinery: three launched-and-not-joined `poll-fault`s on distinct
-/// tokens each fault, the supervisor captures each via `take_runtime_error()` +
-/// emits `StrandFailed` + drops the strand, and the launching strand survives to
-/// reach `(pure 42)`
-/// (`tests/concurrency_fanout.rs::detached_faulting_effect_does_not_abort_the_launch_loop`,
-/// FIXME 0468).
-///
-/// # Safety
-/// C-ABI poll-fn (`PollFn`); see [`arm_timer_poll`].
-pub unsafe extern "C" fn poll_fault_pollfn(
-    state: *mut c_void,
-    host: *const HostCtx,
-    waker: *const Waker,
-) -> Poll {
-    // SAFETY: forwarded C-ABI poll-fn args; the armed-timer body parks until the
-    // deadline, then resolves Ready — at which point we set the runtime-error slot.
-    let poll = unsafe { arm_timer_poll(state, host, waker) };
-    if matches!(poll, Poll::Ready) {
-        signal_poll_fault();
-    }
-    poll
-}
-
 /// A process-lifetime never-readable fd — the read end of a pipe whose write end
 /// is never written (and intentionally leaked alongside it). A single shared fd
 /// pair is created lazily and reused by every `poll-block` instance: the
@@ -473,13 +415,6 @@ cranelisp_platform::declare_platform! {
             params: [token, capacity, ms, tag],
             descriptor: RESOURCE_SERIAL,
         },
-        poll_fault_pollfn {
-            cl_name: "poll-fault",
-            sig: "(Fn [primitives/Int primitives/Int primitives/Int] (primitives/IO primitives/Int))",
-            doc: "Suspend ~ms then deliberately FAULT (panic) on the Ready phase -- the supervisor panic-survival witness (FIXME 0468)",
-            params: [token, capacity, ms],
-            descriptor: RESOURCE_SERIAL,
-        },
         poll_block_pollfn {
             cl_name: "poll-block",
             sig: "(Fn [primitives/Int primitives/Int] (primitives/IO primitives/Int))",
@@ -514,12 +449,11 @@ cranelisp_platform::declare_platform! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicBool, Ordering};
     use cranelisp_platform::{Waker, WakerVTable};
 
-    // A minimal fixture HostCtx/Waker: the poll-fault Ready path never touches the
-    // register_* callbacks (it faults after the timer fires, before parking), so
-    // they are noops.
+    // A minimal fixture HostCtx/Waker: the produce/consume leaves under test ready
+    // on their first poll without registering interest, so every callback is a
+    // noop and `acquire` always admits.
     unsafe extern "C" fn noop_readable(_h: *const c_void, _fd: i32, _w: *const Waker) {}
     unsafe extern "C" fn noop_writable(_h: *const c_void, _fd: i32, _w: *const Waker) {}
     unsafe extern "C" fn noop_timer(_h: *const c_void, _deadline: u64, _w: *const Waker) {}
@@ -548,53 +482,6 @@ mod tests {
         clone: noop_clone,
         drop: noop_drop,
     };
-
-    // Test-only stub for the host-exported `runtime/panic` slot setter (the real
-    // host provides it; this test binary does not link cranelisp-intrinsics). It
-    // records that poll-fault signalled the runtime-error slot — the unit witness
-    // that the leaf faults via the slot (the supervisor-catchable path), NOT via a
-    // boundary-aborting Rust panic.
-    static FAULT_SIGNALLED: AtomicBool = AtomicBool::new(false);
-
-    #[unsafe(export_name = "runtime/panic")]
-    extern "C" fn test_runtime_panic_stub(_msg_ptr: *const u8, _msg_len: usize) {
-        FAULT_SIGNALLED.store(true, Ordering::SeqCst);
-    }
-
-    // design: design/arch/fixmes/0468-platform-poll-fault-leaf-for-supervisor-e2e.md
-    // -- poll-fault faults on the Ready phase by SETTING the runtime-error slot
-    // (via the host-exported `runtime/panic`), so the supervisor's
-    // take_runtime_error -> StrandFailed -> drop -> survive policy is witnessable
-    // (a poll-fn cannot `panic!`: extern "C" aborts at the FFI boundary). The
-    // fixture env seeds the result slot with a past deadline (non-zero => already
-    // fired) so arm_timer_poll takes the Ready branch on this single call.
-    #[test]
-    fn poll_fault_signals_runtime_error_on_ready_phase() {
-        let host = HostCtx {
-            register_readable: noop_readable,
-            register_writable: noop_writable,
-            register_timer: noop_timer,
-            acquire: noop_acquire,
-            retire: noop_retire,
-            host: core::ptr::null(),
-        };
-        let waker = Waker {
-            data: core::ptr::null(),
-            vtable: &WAKER_VTABLE,
-        };
-        // env: [result_slot = 1 (a past deadline => fired), ms = 0].
-        let mut env_slots: [i64; 2] = [1, 0];
-        FAULT_SIGNALLED.store(false, Ordering::SeqCst);
-        // SAFETY: env_slots is a valid [result | ms] env; host/waker are live.
-        let poll =
-            unsafe { poll_fault_pollfn(env_slots.as_mut_ptr() as *mut c_void, &host, &waker) };
-        assert!(matches!(poll, Poll::Ready), "a fired timer => Ready");
-        assert!(
-            FAULT_SIGNALLED.load(Ordering::SeqCst),
-            "poll-fault must SET the runtime-error slot on the Ready phase \
-             (the supervisor-catchable fault path), not abort via panic"
-        );
-    }
 
     fn fixture_host() -> HostCtx {
         HostCtx {
