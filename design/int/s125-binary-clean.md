@@ -1,7 +1,14 @@
 # Sprint 125 — the binary clean and green
 
 Designs for the S125 `src/` focus band, by `design`(int), Phase 3,
-2026-11-26. Source was read at `main` `4c844f62`; nothing here is in source.
+2026-11-26, against `main` `4c844f62`. **Status: every designed change is
+built except ACT-1093 (§7) and the residuals each section names.** §§1–5,
+§7.1 and §8 landed in S125. §6 landed in S126 Phase 5 Wave 2, and §6.2's
+introspection update after a recompile (P5-5) later in Phase 5; both are
+uncommitted. Each section's mechanism paragraphs describe the source the
+design was made against; its *as built* notes describe the source now. Status
+was checked against source on 2026-12-02, and P5-5's row on 2026-12-03
+(table below).
 The scope was the sprint record's [§Scope](../../sprints/archive/sprint-125.md#scope)
 and [§Architecture review](../../sprints/archive/sprint-125.md#architecture-review-phase-2). Defect
 identifiers are rows of the
@@ -24,13 +31,30 @@ design deletes the second derivation instead of guarding it
 | 3 | Display: 1062, 1109; an `IO` payload (`s125_io5_double_display`) | pairing by first appearance (D-1); two marker sites; a result-owner refusal that duplicates a one-hop projection | D-1 only |
 | 4 | Persistence: 1068, 1101, 1005, 1102; the S125-Q5 refusal | a non-exhaustive section selector; kind-grouped order; a cache written regardless of the file; a macro origin inferred from spans | none |
 | 5 | Loading and search: 1096, 1100, 1092, 1079 | twelve child-path searches; a second qualification pass; a skip that reads as complete; an owner rule the cycle walk has and the loader lacks | none |
-| 6 | Commit planning 1090; the 1087 cost (**left S125** with the trace deferral) | a publication check newer than the table it reads | none |
+| 6 | Commit planning 1090; the 1087 control (both built in S126 W2) | a publication check newer than the table it reads | none |
 | 7 | Filings: ACT-0965, ACT-1060, ACT-1093, FIXME 0863, FIXME 0889 | — | none |
 | 8 | The macro clause's trap guard (F2) | a second writer of the process's trap dispositions, deleted | none |
 
-Out of S125: defects 1087 and 1090 and ACT-1093 left the sprint with the
-trace deferral (user, 2026-11-26). Their analysis in §6 and §7 stays as the
-design for the sprint that takes trace work.
+Defects 1087 and 1090 and ACT-1093 left S125 with the trace deferral
+(user, 2026-11-26). S126 took trace work: §6 records 1087 and 1090 as built.
+
+**Status by section** (source read 2026-12-02):
+
+| Status | § | Where it stands in source |
+| --- | --- | --- |
+| Built, S125 | 1 | `bootstrap.rs::register_io_type` installs `IO` with no constructors; `primitives/pure` is seeded host-promised; the bootstrap unit assertion rejects any `IO.` key |
+| Built, S125 | 2 | `process_form/type_query.rs` expands, refuses a definition form, and checks through `check_cluster_to_staging` without commit; `check_program_compat_no_gap` is gone |
+| Built, S125 | 3.1, 3.2 | `display.rs::push_field_value` is the one classifier (`#io`, `#closure`); field types come from `ctor_field_types_at` |
+| Built, S125 Phase 6b, reviewed | 3.2a | `display.rs::ctor_field_types` instantiates residual arguments at two placeholders |
+| Built, S125 | 3.3 | `result_owner.rs::ReleasePlan::new` takes the static type and makes the one hop; the `is_io` refusal is deleted |
+| Built, S125 Wave 7 and its correction, as §4.5 records | 4.1–4.4, 4.6 | `save.rs`'s exhaustive `Persistence` selector, per-spec imports, `emit_definitions`; the `FileAgreement` cache state; `refuse_generated_redefinition`, `enter_macro_call` |
+| Records what was built | 4.5 | Its two residuals stand: a cache-restored module has no records until rehydration, and a resumed continuation records `Written` |
+| Built, S125 Wave 8, as §5.5 records | 5.1–5.4 | Not built: §5.3's `.meta` branch (§5.5) |
+| Built, S126 Wave 2, uncommitted, reviewed | 6.1–6.3 | `unpublished_snapshot`; `src/trace_recompile.rs` with settlement, failure semantics and the generation binding; `publish_prepared_generation_with` in four steps |
+| Built, S126 Phase 5 on row PF-1, uncommitted, `review` pending | 6.2, introspection after a recompile | `compile_from_view` captures CLIF when the store is present and returns the per-target artifacts; `trace_recompile::recompile` passes them to `code_facts::record_installed_code` after `install`; condition 43 fixed |
+| Dispositions taken | 7 | Built: ACT-0965 item 3 (`host_extern_addresses`), FIXME 0933's message. **Not built:** ACT-1093, open in the S126 trace band. FIXME 0889 is kept open |
+| Built, S125 Wave 9 | 7.1 | `load_cached_module_via_linker` calls its steps in order |
+| Built, S125 Phase 6b | 8 | No binary trap guard; Rule 8 governs |
 
 Changing order: §4's three `save.rs` changes land as one ordered change-set
 (selector first). §4.4 shares §4.2's record carrier and lands with it. §1 follows `arch`'s build order without step 4. §1's
@@ -39,12 +63,6 @@ independent.
 
 ## Open questions
 
-- **For the user, not blocking (§8.5, S125-Q12).** What the compiler owes
-  when macro clause code raises a trap that no specification clause governs.
-
-- **For the user, when trace work is scheduled (§6.2).** ACT-1087: fix at
-  the cost stated, or keep the residual. `design`(int) recommends keeping
-  it.
 - **For `spec`, not blocking:**
   - §4.2: whether to refuse a hand-written file `begin`, which is §9.6's
     SHOULD error. Today's leniency is kept, and refusing it would be a
@@ -298,8 +316,7 @@ exposure: a user type named `Vec` would misrender. It is a lead for `qa`.
 
 ### 3.2a Defect B: a field the residual parameter does not reach
 
-**Status: built, uncommitted, and under `review`. Recorded as it stands, not
-endorsed.** It repairs Defect B
+**Status: built in S125 Phase 6b and passed `review`.** It repairs Defect B
 ([evidence delta §30.2](../../tests/plan/s125-evidence-delta.md#302-the-replay-intake)).
 The display refused every field of a value when any type argument was
 residual. It should refuse only a field whose type mentions the residual
@@ -414,7 +431,7 @@ It is RED today on the refusal. Beside it:
 
 The cited design is [session persistence](session-persistence.md) §§1.3,
 1.4 and 2.4. Its §1.3 order and §1.4 dependency ordering are replaced by
-§4.2 when §4.2 lands.
+§4.2, which is built.
 
 ### 4.1 One exhaustive selector (1068, 1101)
 
@@ -901,7 +918,9 @@ As built by the W7 correction (§4.2, §4.4, §4.6):
 delta §17.5). R2 and R4 needed design. R1 and R3 resolve by construction
 under the authored-entry model of 2026-11-27 (§4.2).
 
-#### R2: a macro checkpoint bypasses the §9.6.1 refusal
+#### R2: a macro checkpoint bypasses the generated-definition refusal
+
+The refusal is spec §9.6.1's.
 
 **Mechanism: confirmed in source.**
 - A `defmacro` publishes as its own checkpoint inside
@@ -1241,7 +1260,7 @@ unchanged. Three things follow from today's source:
 - **One owner rule, two readers.** `owning_module_file` becomes the rule
   both `drive_module_dep` and the cycle walk read, so they cannot disagree
   (Principle 07). Its module-file test is `resolve_module_file`, so it
-  follows §5.1's anchored resolver once that lands.
+  follows §5.1's anchored resolver.
 - **The driver reports what it drove.**
   - When the gap's path names no file, `drive_module_dep` drives its owner
     if the owner is not yet loaded.
@@ -1333,14 +1352,20 @@ and int §7.7 (ACT-1085).
   *Residual:* an exit path that skips `shutdown` leaves the private
   directory in the temporary directory.
 
-## 6. Commit planning (1090) and the cost of 1087
+## 6. Commit planning (1090) and the 1087 control
 
-**Left S125** with the trace deferral (user, 2026-11-26). Both are designed
-here for the sprint that takes trace work, and neither is scheduled.
+Both left S125 with the trace deferral (user, 2026-11-26) and were built in
+S126 Phase 5 Wave 2, uncommitted. Everything this section designs is built:
+the §6.1 snapshot; §6.2's recompile with its settling rule, failure semantics
+and generation binding; §6.3's decomposition; and §6.2's introspection update
+after a recompile (P5-5, designed 2026-12-03 and built later in Phase 5,
+uncommitted). `review` re-read the drain repair and resolved its findings;
+its review of P5-5 is pending. `design`(int) checked this section against
+source on 2026-12-02, and P5-5 on 2026-12-03.
 
 ### 6.1 Read publication before the tables (1090)
 
-**Mechanism: confirmed and refined.**
+**Mechanism.**
 
 - `src/worker.rs::plan_staging_commit_inner` copies every live table, and
   only later does `cache/dependency_record.rs::covered_set` ask the
@@ -1349,34 +1374,44 @@ here for the sprint that takes trace work, and neither is scheduled.
   but walked from its old copy, so its own dependencies drop out of the
   covered set.
 
-**Designed change.**
+**As built.**
 
-- Planning takes the published set, as a snapshot, before it copies the
-  tables. `covered_batch`'s predicate consults that snapshot.
-- A member then counts as published only if it was published when its table
-  was copied.
+- Planning takes the unpublished set as a snapshot
+  (`CompileScheduler::unpublished_snapshot`) before it copies the tables,
+  and `covered_batch`'s predicate consults it.
+- A member counts as published only if it had published at the snapshot
+  and still has. A member reset since then answers as it stands now.
 - The object pass keeps its own deferral on a miss and is unaffected.
 
 **Asserted, with a falsifier.** This relies on the publisher writing the
 live table before the scheduler marks the module published
-(`publish_prepared_generation_with`). If a reading shows the reverse, both
-reads move under one lock. `dev` confirms the order as its first act.
+(`publish_prepared_generation_with`); the snapshot's rustdoc states that
+order. A reading that shows the reverse falsifies it, and both reads then
+move under one lock.
 
-**Evidence leads.** The cell `trace::s124_1090_mixed_restore_subject` is
-run-dependent (2 of 30), so a rate is weak evidence. Prefer a deterministic
-module test that publishes the member between the copy and the check
-through a test hook. It needs a detection proof against the current order.
+**Evidence.** A test hook publishes a member between the copy and the check:
+`src/worker/tests.rs::a_member_publishing_after_the_table_copy_is_a_gap`,
+with `a_member_published_before_the_table_copy_is_covered` as its control.
+The cell `trace::s124_1090_mixed_restore_subject` corroborates the
+mixed-restore state and its frames. Since condition 33's rule it reaches
+that state through a live table for `p`, so it does not reach the
+publication window
+([int §7.6.3](int.md#763-slot-layout-identity-act-1052), *Tables that have
+not published*).
 
-### 6.2 1087: the cheapest correct control, costed
+### 6.2 1087: the owed trace recompile
 
-[Tracing](../arch/tracing.md), *Decision: the residual stands*, and
+[Tracing §5.1](../arch/tracing.md#51-which-modules-a-form-covers), *Two
+orderings need their own mechanism*, states the ordering, and
 [§7.6.4](int.md#764-reference-edges-and-the-covered-trace-set-row-b10)
-(C1) hold the record. C1 already makes restored and linked launches correct.
-Only the launch that first compiles the module omits frames.
+(C1) records the defect. C1 makes restored and linked launches correct,
+because the object pass waits for the prelude. Only the launch that first
+compiles a module omits frames: commit planning reads an unpublished
+prelude as it stands, without its edges.
 
 **Ruled out.**
 
-- *The first launch waits for the prelude.* It deadlocks:
+- *Commit planning waits for the prelude.* It deadlocks:
   prelude → parent → child → prelude. Commit planning sits on a publication
   path, which is why C1 could move only the object pass.
 - *Lazy coverage at run time.* It changes trace frame generation and the
@@ -1384,64 +1419,258 @@ Only the launch that first compiles the module omits frames.
 - *Running the first launch from the object.* It does not help a REPL
   start.
 
-**The cheapest correct control** narrows `arch`'s option:
+**As built** (`src/trace_recompile.rs`):
 
-1. `covered_set` already detects the case (the prelude read while
-   unpublished). It reports that beside the set, as a private field on the
-   batch and the prepared commit.
-2. Commit planning records the module in an owed set in `SharedState`,
-   only when the batch holds a target whose body contains a `trace` form. A
-   private AST walk finds it.
-3. When the prelude publishes or fails, codegen alone re-runs for the
-   owed modules' trace-bearing targets, against a fresh set. They republish
-   through the ordinary prepared publication as an ABI-preserving
-   redefinition ([session transaction](session-transaction.md) slot
-   versioning), with no re-typecheck.
-4. An entry batch's commit and the first evaluation wait for the owed set to
-   drain.
+1. **Detection.** `CoveredBatch::derive` sets a private flag on the batch
+   when any covered set holds the prelude, the prelude was read as it
+   stands, and the planning predicate does not count it published.
+   `covered_set` is unchanged. The predicate is §6.1's snapshot, so
+   detection and coverage read one publication state.
+2. **The owed set.** `SharedState` holds one owed set: module to
+   trace-bearing targets. Commit planning computes a flagged batch's
+   targets whose body holds a `trace` form (a private walk of the
+   monomorphised body). The set is written only after the batch has
+   published, so it never names a target that has not.
+   - **Settling rule.** Each publication settles the owed
+     state of the targets it published: owed when its batch was flagged
+     and the body holds a `trace` form, not owed otherwise. A target
+     republished after the prelude published therefore leaves the set, and
+     the drain never recompiles a body that is already correct. A settlement
+     counter on each entry lets the drain's `finish` clear only the entry it
+     drained.
+3. **The recompile.** A drain waits for the prelude to publish or fail, then
+   re-derives each owed module's covered set and re-runs codegen alone for
+   its owed targets that are still concrete bodies. Each new owner replaces
+   the old in place through `publish_compiled_owner`: the slot, binding and
+   ABI are unchanged, no typecheck runs, and nothing reaches the cache, the
+   `.meta` or the scheduler. The displaced owner joins the retention pool
+   ([session transaction](session-transaction.md) slot versioning). A
+   module whose fresh set still reaches an unpublished member, including a
+   failed prelude, stays owed and is retried at the next drain.
+   - **Failure semantics.** A recompile that fails leaves
+     its module and every module the drain has not yet finished owed, and
+     every owner it displaced before the failure enters the retention pool
+     (`src/AGENTS.md`: dropping a displaced owner is a use-after-free
+     through its GOT slot). The error then refuses the run at that drain
+     point: the REPL turn, or the `--run` or `--test` process. Modules
+     already recompiled stay settled. The drain iterates a snapshot of the
+     set and clears an entry only when its module is done.
+   - *Why refuse rather than run.* A body that compiled once and fails to
+     recompile is a compiler fault, and running would print the incomplete
+     frames this control exists to remove. A persistent fault refuses each
+     run until the module republishes, which the settling rule clears.
+   - **Generation binding.** A drain installs code only for
+     the generation it compiled from. Without it, a drain that compiled and
+     wrote live GOT slots before taking the module's write guard would let a
+     publication in that window install a newer body, settle its entry, and
+     then be overwritten with code compiled from the older body; after an
+     unflagged republication no entry remains to correct it. The settlement
+     counter protects the bookkeeping, not the
+     installation. The rule follows publication's
+     own (§6.3, step 2): **codegen and installation run under the write
+     guard, after the generation is checked.** In order:
+     1. *Before the guard.* Under one read guard on the module, read each
+        owed target's generation token and copy the module's row; copy the
+        other live tables as commit planning does (§6.1), derive the
+        covered set from the copy, and build the session JIT from the live
+        tables, as publication does at its head.
+     2. *Under the write guard.* Re-read each target's token. On any
+        mismatch, release the guard having compiled and installed nothing;
+        the module returns `Pending` and stays owed for the next drain, and
+        the republication's own settlement decides whether it is still
+        owed. On a match, run codegen against the copy (its row of the
+        module names the canonical slab, as publication's swapped table
+        does), install each owner, and release. A compile failure restores
+        the token words before the guard is released.
+     3. *After the guard.* Retain the displaced owners and `finish` as now.
 
-**Cost.**
+     **The token** is each target's concrete body slot and the word that
+     slot holds, which the drain already reads as its compensation set.
+     Every publication of a body installs newly emitted code. A retired or
+     moved target changes the slot or loses its body. The retention pool
+     keeps every displaced owner mapped, so no new body can reuse an old
+     address. The pair therefore changes on every republication, and reading
+     it needs no new `cranelisp-types` interface; the private per-symbol
+     revision counter would need one, which is an `arch` gate.
 
-- **Code:** about 150 to 250 lines in `src/` (`dependency_record.rs`,
-  commit planning, a prelude-publication hook, the startup ordering rule),
-  plus module tests.
-- **New state:** one owed set and one flag on the batch.
-- **No public or schema change:** objects are already correct through C1,
-  and the recompile is JIT-only.
-- **Extra compilation:** none for any shipped stdlib module, since none
-  holds a trace form. Elsewhere it is one extra codegen per trace-bearing
-  target.
+     A publication that lands after the drain's guard is released but
+     before its `finish` is harmless. If the drain read that publication's
+     body, its install is current. A flagged settlement made after that
+     `finish` only re-owes the target, so the next drain recompiles it
+     again. Owing a target too often costs one extra codegen; owing it too
+     rarely leaves frames missing.
+4. **The drain points.** The drain runs where compiled code is about to run:
+   - a REPL evaluation (`eval.rs`, before the cached-load wait);
+   - the test runner (`run_tests`, serving `--test`, its child,
+     `/run-tests` and `/run-all-tests`);
+   - the batch entry, `trampoline` (`--run`).
 
-**Risks.**
+   This replaces the earlier design's prelude-publication hook and its wait
+   at the entry batch commit. It adds no branch to the publication path, and
+   it settles the owed set where the frames are observed.
 
-- It adds a second, startup-time publication branch serving a population
-  the shipped library does not contain.
-- The republish must not count as a cache generation, rewrite the `.meta`
-  or re-trigger an object pass. If the ordinary publication cannot be made
-  JIT-only for it, the cost becomes a whole-cluster rebuild.
-- It adds a startup ordering rule whose freedom from deadlock is asserted
-  (the owed recompile waits only on an already-terminal prelude), not
-  measured.
+**Introspection follows the installed code (P5-5).** Designed 2026-12-03 on
+[row PF-1](../arch/interfaces.md#per-function-compile-artifacts-row-pf-1)
+and built in S126 Phase 5, uncommitted.
+[REPL §3.1](../../repl/spec/03-slash-commands.md#31-command-inventory)
+requires `/clif` and `/disasm` to show the code a name currently runs, so a
+recompiled target's introspection record must change when its code does.
+Before the change, `compile_from_view` turned CLIF capture off and discarded
+the compile's artifacts. The record kept the first compile's CLIF and code
+size while the slot held the recompile, and `/disasm` read the new address
+for the old length
+([evidence delta §27.9](../../tests/plan/s126-evidence-delta.md#279-addendum-p5-5-under-the-users-ruling-2026-12-03),
+condition 43). Condition 43 is fixed through the drain's call to the one
+writer, `code_facts::record_installed_code`, described below.
 
-**What it changes.** The first `--run`, `--no-cache --run` and REPL start
-record the same frames as a second launch and `--link`. That removes the
-last known mode divergence in tracing.
+The record's shape, the one writer and the one read are the master's
+([int §4.3.1–§4.3.3](int.md#431-the-one-code-facts-writer)): each owner's
+record holds its compiled pieces, one backend `FunctionArtifacts` per target,
+and a reader shows a piece only while its target's slot holds its address.
+The drain's part:
 
-**Evidence it would need.**
+- **Capture.** `compile_from_view` asks the backend for CLIF exactly when
+  publication does, when the store is present
+  (`shared.introspection.is_some()`, equivalent to the `RunMode` test,
+  [int §4.3](int.md#43-introspection-placement-decision-38-mode-conditional)),
+  and returns the compile's per-target artifacts instead of discarding them.
+  Batch modes pay nothing.
+- **Which targets.** The drain calls the one writer after `install`, with one
+  movement per installed target, displacing and installing that same target.
+  A refused target and those after it keep their old code (item 3, failure
+  semantics), so they keep their old pieces, which stay current against
+  their restored words. A compile failure, a `Pending` module or a stale
+  generation installs nothing and records nothing.
+- **When.** After the module's guard is released, beside retention, as
+  publication records in its step 4. Nothing new is taken under the guard,
+  so the lock order below is unchanged. The window between installation and
+  record is not observable, because every reader of the store (slash
+  commands and the agent's probes) runs on the evaluation thread, which is
+  the only thread that drains. *Asserted, with a falsifier:* a reader of the
+  store on another thread while a drain runs. Such a reader would get a
+  refusal from the read's currency check, not the displaced compile.
+- **Per target, not per batch.** Row PF-1 returns each compiled function's
+  own CLIF, size and address, keyed by its target, so a drain owing two
+  targets in one module records each its own piece. The aggregate hazard
+  this section carried (every member of a multi-body compile recording the
+  whole compile) is condition 45's defect, and row PF-1 with the master's
+  writer closes it for publication and the drain alike
+  ([evidence delta §27.10](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)).
 
-- The existing cell flips.
-- Negative controls:
-  - no recompile when the prelude had published;
-  - none for an owed module without a trace form;
-  - REPL-start and `--no-cache` legs.
-- A recovery count read as zero over the stdlib.
+**Mode parity.** `--run`, `--no-cache --run`, the REPL start and the test
+runner now record the frames a restored launch and `--link` record. Those
+two were already correct through C1: a restored module is loaded, not
+planned, and a linked executable runs the objects, which the drain never
+touches. This removes the last known mode divergence in tracing.
 
-**Recommendation.** Keep the residual as the settling target's one named
-exception. It is memory-safe, and the harm is a missing diagnostic frame.
-The control is bounded at one `dev` pass, but it adds a recovery branch and
-an ordering rule for an empty shipped population, which the risk-weighted
-control standard does not favour. Strict mode parity is the user's to
-choose.
+**Deadlock freedom: asserted, with a falsifier.** Only the main or REPL
+evaluation thread drains. It waits on the prelude while it holds only the
+drain mutex, which no compile path takes, and no compile path waits on that
+thread. With the generation binding it then holds one module's write guard
+for one codegen. It acquires nothing further under the guard: the JIT and
+the table copy were built first, codegen reads only the copy, and the
+retention pool and owed-set mutexes are taken after release. Its lock
+order is drain mutex, then module guard, then the retention pool, the same
+guard-then-pool order publication uses. A publication of the same module
+blocks at its JIT build or its guard until the drain releases, exactly as it
+would behind another publication. A hang in the drain's prelude wait, or
+under its guard, on a REPL start, `--run` or `--test` falsifies it.
+
+**Residuals.**
+
+- *A macro clause is not a drain point.* Expansion runs on the compile
+  path, where waiting on the prelude is the deadlock ruled out above. A
+  `trace` form inside a clause body compiled over an unpublished prelude
+  records the frames it was compiled with until a drain replaces it. No
+  shipped module has such a clause.
+- *Drop glues are not re-registered.* Recompiling a trace site does not
+  change any type, so the fresh-JIT result-release rows registered at first
+  publication still describe the result. Each row carries the owner that
+  keeps its code mapped, so it stays valid after the recompile.
+
+**Cost.** One owed set and one flag on the batch; about 250 lines in
+`src/`. No shipped stdlib module holds a `trace` form, so none is
+recompiled. Elsewhere it is one extra codegen per trace-bearing target, once.
+
+**Evidence.**
+
+- Unit: `src/cache/dependency_record/tests.rs::a_batch_reports_an_unpublished_prelude_read_as_it_stands`
+  (item 1); in `src/worker/tests.rs`,
+  `only_trace_bearing_targets_of_a_prelude_blind_batch_are_owed`
+  (items 1–2), `a_published_prelude_blind_batch_is_owed_until_drained`
+  (items 2–3), and the negative control
+  `a_batch_that_read_a_published_prelude_owes_nothing`.
+- End-to-end: `trace::s124_1087_subject_run_first_launch` flips green, with
+  the restored, linked and prelude-control cells unchanged.
+- Failure semantics and settling, red first, in `src/worker/tests.rs`:
+  `a_failed_drain_keeps_unfinished_modules_owed_and_retains_displaced_owners`,
+  `a_republication_from_an_unflagged_batch_settles_its_targets` and its
+  control `a_republication_from_a_flagged_batch_stays_owed`.
+- The generation binding, red first (condition 27, C-DRAIN-GEN):
+  `a_drain_across_an_unflagged_republication_installs_nothing` and
+  `a_drain_across_a_flagged_republication_leaves_it_owed`. A drain hook
+  (`#[cfg(test)]`, like §6.1's hook after the table copy) runs between the
+  drain's token read and its guard. It republishes the owed module from an
+  unflagged batch on the draining thread, which holds no guard at that
+  point. Afterwards the target's slot holds the republication's word,
+  the attached owner is the republication's, the drain installed and
+  retained nothing for that module, and no entry is owed. It was red against
+  the drain that wrote slots before its guard. The control runs the same
+  drain without the hook: the recompile is installed, the displaced owner
+  retained and the entry cleared.
+- Introspection after a recompile, written red first by `dev`(`src/`) and
+  reported green: [int §4.3.3](int.md#433-evidence) row 3,
+  `a_drain_records_the_code_it_installed`. It replaces the sentinel form
+  first designed here: the binary cannot construct a `FunctionArtifacts`, so
+  the row compares the pieces of real compiles against the live slot words.
+- End-to-end: condition 43 (C-CLIF-CURRENT, `test`) is fixed through the
+  drain's call to the one writer; `dev` reports it green and its control
+  still green.
+- Leads for `qa`: the REPL-start and `--no-cache` legs; a recompile count
+  read as zero over the stdlib. The aggregate-artifact hazard became
+  condition 45, the acceptance cell of [int §4.3.3](int.md#433-evidence).
+  For the generation binding, the hook row above is
+  the discriminating interleaving reproduction. It makes the interleaving
+  deterministic on one thread, and its control separates "the drain
+  declined a stale generation" from "the drain never ran". No end-to-end
+  cell can force the window, so run-dependent cells corroborate only. The
+  parity claim holds structurally: the REPL, `--run` and `--test` reach the
+  one `drain`, so the row covers all three.
+
+### 6.3 `publish_prepared_generation_with`: decomposed, not excepted
+
+1087 opened `src/worker.rs::publish_prepared_generation_with` (about 300
+lines), so [int §12.1](int.md#121-standing-review-rejects) item 21 applies.
+**Decision: decompose it.** It runs four steps in sequence under one rule:
+the target module's write guard is held from the slot snapshot until the
+canonical slab returns to the live table. Each step owns its own failure
+rule, and the steps share only the values each hands to the next.
+
+| Step | Responsibility | Invariant or failure it owns | Hands on |
+|---|---|---|---|
+| 1. Snapshot the slots | Each batch target's concrete body slot and its current GOT word; the prior pointer of each staged target | Every batch target is a concrete body; the snapshots are the compensation set | The snapshots and prior pointers |
+| 2. Compile under the swapped slab | Swap the canonical slab into the prepared table and run `compile` on the JIT built at the head | A compile failure restores the snapshots before it returns | The compilation, or none for an empty batch |
+| 3. Publish and retain | `publish_compiled_staged`; on refusal, retain the owners and restore the slots; on success, every displaced owner to the retention pool; return the slab to the live table | No displaced owner is dropped; the slab is back in the live table before the guard is released | Each published body's prior and new slot words, read under the guard |
+| 4. Record what was published | GOT trace events; the fresh-JIT drop-glue rows and the introspection text (through §6.2's one writer); unresolved dispatch; the codegen notification; the owed trace targets (§6.2 item 2) | Runs after the guard is released; each drop-glue row is inserted as one `{artifact, owner}` value | — |
+
+- **What stays in the function.** The head refuses an unstaged target and
+  builds the session JIT, which reads every live table and so precedes the
+  guard. The guard is then taken once and passed to steps 1 to 3; the
+  function drops it before step 4. The order is unchanged.
+- **The 1087 touch.** The owed targets are computed and settled in step 4,
+  from the batch and the prepared tables. Neither changes during
+  publication, so nothing is read at the head of the function.
+- **Where the steps live.** Private functions in `worker.rs`, or in
+  `src/worker/` beside the other publication helpers if `dev` finds that
+  clearer. `src/AGENTS.md` needs no exception entry.
+- **Unit rows.** Existing-behaviour pins, not REDs: a compile
+  failure restores every snapshotted slot; a refused publication retains
+  its owners and restores the slots
+  (`src/worker/tests.rs::a_refused_publication_retains_its_owners_and_restores_the_slots`);
+  a successful redefinition retains the displaced owner and inserts one
+  drop-glue row per type. Only the refused-publication pin carries a §6.3
+  annotation; the other two were not located by name on 2026-12-02, a lead
+  for `qa`.
 
 ## 7. Filings
 
@@ -1504,32 +1733,33 @@ hands to the next.
 
 ## 8. The macro clause runs under no binary trap guard (F2)
 
-The binary installs no trap handler. `invoke_clause` calls the clause entry as
-a plain `extern "C"` call. Intrinsics' guard
+The binary writes no trap disposition. `invoke_clause` calls the clause entry
+as a plain `extern "C"` call. Intrinsics' guard
 ([process lifecycle §1.8](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread))
 is the process's one writer of the `SIGFPE`, `SIGILL`, `SIGBUS` and `SIGSEGV`
-dispositions. The contract, its grades and its evidence live in
+dispositions, and the binary's `main` installs it first
+([row SD-1](../arch/interfaces.md#the-exhaustion-diagnostic-row-sd-1)). The
+contract, its grades and its evidence live in
 [macro-turn ownership Rule 8](macro-turn-ownership.md#rule-8--a-failing-clause-ends-the-process-int-recovers-nothing)
 and §8 D5–D6 there. The numbered subsections below are kept because source,
 tests and the spec cite them.
 
-- **The binary's guard was not repaired to follow §1.8, because a second
-  guard is excluded.** Two guards that each install once and forward compose,
-  but the "one writer" property would then need a census across two crates.
-  If an answer to §8.5 needs containment, it is a new `arch` row: intrinsics
-  publishes its guard and the binary calls it.
-- **What the binary does not protect.** No accepted program raises a trap in
-  clause code other than stack exhaustion. Division by zero is a checked panic
-  (spec §12.7.3), and the backend's only emitted trap follows
-  `runtime/panic`, which never returns (`crates/cranelisp-backend/src/raise.rs`).
+- **The binary's own guard was deleted, not repaired.** A second writer would
+  make the "one writer" property a census across two crates. Calling the
+  guard intrinsics publishes keeps one writer.
+- **What reaches a clause trap.** Primitives are robust (spec §12.7.2.1), so
+  no accepted program traps in clause code except by stack exhaustion or a
+  compiler or runtime defect (spec §12.7.8).
 
 ### 8.1 A trap in a macro clause
 
 Its outcome is
 [macro-turn ownership Rule 8](macro-turn-ownership.md#rule-8--a-failing-clause-ends-the-process-int-recovers-nothing):
 
-- stack exhaustion reaches the Rust runtime's overflow handler;
-- any other trap ends the process on its signal;
+- stack exhaustion reaches intrinsics' handler, which writes the one-line
+  exhaustion diagnostic where it recognises the fault (spec §12.7.5,
+  row SD-1);
+- any other trap ends the process on its signal (spec §12.7.8);
 - the outcome is the same before and after the first platform force.
 
 ### 8.3 Unit evidence
@@ -1538,31 +1768,25 @@ These are cells D5 (the workspace census) and D6 (dispositions unchanged by a
 clause call) of macro-turn ownership §8, in
 `src/expander/trap_dispositions_tests.rs`.
 
-### 8.5 Open, for `spec` and the user: a trap in a macro clause
+### 8.5 Closed: a trap in a macro clause
 
-The user holds this as
-[S125-Q12](../../spec/appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap):
-what the compiler owes when clause code raises a trap that no specification
-clause governs. Q12 states the options. Stack exhaustion is excluded, because
-it is already a runtime panic.
-
-- **The current design is option A.** A trap of this kind ends the process on
-  its signal, with no compiler report.
-- **What each option needs.**
-  - *Option A* needs no change.
-  - *Option B* needs a new `arch` row. Intrinsics would publish its guard,
-    and add a way to end the process through its terminator with a line that
-    is not a panic report. The guard must also leave stack exhaustion to the
-    panic path, which `SIGSEGV` and `SIGBUS` cannot distinguish without the
-    fault address.
-  - *Option C* needs the same published guard, and a recovery boundary that
-    `design`(int) cannot make sound. Abandoned frames may hold locks or
-    references, and a memory fault may already have corrupted the heap.
-- **`design`(int)'s reading:** A is adequate while no program can reach the
-  case. B is the step up if defect reports are wanted. C should be excluded.
-  The verdict is the user's.
+[S125-Q12](../../spec/appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap)
+is closed (user, 2026-11-28) on option A: a compiler or runtime defect may
+end the process on its signal, with no reporting or recovery guarantee
+(spec §12.7.8). The design above needs no change for it. Containment or
+recovery at the clause call stays excluded: abandoned frames may hold locks
+or references, and a memory fault may already have corrupted the heap.
 
 ## Change history
 
 Designed 2026-11-26 (S125 Phase 3), against `4c844f62`. §8 designed and
-delivered 2026-11-28, Phase 6b.
+delivered 2026-11-28, Phase 6b. §6 restated as built and §6.3 added
+2026-12-01 (S126 Phase 5 Wave 2); §8 restated for the closed S125-Q12 and
+row SD-1. §6.2's generation binding added the same day, after `review`
+confirmed the drain's install race. Header status, the per-section status
+table and §6's owed markers brought to source 2026-12-02 (ACT-1116 item 5).
+§6.2's `/clif` residual replaced 2026-12-03 by the introspection update
+after a recompile, after the user's REPL §3.1 ruling made it a defect (P5-5). The
+same day §6.2's introspection was restated on row PF-1, with the record,
+writer and read moved to int §4.3, and then recorded as built (condition 43
+fixed).

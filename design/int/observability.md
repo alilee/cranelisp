@@ -227,7 +227,7 @@ registers the observer with its owning crate only when the activator is on.
 |---|---|
 | `main` returns normally (REPL, `--link`, the test child) | guard `Drop` |
 | Panic reaches the top-level hook | chained panic hook |
-| A runtime panic, which ends the process inside the runtime's funnel ([io-integration §1.2](io-integration.md#12-a-runtime-panic-ends-the-process-the-host-side)) | exit hook |
+| A fault that ends the process inside the runtime's one terminator ([process lifecycle §1.1](../intrinsics/process-lifecycle.md#11-one-terminator)), such as a platform dispatch fault or the batch backstop | exit hook |
 | Every `process::exit`, including the `--run` exit code (spec §12.6), `run()` returning `Err(_)`, the `--test` supervisor's exit and the argument-parse exits | exit hook |
 
 - **One mechanism for every exit.** The per-site `flush_traces()` calls
@@ -240,21 +240,38 @@ registers the observer with its owning crate only when the activator is on.
 
 **The ordering fact.** glibc's `exit` destroys the calling thread's
 thread-locals and only then runs the `atexit` hooks. So when the hook runs,
-the exiting thread's ring is already gone. That is usually the panicking
-thread, and its events are the ones an investigation needs. A hook that only
-drained the live ring would print nothing for them.
+the exiting thread's ring is already gone. Language panics no longer exist
+(spec §12.7.2), but the fact still governs every exit that does not return
+from `main`. Every `--run` ends this way, through `process::exit` with the
+program's code, and so does a fault ending the process in the runtime's
+terminator. The exiting thread's events are usually the ones an
+investigation needs. A hook that only drained the live ring would print
+nothing for them.
 
 **The mechanism.** The ring publishes itself to its registry when it is
 destroyed (§7, Publication), and the hook drains the registry. The mechanism
 does not depend on the order. If a platform runs the hooks first, the hook
 finds the ring still live and drains it, and its later destruction publishes
-nothing. *Grade: measured.* The unit row in §7 checks the ring's
-publication. `tests/panic_streams.rs::panic_exit_flushes_pre_panic_trace_events_to_file`
-checks the whole path: the `--run` process panics on its main thread, and
-the trace lines recorded before the panic reach the stderr file.
-`dev`(src) reports that this cell failed against a planted fault, with
-publication on destruction removed. The planted run left no record in the
-tree. Re-arming that check is `qa`'s to allocate.
+nothing.
+
+*Grade: asserted, with a named falsifier.* The unit row in §7 measures the
+ring's publication. No executing check is proven to detect a break in the
+whole path. The cell that checked it, which recorded trace lines before a
+language panic on the `--run` main thread, was retired with the panic
+category (`tests/plan/s126-evidence-delta.md` §7.2). Ordinary `--run` cells
+with a sink on likely reach the path, among them
+`tests/got_trace.rs::got_trace_emits_jit_write_event` and
+`tests/spec_10_io.rs::io_trace_snapshot_pre_post_relocation_byte_equivalent`.
+Neither has been run against a planted fault, and neither establishes that
+its asserted events were recorded on the exiting thread.
+
+- **Falsifier.** Remove publication on destruction and run a `--run` cell
+  whose asserted trace events are recorded on the main thread before its
+  `process::exit`. If the cell still passes, the path is unmeasured. If
+  every such cell fails while the guards and panic hook are unchanged, the
+  exit hook depends on publication as designed.
+- **Owner.** Choosing or writing an armed cell, and recording its planted
+  run, is `qa`'s to allocate.
 
 **Accepted residuals.**
 

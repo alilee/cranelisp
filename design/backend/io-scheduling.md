@@ -300,10 +300,10 @@ fn execute_work_item(item: WorkItem) -> Vec<(usize, i64)> {
         WorkItem::SerialGroup(entries) => {
             let mut results = Vec::with_capacity(entries.len());
             for (idx, io_ptr) in entries {
-                let result = run_io_trampoline(io_ptr);
-                if take_runtime_error().is_some() {
-                    break; // abort before any later same-token effect starts
+                if cancelled() {
+                    break; // no later same-token effect starts
                 }
+                let result = run_io_trampoline(io_ptr);
                 results.push((idx, result));
             }
             results
@@ -317,10 +317,13 @@ fn execute_work_item(item: WorkItem) -> Vec<(usize, i64)> {
 Per spec §10.12.4:
 - **Token=0 branches run independently**: each dispatched as a separate rayon work item. They may execute in any order or concurrently.
 - **Same non-zero token groups run sequentially**: all branches in a token group are executed in source order within a single work item. Different token groups run concurrently with each other.
-- **First error stops its token group**: because later entries have not started,
-  the group aborts before starting them, preserving sequential left-to-right
-  behaviour. Other token groups may already be in flight and still require
-  structured cleanup.
+- **Cancellation stops its token group**: the group checks cancellation before
+  each entry, so a cancelled group starts no later same-token effect. Other
+  token groups may already be in flight and still require structured cleanup.
+  A fault in a branch ends the process from its thread
+  ([process lifecycle §1.2](../intrinsics/process-lifecycle.md#12-threads)).
+  The dispatcher itself is intrinsics' (`io.rs::dispatch_par_branches_with_trace`);
+  this sketch shows its shape only.
 - **Result ordering**: the results array preserves the original binding order (indexed by original position), regardless of dispatch order.
 
 ### 5.3 Continuation Calling Convention

@@ -395,8 +395,7 @@ through `Arc`, and the mapping lives until the last clone drops
 #### 13.3.1 Object-local `.L` data symbols are GOT-resolvable targets
 
 Cranelift emits `.L`-prefixed **object-local** data labels for string-literal
-constants, for example the runtime-panic messages raised from prelude
-trait-method dispatchers. It references them through a GOT-load relocation
+constants, for example a string literal's bytes. It references them through a GOT-load relocation
 pair, the same ADRP+LDR mechanism used for cross-module imports. A `.L` local is
 therefore a **relocation target that needs an in-process GOT slot**, not a
 private datum the linker may ignore.
@@ -491,6 +490,10 @@ contract are in [compile to module](compile-to-module.md).
   The ACT-0974 extern entry convention (S122) was an example. A
   change confined to one frame's own emission moves no such convention and
   needs no bump. A stale object keeps the old frame until its module rebuilds.
+- **A safety property every frame must carry counts.** A change that adds
+  such a property, for example stack probes ([backend](backend.md) §7.9),
+  takes a bump. Otherwise a cached object without the property could still
+  restore, for example under §12's empty-fingerprint residual.
 - The constant's rustdoc carries the per-version record. Read the current value
   there rather than from prose.
 - **Build identity.** `BUILD_ID` is stamped next to the schema version and

@@ -432,8 +432,10 @@ defect R1-V
   miss (§3.4).
 - Quasiquote `macros/…` spellings are redirected only through an alias
   (A-4 narrows).
-- Aliases, mount aliases, self-qualified normalisation, the scope seam,
-  lookup-dependency recording and gaps are unchanged.
+- Aliases, mount aliases, the scope seam, lookup-dependency recording and
+  gaps are unchanged. An own-module qualifier is not this section's subject:
+  it takes one of §3.7's outcomes, and never produces a candidate module of
+  its own.
 
 **Grade.** *A qualified spelling denotes one module, in every position*:
 **structural**, because the crate has one candidate source and it yields one
@@ -465,6 +467,157 @@ export positions; its evidence and status belong to that surface.
 - The census, value-twin, pattern and negative cells were RED before the
   change. Detection proof: restoring a child-first probe in the walk failed
   all four; reverted.
+
+### 3.7 Own-module qualified names
+
+Status: **implemented (S126).** Own-module qualified names are canonical under
+the user's ruling (`sprints/SPRINT.md` §"Phase 3 gate decisions"). `arch`
+approved the outcome shape; no public API changes.
+
+**Requirement.**
+
+- Spec §8.6.1 sends a qualified name past the local environment and module
+  scope to the named module. Written inside module `cur`, `cur/f` therefore
+  always names `cur`'s own declaration of `f`.
+- A `let`, `fn` or `match` binder named `f` never captures `cur/f`.
+- §8.6.5 rule 1: `cur/f` selects `cur`'s `f` whatever else `cur` imports
+  under that spelling (condition 47). A bare `f` keeps every candidate and
+  stays ambiguous; qualification adds no shadowing.
+
+**Design.** `checker.rs::normalize_self_qualified` is the one decision point.
+`infer_var` and `infer_apply`'s callee both call it before any lookup. It
+returns the crate-private `ValueSpelling`. A spelling that is not own-module
+qualified, after §8.6.6 alias substitution (§9.8), is `Written` and is checked
+as written. An own-module spelling takes one of four arms, each stating the
+only reads it permits:
+
+| Arm | When | What it reads |
+|---|---|---|
+| `Recursion` | The member is the enclosing definition's own name, and its binding is the recursion binding `check_defn_body` installed (`is_recursion_self_ref`), not a deeper binder of the same name | The recursion binding under the bare name, so the self-call carve-out in `record_reference_target`, the overload gate and, through the carrier, the backend's self-call predicate see one self-reference (S113 FIXME 0655) |
+| `SameUnitFamily` | The member is an overload family checked in this unit: in `overloads` with no `overload_homes` entry | The bare-keyed family drain queue only; never the environment. A rehydrated imported family carries a home and is `Qualified` |
+| `OwnDotted` | The member is dotted (`T.m`) | The dotted core ([dotted members §3.1](dotted-ctor-registration.md#31-shared-core--checkerrsdotted_member_identity)) through a `DottedMember` whose `ParentScope` is `CurrentModule`, so only parent candidates whose home is the current module count |
+| `Qualified` | Every other own-module spelling, including one whose member a binder shadows | The one qualified chain (§3.5) |
+
+- **The environment is read only by `Written` and `Recursion`.**
+  `ValueSpelling::is_local` answers false for the other three arms, so every
+  downstream read that asks whether a binder answers the spelling receives one
+  answer. Binder capture of `cur/f` has no route to be written.
+- **`ParentScope`.** `DottedMember::parse` builds a bare dotted spelling with
+  `InScope`, which counts every type or trait the head names in bare scope.
+  Only `normalize_self_qualified` builds `CurrentModule`. The core applies the
+  scope before it counts parents, so a local and an imported `T` leave one
+  parent and `cur/T.m` names the local member. With no current-module parent
+  the outcome is the core's Miss. The core is otherwise unchanged: same role
+  filter, error transport and no literal-key fallback.
+- **Qualified.** `cranelisp-types`' qualified resolution answers a
+  current-module qualifier through the caller's staged-plus-live view, keeping
+  the candidates whose terminal home is the current module. It selects by
+  home, not storage key, so an exposure such as `cur/Some` still resolves.
+  Typecheck adds no filter of its own.
+- **Untouched spellings.** A cross-module or submodule-child qualifier and the
+  Principle-16 literal names (bare `/`, `foo/`, `/bar`) are `Written`.
+- **No load gap for the current module.** `resolve_qualified` raises
+  `SymbolTypechecked` for a member missing from another module (§7.3). The
+  current module is never a load target, so its qualified miss is a plain
+  `undefined variable`, the same diagnostic as the bare spelling's.
+- **Rehydration.** `maybe_rehydrate_imported_overload_base` returns early for
+  a terminal whose home is the current module. An own-module spelling that
+  reaches only an import has a foreign home and is rehydrated as `m/f` is.
+- **Lookup dependencies.** An own-module answer carries no `lookup_module`
+  (§3.4), so nothing new is recorded and no cache-key change follows.
+
+**Self-references.** A self-call records the definition's storage identity as
+`VarRef::Global` and adds no `callees` edge, whichever arm it takes:
+
+- An unshadowed `cur/f` inside `f` is `Recursion`. The carve-out in
+  `record_reference_target` records `VarRef::Global` for the recursion
+  binding and writes nothing to `callees`.
+- A shadowed `cur/f` is `Qualified`. In `(defn f … (let [f …] (cur/f …)))`,
+  and in `(defn f [f] (cur/f …))` where the parameter suppresses the recursion
+  binding, the qualified chain reaches `f`'s own staged registration and
+  `record_reference_target` records `VarRef::Global`. `check_defn_body` sets
+  `BodyFrame.definition` to the enclosing definition's identity whether or not
+  a parameter takes its name. A resolved identity equal to it is a
+  self-reference, so no `user_fn_refs` entry is written and `callees` gains no
+  self-edge.
+
+**The binder check.** `refuse_qualified_local_verdict` runs after reference
+recording in `infer_var`. A reference written with a module qualifier whose
+recorded verdict is `VarRef::Local` is a located internal error at that
+reference. No conforming arm reaches it. It measures the rule across the
+crate: it catches a future site that answers a qualified spelling from the
+environment, which the outcome type alone cannot forbid elsewhere.
+
+Considered and rejected:
+
+- Collapsing every own-module spelling to the bare name, as S113 did: the bare
+  name's candidate set includes imports, which is condition 47.
+- Collapsing an environment-bound member to its bare name, the S126 three-arm
+  rule: it lets a binder capture `cur/f`, contrary to §8.6.1.
+
+**Open edges.**
+
+- **Own-module dotted pattern.** `(cur/T.MkT v)` in pattern position does not
+  reach `normalize_self_qualified`; it still takes the qualified walk of
+  constructor patterns (§3.5), so the `OwnDotted` parent scope does not apply
+  to it.
+- **Import-only `cur/f`.** When no candidate has the current module as its
+  home, `cranelisp-types` returns the bare name's candidate set, so `cur/f`
+  can still reach an import-only `f`. `arch` left that fallback unchanged;
+  whether the ruling refuses it is with `spec`.
+- Type and impl-target positions have their own self-qualified collapse in the
+  type-expression resolver (§7.3.1); this section governs value and call
+  positions.
+
+**Grade.** *An own-module spelling in value or call position never resolves to
+a binder other than the recursion binding*: **structural** within
+`normalize_self_qualified`, whose outcome has no arm that reads a binder, and
+**measured** across the crate by the binder check. Its detection proof is in
+the change-set:
+
+- the permanent cell `qualified_reference_with_local_verdict_is_refused` plants
+  a `VarRef::Local` verdict under a qualified spelling and expects the located
+  error, and stays silent for the bare spelling and for a `VarRef::Global`
+  verdict;
+- `dev` planted the superseded environment collapse: the seven module binder
+  cells and the four e2e shadow cells went red with the located error, and with
+  the plant removed they were silent (S126 dispatch log).
+
+*An own-module spelling is decided at one point*: asserted with a named
+falsifier, a second site in this crate that strips a current-module qualifier.
+
+**Evidence.**
+
+- Unit cells:
+  - `crates/cranelisp-typecheck/src/checker/tests.rs::qualified_reference_with_local_verdict_is_refused`
+    for the binder check;
+  - `crates/cranelisp-typecheck/src/program/register/tests.rs::normalize_self_qualified_collapses_only_bare_equivalent_spellings`
+    pins each arm, the rehydrated-family exclusion and the untouched spellings;
+  - `crates/cranelisp-typecheck/src/program/body/tests.rs`, binders:
+    `self_qualified_ref_let_binder_does_not_capture_sec_8_6_1`,
+    `self_qualified_ref_match_arm_binder_does_not_capture_sec_8_6_1`,
+    `own_module_qualified_parameter_binder_does_not_capture`,
+    `own_module_qualified_fn_and_let_binders_outside_own_body_do_not_capture`,
+    `own_module_qualified_family_under_same_named_binder_selects_arm`;
+  - self-references, each `VarRef::Global` with no `callees` self-edge:
+    `own_module_qualified_binders_inside_own_body_do_not_capture`,
+    `own_module_qualified_unshadowed_self_call_records_target`,
+    `own_module_qualified_name_of_parameter_named_like_definition`;
+  - selection: `own_module_qualified_call_selects_local_over_import` (local
+    type, carrier and `callees` edge; bare stays ambiguous),
+    `own_module_qualified_same_program_call_records_carrier_and_edge`,
+    `own_module_qualified_multi_arity_call_selects_arm`,
+    `own_module_qualified_call_refuses_argument_fitting_only_import` and
+    `own_module_dotted_member_selects_local_parent`;
+  - the no-gap miss: `own_module_qualified_miss_is_undefined_without_gap`,
+    `own_module_alias_qualified_miss_is_undefined_without_gap`, with
+    `foreign_module_qualified_miss_still_yields_gap` as the control.
+- E2E, `tests/qualified_self_reference_mc_x3.rs`:
+  - the `s126_own_home_*` call cells and
+    `qualified_absent_own_member_uniform_diagnostic_neg` for the no-gap miss;
+  - `s126_own_home_dotted_*` for `OwnDotted`;
+  - `s126_own_home_*_shadow_*` for binder capture, with renamed-binder
+    controls.
 
 ---
 
@@ -621,7 +774,7 @@ nor waits on them.
 
 | Gap | Raised when | `int` response |
 |---|---|---|
-| `ResolutionGap::SymbolTypechecked(fq)` | A qualified value, constructor or pattern reference names a module absent from the session tables, or a member absent from a present module. | Typecheck that module, then retry the whole cluster; a member still absent from a terminal module is `int`'s "no member" error. |
+| `ResolutionGap::SymbolTypechecked(fq)` | A qualified value, constructor or pattern reference names a module absent from the session tables, or a member absent from a present module other than the current one (§3.7). | Typecheck that module, then retry the whole cluster; a member still absent from a terminal module is `int`'s "no member" error. |
 | `ResolutionGap::Type(fqt)` | A qualified name in a type position or a stacked trait bound (§3.5) names a module absent from the session tables. | As above. |
 
 Typecheck asks for `SymbolTypechecked`, not `SymbolInMemory`: it needs a scheme,

@@ -4,7 +4,10 @@
 > **Status**: current design, verified against source 2026-09-25; §2.6 at
 > `441e31ea`, 2026-11-18; §1, §10, §12 and §14 at `1e4b0ce4`, 2026-11-18,
 > with §12.1 built at `777412a7`; §12.1 and §15 at `044bd8da`, and §12.2 at
-> `39db1bb1`, 2026-11-20.
+> `39db1bb1`, 2026-11-20. §2.1, §3, §8, §9.1.2, §9.1.3, §11 and §13.1 (row
+> PF-1, in its amended shape) verified against the uncommitted S126 Phase 5
+> working tree, 2026-12-03. §8, §11 and §13.2 state row PF-2, approved by
+> `arch` 2026-12-03 and not yet built.
 > **Authority**: `design/arch/bounded-contexts.md` §3 owns the boundary and its
 > invariants; the rustdoc in `crates/cranelisp-backend/src/lib.rs` owns the exact
 > signatures. This document explains how the one entry is organised and why.
@@ -38,7 +41,7 @@ crate-root rustdoc.
 | Input | Meaning |
 |---|---|
 | Module path | The one module whose targets are compiled. |
-| Targets | Exact `CallableTarget` values, each an executable arm owned by that module. |
+| Targets | `CodegenTarget` values. Each pairs an exact `CallableTarget`, an executable arm owned by that module, with the modules a trace form in its body covers ([trace codegen](trace-codegen.md) §1.3). |
 | Symbol tables | The shared concurrent map. It is the single source for bodies, schemes, GOT slots, constructor metadata and callee identity. |
 | Cranelift module | The emission target, exclusively borrowed for the call. |
 | CLIF capture flag | Whether to render CLIF text into the returned artefacts (§8). |
@@ -171,7 +174,8 @@ One invocation runs these phases in order:
 7. Emit the per-module GOT data symbol (§5.4).
 8. Finalise (§9.1.1).
 9. Project glue addresses into the artefacts (§8).
-10. Publish each compiled address into its GOT slot (§9.1.3).
+10. Publish each compiled address into its GOT slot, and complete each
+    target's artefact with the address published (§8.2, §9.1.3).
 
 A failure in phases 1–8 publishes nothing (§9.1.4).
 
@@ -264,24 +268,106 @@ uniformly across modules.
 
 ## 8. Returned artefacts
 
-`CompilationArtifacts` is returned by value on every successful call. It is
-non-exhaustive, so additions do not break callers.
+`CompilationArtifacts` is returned by value on every successful call. Its
+fields are public and it is non-exhaustive, so additions do not break callers.
+The exact shape is the crate-root rustdoc and
+[row PF-1](../arch/interfaces.md#per-function-compile-artifacts-row-pf-1).
 
 | Field | Content |
 |---|---|
-| CLIF text | Each compiled function's CLIF, joined. It is empty unless the caller asked for capture. |
-| Code size | The sum across the compiled set. |
+| Functions | One `FunctionArtifacts` for each target passed, keyed by that target's `CallableTarget` (§8.1). |
 | Compile duration | The whole call. |
 | Drop glues | Each canonical glue body emitted, keyed by concrete type, with its symbol and, in JIT mode, its finalised address. |
 
+Each `FunctionArtifacts` describes one function from this compile. Its fields
+are private. A caller reads three of them through one accessor each; the
+fourth, the target, has none
+([row PF-2](../arch/interfaces.md#disassembly-by-artifact-row-pf-2)):
+
+| Accessor | Content |
+|---|---|
+| `clif_ir()` | `Some` exactly when the caller asked for capture; uncaptured is `None`, never an empty string. |
+| `code_size()` | That function's finalised code alone, including the constants Cranelift places after it. |
+| `jit_address()` | Where finalisation put that function; `Some` exactly in JIT mode. |
+| *(no accessor)* | The `CallableTarget` the function was compiled for: the key it is published under. Only `produce_disasm` reads it (§11.1). |
+
+- **Nothing is joined.** The backend returns no concatenated text and no summed
+  size. A caller that wants a total computes it
+  ([Principle 07](../arch/principles/07-single-source-of-truth.md)). Backend
+  tests that inspect a whole batch use a crate-private helper (§13.1).
+- **The address is a record, not a second home.** It states where this compile
+  put the function. The GOT slot stays the one home of the address a name runs
+  (BC §3 invariant 3); the address in the artefact is read only to compare it
+  with that slot (§11.1).
+- **Only the backend makes or changes an artefact.** The fields are private,
+  so no other crate can construct one or assign a field of one it holds; it
+  can read and clone. Every artefact passed to `produce_disasm` therefore
+  holds the target, address and size this entry recorded together for one
+  finalised function, which §11.1 and §11.2 rely on
+  ([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
+  Grade: structural, since an assignment outside the crate does not compile.
+  The type's `compile_fail,E0616` doctest illustrates it; `dev` proved it
+  against a planted public field, but the suite does not run doctests. The
+  measured leg is `arch`'s: a public field adds a line to the backend
+  baseline, which `tests/public_api_relocations.rs` reports.
 - **Capture is caller-selected.** Int requests CLIF only while introspection is
   live, so batch runs skip rendering. The `CRANELISP_CODEGEN_DUMP` stderr dump
-  has its own trigger and renders matching functions regardless.
+  has its own trigger and renders matching functions regardless. A function
+  rendered only for the dump still gets `None` in its artefact.
 - **Disassembly is not an artefact.** It is re-derived on demand (§11).
 - **The backend never writes introspection.** Placement belongs to the caller
   (`design/arch/d1-introspection-repl-only.md`).
-- Per-function byproducts pass through a crate-private carrier before
-  aggregation; no per-function artefact type is public.
+- **Keys are targets, not owners.** A key here may be an overload arm or a
+  macro clause. The binary's record is keyed by owner and holds the owner's
+  artefacts as its pieces
+  ([int §4.3](../int/int.md#43-introspection-placement-decision-38-mode-conditional)).
+  Every arm and clause has its own GOT slot, and a call to it loads that slot
+  (§12.2), so `produce_disasm` reads an arm or a clause through its own slot
+  as it reads a binding (§11.1).
+- **The target is written where the key is.** Publication (§8.2) stores into
+  the artefact the same `CallableTarget` it inserts it under. Target
+  collection has already refused a target with no owner or a foreign one
+  (§4, §16.2), so every stored target names an owner in this module. The
+  artefact carries no separate owner: the owner is read from the target
+  ([Principle 07](../arch/principles/07-single-source-of-truth.md)).
+
+### 8.1 Exactly one entry per target
+
+The rustdoc promises that, on `Ok`, `functions` holds exactly one entry for
+each target passed, keyed by that target, and that drop glue is not a target.
+
+- **Lockstep.** Target collection yields one body per target, in order, or
+  fails (§4). Body compilation yields one crate-private per-body record per
+  body, in the same order. Publication pairs each record with its target and
+  inserts it under that target (§8.2).
+- **No duplicate reaches `Ok`.** A target passed twice declares one label
+  twice (§7), and Cranelift refuses the second definition, so the compile fails
+  in phase 5. Two distinct targets that happened to share a label fail the same
+  way. No successful call can therefore collapse two targets into one key.
+  Grade: structural, resting on Cranelift's duplicate-definition refusal, and
+  measured by test D (§13.1).
+
+### 8.2 How each entry is filled
+
+- **During body compilation (phase 5).** The per-body record carries the CLIF
+  text if it was rendered, for capture or for the dump, and the code size read
+  from Cranelift's compiled code at definition. The record is crate-private and
+  has no address field, so no artefact exists in a "JIT mode, not yet
+  finalised" state.
+- **Code size does not depend on the batch.** Every call is GOT-indirect (§5)
+  and glue is its own function, so a body compiled in a batch has the size it
+  has compiled alone. Test A measures this.
+- **After finalisation (phase 10).** One loop visits the targets in collection
+  order. For each, it reads the finalised address once, publishes it (§9.1.3),
+  and builds the public artefact from the per-body record, that same address
+  and the target it keys. CLIF is moved in only when the caller asked for capture. Because
+  publication and assembly are one read, the recorded address is the stored
+  address by construction.
+- **Object mode.** No address exists, so every artefact has `None` and no slot
+  is written. Every target still gets its entry; the loop does not stop at the
+  first absent address.
+- **A slot-less target in JIT mode** still has finalised code and so carries
+  its address; nothing is stored for it.
 
 ## 9. Finalisation and publication
 
@@ -301,15 +387,17 @@ finalisation is a no-op; bytes are produced by the caller's later `finish()`.
 #### 9.1.2 Read addresses
 
 After finalisation, JIT mode returns each function's address. Object mode
-returns none. The capability is module-wide, so the first absent address ends
-the publication loop.
+returns none for every function. The publication loop reads each target's
+address exactly once (§9.1.3).
 
 #### 9.1.3 Publish into the GOT
 
-For each compiled target with a slot, the entry stores the finalised address
+For each target, in collection order, the entry reads the finalised address.
+When the address is present and the target has a slot, it stores the address
 into that module's table (`store_slot`). This is the one production write of a
 freshly compiled address. It then emits a `JitWrite` event to the GOT observer,
-if one is registered ([backend master](backend.md) §5).
+if one is registered ([backend master](backend.md) §5). In every case the same
+read completes the target's artefact (§8.2).
 
 #### 9.1.4 Failure before publication
 
@@ -343,12 +431,96 @@ R10-2, `06210347`).
 
 ## 11. On-demand disassembly
 
-`produce_disasm` disassembles one callable on request, for the REPL `/disasm`
-command. It reads the live address from the callable's GOT slot, so it serves
-fresh and cache-restored code alike. The caller passes back the code size it
-received in the artefacts, so the backend does not persist a size. A slot-less
-or unpublished callable is `SymbolNotCompilable`. Disassembly costs far more
-than CLIF capture, which is why it is not an artefact.
+`produce_disasm` disassembles one body on request, for the REPL `/disasm`
+command. The caller passes the `FunctionArtifacts` it received for that body
+and no name: the artefact carries its own target (§8), so the backend persists
+no size and the caller cannot pair one name with another body's artefact. The
+backend reads the artefact's code only while that target's own live GOT slot
+holds the artefact's address. The body may be a binding, an overload arm or a
+macro clause; which bodies `/disasm` offers is the binary's
+([REPL §3.10](../../repl/spec/03-slash-commands.md#310-module-qualified-arguments-to-introspection-commands-s102)). Disassembly costs far more than CLIF
+capture, which is why it is not an artefact.
+
+### 11.1 The slot check
+
+1. Resolve the artefact's target to its slot by keyed reads, never a search
+   ([Principle 24](../arch/principles/24-resolve-once.md)): the owner's
+   module table, then `SymbolTable::callable_target` for the arm the target
+   names, then that arm's slot, present only while the arm is
+   `Life::Concrete`. A missing table or arm, or an arm without a slot,
+   refuses. For a binding this is the slot `Binding::callable_got_slot`
+   gives; for an overload arm or a macro clause it is the arm's own slot, the
+   one its calls load (§12.2).
+2. An artefact without an address, from object mode, refuses.
+3. Load the slot once. Unless it holds the artefact's address, refuse. No
+   separate null check is needed, because an artefact's address is never null.
+4. Read the artefact's code size from that address and disassemble it at that
+   runtime address. A zero size returns empty text.
+
+Every refusal is `SymbolNotCompilable` naming the target's owner, including
+the refusal of an arm or a clause: the variant has no field for an arm, and
+the binary's one reader treats every refusal alike
+([Principle 02](../arch/principles/02-narrow-interfaces.md)). There is no new
+variant. The table's read guard is held from step 1 through the read. It is
+not a lock on the slot and does not stop a slot store.
+
+The owner is taken from the target with the crate's
+`callable_target_owner`. Its `None` arm, which exists because
+`CallableTarget` is non-exhaustive, cannot be reached here: only publication
+writes the target, after target collection refused an ownerless one (§8).
+The read treats `None` as a broken backend invariant and panics with a
+message naming it, rather than inventing an owner to name in a refusal.
+Grade: structural, resting on the private field and its one writer. A total
+owner accessor on `CallableTarget`, noted under row PF-2, would remove the
+arm.
+
+The check turns two wrong reads into refusals. A stale artefact, left by a
+path that installed code without recording it, names an address the slot no
+longer holds. Each arm is checked against its own slot, so recompiling one
+arm makes only that arm's earlier artefacts stale. A member of a multi-function compile has its own size (§8), so
+no read can pair one function's address with another's size
+([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
+Code restored from the cache was installed without this entry, so no artefact
+names its address; an older JIT artefact for that name is refused. What the
+binary records for restored code is its own design.
+
+### 11.2 Why the read is sound
+
+`produce_disasm` is not an `unsafe fn`. Its rustdoc `# Safety` note rests on
+the check, not on the caller:
+
+- The address and size are one compile's facts about one function (§8.2), so
+  `[address, address + size)` is that function's code and its trailing
+  constants.
+- The slot held that address at the check, so the code was installed. Installed
+  code stays mapped while its retention owner holds it, and displaced code
+  moves to a retention owner rather than being freed
+  ([Principle 22](../arch/principles/22-published-pointers-have-retention-owners.md)).
+
+Two residuals remain. Each is asserted, not structural or measured.
+
+- **A store between the check and the read.** The read then lands on displaced
+  code, which is still mapped only while its owner retains it. Every reader and
+  every drain runs on the evaluation thread
+  ([binary design §6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)),
+  so no store interleaves. *Falsifier:* a GOT store into the module of the
+  artefact's target's owner, from another thread, while `produce_disasm`
+  runs. This is the residual rows PF-1 and PF-2 name.
+- **Address reuse.** The check compares addresses, not compiles. A `Jit` frees
+  its pages when its last owner drops (`jit.rs`, `impl Drop for Jit`). If a
+  stale artefact's compile has been freed and a later compile of the same
+  target is placed at the same address, the stale artefact passes the check and
+  its size is read over the new code. That needs a stale record (the defect
+  class the check catches), the old owner released, and the allocator reusing
+  the address for the same target. *Falsifier:* two artefacts of one target,
+  from different compiles, with equal addresses and different sizes. The
+  backend carries no compile identity that could close it. Whether a
+  displaced owner can be released while a stale artefact survives is the
+  binary's retention question, and row PF-1 now states it: the session's
+  retention pool keeps every pooled owner mapped, and cache-hit owner
+  publication, which does not pool, is the one path left open
+  ([row PF-1](../arch/interfaces.md#per-function-compile-artifacts-row-pf-1),
+  *Residual: address reuse*).
 
 ## 12. Function values
 
@@ -551,11 +723,69 @@ call is GOT-indirect, including calls within a module").
 - Slab stability and bounds: `crates/cranelisp-backend/src/got_slab_tests.rs`.
 - Per-member failure attribution: §15.
 - Constructors: §2.6.6.
+- Per-function artefacts and the disassembly check: §13.1.
+- Disassembly by artefact, for overload arms: §13.2.
+
+### 13.1 Per-function artefacts (row PF-1)
+
+Built with the change, in the uncommitted S126 Phase 5 working tree. Each
+module test names its row in a `// spec:` comment. Condition 45 of the
+[evidence delta](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)
+is the acceptance cell, owned by `test`.
+
+| Row | Test | Setup, action and observation |
+|---|---|---|
+| A. Two targets, two entries | `module_assembly_tests.rs::two_targets_in_one_compile_get_their_own_artifacts` | Two bodies of different code size, each at its own slot, compiled in one JIT call with capture on. Precondition: each body compiled alone in a fresh JIT and table gives a different size. Observes exactly two entries, keyed by the two targets; each CLIF has exactly one line beginning `function `; each size equals that body's size alone. It was red first against the joined shape: two headers, and the sum. |
+| B. Uncaptured CLIF | `jit/disasm_tests.rs::capture_clif_selects_clif_in_every_entry` | One compile with capture off and one with it on. Off gives `None` in every entry, on gives non-empty `Some` in every entry, and both give a non-zero size. |
+| C. Address by mode | `module_assembly_tests.rs::object_mode_gives_every_target_an_entry_without_an_address`, `::jit_mode_records_the_address_its_slot_holds` | Object mode: one entry per target, each with `None` and a non-zero size. JIT mode: each slotted target's address equals the non-null value its slot holds after the call. |
+| D. A duplicate target fails | `module_assembly_tests.rs::a_target_passed_twice_fails` | The same target passed twice fails with `CodegenFailed` naming it. Measures §8.1. |
+| E. A stale artefact is refused | `jit/disasm_tests.rs::a_stale_artifact_is_refused` | One target, compiled in JIT A, kept alive, and again in JIT B, which republishes the slot. Precondition: the two addresses differ. The first artefact, and an object-mode artefact for the same name, are refused with `SymbolNotCompilable`. Negative leg: the second disassembles to exactly one line whose mnemonic is `ret`. |
+
+- **E's detection proof.** `dev` ran E with the slot comparison removed: the
+  stale leg failed because the read succeeded. With the comparison restored,
+  E passes. JIT A stays alive so that the planted read is memory-safe and the
+  addresses cannot be reused.
+- **Migrated tests.** `produce_disasm_returns_nonempty_for_jit_compiled_fn`
+  passes its target's entry, and the tests that read CLIF or code size read
+  per target through the accessors. A test that inspects a whole batch uses
+  the crate-private `joined_clif` in
+  `crates/cranelisp-backend/src/test_support.rs`, which joins captured CLIF
+  in the order of the targets the test passed, never in map order. Nothing
+  joined is public
+  ([Principle 05](../arch/principles/05-testability-is-structural.md)).
+- **Privacy** has no module row: it is a compile-time fact (§8).
+- **Row PF-2 migrates these tests.** Every `produce_disasm` call drops its
+  `fq` argument. E keeps its assertion that the refusal names the
+  binding `seven` in module `user`, now read as the owner of the artefact's
+  binding target.
+
+### 13.2 Disassembly by artefact (row PF-2)
+
+Owed by `dev`(backend) with the change-set, in
+`crates/cranelisp-backend/src/jit/disasm_tests.rs`, each with a `// spec:`
+comment naming this section. Not built. The fixture is an overloaded
+declaration with two arms of different code size, installed with
+`install_overloaded_entry` and targeted with `overload_target`, both in
+`crates/cranelisp-backend/src/test_support.rs`. The e2e cell for `/disasm :(Fn …) f` on an
+overloaded name is `qa`'s to allocate.
+
+| Row | Test | Setup, action and observation |
+|---|---|---|
+| F. Two arms, two artefacts | `two_overload_arms_both_disassemble` | Both arms compiled in one JIT call. Precondition: the two artefacts' addresses and sizes differ. Observes exactly two entries, keyed by the two `OverloadArm` targets, and each artefact disassembles to a listing whose first address is that artefact's `jit_address()` and which has exactly one `ret`. Red first against today's read, which refuses both because the owner has no callable slot under its name. |
+| G. One arm recompiled | `a_recompiled_arms_old_artifact_is_refused` | Both arms compiled in JIT A, kept alive; arm 0 alone compiled again in JIT B, which republishes arm 0's slot. Precondition: arm 0's two addresses differ. Arm 0's JIT A artefact is refused with `SymbolNotCompilable` naming the owner. Negative legs: arm 1's JIT A artefact still disassembles, and arm 0's JIT B artefact disassembles. |
+
+- **Detection proofs.** `dev` runs G with the slot comparison removed: the
+  stale leg must fail because the read succeeds. `dev` runs F and G with step
+  1 planted to read arm 0's slot for every arm: F's arm 1 leg and G's arm 1
+  negative leg must fail. Both plants are reverted and the tests pass. JIT A
+  stays alive so that the planted reads are memory-safe and addresses cannot
+  be reused.
 
 ## 14. Open points
 
-None. The two S124 entries were removed: `load_object` (§10) and the cache
-packet family ([module caching](module-caching.md) §7).
+No backend point is open. The address-reuse residual of the disassembly
+check (§11.2) is held by rows PF-1 and PF-2, and measuring its reachability
+is `qa`'s.
 
 ## 15. Failure attribution
 
@@ -619,3 +849,161 @@ error.
 - [Per-module GOT](per-module-got.md), [module caching](module-caching.md),
   [executable generation](executable-generation.md),
   [transitive drop glue](transitive-drop-glue.md).
+
+## 18. Intrinsic calls
+
+**Status:** the S126 design for the backend's share of row
+[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) parts 1, 3 and
+4, approved by the user on 2026-11-29. It is in the uncommitted S126 Phase 5
+working tree (2026-12-01). The trace
+family of the same row is [trace codegen](trace-codegen.md) §5. The catalog's
+shape and its class derivation are intrinsics'
+([intrinsics table](../intrinsics/intrinsics-table.md) §2–§4); this section is
+how the backend uses them.
+
+Each intrinsic is declared once, from its catalog row, with the register class
+of each parameter and of the result. Every emitted call takes its function id
+from that declaration and converts its language words to the declared classes
+at the call. Where a runtime entry used to inspect a word to learn something
+the backend knew when it emitted the call, the backend now chooses the entry.
+
+| § | Topic |
+|---|---|
+| 18.1 | One declaration per entry |
+| 18.2 | Values at the call |
+| 18.3 | The Vec entries: scalar or counted |
+| 18.4 | The remaining typed entries |
+| 18.5 | The poll leaf is an address |
+| 18.6 | Cache and evidence |
+
+### 18.1 One declaration per entry
+
+- **The declaration loop builds each signature from the row's classes**
+  (`jit.rs::declare_intrinsics_generic`): `Word` is `I64`, `Float` is `F64`,
+  and `Bool` is `I8` with unsigned extension on parameters and on the result,
+  so the callee receives 0 or 1 at whatever width its ABI reads.
+- **Every call to an intrinsic takes its id from that declaration.** No
+  emitting site declares a catalog name. A site reads the declared id back
+  from the module by the entry's name (`intrinsic_call::declared`), which
+  refuses a name that is undeclared, defined in this module rather than
+  imported, or not a call target (the poll leaf).
+  Extern primitives are not catalog entries and keep their own path.
+  - *Read back by name, not a passed map.* The module's own name table is
+    the map the declaration loop built, so the read is a keyed lookup of the
+    one declaration and adds no second statement of it
+    ([Principle 24](../arch/principles/24-resolve-once.md)). Passing an id
+    map instead would thread a parameter through every RC and drop-glue
+    helper that already receives the module, for no fact the module lacks.
+  - *A miss is a located codegen error*, never a fallback declaration.
+  - *Gated diagnostic calls panic on a miss.* The RC-check and RC-stats
+    calls are emitted only under their diagnostic switches, from helpers
+    that return no error. Every compile declares the catalog before any
+    body, so a miss there is a compiler defect, and the helper panics with
+    an invariant message (`heap.rs`). Skipping the call instead would leave
+    the diagnostic silently absent, an instrument that cannot fire;
+    threading an error through every RC helper for a defect that cannot
+    come from a program is not worth its cost.
+- **Why one site.** A second declaration with a literal signature is a second
+  statement of the row's arity and classes
+  ([Principle 07](../arch/principles/07-single-source-of-truth.md)).
+  - *Structural* for an entry with a `Float` or `Bool` class: Cranelift
+    refuses a second declaration of a symbol with a different signature, so
+    the stray declaration fails compilation.
+  - *Asserted* for an all-word entry, where a matching second declaration
+    succeeds silently. *Falsifier:* a `declare_function` of a catalog name
+    outside the declaration loop; `review` rejects it.
+
+### 18.2 Values at the call
+
+Language values are 64-bit words. The conversion happens at the call, and the
+emitted value representation does not change.
+
+- **`Float` argument:** a bit-cast of the word to `f64`.
+- **`Bool` argument:** a comparison of the word against zero, never a
+  truncation, so the entry cannot receive a truth value that is neither 0 nor
+  1 (intrinsics table §4; a Rust `bool` with another bit pattern is undefined
+  behaviour).
+- **`Bool` result:** an `I8`. A branch uses it directly; a site that needs a
+  language `Bool` word extends it without sign.
+- No catalog entry returns a `Float` now. One would bit-cast back to a word.
+
+### 18.3 The Vec entries: scalar or counted
+
+Row B18 part 3 splits the Vec copy and drop entries into a scalar entry and a
+counted entry that takes a non-null element function
+([intrinsics ownership §2](../intrinsics/ownership-and-disposal.md#2-the-typed-handle-vocabulary)).
+
+- **The element's category chooses the entry.** Every Vec site already
+  classifies its element type. `NeverHeap` takes the scalar entry with no
+  element function; `AlwaysHeap` and `Mixed` take the counted entry with the
+  element type's retain adapter (copy) or canonical release adapter (drop).
+- **The choice is one value, not two words.** The backend carries an element
+  policy with two variants, scalar and counted, where the counted variant
+  holds the element's retain and release adapters. It replaces the function
+  pointers that are `iconst 0` for a scalar element and the optional release
+  adapter. A counted call without its function cannot be built
+  ([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
+- **Sites:**
+  - the copy arm of `vec-set`: `vec-set-copy-scalar` or `vec-set-copy-counted`;
+  - the copy arm of `vec-push`: `vec-push-copy-scalar` or
+    `vec-push-copy-counted`;
+  - Vec release (`emit_vec_rc_dec_with_drop`), wherever it is reached:
+    `runtime/vec_drop_scalar` or `runtime/vec_drop_counted`;
+  - the in-place `vec-set` arm and the robust failure arm release an element
+    through the same release adapter ([backend.md](backend.md) §7.2).
+- **The copy entries are reached only in range.** The index guard dominates
+  both copy-on-write arms, so an entry's in-range precondition holds by
+  construction (backend.md §7.2).
+- `runtime/vec_new` and `vec-push-grow` change their Rust types only; their
+  emission does not change.
+- **Order.** This section lands before or with the robust `vec-set` lowering
+  (row RP-1).
+
+### 18.4 The remaining typed entries
+
+Row B18 part 4 states handles on six entries. Five keep word classes, so their
+emission does not change: `runtime/alloc_string`, `runtime/run_io`,
+`cranelisp_ivar_create`, `cranelisp_ivar_spark` and `cranelisp_ivar_force`.
+
+`cranelisp_spark_budget_try_reserve` returns a truth value. The create-gate
+branches on the `I8` result directly
+([lenient evaluation](lenient-eval.md) §3.6.2).
+
+### 18.5 The poll leaf is an address
+
+`runtime/sleep_pollfn` is not a call target: the `sleep` lowering takes its
+address and stores it in a poll node
+([intrinsics table §2.2](../intrinsics/intrinsics-table.md#22-address-only-rows-the-runtime-poll-leaf)).
+
+- **The declaration loop holds that row as an address-only handle**, outside
+  the map of callable ids. The handle's one operation is taking the address,
+  and the `sleep` lowering's own by-name declaration goes.
+- This makes "emitted code never calls a poll-leaf row" structural inside the
+  crate, short of a by-name re-declaration, which §18.1's falsifier covers. The
+  loop identifies the row by its catalog name; it is the only address-only
+  row. A second one reopens the question with `arch`, as intrinsics table
+  §2.2 states.
+
+### 18.6 Cache and evidence
+
+- **Cache.** Emitted symbols and register classes change, so
+  `CACHE_SCHEMA_VERSION` +1. One bump serves this section and
+  [trace codegen](trace-codegen.md) §5 when they land in one backend
+  change-set, which row B18's build order expects.
+- **Module rows `dev` writes, each seen to fail first:**
+  - the declared signature of one entry per class combination in use matches
+    its row's classes;
+  - a by-name all-word declaration of a `Bool`-class entry after the loop is
+    refused (the structural leg of §18.1);
+  - `Bool` arguments are produced by a comparison: CLIF of a `_bool` trace
+    call shows an `icmp` feeding the argument, no `ireduce`;
+  - a `Bool` result is used as declared: the create-gate's `brif` takes the
+    reserve call's `I8` result directly, with no comparison or extension
+    between them (§18.4);
+  - a `Vec Int` copy calls the scalar entry, and a `Vec String` copy calls the
+    counted entry with a non-null function, each with balanced allocations;
+    the same pair for the drop entries;
+  - the `sleep` lowering takes the poll leaf's address and no CLIF contains a
+    call to it.
+- **No backend public item changes**; the backend's `public-api.txt` moves
+  +0.

@@ -109,8 +109,8 @@ program ([`process-lifecycle.md`](process-lifecycle.md) §2).
 - `CRANELISP_ALLOC_PARITY_DUMP` prints the ledger at exit and continues.
   `CRANELISP_RC_STATS` only prints counts.
 - **After a fault termination the hard check stands down**
-  ([`process-lifecycle.md`](process-lifecycle.md) §1.4). A panic leaks
-  frame-owned values by permission, so when the terminator's claim is held the
+  ([`process-lifecycle.md`](process-lifecycle.md) §1.4). A fault termination
+  leaks frame-owned values by permission, so when the terminator's claim is held the
   check prints one not-checked line and neither aborts nor changes the exit
   status.
 

@@ -26,7 +26,7 @@ module's constants and writes no offset of its own.
 | Layout | Words | Owner | Readers |
 |---|---|---|---|
 | Header | `alloc_size`, `rc` | `cranelisp_types::HeapHeader` | everything below |
-| String | header, `len`, bytes | `heap_string::HeapString` | unchanged |
+| String | header, `len`, bytes | `heap_string::HeapString`, `pub(crate)` under row SL-1 (§2) | `heap_string` only; every other reader, in this crate, primitives, the backend, the platform or the binary, goes through its functions (`alloc_string`, `read_string_as_str`), never its offsets |
 | Vec | header, `len`, `cap`, `data_ptr`; separate buffer | `vec_runtime` | `drop`, `io`, `trace_format`, the backend, the binary's display and test runner; primitives only through `vec_runtime`'s functions, never its offsets |
 | Data-constructor ADT | header, `tag`, fields | `alloc::HeapAdt` (§2) | `alloc_with_tag`, `drop`, `io` (IO nodes have this shape), `trace`, `trace_format`, the backend, primitives' marshalling, the binary's display, test runner and macro marshalling |
 | Closure | header, `code_ptr`, `drop_glue_ptr`, captures | `alloc::HeapClosure` (§2) | `drop`, `ivar`, `io`, the backend, the binary's test runner |
@@ -77,8 +77,19 @@ module's constants and writes no offset of its own.
 usize` (24). It replaces the private `VEC_PAYLOAD_SIZE` and is the backend's
 replacement for `HeapVec::payload_size`.
 
+- **The String layout leaves the public surface (row SL-1).**
+  [Row SL-1](../arch/interfaces.md#the-string-layout-made-private-row-sl-1)
+  makes `HeapString`, its fields `header` and `len`, `LEN_OFFSET`,
+  `DATA_OFFSET` and `payload_size` `pub(crate)`; values and layout do not
+  change. It follows the
+  [String read edge](../arch/interfaces.md#the-string-read-edge), after which
+  primitives names none of them. The two offsets' rustdoc, which calls them a
+  public layout ABI read by primitives, is restated to name `heap_string` as
+  the one reader, and the crate-level primitives paragraph drops them. In
+  the uncommitted tree (read 2026-12-01: `heap_string.rs` declares
+  `pub(crate) struct HeapString`).
 - **Unchanged in value and signature:** `vec_runtime::{LEN_OFFSET,
-  CAP_OFFSET, DATA_PTR_OFFSET}` (`usize`) and the `HeapString` items. Outside
+  CAP_OFFSET, DATA_PTR_OFFSET}` (`usize`). Outside
   this crate, no source names the three Vec constants at `4b58ab93`;
   primitives reaches Vecs only through `vec_runtime`'s functions, and its own
   source guard (`string/tests.rs`) asserts that it names none of the offsets.
@@ -90,8 +101,8 @@ replacement for `HeapVec::payload_size`.
   paragraph is corrected with it: it lists the Vec offsets among the
   heap-layout constants primitives reads, which is equally false. This is a
   documentation change only and has no `public-api.txt` effect.
-- **Removed from the public surface:** nothing. No root re-export is added, as
-  for the Vec and String constants.
+- **Removed from the public surface by R10-9:** nothing. No root re-export is
+  added, as for the Vec constants.
 - **Expected `public-api.txt` effect, intrinsics:** about +33 lines in the
   current format, counting the seven auto-trait rows each struct prints:
   `HeapAdt` 15, `HeapClosure` 17, `PAYLOAD_SIZE` 1; about +19 in K11-a's
@@ -147,12 +158,9 @@ These changes land in the same change-set as §2 and have no public effect:
   runner and macro marshaller read `HeapAdt` and `vec_runtime`; the
   marshaller's tests `cell_offsets_are_the_heap_adt_layout` and
   `marshalled_cells_have_the_heap_adt_layout` (in `src/marshal.rs`) pin it to
-  the owner. One copy remains, outside this crate's census:
-  `crates/cranelisp-primitives/src/marshal.rs` derives the ADT tag and field
-  offsets from `HeapHeader::SIZE` and a local stride, against BC §4b
-  invariant 2. R10-9 approves its edge to `HeapAdt`; the convergence is
-  [ACT-1114](../../sprints/actions/ACT-1114-primitives-marshal-derives-adt-layout-locally.md),
-  `design`(primitives)'s.
+  the owner. Primitives builds and reads its ADT nodes in one module on
+  `HeapAdt` (R10-9's edge), and its own census confines memory addressing to
+  that module ([primitives design §2.4](../primitives/primitives.md#24-typed-abi-boundary)).
 
 ## 5. Order
 

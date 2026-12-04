@@ -368,9 +368,15 @@ at the module tier.
 
 ### 4.1 Projection sites
 
-A projection is a match-arm constructor-field binding, a call to a callable whose
-summary says `ProjectionOf(i)`, or a vector element read (`vec-get`, declared
-`ProjectionOf(0)`). There is no projection node. The rules attach to these three shapes.
+A projection is a match-arm constructor-field binding, or a call to a callable whose
+summary says `ProjectionOf(i)`. There is no projection node. The rules attach to these
+two shapes.
+
+- Only inferred summaries carry `ProjectionOf`. No primitive declares it (§9.3): an
+  element read returns a fresh `Option` node, so an rc-free view of the element would
+  sit inside a node that releases its field.
+- A generated accessor is outside the universe and reads absent (§4.4), so its call is
+  not a projection site either.
 
 ### 4.2 The rules
 
@@ -583,19 +589,27 @@ convention.
 
 ### 9.3 Families
 
+Each family lists parameter modes, parameter flows and the result.
+
 | Family | Declared facts |
 |---|---|
-| `vec-get` (inline) | `[Borrowed, Copy]`, `Consumed`, `ProjectionOf(0)`: the element read is rc-free against the vector's root |
-| `vec-set` (inline) | `[Owned, Copy, Owned]`, `MayAliasOf(0)` |
-| `vec-push` (inline) | `[Owned, Owned]`, `MayAliasOf(0)` |
-| `string-identity` | `[Owned]`, `IntoResult`, `AliasOf(0)` |
-| scalar operations | all `Copy`, `Fresh` |
-| other heap primitives | uniform per row: heap parameters at the declared mode, `Consumed`, `Fresh` |
+| `vec-get` (inline) | `[Borrowed, Copy]`, `[Consumed, Consumed]`, `Fresh` |
+| `vec-set` (inline) | `[Owned, Copy, Owned]`, `[IntoResult, Consumed, IntoResult]`, `Fresh` |
+| `vec-push` (inline) | `[Owned, Owned]`, `[Consumed, IntoResult]`, `MayAliasOf(0)` |
+| `string-identity` | `[Owned]`, `[IntoResult]`, `AliasOf(0)` |
+| scalar-parameter operations, including `div-i64` | all `Copy`, no flows, `Fresh` |
+| other heap primitives | uniform per row: heap parameters at the declared mode, all `Consumed`, `Fresh` |
 
-Copy-on-write is decided at runtime. The count-of-one path returns parameter 0's own
-reference and only the shared path copies, so `Fresh` would be false for `vec-set` and
-`vec-push`. Declaring `Fresh` there once let a return protect be dropped on the in-place
-path.
+- **The `Option` results are `Fresh`.** `vec-get`, `vec-set` and `div-i64` report
+  failure in their result type, so each returns a `Some` node it allocates or the
+  canonical `None`, never a parameter or a view rooted in one. `vec-set`'s vector moves
+  into the `Some` node on the in-place path, which is a flow (`IntoResult`) and not a
+  result alias. The primitives design states the facts and their rejected alternatives
+  ([§3.2](../primitives/primitives.md#32-ownership-declarations)).
+- **`vec-push` stays `MayAliasOf(0)`.** Copy-on-write is decided at runtime: the
+  count-of-one path returns parameter 0's own reference and only the shared path copies,
+  so `Fresh` would be false. Declaring `Fresh` on a copy-on-write result once let a
+  return protect be dropped on the in-place path.
 
 ---
 

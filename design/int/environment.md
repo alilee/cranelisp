@@ -11,7 +11,7 @@ anything reads it, and how a `--link` executable carries its runtime switches.
 - Requirements: [CLI §0.8](../../repl/spec/00-cli-invocation.md#08-environment-files-and-linked-parameters)
   and [§0.7](../../repl/spec/00-cli-invocation.md#07-execution-environment-variables-s93).
   The decision source is the S123 Phase 3 user rulings in `sprints/archive/sprint-123.md`.
-- Architecture: [process-ending panics and the environment supply](../arch/bounded-contexts.md#6-binary-int-src-cratescranelisp-exe-bundle) (bounded contexts §6; baked switches: [§4b invariant 18](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics))
+- Architecture: [process-ending faults and the environment supply](../arch/bounded-contexts.md#6-binary-int-src-cratescranelisp-exe-bundle) (bounded contexts §6; baked switches: [§4b invariant 18](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics))
   §2, the contract this interior realises. The runtime's switch source, its
   capture format and its install entry are intrinsics'
   ([process lifecycle §2](../intrinsics/process-lifecycle.md#2-runtime-switches)).
@@ -226,7 +226,7 @@ switches without a registry.
   `cranelisp_install_runtime_switches`. The stub always makes the call, even
   when nothing is set, so the linked runtime never reads its launch
   environment. The stub's sequence is `install → init → run → exit`
-  ([io-integration §1.2](io-integration.md#12-a-runtime-panic-ends-the-process-the-host-side)).
+  ([io-integration §1.2](io-integration.md#12-a-fault-ends-the-process-the-host-side)).
 - **Force-link.** `crates/cranelisp-exe-bundle` gains
   `pub use cranelisp_intrinsics::runtime_switches;` in the same change-set
   (packet row P8).

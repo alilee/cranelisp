@@ -7,7 +7,8 @@ bounded, and the IVar runtime cells it rides on. Owned by `design` (backend).
 - **Normative behaviour** is `spec/12-runtime.md` §12.4.1 and §12.4.3. They
   require independent `let` bindings to be parallelised under a cost heuristic.
   They permit the same for independent arguments of a function application, and
-  keep left-to-right order as the *observable* order, including first-error-wins.
+  keep left-to-right order as the *observable* order. Failure is an ordinary
+  value under §12.7, so sparking adds no error path.
 - **Architectural thesis** is `design/arch/effect-concurrency.md` §3.1–§3.1.6,
   the utilization and contention axes. The CPU/IO budget split is its §5.
 - **Open performance work** is held in `design/arch/backlog/performance.md`
@@ -30,9 +31,9 @@ The design holds five invariants:
 1. **Declining is always sound.** Spark versus inline is a scheduling choice.
    Every admission filter, gate and depth bound may decline freely (§8).
 2. **Structured fork-join.** Every sparked IVar is forced at a barrier before
-   the enclosing `let` body or call instruction runs (§4.2, §4.4). Ferry
-   soundness (§5) and the frame's drop at the forcing point (§4.4.1) both rest
-   on this.
+   the enclosing `let` body or call instruction runs (§4.2, §4.4). Disposal
+   without IVar drop glue (§5) and the frame's drop at the forcing point
+   (§4.4.1) both rest on this.
 3. **Budget before allocation.** The runtime budget decision precedes IVar and
    thunk allocation, so the over-budget path allocates nothing (§3.6).
 4. **One analysis, two sites.** The `let` and apply sites share one admission
@@ -252,6 +253,12 @@ lever (§2.8.3).
 | F4-hard: Sudoku speculative search | 0.88 s | ~2.3 s | Over-sparking cured (~55 s before M-static); still above serial (§2.8.8) |
 | F3: alloc-heavy imbalanced search | 0.53 s | ~3.7 s | Contention class; above serial (§2.8.8) |
 
+The F3 and F4 rows predate row RP-1, under which every successful `vec-get`
+and `vec-set` allocates a node ([backend](backend.md) §7.2). They are not
+re-measured, so a decision that rests on them needs a measurement on the
+current build (`tests/plan/s126-evidence-delta.md` §19.5). F5 and F6 read no
+vector.
+
 #### 2.8.1 Actors and the functions between them
 
 | Actor | Role | Where |
@@ -376,8 +383,8 @@ the `2 × threads` cap, so the depth cutoff bites before budget pressure does
 backoff: `spin_loop` for 128 iterations, then `yield_now` for 512, then 50 µs
 sleeps. `CRANELISP_IVAR_SPIN=1` restores pure busy-spin. This is CPU hygiene,
 not a wall-time lever: F3 CPU fell from 617% to 275% at neutral wall, because
-F3's cost is contention (§2.8.8). The CAS protocol and the ferry are identical
-on either path.
+F3's cost is contention (§2.8.8). The CAS protocol is identical on either
+path.
 
 #### 2.8.5 B4 is off by default
 
@@ -409,8 +416,8 @@ Scenario classes the unit tier must hold:
   child observes `parent + 1`. The main-thread claim arm increments depth.
 - **Create-gate cap boundary:** `cap − 1` in flight sparks; `cap` inlines. The
   batch is all-or-nothing.
-- **Backoff:** the wait resolves to the claimant's value and re-raises a ferried
-  panic.
+- **Backoff:** the wait resolves to the claimant's value. A claimant that
+  faults ends the process while the joiner waits (§3.5).
 - **Admission ignores ownership facts** at both sites (§2.7).
 
 #### 2.8.7 Measurement rules
@@ -471,33 +478,25 @@ RC increment, which deliberately bypasses `rc::rc_inc`.
 
 ### 3.1 Heap layout
 
-Base-pointer convention (Decision 10); 48 bytes, a 16-byte header plus a 32-byte
-payload:
-
-```
-+0   alloc_size  i64   (= 48)
-+8   rc          i64   atomic; 1 at creation
-+16  state       i64   atomic: PENDING 0 / EVALUATING 1 / RESOLVED 2
-+24  value       i64   valid once RESOLVED
-+32  thunk       i64   zero-argument closure base pointer
-+40  error       i64   ferried panic String, or 0 (§5)
-```
-
-`value` and `error` are published together by the single SeqCst store of
-`RESOLVED`.
+The cell is a standard heap header followed by its state, its value and its
+thunk. The layout is private to `ivar.rs`
+([heap layout owners](../intrinsics/heap-layout.md) §1). The backend reads only
+the header's count offset (`HeapHeader::RC_OFFSET`) to release a reference
+inline (§4.5, §6), and frees a cell only through `cranelisp_ivar_dealloc`, so
+no emitted code depends on what else the cell holds. `value` is published by
+the single SeqCst store of `RESOLVED`.
 
 ### 3.2 State machine
 
 - `PENDING → EVALUATING`: CAS in `ivar_force`; exactly one thread wins.
-- `EVALUATING → RESOLVED`: store by the winner after writing `value` and
-  `error`.
+- `EVALUATING → RESOLVED`: store by the winner after writing `value`.
 
 No other transition exists.
 
 ### 3.3 `cranelisp_ivar_create(thunk) -> ivar`
 
-Allocates the cell with `rc = 1`, `state = PENDING`, `value = 0`, `error = 0`,
-and stores the thunk pointer. The IVar takes over the thunk's single reference.
+Allocates the cell with `rc = 1`, `state = PENDING` and `value = 0`, and
+stores the thunk pointer. The IVar takes over the thunk's single reference.
 The thunk uses the standard closure layout (Decision 11):
 `[header | code_ptr@16 | drop_glue_ptr@24 | captures…]`, called as
 `code_ptr(env) -> i64`.
@@ -508,30 +507,35 @@ The thunk uses the standard closure layout (Decision 11):
 before the IVar existed. `ivar_spark`:
 
 1. increments the cell's RC for the spark task;
-2. captures the current `SPARK_DEPTH`; and
-3. calls `rayon::spawn` with a closure that:
-   - arms `InFlightGuard` first, so the permit is released last, including on
-     unwind;
-   - restores the parent depth and calls `ivar_force`;
-   - clears the worker's own runtime-error slot (§5);
-   - decrements the RC, and frees the cell through `dealloc_ivar` if it reached
-     zero.
+2. captures the current `SPARK_DEPTH`;
+3. begins the spark task's life, a `SparkTask` value that counts the task live
+   in the process before it is spawned; and
+4. calls `rayon::spawn` with a closure that:
+   - binds the `SparkTask` first, so it drops last, after the cell release,
+     and also on an unwind or when the closure is dropped without running;
+   - restores the parent depth and forces the cell;
+   - decrements the RC, and frees the cell if it reached zero.
 
-It returns 0.
+It returns 0. The `SparkTask` drop releases the task's budget permit (§3.6.1)
+and then ends its live count. The program driver returns only when that count
+is zero, so no task's tail outlives the run
+([process lifecycle §3](../intrinsics/process-lifecycle.md#3-the-driver-returns-quiescent);
+interfaces row DQ-1).
 
 ### 3.5 `cranelisp_ivar_force(ivar) -> value`
 
-- **Resolved fast path:** re-raise any ferried error, then return `value`.
+- **Resolved fast path:** return `value`.
 - **Claim path (CAS won):**
-  1. Save the caller's runtime-error slot.
-  2. Raise `SPARK_DEPTH` and call the thunk.
-  3. Take any runtime error into a fresh String in `error`.
-  4. Restore the caller's saved first error.
-  5. Store `value` and `error`, then publish `RESOLVED`.
-  6. Re-raise any ferried error on this thread.
-  7. Release the thunk: run its drop glue, then decrement and free it.
+  1. Raise `SPARK_DEPTH` and call the thunk.
+  2. Store `value`, then publish `RESOLVED`.
+  3. Release the thunk: run its drop glue, then decrement and free it.
 - **Wait path (CAS lost):** wait for `RESOLVED` with the §2.8.4 backoff, then
-  re-raise and return `value`.
+  return `value`.
+
+**A fault inside the thunk ends the process** from the thread that raises it
+([process lifecycle §1.2](../intrinsics/process-lifecycle.md#12-threads)).
+Nothing is published to the cell and nothing crosses the join; a waiter waits
+until the process ends.
 
 This is **work conservation**. A consumer that reaches the barrier before a
 worker has started claims and computes the thunk itself. The worker later takes
@@ -554,7 +558,8 @@ codegen concern, emitted before any allocation. It has two parts:
 stray over-decrement stays below the cap and keeps granting, rather than
 wrapping and wedging the budget permanently to direct.
 
-`cranelisp_spark_budget_try_reserve(n) -> {0,1}`:
+`cranelisp_spark_budget_try_reserve(n) -> {0,1}` (a truth value under row B18,
+which the gate branches on directly; [compile-to-module](compile-to-module.md) §18.4):
 
 0. **Trace extent** (§2.3): return 0 while the calling thread holds the
    trace role. The predicate is intrinsics'.
@@ -578,15 +583,18 @@ and allocation and make the cap a soft target.
 the default. The saturation gate stays opt-in; it recovered only about 9% of
 the contention term (`ring2-rc.md` §5.5.2).
 
-**Release accounting.** One permit is released per completing spark, by the
-`InFlightGuard` drop inside `ivar_spark`'s closure. Release is not callable from
-emitted code. A granted batch always creates exactly `n` IVars, and creation
-cannot fail short of process abort. So `reserve(n)` ↔ `n` spawns ↔ `n` guard
-drops is balanced by construction, and the guard covers unwinds.
+**Release accounting.** One permit is released per spark task, by the
+`SparkTask` drop inside `ivar_spark`'s closure (§3.4). Release is not callable
+from emitted code. A granted batch always creates exactly `n` IVars, and
+creation cannot fail short of process abort. So `reserve(n)` ↔ `n` spawns ↔ `n`
+task drops is balanced by construction, and the drop covers unwinds.
 
 A leaked reservation is the dangerous direction: it silently degrades toward
 permanent serial. Consumer claim-compute does not change accounting, because
-the spawned task still runs and drops its guard.
+the spawned task still runs and drops its `SparkTask`. The reservation counter
+is a scheduling budget, not a liveness signal; the driver's wait reads the
+separate live-task count
+([process lifecycle §3.2](../intrinsics/process-lifecycle.md#32-the-signal-a-count-of-live-spark-tasks)).
 
 #### 3.6.2 The create-gate (backend codegen)
 
@@ -617,13 +625,6 @@ join(result: i64)
   `in_tail_position` is saved and restored per arm.
 - **Cost without explosion.** One granted `try_reserve` per site.
 
-**Ferry soundness — inline spark.** On a claim-compute by the consuming thread,
-that thread's runtime-error slot may already hold the first error from an
-earlier barrier-forced sibling. `ivar_force` saves the slot before the thunk and
-restores it afterwards (§3.5 steps 1 and 4). So an inline panic cannot displace
-an earlier first error. On a spawned worker the saved slot is empty and the
-save/restore does nothing.
-
 #### 3.6.3 Floor restoration, and its scope
 
 For an over-sparking recursion, about `cap` sites near the root reserve and
@@ -643,7 +644,9 @@ Two residuals are intended:
 cannot see per-branch user-level contention. For alloc/RC-heavy branches,
 parallel can run slower than serial until the Phase H memory mechanisms land:
 the S99 ablation measured F2 at 2.3–3× and F4 at 6–15× slower
-(`tests/plan/s99-measurement.md` §8–§10; `effect-concurrency.md` §3.1).
+(`tests/plan/s99-measurement.md` §8–§10; `effect-concurrency.md` §3.1). Those
+timings predate row RP-1 and, like the F3 and F4 utilization rows, are not
+re-measured.
 
 **Two routes to serial.**
 
@@ -658,10 +661,10 @@ budget, so an ungated wide `let` inside a recursion could re-explode.
 
 #### 3.6.4 Boundary facts
 
-- `cranelisp_spark_budget_try_reserve(n: i64) -> i64` is the one C-ABI symbol
-  the create-gate adds. It is in the intrinsics catalog and the intrinsics
+- `cranelisp_spark_budget_try_reserve` (`(n: usize) -> bool`, row B18) is the
+  one C-ABI symbol the create-gate adds. It is in the intrinsics catalog and the intrinsics
   `public-api.txt`, next to `cranelisp_ivar_{create,spark,force,dealloc}`.
-  Counter, cap, guard and depth state are module-private.
+  Counter, cap, live-task count and depth state are module-private.
 - The CPU spark budget and the IO backpressure budget share a concept but no
   mechanism. Their over-budget actions differ (inline versus admission-park),
   and so do their substrates (cross-thread atomic versus reactor-thread state).
@@ -778,8 +781,7 @@ cannot reach it.
 - Each dependency pointer is `emit_rc_inc`'d when stored into the thunk
   environment.
 - The thunk's drop glue decrements it through the IVar-aware path. When the
-  count reaches zero, `cranelisp_ivar_dealloc` frees any ferried error String,
-  then the cell.
+  count reaches zero, `cranelisp_ivar_dealloc` frees the cell (§3.1).
 
 This increment keeps the dependency's cell alive after Phase 2 releases the
 consumer's reference. The cell's references are then:
@@ -795,20 +797,13 @@ unchanged: a dependent binding is forced at the barrier like any other spark.
 
 - **Value.** The dependent thunk computes from the same resolved value that
   sequential evaluation of the dependency produces.
-- **First error.** If the dependency panics, both the dependent thunk's force
-  and the Phase 2 force observe the ferried error. Phase 2 forces in source
-  order, so the dependency's error surfaces first, as in sequential evaluation.
+- **Failure.** A failure is the dependency's ordinary value, so the dependent
+  thunk receives it as sequential evaluation would. A fault in the dependency
+  ends the process from its thread (§3.5), as it would serially.
 - **Non-termination.** A diverging dependency hangs its dependent at the same
   point sequential evaluation would.
 
-## 5. IVar disposal and the error ferry
-
-> **The ferry is superseded on landing.** Under the 2026-11-15 ruling a panic
-> ends the process from the thread that raises it, and the ferry, the
-> `catch-runtime-error` observations below and §8's first-error-wins bullet
-> retire with it ([process-ending panics](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
-> §1.2; not built). Which of several concurrent panics is reported is open
-> question S123-Q7. The disposal rule in the next paragraph stays.
+## 5. IVar disposal
 
 **No IVar drop glue is needed.** Under the barrier, every IVar is forced before
 its scope exits. Then the consumer's release and the spark task's release, plus
@@ -817,30 +812,18 @@ frees it. An IVar is never dropped while `PENDING`. Per-use-site forcing, which
 would allow an unforced drop, is out of scope; adopting it would require IVar
 drop glue.
 
-**The fork-join error-slot ferry** (`design/arch/test-discovery.md` §6)
-conveys a spark's runtime panic to the joining thread:
-
-1. **Worker-side stash.** The claimant takes its thread's runtime error after
-   the thunk. A message becomes a fresh `rc = 1` String in `error`, published
-   with `value` (sentinel 0) under the `RESOLVED` store.
-2. **Join-side re-raise.** Every reader of a resolved cell calls
-   `reraise_ferried_error`. That means the claimant, a waiter, and the fast
-   path. The call decodes `error` without consuming it and sets the reader's
-   slot first-error-wins. Every joiner therefore sees the same message.
-3. **Worker-slot hygiene.** `ivar_spark`'s closure clears its throwaway worker
-   slot after forcing, so later rayon work on that worker is not polluted.
-4. **Inline claimant.** A consuming thread that claims inline preserves an
-   already-set first error (§3.6.2).
-5. **Cleanup.** Both dealloc routes free the String with the cell: the spark
-   task's RC-to-zero and the backend's `emit_rc_dec_for_ivar` →
-   `cranelisp_ivar_dealloc`. Both go through `dealloc_ivar`.
-
-Soundness rests on the structured fork-join. Every spark joins inside the
-dynamic extent of any enclosing `catch-runtime-error`, so the error is observed
-where sequential evaluation would observe it. The apply site needs no separate
-mechanism because its barrier precedes the call. **Any path that reached the
-call or body with an unforced IVar would break the ferry.** Examples are
-hoisting dispatch above a force, or a tail jump past the barrier.
+- **Both free routes are the intrinsics'.** The spark task's last release frees
+  the cell inside `ivar_spark`'s closure; the backend's `emit_rc_dec_for_ivar`
+  calls `cranelisp_ivar_dealloc`. Emitted code never frees a cell with a plain
+  deallocation, so the cell's layout stays private (§3.1).
+- **A resolved cell is not an ended task.** After the barrier, a spark task
+  can still be releasing the thunk and its own cell reference. The program
+  driver waits for every such tail before it returns
+  ([process lifecycle §3](../intrinsics/process-lifecycle.md#3-the-driver-returns-quiescent)).
+- **The barrier carries this rule.** The apply site needs no separate mechanism
+  because its barrier precedes the call. **Any path that reached the call or
+  body with an unforced IVar would break it.** Examples are hoisting dispatch
+  above a force, or a tail jump past the barrier.
 
 ## 6. RC lifecycle
 
@@ -854,7 +837,7 @@ hoisting dispatch above a force, or a tail jump past the barrier.
    `value` becomes the binding's or argument's ordinary owned temporary.
 5. The consumer's release and the spark task's release, plus any
    dependent-capture releases (§4.5), each decrement the cell. The last one
-   frees it and its ferried error.
+   frees it (§5).
 
 ## 8. Observational equivalence and evaluation order
 
@@ -863,9 +846,11 @@ which is what `spec/12-runtime.md` §12.4.3 requires:
 
 - **Pure values.** Independent pure sub-expressions have no observable
   evaluation order.
-- **First-error-wins.** The barrier forces in source or argument order, and the
-  ferry (§5) re-raises at the join. The first sub-expression's error surfaces,
-  and an enclosing `catch-runtime-error` observes it in both modes.
+- **Failure.** A failure is an ordinary value (§12.7) and reaches its
+  consumer through the forced result, exactly as it would sequentially. A fault
+  ends the process from the thread that raises it in either mode (§3.5); which
+  of two concurrent faults is reported is unspecified
+  ([process lifecycle §1.2](../intrinsics/process-lifecycle.md#12-threads)).
 - **Non-termination.** A diverging spark hangs its barrier force exactly where
   sequential evaluation would hang.
 
@@ -884,8 +869,8 @@ The observations below hold these invariants. The traceability band itself is
 | Admission (§2.1–§2.2, §2.5.2, §2.6, §2.7, §2.8.2) | `control_flow/sparkability_tests.rs`; `utilization.rs` unit tests |
 | Positional binders (§2.1, §4.2) | `tests/same_form_rebinding.rs`; `sparkability_tests.rs` positional matrix |
 | Gate shape (§3.6.2) | `compiler/apply/spark_gate_codegen_tests.rs` |
-| Budget, depth, backoff, inline ferry (§2.8.4, §3.6.1, §3.6.2) | `cranelisp-intrinsics/src/ivar/tests.rs` (`spark_budget_*`, `mdynamic_*`, `hier_decline_*`, `ivar_force_backoff_*`, `ivar_inline_claim_dual_panic_first_error_wins`) |
-| Equivalence, opt-out, apply-site ferry (§5, §8) | `tests/spec_12_runtime.rs` (lenient and `apply_arg_*` rows) |
+| Budget, depth, backoff, spark-task life (§2.8.4, §3.4, §3.5, §3.6.1) | `cranelisp-intrinsics/src/ivar/tests.rs` (`spark_budget_*`, `mdynamic_*`, `hier_decline_*`, `ivar_force_backoff_wait_resolves_to_claimant_value`, `claimant_panic_ends_the_process_while_a_joiner_waits`, `a_spark_is_live_until_its_cell_release`) |
+| Equivalence and opt-out (§8) | `tests/spec_12_runtime.rs` (lenient and `apply_arg_*` rows) |
 | Dependent sparks (§4.5, §4.5.1) | `tests/concurrency_spark.rs` (`dependent_spark_*`) |
 | Performance lanes (§2.8, §3.6.3) | `tests/perf/s104_utilization.py`; `tests/perf/s104_spot.py` |
 

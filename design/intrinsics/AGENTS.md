@@ -13,9 +13,10 @@ Source conventions and debug hooks are in
 
 ## Boundaries worth knowing before editing
 
-- **The binary is a host client, not an owner.** `src/` forces IO trees through
-  `cranelisp_run_io` and never constructs reactor, pool or supervisor state
-  ([`reactor.md`](reactor.md) §0). Reactor internals are this directory's.
+- **The binary is a host client, not an owner.** `src/` runs programs through
+  `cranelisp_run_program` and never constructs reactor, pool or supervisor
+  state ([`reactor.md`](reactor.md) §0). Reactor internals are this
+  directory's.
 - **Host-promised externs that must name compiler types live in `src/`** (for
   example `discover-tests`, which names `Code`). They belong to `design/int/`,
   not to this crate's catalog.
@@ -40,9 +41,9 @@ This memory establishes one collection:
 | [`reactor.md`](reactor.md) | The reactor, async trampoline and executor; the `ctx` vtable and permit pool; `Par`, launch, supervisor and `race`/`select`; cancellation release paths; liveness |
 | [`intrinsics-table.md`](intrinsics-table.md) | The published `intrinsics_table()` import catalog and its consumer contract |
 | [`diagnostic-modes.md`](diagnostic-modes.md) | The M1/M2/M3 allocator modes, the A1–A4 seam checks and their precheck ordering, and the test-only fault-plant protocol with its arming discipline |
-| [`process-lifecycle.md`](process-lifecycle.md) | The runtime switch source and its link-time baking; the one terminator that ends the process on a panic, and what it retired |
+| [`process-lifecycle.md`](process-lifecycle.md) | The runtime switch source and its link-time baking; the one terminator that ends the process on a fault, the trap handler, and the stack-exhaustion report; the program driver's quiescent return |
 | [`heap-layout.md`](heap-layout.md) | The one defining module for each runtime heap layout, and the constants the backend, primitives and binary read |
-| [`trace-runtime.md`](trace-runtime.md) | The recording-thread predicate and the strict trace extent: spark admission declines on that thread, formatting declines off it; the collect entry's three states and the root's result |
+| [`trace-runtime.md`](trace-runtime.md) | The trace form's bracket (begin, swap, collect) and its recorded and unrecorded roots; the recording-thread predicate and the strict trace extent: spark admission declines on that thread, values are formatted only on it |
 
 Section numbers in `reactor.md` and `diagnostic-modes.md` are cited from
 source comments; keep them stable when editing.

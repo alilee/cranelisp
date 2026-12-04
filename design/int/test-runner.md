@@ -3,12 +3,15 @@
 **Owner:** `design` (int). **Status:** implemented and verified in `src/`,
 except §6.5 (the test child) and the location of the batch refusal of
 `discover-tests` (§7.3, Location), which is built at `52de1aad` and awaits
-review and the suite run. `dev`(src) built §6.5 in S123 W1, and `design`
+review and the suite run. Its restored leg is built in S126 Wave 5 on row
+WO-1 and reviewed (§7.3). `dev`(src) built §6.5 in S123 W1, and `design`
 (int) checked it against source on 2026-11-15. Independent review and the
 suite run are still to come. The child runs §§6.2–6.3 in its own process.
 Verification evidence and acceptance status are recorded in `sprints/archive/sprint-122.md`.
 A missing entry file is refused at entry registration, not by the runner
-([int §6.1.1](int.md#611-a-missing-entry-source-file)).
+([int §6.1.1](int.md#611-a-missing-entry-source-file)). Calling each test
+through the program driver (§6.2) is built in S126 and `qa` accepted it
+([S126 evidence delta §23](../../tests/plan/s126-evidence-delta.md#23-row-dq-2-adequacy-and-r24-property-4-2026-12-02)).
 **Subordinate to:** [`int.md`](int.md). **Scope:** `src/`.
 
 Governing inputs, cited rather than restated:
@@ -50,11 +53,11 @@ REPL displays it and continues.
    code owner and its result-release target (§6.1). Any failure before this
    point is `Err`, and no test has run.
 4. **Execute.** Each test runs on the calling thread with runtime errors
-   captured. Its outcome is pass, fail or panic. A clean result is observed and
+   captured. Its outcome is pass or fail. A clean result is observed and
    then released exactly once through the program-result owner (§6.2).
    Execution has no error return. Under §6.5, steps 1–4 run in a child
-   process that restarts after a panic, because a panic now ends its process;
-   the client's process supervises it and reports (§6.5).
+   process that restarts after a test that ends it, because a fault ends the
+   process running it; the client's process supervises it and reports (§6.5).
 5. **Report.** The outcomes, the warnings and the exit code form one
    `TestRunReport`, whose text is identical for every client (§6.4).
 
@@ -254,11 +257,16 @@ Preparation is fallible, and all of it happens before any test runs.
 recorded source file (§7.1), then a compiled reference to `discover-tests`
 (§7.3). Then:
 
-1. **Readiness.** Call `wait_cached_loads_settled` to obtain the
-   `ExecutionReadiness` value ([int.md §7.1](int.md#71-cache-hit-flow-inside-register_module)).
-   `run_tests` obtains it itself; the REPL commands obtain it after their own
-   per-module waits. `run_tests`'s documented precondition is that
-   `register_module` and `wait_inmem_complete` have returned `Ok`.
+1. **Readiness.** After loading any selected module, `run_tests` calls the
+   execution wait, `wait_execution_ready`, to obtain the
+   `ExecutionReadiness` value, which `prepare` borrows. The wait returns
+   only when no load is in flight
+   ([int.md §7.1](int.md#71-cache-hit-flow-inside-register_module), *No load
+   in flight*), and the test child starts no load after it, so none is in
+   flight before its last test ends. The REPL commands
+   run in a test child (§6.5), so this one wait serves every client.
+   `run_tests`'s documented precondition is that `register_module` and
+   `wait_inmem_complete` have returned `Ok`.
 2. **Selection and scan.** Selection (§4) and the eligibility scan (§5).
 3. **Entry read.** One read per test, under one table guard, captures the code
    pointer from the test's GOT slot, a clone of its `Code` owner and the
@@ -274,19 +282,34 @@ recorded source file (§7.1), then a compiled reference to `discover-tests`
 ### 6.2 Execute
 
 For each prepared test, in FQ order. Under §6.5 this runs in the child, and
-step 4 is followed by the test's outcome record. Steps 1 and 3 are the
-pre-S123 shape. S123 retired them: a panic ends the process, so no slot is
-left to read, and the runner has no error slot:
+step 2 is followed by the test's outcome record. A fault ends the child
+inside step 1, so the runner reads no error slot (§6.5 classifies the
+ending).
 
-1. Clear the calling thread's runtime-error slot.
-2. Call the captured pointer while holding the cloned code owner (Principle 22).
-   The runner compiles no form, so a test never runs inside a `(trace …)`
-   wrapper (REPL §16.2, *Tracing*, and §16.4).
-3. If the error slot is now set, the outcome is **panic**. No owner is created
-   and no release glue runs, because a trap produces no result (result-owner §5).
-4. Otherwise build the owner from the prepared target. That step cannot fail.
+1. **Call the test through the program driver**,
+   `cranelisp_run_program(code, false)`, while holding the cloned code owner
+   (Principle 22). A test has the driver's non-IO entry shape,
+   `extern "C" fn() -> i64`, so the driver returns the test's own result
+   word. The runner compiles no form, so a test never runs inside a
+   `(trace …)` wrapper (REPL §16.2, *Tracing*, and §16.4).
+   - *Why the driver* (`arch`'s test-runner ruling, 2026-12-02,
+     [interfaces, row DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1)).
+     The driver returns only when no spark task is live. A test's spark
+     tails therefore end before its result is released, before its code
+     owner drops and before the next test starts (safety register R24), and
+     the runner is no longer a host site that runs compiled code outside the
+     driver
+     ([io integration §1](io-integration.md#1-running-a-program)). No item
+     changes; the binary already consumes the driver.
+   - *Caller obligations.* The child's main thread is a host thread. No
+     other host thread runs compiled code during the call: the child's
+     workers are idle after the step 1 readiness wait of §6.1, and the child
+     starts no load between tests
+     ([io integration §1.3](io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call)).
+2. **Build the owner** from the prepared target. That step cannot fail.
    Observe the word: `None` is **pass**; for `(Some reason)`, copy the reason
-   out, and the outcome is **fail**. Then release the word exactly once.
+   out, and the outcome is **fail**. Then release the word exactly once, and
+   drop the code owner after the release.
    `(Option String)` is a `Mixed` result, so a `None` is released too. The
    canonical glue's nullary guard handles the bare tag.
 
@@ -315,27 +338,27 @@ in every client.
 The outcomes, the warnings and the elapsed time produce a `TestRunReport`. Its
 text is the same for every client:
 
-- one line per test gives the FQ name, dot padding, and `ok`,
-  `FAILED: <reason>` or `PANIC: <message>`; a blank line and the summary
-  follow;
+- one line per test gives the FQ name, dot padding, and `ok` or
+  `FAILED: <reason>`; a blank line and the summary follow. There is no
+  panic category (REPL §16.2);
 - with no eligible test, the text is exactly `No tests found`, in every
   client.
 
-The exit code is 0 when no test failed or panicked, including an empty run;
+The exit code is 0 when no test failed, including an empty run;
 otherwise 1. It is computed only inside the report from its own outcomes.
 Because the fields are private, a report whose code disagrees with its text
 cannot be built (Principle 20).
 
 ### 6.5 The test child
 
-Status: designed in S123 Phase 3. Built in S123 W1 and checked against
-source on 2026-11-15; the as-built departures are recorded under *Cache
-use* and *Child arguments* below. *The cause of a fail* was decided after
-that check. As built, the reason names only the exit status, and the change
-is for `dev`. A runtime panic ends its
-process ([io-integration §1.2](io-integration.md#12-a-runtime-panic-ends-the-process-the-host-side)).
+Status: designed in S123 Phase 3 and built in S123 W1; the as-built
+departures are recorded under *Cache use* and *Child arguments* below.
+Classification by exit status or signal and the final stderr line, with no
+panic outcome, was built in S126 (row PN-1) and checked against source on
+2026-12-02. A fault ends the process running a test
+([io-integration §1.2](io-integration.md#12-a-fault-ends-the-process-the-host-side)).
 The user's ruling (2026-11-15) is one child process that restarts after a
-panic. The runner therefore splits into a **supervisor**, which never
+test that ends it. The runner therefore splits into a **supervisor**, which never
 compiles or runs a test, and a **child**, which runs the §§4–6.2 runner and
 streams one record per test.
 
@@ -383,7 +406,7 @@ streams one record per test.
   it appends `start <fq>` before calling it and the outcome after releasing
   its result: pass, fail with its reason, or unavailable. Warnings precede
   the first `start`, and `end` follows the last outcome. Each record is one
-  `write` on the record file, so it survives the process ending at a panic.
+  `write` on the record file, so it survives the process ending at a fault.
   The record format is private to the runner module and encodes reasons that
   span lines.
 - **The resume point** is an FQ name. A restarted child runs only the eligible
@@ -393,8 +416,7 @@ streams one record per test.
 | The child ended with | Outcome |
 |---|---|
 | `end` | done; the run is complete |
-| an open `start <fq>`, the panic exit status, and a stderr line beginning with the panic report prefix | `<fq>` is **panic**: `PANIC: <message>`, where the message is the rest of the last such line. Restart after `<fq>` |
-| an open `start <fq>` and another exit status | `<fq>` is **fail**. The reason carries the status and the child's final stderr line, when it wrote one (*The cause of a fail*, below). Restart after `<fq>` |
+| an open `start <fq>` and an exit status | `<fq>` is **fail**. The reason carries the status and the child's final stderr line, when it wrote one (*The cause of a fail*, below). Restart after `<fq>` |
 | an open `start <fq>` and a signal | `<fq>` is **fail**, naming the signal. Restart after `<fq>` |
 | no open `start` and no `end` (a compile error, the §7.3 refusal, a readiness failure, or a death between tests) | the run is `Err`. The child's diagnostic has already reached stderr. A restart would not progress, so none is made |
 
@@ -402,40 +424,30 @@ streams one record per test.
   at least one test, so a run of `N` tests uses at most `N + 1` children.
 - **Warnings** come from the first child only. A restart rescans the same
   sources, so its warnings would repeat.
-- **The panic constants.** The classifier reads
-  `cranelisp_intrinsics::panic::PANIC_EXIT_STATUS` and `PANIC_REPORT_PREFIX`
-  (packet row P11), so the terminator and the supervisor share one copy
-  (Principle 07). The status is shared with other failures, so the table
-  classifies a panic by the status and the prefixed line together, never by
-  the status alone. If the user declines P11, int keeps a crate-private copy,
-  and the end-to-end panic cell is the measured guard against drift.
 - **Streams.** The child's stdout is inherited, so a test's output appears as
   it is written. Its stderr is piped and relayed line by line to the parent's
-  stderr as it arrives. The parent keeps the last line that starts with the
-  prefix. So a panic's own report appears on stderr when it happens, and its
-  message appears again in the report's `PANIC:` line. Whether that repetition
-  is wanted is `spec`'s. The parent also keeps the last line of any kind, for
-  the next bullet.
+  stderr as it arrives. The parent keeps only the final line, for the next
+  bullet.
 - **The cause of a fail.** The user ruled that a test child shows a dispatch
   fault as a failed test naming the cause (2026-11-15). The cause must be
   in the test's `FAILED:` line. The relayed stderr is not enough:
-  - it is not attributed to any test, and it reaches a different stream from
-    the report, so a reader of the report under `--test`, or of the REPL's
-    report text, sees only an exit status;
-  - a panic's message already appears in its `PANIC:` line, and a fail
-    should name its cause the same way.
+  it is not attributed to any test, and it reaches a different stream from
+  the report, so a reader of the report under `--test`, or of the REPL's
+  report text, would see only an exit status.
 
   The supervisor therefore uses the child's final stderr line. That line is
-  the fault report whenever the runtime ended the process. The terminator is
-  the only fault exit. It flushes stdout, writes its one-line report in one
+  the fault report whenever the runtime ended the process with a status. The
+  terminator is the only fault exit with a status. It flushes stdout, writes its one-line report in one
   write and exits, and any later claimant parks without writing
   ([process lifecycle §1.1](../intrinsics/process-lifecycle.md#11-one-terminator)).
   A platform DLL's own panic hook writes the fault text before that report,
-  so the report is still last. The rule covers every non-panic fault the
-  terminator reports, so it needs no prefix for dispatch faults and no
+  so the report is still last. The rule covers every fault the
+  terminator reports, so it needs no report prefix and no
   shared wording constant. §12.7.6 leaves the wording unfixed.
 
-  A signal leaves no report, so a signalled fail names only the signal. A
+  A signalled fail names only the signal. That includes stack exhaustion
+  and a failed allocation, whose one line the relay has already shown
+  ([process lifecycle §1.9–§1.10](../intrinsics/process-lifecycle.md#19-stack-exhaustion-row-sd-1)). A
   status ending with no stderr line names only the status. The reason's
   wording is `spec`'s (S123-Q13).
   - *Residual.* Two writers can follow the report: the opt-in statistics
@@ -448,7 +460,7 @@ streams one record per test.
   - *Reachability.* An eligible test is `(Fn [] (Option String))` and cannot
     force a platform effect, so no test can raise a dispatch fault today
     ([evidence delta](../../tests/plan/s123-evidence-delta.md), P-7). The
-    same row reports any other non-panic fault the terminator ends a test
+    same row reports any other fault the terminator ends a test
     with, such as a runtime defect caught in a spark. The evidence is unit
     grade (§10, test child row 9). Trigger for an end-to-end cell: an eligible
     test that can force a platform effect.
@@ -460,14 +472,15 @@ streams one record per test.
     same entries. As built, it runs as if `--no-cache` were given
     (`Action::forces_no_cache` in `src/main.rs`) and skips the object wait.
     `--no-cache` turns off cache reads as well as writes, so the REPL child
-    compiles its selection from source, again after each panic.
+    compiles its selection from source, again after each test that ends
+    its child.
   - **Why reads are off too.** The process has no mode that reads the cache
     without writing it. In-memory-only codegen would need a new
     `cranelisp_types::CodegenBehaviour` variant. A read-only cache setting
     would need a new `SessionSettings` field in the root crate. Each change
     goes to the inter-crate public-API gate. The as-built child keeps the
     one rule this design needs, that it never writes, without either change.
-  - **A panic can end a child mid-write.** Cache writes are atomic (arch
+  - **A fault can end a child mid-write.** Cache writes are atomic (arch
     §1.7), so the next child or session only misses. The object's atomic
     publication is designed and not built
     ([int §7.7](int.md#77-one-generation-beside-an-entry-act-1083)); until it
@@ -480,16 +493,18 @@ streams one record per test.
   order of magnitude). A project importing the exemplar's modules ran 44 tests
   under `--test` in 16.0–16.9 s, of which startup and compile were about
   0.8–1.7 s. Under this design a run costs one child startup plus one compile,
-  usually from cache, for each panic. With no panic, `--test` costs what it
+  usually from cache, for each test that ends its child. Otherwise `--test`
+  costs what it
   costs today plus one process start. A REPL `/run-tests` adds a compile
   that the in-session run did not have. Because the REPL child reads no
-  cache, that compile is cold: one at the start, and one more for each panic.
+  cache, that compile is cold: one at the start, and one more for each
+  restart.
   The 0.8–1.7 s figure above is not split into warm and cold compiles, so the
   cold-compile penalty has not been measured. *Grade: asserted, with a
   named falsifier.* The cost matters if a cold child compile of the
   exemplar selection takes as long as that selection's tests, which run for
   about 15 s. The falsifier is one REPL `/run-tests` of that selection
-  with no panic, timed against `--test` with a warm cache. Trigger for the
+  with no restart, timed against `--test` with a warm cache. Trigger for the
   read-only cache mode: that measurement, or a user report that `/run-tests`
   is slow. Falsifier for the restart estimate: a measured restart whose
   startup differs from that non-test time by more than a factor of two.
@@ -516,10 +531,10 @@ streams one record per test.
     item in the root library. *Grade: measured.* If the copies drift, the
     parser rejects the child's command line, and every `--test` cell in
     `tests/test_runner.rs` fails.
-- **The stdlib runner carries no panic isolation** (user ruling, 2026-11-15,
+- **The stdlib runner carries no isolation** (user ruling, 2026-11-15,
   [evidence delta §1.1](../../tests/plan/s123-evidence-delta.md#11-the-stdlib-runner-carries-no-panic-isolation)).
-  This supervisor is the isolation. A panicking test in a direct in-language
-  run ends that process like any other panic (`spec/12-runtime.md` §12.7.4):
+  This supervisor is the isolation. A test that ends the process in a direct
+  in-language run, by a fault or a trap, ends it like any other program:
   later tests do not run and no tally prints. Int adds no host extern or
   launch capability for that runner, and it does not launch this child.
 - **Potential extension.** A per-test timeout. Trigger: a hanging-test
@@ -643,47 +658,49 @@ that for all three batch seams:
   function it names, in that function's module file (REPL §5.5, §5.1).
   Before `52de1aad` it was raised at the synthetic span with no file, so
   every seam printed `1:1` and `0..0`.
-  - *Span source.* The definition origin the session keeps for every
-    definition it publishes, in every mode. It is the record the `main` gate
-    reads ([io-integration §1](io-integration.md#1-running-a-program),
-    Location; [Principle 7](../arch/principles/07-single-source-of-truth.md)),
-    and for a function a macro produced it is the written macro call. The
+  - *Span source.* The written origin of the referencing function: the
+    written top-level form that defined it, which for a function a macro
+    produced is the written macro call. It is the record the `main` gate
+    reads ([io-integration §1.4](io-integration.md#14-each-definitions-written-origin-row-wo-1);
+    [Principle 7](../arch/principles/07-single-source-of-truth.md)). The
     reference's own span is not used: in a macro-produced function it is the
     expansion's synthetic span, and the message's subject is the function, so
     the location points at the subject.
-  - *A cache-restored definition.* A restore records no origin. The restored
-    body keeps the source spans of its module's file, whose hash the restore
-    matched, so the location is the restored declaration's span. For a
-    directly written `defn` that is the written form, the span a fresh build
-    records.
-  - *Residual: a macro-produced function restored from cache.* Its
-    declaration carries the expansion's synthetic span, so its refusal would
-    still render at `0..0`. Reaching it takes a macro-produced function that
-    references `discover-tests`, cached by a REPL session and restored into a
-    batch run. *Falsifier:* `qa` observes it. *Remedy if triggered:* the
-    stored module carries each definition's origin, which is a backend schema
-    change and a facade change through `arch` and the user gate. It is not
-    taken now because the refusal and its wording stay correct in that case;
-    the missing position is a known nonconformance for the user to accept or
-    schedule.
+  - *The carrier (row WO-1; built in S126 Wave 5 and reviewed).* Each
+    module's table carries the written origin of every definition read from
+    its file, and the cache persists it with the table, so a restored
+    definition is located exactly as a freshly built one
+    (io-integration §1.4). Before it, the origin was a session map that a
+    restore did not fill, and `qa` observed a macro-produced function
+    restored from the cache located at the expansion's synthetic offset as
+    T-1036 (`tests/spec_09_macros.rs::s125_1036_cached_written_location`).
+  - *A function with no written origin* is located at its declaration's
+    span: a minted instance, or a definition entered at the REPL that a
+    later batch run restores. No gate runs in the REPL, so an entered form
+    records no origin.
   - *Which function.* When several functions reference the primitive, the
     gate names a located candidate before an unlocated one, then the first by
     module path, then the earliest origin in that module, so the choice does
     not depend on table order.
-  - *What `dev` builds* (`src/exe.rs` and the three seams). The gate takes
-    the session's origin record and each module's file beside the tables.
-    It is crate-private, so no public item changes. The text and category of
-    the diagnostic are unchanged. Unit row: §10, refusal gate, row 4.
-  - *Cells.* Turn green: `tests/test_runner.rs::s124_discover_batch_location_run`
-    and `_link`. Stay green, in `tests/test_runner.rs`:
+  - *What `dev` built* (`src/exe.rs` and the three seams). The gate takes
+    each module's file beside the tables (`52de1aad`) and reads each
+    scanned table's `written_origin` (row WO-1, S126 Wave 5;
+    io-integration §1.4, *Readers*). It is crate-private, so no public item
+    changes. The text and category of the diagnostic are unchanged. Unit
+    row: §10, refusal gate, row 4.
+  - *Cells.* Row WO-1 turns `tests/spec_09_macros.rs::s125_1036_cached_written_location`
+    green, and its cold twin `s125_1036_cold_written_location` stays
+    green. Green since `52de1aad`:
+    `tests/test_runner.rs::s124_discover_batch_location_run` and `_link`.
+    Stay green, in `tests/test_runner.rs`:
     `batch_modes_neg_refuse_uncalled_discover_tests_reference_with_one_diagnostic`,
     `run_neg_refuses_discover_tests_reference_restored_from_cache`,
     `batch_modes_accept_import_only_of_discover_tests` and
     `repl_test_child_refuses_discover_tests_before_any_test_runs`; and
     `tests/link.rs::link_module_referencing_discover_tests_extern_fails_with_friendly_message`.
-    For `qa` to allocate: the `--test` leg; a reference in an imported
-    module, located in that module's file; a macro-produced referencing
-    function, located at the written call; and the line of the restored leg.
+    The T-1036 pair covers a macro-produced function in an imported module,
+    located at the written call in that module's file, cold and restored.
+    The `--test` leg remains for `qa` to allocate.
 - **Exit.** The error takes each driver's existing error path: stderr and
   exit 1.
 - **Cached bodies load before the refusal.** A cache-restored module that
@@ -708,8 +725,7 @@ pre-execution checks.
 | An admitted edge to a module with no table | `Err`, naming the module; no test runs |
 | A test's release target cannot be resolved | `Err` (result-owner §5); no test runs |
 | An eligible test has no code at preparation | That test is reported `FAILED: test function not found`; the run continues |
-| A test panics | The panic ends the child. The supervisor reports `PANIC: <message>`, counts it as failed and restarts the child after that test (§6.5); nothing is released |
-| The child ends with another status while a test is open, including a dispatch fault | that test is reported failed. The reason carries the status and the child's final stderr line, which is the fault report. The child restarts after it (§6.5) |
+| The child ends with a status while a test is open, including a fault the terminator reports | that test is reported failed. The reason carries the status and the child's final stderr line, which is the fault report. The child restarts after it (§6.5) |
 | The child ends by signal while a test is open | that test is reported failed, naming the signal; the child restarts after it (§6.5) |
 | The child ends with no open test and no completion | `Err`; the child's diagnostic is already on stderr; no restart (§6.5) |
 | A test returns `(Some reason)` | `FAILED: <reason>`; released once; the run continues |
@@ -780,20 +796,37 @@ RED against it; the others arrived green with the seam they test.
   3. An imported or re-exported test is not listed under the importer.
   4. Results are in FQ order.
 - **run** (the recording resolver of result-owner §6)
-  1. The sequence pass, fail, panic, pass gives four outcomes in order, and the
-     last test runs.
+  1. The sequence pass, fail, pass gives three outcomes in order, and the
+     last test runs. A test that ends the child is the supervisor's (test
+     child rows 1–2).
   2. A `(Some reason)` is observed, then released exactly once.
   3. A `None` is released exactly once.
-  4. A panic produces no glue call.
+  4. A test that ends the child produces no glue call: the process ends
+     inside the driver call, and `run_one` has no path to the release
+     without a returned word. Structural; no cell.
   5. A test without code is reported as a failure, never a pass.
   6. A planted target-resolution failure returns `Err` and no test body runs.
-  7. The exit code is 0 for all passing, 1 for any failure or panic, and 0 for
+  7. The exit code is 0 for all passing, 1 for any failure, and 0 for
      an empty run. The empty text is exactly `No tests found`; the REPL
      handlers return it unchanged.
   8. An entry whose file exists but defines no test is an empty run
      (`run_tests_reports_an_existing_entry_without_tests_as_an_empty_run`).
      The missing-file rows are entry registration's
      ([int §6.1.1](int.md#611-a-missing-entry-source-file)).
+  9. *A test's spark tail ends before `run_one` returns* (§6.2 step 1;
+     S126, `a_test_spark_tail_ends_before_the_run_returns`). The stand-in test is a Rust `extern "C"` function in the
+     shape of the driver's own subject
+     ([process lifecycle §3.6](../intrinsics/process-lifecycle.md#36-evidence-seams)):
+     it sparks a cell over a thunk whose drop glue sleeps about 200 ms and
+     then sets a *released* flag, waits until a worker has claimed it,
+     forces it, releases its reference and returns `None`. After `run_one`
+     returns, the flag is set. Red against the former direct call, which
+     returned inside the sleep, and red under a planted hang; `run_one` runs
+     on its own thread with a 10 s bound.
+  10. *Control for row 9*
+      (`a_test_that_awaits_its_spark_tail_reads_it_ended`). The same
+      stand-in waits for the flag before it returns. Green with and without the driver, so row 9 fails only on
+      the order of events.
 - **refusal gate** (`exe`)
   1. A bare and an FQ body reference are each refused with the one §16.6
      diagnostic, which does not offer `--run`.
@@ -805,7 +838,10 @@ RED against it; the others arrived green with the seam they test.
      module's file (§7.3, Location). A definition with no origin record is
      located at its declaration span. With referencing functions in two
      modules, the function named does not depend on table order. RED before
-     the change on the span and the file.
+     the change on the span and the file. The rows record the origin into
+     the referencing module's table, at a span that differs from the
+     declaration's, so the located row fails unless the gate reads the
+     table (io-integration §1.4, *Module tests*).
 - **`main.rs`**:
   1. `--test` parses to a test action, with `RunMode::Run` and
      in-memory-and-object codegen.
@@ -816,11 +852,12 @@ RED against it; the others arrived green with the seam they test.
      arguments selects the child; the child arguments alone are a usage error.
 - **test child (§6.5)**:
   1. The supervisor's classification maps each row of the §6.5 table. That
-     includes a panic-status ending with no prefixed stderr line, which is a
-     fail and not a panic, and an open `start` after a death by signal.
-  2. A scripted sequence of child endings — pass, panic, pass, signal, pass —
+     includes an open `start` under status 1, under another status and after
+     a death by signal, each a fail; a final line that once marked a panic
+     changes nothing.
+  2. A scripted sequence of child endings — pass, fault, pass, signal, pass —
      gives five outcomes in order, three children, and restarts after the
-     panicking and the signalled test.
+     faulted and the signalled test.
   3. A child ending with no record after a restart stops the run with `Err`;
      a planted classifier that restarts it anyway is caught by a bound on
      child count, the detection proof for termination.
@@ -832,18 +869,16 @@ RED against it; the others arrived green with the seam they test.
   6. The record codec round-trips a reason spanning lines.
   7. Warnings in the report come from the first child only.
   8. A REPL child writes no object cache and no project file.
-  9. *The cause of a fail.* An open test, status 1, no prefixed line, and
-     stderr consisting of DLL panic-hook lines followed by
-     ``platform fn `p/f` dispatch failed: boom`` is a fail. Its reason carries
-     the status and that final line, and it is not a panic. Three negative
-     legs:
+  9. *The cause of a fail.* An open test, status 1, and stderr consisting of
+     DLL panic-hook lines followed by
+     ``platform fn `p/f` dispatch failed: boom`` is a fail whose reason
+     carries the status and that final line. Three negative legs:
      - with no stderr, the reason names only the status;
      - with a signal, it names only the signal, though the stderr has lines;
-     - the panic row is unchanged when a later line follows the prefixed one.
+     - a line that once marked a panic is not singled out: the final line
+       is named even when it follows one.
 
-     The stderr relay keeps the final line and, separately, the last
-     prefixed line. The first leg fails against the as-built status-only
-     reason.
+     The stderr relay copies every line through and keeps the final line.
 
 QA allocates the end-to-end cells.
 
@@ -875,7 +910,7 @@ QA allocates the end-to-end cells.
   loads its module, so the walk never loads.
 - **A child per test.** It would add about 0.8 s per test at exemplar size
   (44 tests, about 35 s on a 16 s run; measured 2026-11-15). The user chose the
-  restarting child (§6.5), whose extra cost scales with panics instead.
+  restarting child (§6.5), whose extra cost scales with the tests that end it instead.
 - **Configurable module selection.** Future work under ACT-0988. Trigger: a
   user ruling admitting library modules or other roots.
 

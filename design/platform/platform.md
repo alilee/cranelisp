@@ -513,6 +513,7 @@ scheduled.
 | A build-time concreteness check on manifest signatures | a second class of manifest-sig error surfacing only at load, or the load-time refusal's distance from the declaration proving to be the real cost |
 | Removing `PlatformFn.ptr` (redundant with the GOT) | the next `ABI_VERSION` bump taken for another reason — a bump should have one cause, so the refusal evidence stays unambiguous |
 | Renaming `inc_rc`/`dec_rc` to match the intrinsics spelling | a consumer cascade being paid for another reason |
+| A fault outcome on the poll path (`Poll` gains an attributed fault, an `arch` ABI decision; `poll-leaf-authoring.md` §2.1) | a poll leaf whose failure cannot be expressed in its result type and must end attributed rather than as a defect abort |
 
 ---
 

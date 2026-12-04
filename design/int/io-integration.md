@@ -7,14 +7,54 @@ contract is `design/arch/platform-interface.md`.
 
 ## 1. Running a program
 
-- **One driver.** `--run`, the REPL and the linked stub all call the runtime's
-  `cranelisp_run_program(code, is_io)`. It clears the error slot, calls the
-  compiled code, drives an IO result to completion, releases the IO tree and
-  reports the outcome. Int never reaches into the reactor.
+- **One driver.** `--run`, the REPL, the test runner and the linked stub all
+  call the runtime's `cranelisp_run_program(code, is_io)`. It calls the
+  compiled code, drives an IO result to completion, releases the IO tree,
+  waits out spark tails and returns the result word. Int never reaches into
+  the reactor.
   - `--run` enters through `CompilerSession::trampoline`.
   - The REPL enters through `pipeline::execute_compiled_expr`.
+  - The test runner enters through `run_one`, with `is_io` false
+    ([test runner §6.2](test-runner.md#62-execute)).
   - `cranelisp_run_io` is the catalog's `runtime/run_io` import, not a host
     entry.
+- **The driver returns quiescent.** `cranelisp_run_program` returns only when
+  no spark task is live anywhere in the process
+  ([interfaces, row DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1);
+  realised in [process lifecycle §3](../intrinsics/process-lifecycle.md#3-the-driver-returns-quiescent)).
+  The barrier forces every spark before its scope exits
+  ([lenient evaluation §5](../backend/lenient-eval.md#5-ivar-disposal)), so
+  what the wait covers is each task's tail: the claimant's release of the
+  thunk, which runs the thunk's JIT drop glue, and the task's release of the
+  cell. Three int readers depend on the tail having run:
+  - the exit-time `[RC_STATS]` line and M3 parity check on `--run` and in a
+    linked executable read settled counters
+    ([Principle 26](../arch/principles/26-record-from-settled-state.md));
+  - the `/mem` window ([result owner §4.2.1](result-owner.md#421-a-command-that-measures-its-own-turn-drives-the-release-itself))
+    contains the whole turn, and no free from it lands in the next turn;
+  - no worker runs drop glue from a JIT batch after the turn that published it
+    ends. Replacing the `__expr` entry or redefining a function can then unmap
+    that batch ([Principle 22](../arch/principles/22-published-pointers-have-retention-owners.md)).
+
+  Int adds no wait of its own. A wait at Run's exit would leave the REPL and
+  the linked stub uncovered, and so would break
+  [Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md).
+
+  The driver's precondition is int's to keep: every call is made from a host
+  thread, never from a priority or nice worker, a spark task or a `rayon`
+  worker. Every caller meets it. `--run` and the REPL call from the main
+  thread (`CompilerSession::trampoline`, `pipeline::execute_compiled_expr`
+  via `eval.rs`), the test runner from the test child's main thread, and the
+  linked stub from the process's main thread.
+  A driver call reached from a worker would hang at the driver's exit.
+
+  The driver's second precondition is also int's to keep: while a call runs,
+  no other host thread runs compiled code
+  ([interfaces, row DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1),
+  amended 2026-12-02). The postcondition holds only when both hold: code
+  another thread runs during the call can spark after the driver's zero
+  reading. The driver can neither see nor prevent such code, so int meets
+  the obligation by ordering, thread by thread (§1.3).
 - **`main`.** Before running, `exe::validate_main` requires `main` to be
   an ordinary function of type `(Fn [] (IO _))` (`spec/10-io.md` §10.6). It also refuses an unresolved
   return-type-polymorphic dispatch in `main`'s body. `--run` and `--link`
@@ -40,20 +80,17 @@ contract is `design/arch/platform-interface.md`.
       no single definition span either. A types-owned declaration span would
       be a public-API row; the root already holds the fact, so none is
       needed.
-    - *The definition-origin span.* The form processor already attributes
-      every definition, direct or produced by expansion, to the written
-      top-level form it came from: each built definition and each macro
-      checkpoint carries that form (`process_form`'s `authored_origin`).
-      Today only the REPL's introspection record keeps it. The session also
-      keeps that form's span for every published definition, in every mode
-      ([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md)),
-      and publishes it with the definition: an ordinary definition's span
-      rides the prepared turn's staged records, and a macro's is written at
-      its checkpoint's publication, so a refused turn leaves none.
-      The gate reads `main`'s span from it. The introspection record keeps
-      its REPL-only fields; the span is the one fact both readers share,
-      taken from one attribution
-      ([Principle 7](../arch/principles/07-single-source-of-truth.md)).
+    - *The written origin.* The form processor attributes every
+      definition, direct or produced by expansion, to the written top-level
+      form it came from: each built definition and each macro checkpoint
+      carries that form (`process_form`'s `authored_origin`). The span of
+      that form, for every definition read from a module's file, is the
+      definition's written origin, and the gate reads `main`'s from the
+      entry table. The REPL's introspection record keeps its REPL-only
+      fields; the span is the one fact both readers share, taken from one
+      attribution ([Principle 7](../arch/principles/07-single-source-of-truth.md)).
+      Its carrier is each module's `SymbolTable` (row WO-1); its producers
+      and readers are §1.4.
     - *Across a dependency retry* (built at `98ea54a0`). An attempt that
       stops at a dependency gap resumes from a continuation. The
       continuation carries, for each form already expanded, the written
@@ -62,10 +99,12 @@ contract is `design/arch/platform-interface.md`.
       `tests/spec_10_io.rs::s124_main_macro_before_dependency_retry_location_run`
       and `_link`.
     - *No synthetic fallback.* A bound `main` with no recorded span is an
-      invariant violation, not a refusal. The entry is never cache-restored
+      invariant violation, not a refusal. The entry is read from its file in
+      batch mode, and it is never cache-restored
       ([result owner §3.2.1](result-owner.md#321-reach-in-production)), so
-      the record exists for it. A change that restores the entry must carry
-      the span with it; the located-refusal cells are its falsifier.
+      the record exists for it. A restored table carries its origins
+      (§1.4), so the invariant would also survive a change that restores
+      the entry; the located-refusal cells are its falsifier.
   - **A `main` that is not a function.** The entry binds `main` to a
     declaration that is not a single callable: a macro (`defmacro`, or
     `def`/`const`) or a multi-arity definition. It takes the located
@@ -178,48 +217,57 @@ contract is `design/arch/platform-interface.md`.
   [REPL display §1.2.1](../../repl/spec/01-display-format.md#121-io-expression-results)
   requires. The driver unwraps `IO a` once and
   [result-owner.md](result-owner.md) owns the payload. A definition turn
-  executes nothing. A runtime panic ends the process (§1.2).
+  executes nothing. A fault ends the process (§1.2).
 
-### 1.2 A runtime panic ends the process: the host side
+### 1.2 A fault ends the process: the host side
 
-Status: designed in S123 Phase 3 (2026-11-15); not implemented. The position
-is arch's [panic contract](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) (§4b invariant 13), and the
-requirement is `spec/12-runtime.md` §12.7.2. The runtime's terminal funnel
-reports the message, chooses the exit status and ends the process. The host
-never sees a panic, chooses no panic status and formats no panic text.
+The language has no runtime panic (`spec/12-runtime.md` §12.7.2): an
+operation's failure is a value. What can still end a running program is a
+fault, and the runtime, not the host, ends the process for it
+([process lifecycle §1](../intrinsics/process-lifecycle.md#1-termination-on-a-fault);
+arch: [bounded contexts §4b](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics),
+invariants 13 and 14). The faults are:
 
-- **Every driver returns only after a clean run.** Without a runtime-error
-  outcome, each host arm that read the slot is deleted in the change-set that
-  makes it unreachable:
-  - the REPL's trap arm in `pipeline::program_outcome_to_result` and its
-    `runtime error:` display;
-  - `CompilerSession::trampoline`'s slot read, which is the ACT-1041 locus;
-  - the expander's slot read (macro expansion, below);
-  - the test runner's per-test bracket ([test runner §6.2](test-runner.md#62-execute)).
-  With these gone, no int path can format a panic, so `--run` cannot report
-  one as `codegen error at 0..0` or double its prefix (ACT-1041). The funnel
-  prints the ruled prefix `error: runtime panic:` once, as plain text on
-  stderr, in every mode. Of concurrent panics, the first to reach the exit
-  path is reported. Both are intrinsics' (`design/intrinsics/process-lifecycle.md` §1).
-- **Dispatch faults end the process** through the same funnel (user ruling,
-  2026-11-15). `compose_dispatch_error`, the driver's outcome kinds, and the
-  linked stub's error block and `cranelisp_check_runtime_error` call retire.
-  `cranelisp_run_program` returns the program's result word. The stub's
-  sequence is `install → init → run → exit`, where the install is
-  [environment §3.1](environment.md#31-mechanism).
-- **What the process owes before it ends.** The funnel exits through the
-  process's normal exit path, which runs registered exit hooks.
+- a platform dispatch fault, a Rust panic inside runtime code, a
+  configuration fault and the batch backstop, each reported in one stderr
+  line by the runtime's one terminator, which also chooses the exit status;
+- stack exhaustion, reported as `error: stack exhausted` by the trap handler,
+  after which the process dies on its signal;
+- a failed allocation, which ends in Rust's allocation-error abort
+  ([process lifecycle §1.10](../intrinsics/process-lifecycle.md#110-allocation-failure));
+- a trap with no report, such as the block a defective match reaches when no
+  arm matches
+  ([backend §7.4](../backend/backend.md#74-the-match-fallthrough-is-a-trap)),
+  which ends the process on its signal.
+
+The host never sees a fault, chooses no fault status and formats no fault
+text. The language panic entry, its report prefix and its exit status were
+removed in S126 (row PN-1).
+
+- **Every driver returns only after a clean run.** The driver has no
+  runtime-error outcome, so no int path reads an error slot or formats a
+  runtime error: the REPL, `CompilerSession::trampoline`, the expander and
+  the test runner ([test runner §6.2](test-runner.md#62-execute)) all take
+  the returned word as the result. This is what retired ACT-1041's
+  `codegen error at 0..0`.
+- **Dispatch faults end the process** through the terminator (user ruling,
+  2026-11-15). `cranelisp_run_program` returns the program's result word. The
+  linked stub's sequence is `install → init → run → exit`, where the install
+  is [environment §3.1](environment.md#31-mechanism).
+- **What the process owes before it ends.** The terminator exits through the
+  process's normal exit path, which runs registered exit hooks. A signal
+  ending runs none.
   - *Program and REPL output.* Platform output is unbuffered `write(2)`. The
     REPL's own text and the `Executing IO…` notice are written and flushed
-    before the driver runs (§1.1). Arch §1.1 makes the funnel deliver
-    buffered output before the message.
+    before the driver runs (§1.1). The terminator flushes buffered output
+    before its report.
   - *Traces.* `main` registers one process-exit hook at startup that drains
     the observability sinks ([observability §7.1](observability.md#71-process-exit-and-panic-wiring)).
     It neither exits nor changes the status.
   - *REPL history (TTY).* Each accepted input line is appended to the
     per-project history before its turn is dispatched, so the line that
-    panicked can be recalled after a restart. This replaces the save at
-    session end. The cost is one small append per line.
+    ended the process can be recalled after a restart. The cost is one small
+    append per line.
   - *Definitions* are already on disk: a turn that regenerates the backing
     file executes nothing, and loading a backing file runs no top-level
     expression (probed 2026-11-15 on the debug binary at `f747990f`: a
@@ -227,14 +275,13 @@ never sees a panic, chooses no panic status and formats no panic text.
     The final cache persist and pending object writes are lost. The next
     session misses the cache for those modules, just as after `SIGKILL`.
     Cache writes replace files atomically by temp-and-rename (arch §1.7).
-- **Macro expansion ends the process on a panic** (user ruling, 2026-11-15).
+- **Macro expansion ends the process on a fault** (user ruling, 2026-11-15).
   The expander reads no error slot and recovers no signal: a clause that
-  panics or traps does not return
+  faults or traps does not return
   ([macro-turn ownership Rule 8](macro-turn-ownership.md#rule-8--a-failing-clause-ends-the-process-int-recovers-nothing)).
-  Accepted consequences: a panicking macro in a
-  backing file ends REPL startup each time until the file is edited, and a
-  model proposal that expands a panicking macro ends the REPL during silent
-  validation ([agent §16.1](agent.md#161-the-dry-run)).
+  Accepted consequences: such a macro in a backing file ends REPL startup
+  each time until the file is edited, and a model proposal that expands one
+  ends the REPL during silent validation ([agent §16.1](agent.md#161-the-dry-run)).
 - **A call to a broken symbol never runs.** The user ruled that such a call is
   refused at compile time. Int meets it before any call exists: the
   redefinition that would break a caller is the refusal
@@ -242,7 +289,7 @@ never sees a panic, chooses no panic status and formats no panic text.
   so no call to a broken symbol is compiled. The backend's trap stub is
   removed in the S123 W4 tree (packet row P13).
 - **No mode branch.** The REPL, `--run`, `--test` and the linked stub delete
-  the same arms. The REPL keeps no panic arm
+  the same arms. The REPL keeps no fault arm
   ([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md)).
 
 ### 1.1 REPL IO execution notice
@@ -276,6 +323,188 @@ never sees a panic, chooses no panic status and formats no panic text.
   through the eval path. A hand-edited file holding a top-level IO expression
   prints the notice alongside the effect output it already prints. A
   suppression flag would cost more than this risk.
+
+### 1.3 No other host thread runs compiled code during a call
+
+Status: built in S126 Phase 5 to `arch`'s amendment of row DQ-1 and its
+row DQ-2; `qa` accepted the evidence
+([S126 evidence delta §23](../../tests/plan/s126-evidence-delta.md#23-row-dq-2-adequacy-and-r24-property-4-2026-12-02)).
+The REPL and the test child meet the obligation at the execution point, and
+safety register R24 property 4 is `unconstructable` there
+([safety invariants](../arch/safety-invariants.md), R24).
+
+Every host thread that can run compiled code, and how each is ordered
+against a driver call:
+
+| Thread | Compiled code it runs | Ordering against a driver call |
+|---|---|---|
+| The main thread (the REPL's eval thread, `--run`'s and the test child's main thread) | The driver call itself; macro clauses while it expands a turn or a module it drives (`expander::invoke_clause`); result-release glue after the call (`result_owner`) | It is the caller, so its other code runs before or after the call, never during it |
+| The embedded agent | Nothing of its own. `agent_turn`, its submissions and its dry-run validation run on the eval thread and spawn no thread ([agent §1](agent.md#1-bounded-context-fit)); its provider's `tokio` runtime is current-thread and runs on the eval thread | As the main thread |
+| Priority workers (`priority-worker-N`) | Macro clauses, while a worker typechecks a module and expands its forms | The only threads that can overlap a call. The REPL and the test child wait for no load in flight before the call ([int §7.1](int.md#71-cache-hit-flow-inside-register_module), *No load in flight*, row DQ-2); `--run` and REPL startup wait for every module in memory; the linked stub has no workers |
+| Nice workers (`nice-worker-N`) | None. Object codegen compiles and runs nothing; the `/search` feed drops every `defmacro` and expands nothing ([index-feed isolation §3.1](index-worker-isolation.md#31-private-tables-and-aliases)) | Unordered; nothing to order |
+| The file watcher, the `sched-dump-watchdog` and any helper thread of the agent's HTTP stack | None | Unordered; nothing to order |
+
+- **The runtime's own threads are not other host threads.** Spark tasks,
+  `rayon` workers, the reactor's blocking branches and threads a platform
+  starts serve the call that started them, and intrinsics accounts for them
+  ([process lifecycle §3](../intrinsics/process-lifecycle.md#3-the-driver-returns-quiescent)).
+- **Why a wait before the call is enough.** After the readiness wait
+  returns, no module is in flight and no cached load is outstanding. Only the
+  eval thread can register a new load: a turn, a reload at a poll point, or
+  `/mod`. A worker registers a load only while it processes a module in
+  flight, and watcher events wait for a poll point. Between the wait and the driver's
+  return the eval thread registers nothing, so no worker can start a macro
+  clause during the call. *Falsifier:* a module entering a typecheck pool, or
+  a cached load becoming outstanding, with no registration by the eval thread.
+- **Grade.** At the execution point the obligation is structural. Running
+  code needs the readiness value, and only the widened wait returns it:
+  `ExecutionReadiness` has a private field and one constructor, the ready
+  arm of `CompileScheduler::wait_execution_ready`; `execute_compiled_expr`
+  takes it by value and the test runner's `prepare` borrows it
+  ([Principle 18](../arch/principles/18-enforce-invariants-structurally.md)).
+  That the wait suffices stays asserted, with the falsifier of the bullet
+  above.
+  The table is asserted, with a named falsifier: a host thread `src/`
+  spawns, or a worker role, that calls compiled code (a driver call, a
+  clause call or a cast to an `extern "C"` function) and is missing from the
+  table.
+- **The test child** meets the obligation by the same readiness value. Its
+  main thread calls each test through the driver
+  ([test runner §6.2](test-runner.md#62-execute)), after `run_tests` has
+  waited, and it starts no load between tests.
+
+### 1.4 Each definition's written origin (row WO-1)
+
+Status: built in S126 Wave 5 to row WO-1
+([interfaces](../arch/interfaces.md#each-definitions-written-origin-row-wo-1),
+approved by `arch` on 2026-12-02, not escalated), and reviewed with no
+implementation defect found. `design` (int) checked it against source on
+2026-12-02.
+
+The two batch gates locate a refusal at the written top-level form that
+defined its subject: the `main` gate (§1, Location) and the refusal of
+`discover-tests` ([test runner §7.3](test-runner.md#73-batch-refusal-of-discover-tests)).
+For a definition a macro produced, that form is the macro call. Each
+module's `SymbolTable` carries this written origin for every definition
+read from the module's file, and the cache persists it with the table. The
+contract (`record_written_origin`, `written_origin`, staged publication)
+is row WO-1's.
+
+- **Which forms record.** Only a form read from the module's file.
+  `written_origin` (`src/process_form.rs`) returns the authored form's span
+  unless `ctx.eval_driven` is set. That is the field `position_of` reads to
+  choose an in-file position over an entered one, so origin and position
+  cannot disagree about a form. Every path that reads a module's file
+  records: batch loading, a dependency load in the REPL, a watcher reload
+  and `--test`. A form the REPL eval thread enters records nothing, because
+  its span is not a position in the file and no gate runs in the REPL.
+  *Falsifier:* a definition read from a file that has no origin, or an
+  entered definition that has one (module tests 2 and 4).
+- **Producers.** Both go through the discriminator above and publish
+  through staging, so one funnel carries every origin.
+  - *A cluster's definitions.* `BuiltProgram::extend` stages
+    `(identity, written origin)` for each built definition.
+    `finalize_cluster` keys the staged pairs through
+    `ImplIdentities::key_of` and passes them to `record_written_origins`
+    (`src/process_form.rs`). With a prepared turn, that function records
+    into the turn's staging table through
+    `PreparedCommit::record_written_origins` (`src/worker.rs`), beside
+    `record_lookup_dependencies`. Staged publication carries the origins
+    into the live table with the declarations, and a gap or a failure
+    discards them with the staging. A dependency retry stages afresh from
+    the continuation, which already carries each form's written origin.
+    Where the check committed directly (`check_program_compat`, with no
+    shared state and no prepared turn), it records into the live table
+    under the table's write guard.
+  - *A macro.* `publish_defmacro` passes the written origin through
+    `compile_macro_if_needed` to `compile_macro_checkpoint`
+    (`src/process_form/macro_clause.rs`), which records it into the
+    checkpoint's staging table after `install_macro` and before
+    `plan_staging_commit`. The origin publishes with the macro, under the
+    target table's write guard, and a gap or a refused checkpoint records
+    nothing.
+  - *The key's module.* A key is a declaration's name or a written
+    implementation's `trait_impl_key`, and every key's module is the
+    cluster's module. `record_written_origins` compares the module and
+    returns an internal error when they differ, then records the bare
+    symbol. That error is the condition on which row WO-1 returns to
+    `arch`.
+  - *A whole-file rebuild* checks into a new table, so a reload records the
+    file's origins afresh. A call no longer in the file leaves no origin,
+    just as the reload replaces the module's authored-form records
+    ([S125 binary clean §4.4](s125-binary-clean.md#44-a-macro-generated-definition-is-not-redefined-s125-q5)).
+- **Readers** (`src/exe.rs`).
+  - `refuse_dev_session_externs` reads `written_origin(caller)` from the
+    table it is scanning, for each referencing callable. A callable with no
+    origin falls back to its declaration's span.
+  - `validate_main` reads `written_origin("main")` from the entry table it
+    receives, so the origin cannot come from another table. A bound `main`
+    with no origin is an invariant violation.
+- **One carrier.** The session map that preceded the table, with
+  `ProcessedCluster`'s copy of it and the separate macro-origin writer, is
+  gone; `install_published_records` installs only the introspection
+  records. No reader of a second carrier remains, so the two cannot drift.
+  That grade is structural.
+- **Restore: no step.** `install_cached_table`
+  (`src/process_form/cache_restore.rs`) installs the decoded table and its
+  origins with it. The spans are valid only because the restore matched a
+  key that only a read of that file can produce.
+  - That holds once
+    [int §7.6.5](int.md#765-a-regenerated-modules-key-r-meta-span) is built.
+    Until then, a `.meta` that a REPL definition turn wrote is keyed by the
+    regenerated file's hash, while its spans describe the text the session
+    read or entered (R-META-SPAN, which predates row WO-1).
+  - *Falsifier:* a located batch refusal, restored from such a `.meta`,
+    that does not point at the written form in the file.
+- **Module tests** (`dev`(`src/`)). Each failed on source that had the
+  types and backend steps but not this section.
+  1. `src/session_v4/persistence_tests.rs::definition_origin_survives_a_dependency_retry`
+     reads `written_origin` from the `user` table: a definition expanded
+     before a dependency gap, and one after it, carry their macro call's
+     span.
+  2. `a_cold_batch_table_carries_each_written_origin`, same file: a cold
+     batch session's table carries the origin of a directly written `defn`,
+     a `defn` a macro call produced (the call's span), a written
+     `defmacro`, and a written `impl` under its `trait_impl_key`.
+  3. `a_cache_restored_table_carries_the_macro_call_origin`, same file, the
+     unit twin of T-1036: a second session restores T-1036's `m.cl`, with
+     the restore as a precondition assertion, and its table's
+     `written_origin("bad")` is the `(make)` span.
+  4. `an_entered_form_records_no_written_origin`, same file, the negative
+     leg: in one REPL session, an entered `defn`, `defmacro` and macro call
+     record no origin in the session module's table. Its positive control,
+     that the file-loaded `mk` (in `user`) and `f` (in `lib`) carry their written forms'
+     spans, failed before the change because nothing wrote to the table;
+     only the negative assertions passed. Detection proof, run by `dev`:
+     removing the `eval_driven` check from the cluster producer, and
+     separately from the macro producer, each turned the test red.
+  5. `src/exe.rs::refusal_is_located_at_the_referencing_function_origin_in_its_module_file`
+     and `refusal_names_a_function_independent_of_table_order` record their
+     origins into the referencing modules' tables, at spans that differ
+     from the declarations'; the first failed until the gate read the
+     table. `refusal_without_an_origin_is_located_at_the_declaration_span`
+     changed only its call.
+  6. `src/exe.rs::validate_main_refusals_are_located_at_the_definition_origin`
+     records `main`'s origin into the entry table; it failed until the gate
+     read the table.
+
+  Row WO-1's build order holds the types unit test (staged publication
+  carries an origin and a gap discards it) and the backend round-trip.
+- **Cells.** T-1036
+  (`tests/spec_09_macros.rs::s125_1036_cached_written_location`) is the
+  cell this section turns green; before it, a macro-produced function
+  restored from the cache was located at its expansion's synthetic offset.
+  These stay green:
+  - its cold twin `s125_1036_cold_written_location`;
+  - `tests/test_runner.rs::s124_discover_batch_location_run` and `_link`,
+    and `run_neg_refuses_discover_tests_reference_restored_from_cache`;
+  - the `main` location cells in `tests/spec_10_io.rs`:
+    `batch_main_non_io_return_refusal_is_located_at_main`,
+    `s124_main_location_{arity,macro,macro_produced,overload}_{run,link}`,
+    `s124_result_polymorphic_main_is_located_ambiguity_link`,
+    `s124_main_macro_before_dependency_retry_location_run` and `_link`,
+    and their controls `s124_main_macro_without_dependency_retry_location_control_run`
+    and `_link`.
 
 ## 2. Platform-DLL loading
 
@@ -370,5 +599,22 @@ from the persisted declarations, and a failure is a cache miss
 
 ## 3. Open gaps
 
-None is open here. The non-entry platform form, the one gap read from source
-on 2026-09-25, is refused as §2.1 states since `68f042d5`.
+None is open.
+
+The S126 gap that refuted the REPL leg of §1.3 is closed by row DQ-2
+([int §7.1](int.md#71-cache-hit-flow-inside-register_module), *No load in
+flight*). An expression turn that named an unloaded module `p` waited on `p`
+only to declaration readiness (`register_dep_for_eval`;
+[int §6.11](int.md#611-module-cycles-at-publication), *Declaration readiness*).
+`p`'s generation published before it drove its declared children, so the
+turn executed through the driver while priority workers compiled those
+children and ran their macro clauses (`expander::invoke_clause`), which may
+spark ([macro-turn ownership §5](macro-turn-ownership.md#5-rejected-alternatives)).
+The execution wait then covered only cached loads. A load an earlier turn
+left compiling overlapped the same way. The driver's wait still ended, but a
+task sparked after its zero reading could be live at the return, so the
+`/mem` window and the exit-time counters lost their settled reading. The
+widened wait now covers every load in flight; `qa`'s cell
+`s126_declared_child_macro_mem_is_settled_before_code_turn_returns`
+(`tests/repl_load_quiescence.rs`) was red 10 of 10 before the row and is
+green on it.

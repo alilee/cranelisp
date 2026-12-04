@@ -212,9 +212,12 @@ and no consumer adds a fourth:
 - A spelling containing `/` is not dotted in this sense. Module-qualified
   `m/T.m` keeps the qualified walk, which selects the parent by its module
   (spec §8.5.3, §8.6.6).
-- Self-qualification is normalised to the bare spelling before this core
-  (`normalize_self_qualified`, S113 ruling (a)). A self-qualified dotted member
-  therefore follows the bare rule.
+- A self-qualified dotted member (`cur/T.m`) reaches this core with its
+  parent candidates narrowed to those whose home is the current module, before
+  they are counted
+  ([own-module qualified names](typecheck.md#37-own-module-qualified-names),
+  OwnDotted). A local and an imported `T` therefore leave one parent. With no
+  current-module parent the outcome is a Miss.
 
 Its consumers, each taking the outcome above:
 

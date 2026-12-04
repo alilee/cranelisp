@@ -374,8 +374,8 @@ bodies and trait-method instances.
 |---|---|
 | Variable | Its plan entry: move, or duplicate |
 | Call to any callee | Each argument is a consuming position. The callee owns every heap parameter and returns an owned result. A closure callee that is itself a temporary is consumed after the call |
-| Inline read-only builtin (`vec-len`, `vec-get`, accessors) | Consumes its operand and releases it after reading; a projected element or field is duplicated before that release |
-| Copy-on-write builtin (`vec-set`, `vec-push`) | The source is always owned (U2): in place at count 1, otherwise copy and release the source. The new element is consumed into the vector |
+| Inline read-only builtin (`vec-len`, `vec-get`, accessors) | Consumes its operand and releases it after reading; a projected element or field is duplicated before that release. Robust `vec-get` (S126, not in source) moves the duplicate into a fresh success node, or yields the failure tag ([backend.md](backend.md) §7.2) |
+| Copy-on-write builtin (`vec-set`, `vec-push`) | The source is always owned (U2): in place at count 1, otherwise copy and release the source. The new element is consumed into the vector. Robust `vec-set` (S126, not in source) moves the updated vector into a fresh success node; out of range it releases the source and the element and yields the failure tag ([backend.md](backend.md) §7.2–§7.3) |
 | Constructor | Each field argument is consumed into the new value |
 | `let` | The initialiser's value is moved into the binder; the binder follows §1 |
 | `if` | Each branch entry drops the binders live before the `if` and unused in that branch |

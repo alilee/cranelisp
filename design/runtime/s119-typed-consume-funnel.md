@@ -5,6 +5,12 @@
   [intrinsics baseline](../../crates/cranelisp-intrinsics/public-api.txt), whose
   generated diff the user confirmed on 2026-09-11. Primitives, backend and the
   Binary/int surface consume it. Design and delivery history are in Git.
+  Sprint 126's row B18 (typed intrinsics batch) and row SL-1 (`HeapString`
+  private) change the borrow half — `Borrowed::from_abi` takes the word's
+  holder, `Borrowed::field` is added — and retire the primitives-side String
+  and Vec-of-String adapters. That delta is in the uncommitted working tree;
+  the baseline is regenerated at the phase checkpoint, so until then this
+  document describes source, not the committed `public-api.txt`.
 - **Scope:** the runtime pair — `cranelisp-intrinsics` owns the handle
   vocabulary and the discharge funnel; `cranelisp-primitives` owns the extern
   shim generator and the bodies it reaches.
@@ -72,15 +78,19 @@ A `Copy` transparent `i64` with a lifetime brand.
 
 | Operation | Role |
 |---|---|
-| `unsafe fn from_abi(raw: i64) -> Borrowed<'static>` | Raw retained-reference assertion; sites are enumerated in §3. |
+| `unsafe fn from_abi(raw: &'a i64) -> Borrowed<'a>` | Raw retained-reference assertion, branded to the variable that holds the word; sites are enumerated in §3. |
+| `unsafe fn field(self, offset: usize) -> Borrowed<'a>` | The parent-lifetime child projection: borrows the counted child stored at `offset`, for no longer than the parent borrow. |
 | `fn to_owned(self) -> Owned` | The single typed mint; delegates to `rc::rc_inc`. |
 | `fn raw_for_read(self) -> i64` | Feeds raw layout accessors. |
 
 `Borrowed` has no discharge operation. A `Borrowed` from `as_borrowed` cannot
 outlive its `Owned`, which is the hazard that actually occurs (reading a node's
-fields across its own decrement). A `from_abi` borrow is `'static`-branded and
-therefore unbranded in practice; the private parent-lifetime projections in §3
-narrow it immediately.
+fields across its own decrement). A `from_abi` borrow cannot outlive the
+variable holding the raw word, and a `field` child cannot outlive its parent
+borrow, so no operation yields an unbranded borrow. Text and Vec-of-String
+reads take the same brand: intrinsics' `heap_string::read_string_as_str`
+returns a `&str` tied to the `Borrowed` it reads, and
+`vec_runtime::with_vec_strings` lends its element borrows to one callback.
 
 ### 2.3 Why a lifetime brand, not a callback-only borrow
 
@@ -98,26 +108,34 @@ executable:
 
 - intrinsics:
   `crates/cranelisp-intrinsics/src/handle/tests.rs::typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list`
-  pins every `Owned::from_abi`, `Borrowed::from_abi`, parent-borrow projection,
-  `.to_owned()` and `mem::forget` site by function and count, and the absence
-  of `Clone`/`Copy` on `Owned` and of a public element-callback alias;
+  pins every `Owned::from_abi`, `Borrowed::from_abi` (none in production),
+  `.field(` projection, `.to_owned()` and `mem::forget` site by function and
+  count, and the absence of `Clone`/`Copy` on `Owned` and of a public
+  element-callback alias;
 - primitives:
   `crates/cranelisp-primitives/src/abi_facts/tests.rs::typed_consume_trusted_base_matches_exact_production_callers`
-  pins the shim conversion sites, the three private adapters below, and the
+  pins the shim conversion sites, the one produced-value adapter and its
+  callers, the absence of a production `Borrowed::from_abi` and of any local
+  child-view adapter, the `into_raw` and `.to_owned()` sites, and the
   conversion trait's implementing set (`i64` and `Owned` only). No shim adopts
-  a `Borrowed`.
+  a `Borrowed`. Its `.field(` uses are not pinned by count; they cannot
+  discharge and their brand is checked by rustc.
 
 The guards are the authority for exact site sets; the table summarises them.
 
 | Trusted item | Where | Current extent |
 |---|---|---|
-| Vocabulary definitions: `Owned::from_abi`, `Owned::into_raw`, `Borrowed::from_abi`, debug `Drop` | `handle.rs` | 4 definitions |
+| Vocabulary definitions: `Owned::from_abi`, `Owned::into_raw`, `Borrowed::from_abi`, `Borrowed::field`, debug `Drop` | `crates/cranelisp-intrinsics/src/handle.rs` | 5 definitions |
 | Shim entry/exit conversion, derived per §4 | `crates/cranelisp-primitives/src/declaration_macro.rs` | 1 generator |
-| Produced-value adoption | `crates/cranelisp-primitives/src/abi_facts.rs::adopt_produced_value` | 18 functions / 19 sites |
-| Parent-lifetime child projection | `crates/cranelisp-primitives/src/marshal.rs::borrowed_field` | 2 functions / 6 sites |
-| Owner transfer into raw storage (`into_raw`) | primitives `alloc_adt_2`, `alloc_adt_3`, `vec_strings_from_owned_handles` | 4 sites |
+| Produced-value adoption | `crates/cranelisp-primitives/src/abi_facts.rs::adopt_produced_value` | 17 functions / 18 sites |
+| Parent-lifetime child projection (`Borrowed::field`) | primitives `marshal.rs` (`read_slist`, `quote_sexp_build`); intrinsics `io.rs` (`read_bind_transition`), `trace.rs` (`take_field`), `trace_format.rs` (`render_adt`) — sites pinned in the intrinsics guard | primitives 2 functions / 6 sites; intrinsics 3 functions / 4 sites |
+| Owner transfer into raw storage (`into_raw`) | primitives `alloc_adt_2`, `alloc_adt_3` | 3 sites |
 | Teardown field mints | `crates/cranelisp-intrinsics/src/drop.rs` — `owned_field` and `consume_vec_with`'s element loop | 2 sites |
-| Intrinsics owner-seam adoptions and the IO parent-borrow projection | `io.rs`, `panic.rs`, `reactor.rs`, `trace.rs`, `vec_runtime.rs` | by function in the intrinsics guard |
+| Intrinsics owner-seam adoptions | `heap_string.rs`, `io.rs`, `ivar.rs`, `panic.rs`, `reactor.rs`, `trace.rs`, `vec_runtime.rs` | by function in the intrinsics guard |
+
+Vec-of-String construction is no longer a primitives storage site: primitives
+hands its `Vec<Owned>` elements to intrinsics' `vec_strings_from_owned`, whose
+unpublished-Vec guard owns them until publish.
 
 **Teardown field mints.** A discharge walk reads field words off a node whose
 last reference it is discharging and hands them to a consumer that takes
@@ -246,7 +264,7 @@ These are beneath or beside the abstraction permanently, not deferred:
   the local accessors in primitives `marshal.rs` and intrinsics `trace.rs` take
   a base and an offset, not a handle.
 - **`rc::rc_inc`** — the public raw mechanism behind `Borrowed::to_owned`.
-  `io.rs` and `trace.rs` still call it directly
+  `io.rs` still calls it directly
   ([ownership/disposal 3](../intrinsics/ownership-and-disposal.md#3-rcinc-the-blessed-inc-entry-point)).
 - **Emitted and callback ABIs** — JIT closure calls, poll functions,
   `ResultDisposer` and backend/platform emitted signatures. The typed vocabulary
@@ -258,9 +276,11 @@ These are beneath or beside the abstraction permanently, not deferred:
   adoption can lie. The contract delivers §3's narrowing; the guards make
   growth visible without proving raw provenance.
 - **"Cannot be stored" is partial.** Enforceable: `Borrowed` cannot discharge,
-  and an `as_borrowed` view cannot outlive its owner. A `from_abi` borrow can be
-  stored; the parent-lifetime projections narrow it at once but add no general
-  child-borrow operation.
+  and no borrow outlives what it is branded to — its owner, the variable
+  holding its raw word, or its parent. The brand is lexical, not liveness: a
+  raw word whose reference is discharged while its holder variable is still in
+  scope leaves a `from_abi` borrow dangling, which the unsafe call's caller
+  asserts against.
 - **Intrinsics externs are not declaration-derived.** Their ownership facts are
   asserted at the enumerated owner seams and stated in their source contracts.
 - **Eventual disposer identity remains prose.** Storage transfer is typed, but
@@ -316,7 +336,7 @@ consume_io_tree, consume_closure, dec_shallow_io}`; `trace::consume_trace_call`
   with the discharge behaviour in intrinsics.
 - **25** — the drop bomb accompanies the narrowing "this frame is done with
   this reference".
-- **6** — two types, eight operations; the lifetime brand is the only concept
+- **6** — two types, nine operations; the lifetime brand is the only concept
   beyond the minimal sketch (§2.3).
 - **8** — the raw `i64` shim is the permanent ABI boundary, not a bridge.
 

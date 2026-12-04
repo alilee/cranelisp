@@ -5,7 +5,7 @@
 
 **Status:** the backend's interior decisions for `(trace …)` that the
 architecture leaves to it. The emitted sequence, the descriptor blob, the GOT
-swap and the nested-trace guard are
+swap and the nested trace are
 [tracing](../arch/tracing.md) §3–§6 and are not restated here.
 
 Verified against `compiler/trace_codegen.rs`, `lib.rs` and `schema.rs` at
@@ -22,6 +22,10 @@ Verified against `compiler/trace_codegen.rs`, `lib.rs` and `schema.rs` at
 - §3, the substitution correction (ACT-1062's backend reader), is built
   (row B14, `4d2bd8a4`).
 - §4, the root's result (row B17, ACT-1094), is built at `3c5e41ca`.
+- §5, the S126 sequence (rows B18, TR-2, TR-1 and TR-3, with §5.1.1's
+  cache-hit loader change), is in the uncommitted S126 Phase 5 working tree
+  (read 2026-12-02). §5 supersedes §2's rule-2 mechanism and §4.1's collect
+  call.
 
 **Authority:** spec §4.12.2, §4.12.3, §4.12.4 and §4.12.9; [tracing §3.3](../arch/tracing.md#33-backend-codegen) and [§3.6](../arch/tracing.md#36-the-roots-result) for the form's emitted sequence and the root's result;
 [tracing §5](../arch/tracing.md#5-discovery-swap-every-symbol-table) for the
@@ -51,24 +55,19 @@ function of compilation and load order
   contents are not read at codegen. Slot layout is pinned before codegen
   ([backend.md](backend.md) §4), so the set does not depend on compilation or
   load order.
-- **The live check moves to run time, where it already has its value.** The
-  emitted per-function sequence already loads the slot's pre-swap contents
-  into `originals[i]`. It stores zero into `wrappers[i]` when that original is
-  zero, and the wrapper's address otherwise. A slot that is still empty at
-  swap time stays empty, so no wrapper calls through a null original.
-- **Unchanged:** the swap and restore intrinsics, their signatures, the
-  descriptor bake and the wrapper body. No public item changes.
-- **The load-to-swap interval adds no new precondition.** A zero in
-  `wrappers[i]` blanks the slot if another thread publishes it between the
-  emitted load and the swap's copy. The whole-table copy-swap already presumes
-  that no other thread publishes into a swapped GOT during the trace extent:
-  the restore copies the saved table back and would revert such a publication
+- **The live check is made at run time, by the swap.** A recording form's
+  swap reads each selected slot from the table it saves, writes that entry to
+  `originals[i]`, and installs `wrappers[i]` only where the entry is not
+  empty (row TR-3, §5.1). A slot that is still empty at swap time stays
+  empty, so no wrapper calls through a null original. Under row TR-3 the
+  emitted code reads no slot.
+- **No publication window of the backend's own.** The whole-table copy-swap
+  presumes that no other thread publishes into a swapped GOT during the trace
+  extent: the restore copies the saved table back and would revert such a
+  publication
   ([tracing §3.5](../arch/tracing.md#35-got-copy-swap-and-completeness-by-construction)).
-  The emitted load is the instruction before the swap call, so it widens that
-  window by one call. *Asserted; falsifier:* `CRANELISP_GOT_TRACE` showing a
-  write to a module's GOT from another thread while a trace form's swap of that
-  GOT is live. The trigger for a change is any such publisher. The remedy then
-  belongs to the copy-swap contract (§3.5), not to this sequence.
+  That precondition is the copy-swap contract's; the emitted sequence adds
+  no load before the swap that would widen it.
 - **Evidence.** `trace_records_user_function_calls_in_every_mode` and the
   T-1039-w cells are the end-to-end guards. Module rows in
   `compiler/trace_codegen/tests.rs` cover the selection:
@@ -242,8 +241,12 @@ descriptors and wrapper body are unchanged. So
 
 **End-to-end cells:** `trace::trace_records_user_function_calls_in_every_mode`,
 `trace::s124_1039_w_subject_run`, `_link` and `_repl`, and
-`trace::s124_1078_subject_run` and `_link`; T-1039-lib expects no frames from
-the caller's function, as §4.12.3 states.
+`trace::s124_1078_subject_run` and `_link`. A library form follows the same
+coverage rule, and a call reached through a caller-passed function is recorded
+when its slot is in a covered table (spec §4.12.3; library ruling of
+2026-11-30). The backend has no rule for caller-passed functions: discovery
+reads the covered set and nothing else. T-1039-lib's former expectation of no
+caller frames is retired with the rule; its successor is `qa`'s.
 
 ### 1.4 A frame's name
 
@@ -317,9 +320,10 @@ half was a deletion and an unchanged call sequence.
   (`compiler/trace_codegen/tests.rs`) shows a trace form's spark site calling
   the gate. Its detection was observed: restoring a lexical suppression fails
   the row.
-- **Rule 2, no wrapper allocates before it has a consumer.** The wrapper
-  formats its arguments before it calls `cranelisp_trace_enter`, so the
-  decision is made inside the formatting call. `cranelisp_trace_format`
+- **Rule 2, no wrapper allocates before it has a consumer.** *In source*:
+  the wrapper formats its arguments before it calls `cranelisp_trace_enter`,
+  so the decision is made inside the formatting call. Under row B18 (§5.3)
+  the wrapper holds no String and the rule holds by construction. `cranelisp_trace_format`
   returns no string (`0`) on a thread that does not record, by the predicate
   `cranelisp_trace_enter` and `cranelisp_trace_exit` use to return early. The
   predicate and its single source are intrinsics'
@@ -428,15 +432,14 @@ collect entry's interior is [trace runtime](../intrinsics/trace-runtime.md),
   user's rulings of 2026-11-22 change that specification text and the
   compiler work is carried; this tail passes the same value and descriptor
   whatever they decide.
-- **The two untyped words are carried.** The entry takes the value and the
-  descriptor as two `i64`s until ACT-1111 (row B18) gives it typed
-  parameters, one entry per representation; that change returns to `arch`'s
-  gate and to this section.
+- **The two untyped words are replaced** by row B18's entry per
+  representation, which takes the form's handle under row TR-2 (§5).
 
 ### 4.1 One closing tail
 
 - **One form, one emission.** A form whose discovery selects nothing runs
-  the same sequence with zero groups, as tracing §3.3 step 1 states: no swap,
+  the same sequence with zero groups, as the paragraph after
+  [tracing §3.3](../arch/tracing.md#33-backend-codegen)'s steps states: no swap,
   no restore, and the same tail. The swap and restore externs are declared
   only when a group exists, so a no-swap form imports only the collect
   entry.
@@ -445,8 +448,9 @@ collect entry's interior is [trace runtime](../intrinsics/trace-runtime.md),
   2. the root descriptor's address (§4.2);
   3. `cranelisp_collect_trace(value, descriptor)`, declared with two `i64`
      parameters and an `i64` return, emitted exactly once and as the form's
-     last trace call. Its result is the form's value. It stays the guard's
-     clear point ([tracing §6](../arch/tracing.md#6-nested-trace-guard));
+     last trace call. Its result is the form's value. Under rows B18 and
+     TR-2 it becomes the collect entry for the body's representation, given
+     the form (§5.1);
   4. the release of the body's value (§4.3).
 - **No branch on recording state.** The backend emits the same tail whether
   or not the thread recorded and whether or not the form swapped; which of
@@ -489,7 +493,7 @@ collect entry's interior is [trace runtime](../intrinsics/trace-runtime.md),
   `s124_trace_root_heap_result_and_balance` could not see it; module row 5
   (§4.5) fails against the glue-less discard.
 - **No trace is live during the release.** Every GOT is restored and the
-  guard is cleared before the release, so drop glue it reaches is never
+  form is collected before the release, so drop glue it reaches is never
   recorded.
 
 ### 4.4 Cache
@@ -527,3 +531,346 @@ the form function's CLIF; rows 4 and 5 execute in the JIT.
 
 End to end, T-TRACE-ROOT's nine subjects and four child controls
 (`tests/trace.rs::s124_trace_root_call_cold` and its siblings) are `qa`'s.
+
+## 5. The S126 sequence: the form's start, typed entries, the `Io` marker
+
+**Status:** designed in S126 Phase 3; in the uncommitted Phase 5 working
+tree, including row TR-3's change to §5.1 and §5.1.1's loader change (read
+2026-12-02: the swap takes `originals`, the form emits no buffer store, the
+wrapper fences before its load, and `Linker::load_object` applies data
+relocations outside the GOT atoms). Rows
+[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) part 2,
+[TR-2](../arch/interfaces.md#the-forms-start-row-tr-2) and
+[TR-1](../arch/interfaces.md#display-markers-in-a-trace-row-tr-1), approved by
+the user on 2026-11-29, 2026-12-01 and 2026-11-26, and
+[TR-3](../arch/interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3),
+approved by the user on 2026-12-01. The rulings are S126-Q4
+and S124-Q18 ([tracing §6](../arch/tracing.md#6-nested-trace)). The runtime's
+half is [trace runtime](../intrinsics/trace-runtime.md) §3 and §7–§8. The
+four rows are one cascade, so the backend writes the sequence once.
+
+### 5.1 The form's sequence
+
+```text
+form  = cranelisp_trace_begin()
+per group:            saved = cranelisp_trace_swap_got(form, got_base, n, slots, wrappers, originals)
+body
+per group, reversed:  cranelisp_trace_restore_got(got_base, saved)
+node  = cranelisp_collect_trace_<rep>(form, value[, descriptor])
+release the body's value
+```
+
+- **Begin is the form's first call.** Its result is passed to every swap and
+  to the collect.
+- **The swap owns the site's buffers** (row TR-3). Each site has, per group,
+  three static data symbols, shared by every invocation of the site on any
+  thread:
+  - `slots`: read-only, the `u32` slot indices.
+  - `wrappers`: read-only, 8-byte aligned. Entry `i` is a function-address
+    relocation against the wrapper compiled for entry `i`, written with
+    `write_function_addr` as `crates/cranelisp-backend/src/lib.rs::define_module_got_data` writes a GOT
+    atom's slots. Every entry holds its wrapper; whether a slot receives it is
+    the swap's empty-slot rule.
+  - `originals`: writable, defined with explicit zero bytes rather than as
+    zero-initialised data, for the macOS reason `emit_zero_data` records.
+    Its one writer is a recording form's swap; its readers are the site's
+    wrappers (§5.3).
+- **The form's code loads no GOT slot and writes neither buffer.** The
+  per-entry load, compare, select and stores go, and so does the wrapper's
+  `func_addr` in the form's function. The form refers to each buffer only as
+  a `global_value` passed to the swap. One wrapper is still compiled per
+  entry.
+- **Re-entry cannot make a wrapper call itself.** The role is taken at begin
+  and released at collect, and every restore precedes the collect, so a
+  recording swap saves a table that holds no wrapper and writes the slot's
+  body to `originals`. A form that does not record writes nothing. Example:
+  `f(n)` evaluates `(trace (if (= n 0) 42 (let [ignored (f (- n 1))] 42)))`.
+  `f(2)` re-enters the site through `f(1)` while it records, `f(1)`'s form
+  is unrecorded, and the site's originals hold `f`'s body throughout, as
+  spec §4.12.5 requires.
+  - *Grade.* The single writer is structural: the form emits no store (§5.7
+    row 9). The wrapper-free saved table rests on the emitted order, every
+    restore before the collect. `compile_trace` emits the whole sequence from
+    one site, and §5.7 rows 1 and 9 read that order in CLIF.
+  - *No residual of the earlier guard survives.* Its cross-thread race needed
+    a store by a form that does not record.
+- **A wrapper on another thread sees the swap's write.** A thread outside
+  the recording, for example one running a spark started before the trace
+  (§2), can call through an installed wrapper. The swap writes `originals`,
+  issues a release fence and then installs the wrappers
+  ([trace runtime §7.3](../intrinsics/trace-runtime.md#73-swap-restore-and-collect),
+  whose §7.6 hands this reading side to the backend). The reading thread
+  loads the GOT slot in the caller, which is an ordinary load, and reaches the
+  wrapper by an indirect call. The wrapper's load of `originals[i]` has a fixed
+  address and depends on the slot's value only through that branch. On a
+  weakly ordered target (aarch64) a control dependency does not order one
+  load after another, so without a barrier the wrapper could read `originals[i]`
+  before the swap's write is visible. At a site's first recording that word is
+  zero, and the wrapper would call a null pointer. After a redefinition it
+  would hold the superseded body.
+  - *Decision: the wrapper emits a `fence` immediately before it loads
+    `originals[i]`* (§5.3). It pairs with the swap's release fence: the
+    caller's slot load comes before it in program order, and the
+    `originals` load comes after it. An acquire load of `originals[i]` is not
+    enough, because acquire orders later accesses, not an earlier ordinary
+    load. Making every caller's GOT load an acquire would put the cost on
+    every call in every program. The fence costs one barrier for each call
+    through an installed wrapper, and a wrapper is installed only while a
+    form records.
+  - *Grade.* Emission is measured (§5.7 row 13). That the fence is enough
+    rests on the target's memory model and is asserted. *Falsifier:* a
+    null-pointer or superseded-body call from a wrapper on a thread other
+    than the recorder, observed during a site's first recording on aarch64.
+- **A same-type REPL redefinition is picked up.** It patches the callee's
+  slot in place and recompiles no dependent
+  ([session transaction §2](../int/session-transaction.md)). Every recording
+  swap refills `originals` from the live table, so the next recording calls
+  the new body. A redefinition while the site records is reverted by the
+  restore (§1.1).
+- **Per-invocation originals are not available.** A wrapper is entered
+  through the GOT with the traced function's arguments only, so it can reach
+  static data and no frame of the form that installed it.
+- **Every form emits this sequence.** A form whose discovery selects nothing
+  emits begin, the body, the collect and the release; it imports begin and
+  the collect, and neither swap nor restore. The no-swap case needs no special
+  root: begin gives it a start time (tracing §6).
+- **No branch on recording state.** Begin decides whether the form records,
+  and the runtime reads that from the form. The emitted code is the same
+  either way and reads no GOT slot.
+- **One collect, last.** The runtime relies on it: a form is collected once,
+  on the thread that began it
+  ([trace runtime §7.5](../intrinsics/trace-runtime.md#75-residual-asserted-with-a-named-falsifier)).
+  The body runs on the form's thread to completion, so one collect at the end
+  of the emitted sequence discharges it.
+- **The release follows the collect**, as §4.3 states.
+
+#### 5.1.1 The cache-hit loader relocates data
+
+Row TR-3 needs relocated read-only `wrappers` data to hold in the JIT,
+cache-hit and `--link` paths. `arch` adopted the loader change below on
+2026-12-01, and row TR-3 stands on it
+([the three load paths](../arch/interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3)).
+
+- **JIT.** cranelift-jit 0.116 puts a non-writable data object in its
+  read-only memory. `JITModule::finalize_definitions` applies each data
+  object's relocations and then makes that memory read-only.
+- **`--link`.** cranelift-object 0.116 places non-writable data with
+  relocations in `.data.rel.ro` on ELF and `__DATA,__const` on Mach-O
+  (object 0.36.7). The system linker applies its absolute relocations as it
+  applies the GOT atom's. The atom is 8-byte aligned for macOS `ld`, as the
+  GOT atom is.
+- **Cache hit.** `cache::load_cached_object` loads the `.o` through
+  `cache/linker.rs::Linker::load_object`. Before this change
+  `load_data_sections` copied every data section and `load_object` applied
+  relocations from the text section only. A restored `wrappers` buffer would
+  have read zero, and the swap would have installed a null pointer at every
+  non-empty slot.
+
+**The loader applies each data section's absolute relocations.**
+`Linker::load_object` applies them after it registers the object's text
+symbols, because a wrapper is a local text symbol. A target resolves through
+the text loop's chain: local symbols, then defined symbols, then registered
+symbols.
+
+- **The kinds are `R_AARCH64_ABS64` and `ARM64_RELOC_UNSIGNED` of length 3.**
+  `apply_elf_aarch64_reloc` and `apply_macho_arm64_reloc` already implement
+  both for text. Any other kind in a data section is a located error and is
+  never skipped.
+- **Relocations inside a `__cranelisp_got_` range are skipped, not applied
+  and then zeroed.** At cache hit the `.o`'s GOT atom is never read; the GOT
+  is the `SymbolTable`'s slab. Skipping resolves nothing whose result would
+  be discarded. The zeroing in `load_data_sections` stays as the defence it
+  already is, and it remains the only code that touches those bytes.
+- **Only the JIT and the system linker page-protect `wrappers`.** The cache
+  loader maps data sections writable. `arch` judged that this changes no
+  substance: row TR-3's single-writer grade rests on no emitted store
+  existing (§5.1), not on page protection.
+- **No public signature changes and no persisted shape changes.**
+  `load_cached_object`'s rustdoc already promises that loading resolves
+  relocations against registered symbols. There is no bump beyond the one
+  the cascade takes (§5.6).
+
+The loader change lands in the same backend change-set as §5.1's emitted
+sequence, before any cache-hit cell runs. §5.7 rows 11 and 12 are its
+evidence.
+
+### 5.2 One selection from a static type to an entry
+
+Row B18 gives the parameter, exit and collect families one entry per
+representation. The backend chooses with one crate-private selection from a
+value's static type, used by all three families
+([Principle 07](../arch/principles/07-single-source-of-truth.md)):
+
+| Static type | Entry | Argument at the call |
+|---|---|---|
+| `Int` | `_int` | the word |
+| `Float` | `_float` | the word bit-cast to `f64` |
+| `Bool` | `_bool` | the word compared against zero |
+| every other type | `_described` | the word and the baked descriptor's address |
+
+- **Every other type** is `String`, `Vec`, an ADT (an `Option` value may be a
+  bare tag), `IO` and a function value. The descriptor tells the runtime how
+  to read it.
+- **A type that is not concrete.** A root's type is a `ConcreteType`. A
+  wrapper takes its parameter and result types from the traced entry's scheme,
+  and only a concrete signature has a callable slot: I-CONC, safety register
+  [R11](../arch/safety-invariants.md). The selection's domain stays `Type`,
+  because the scheme supplies one, and is total over it: a residual variable
+  would take `_described` with a `TypeVar` descriptor, which renders the bare
+  word and reads nothing through the borrow. `arch` confirmed this selection
+  within row B18 (2026-12-01).
+- The conversions are [compile-to-module](compile-to-module.md) §18.2.
+
+### 5.3 The wrapper
+
+```text
+cranelisp_trace_enter(name_ptr, name_len)
+per parameter:   cranelisp_trace_param_<rep>(arg[, descriptor])
+fence
+result = call_indirect(load originals[i], args)
+cranelisp_trace_exit_<rep>(result[, descriptor])
+return result
+```
+
+- **Each value is handed to the runtime once** and the wrapper holds no
+  String. The formatting entry, the parameter array and its stack slot, and
+  the result passed back through exit all go. Rule 2 of tracing §7 then holds
+  by construction (§2).
+- **The parameter calls precede the original call**, which consumes the
+  arguments; the exit call borrows the result before the wrapper returns it.
+  The wrapper performs no count operation.
+- **Descriptors are baked only for described values.** A wrapper whose values
+  are all scalars emits no descriptor blob.
+- **The original is loaded from the originals buffer, after a `fence`.**
+  The wrapper never calls through the swapped slot. A recording form's swap
+  is the buffer's only writer and writes the slot's body there (§5.1). The
+  fence orders the load after the caller's load of the GOT slot, so a wrapper
+  on another thread reads what the swap wrote (§5.1).
+- The frame name stays §1.4's.
+
+### 5.4 Declarations
+
+Every trace entry is taken from the one catalog declaration
+([compile-to-module](compile-to-module.md) §18.1). `declare_trace_extern` and its
+literal arities go. The swap and the four collect entries take the form as a
+`Word`; `SavedGot` and `TraceForm` are words. Under row TR-3 the swap's row
+has six word parameters; the backend reads that arity from the catalog row and
+does not state it again.
+
+- **The `Trace` field accessors use the same declaration.**
+  `compiler/apply.rs`, the `HostPromisedLowering::TraceAccessor` arm, lowers
+  `name`, `params`, `result`, `children` and `nanos` through
+  `compile_extern_call`. That function declares the name again with one word
+  per operand and a word result. All five are catalog entries
+  (`cranelisp_trace_name` … `cranelisp_trace_nanos`). `dev` routes the arm
+  through the intrinsic call path (`intrinsic_call::emit_intrinsic_call`, read
+  back by name), as every other catalog entry is called. `compile_extern_call` stays
+  for extern primitives, which are not catalog entries. The second
+  declaration is all-word, so it fails nothing today; this is
+  compile-to-module §18.1's asserted case, and its falsifier is the
+  `declare_function` of a catalog name outside the declaration loop that this
+  arm currently makes.
+
+### 5.5 The `Io` marker (row TR-1)
+
+- An ADT type for which `Type::is_io` holds bakes `DescriptorKind::Io`, tested
+  before the `Vec` and ADT arms, so the walk never treats an IO node as an
+  ADT. It has no children.
+- A function type keeps `DescriptorKind::Fn`; the runtime renders it
+  `#closure`.
+- The descriptor layout does not change.
+
+### 5.6 Cache
+
+The emitted sequence and the imported symbols change, and cached objects hold
+both, so `CACHE_SCHEMA_VERSION` +1, from 38 to 39 in the uncommitted cascade.
+One bump serves rows B18, TR-2, TR-1 and TR-3 and
+[compile-to-module](compile-to-module.md) §18 when one backend change-set carries
+them (architecture review risk 7). §5.1.1's loader change alters no persisted
+shape and needs no bump of its own.
+
+### 5.7 Evidence
+
+Module rows in `compiler/trace_codegen/tests.rs` unless another file is named,
+each written first and seen to fail against source. Rows 1 to 4, 9 and 13
+read CLIF; rows 5 to 8 execute in the JIT; rows 10 to 12 read an emitted
+object or load one.
+
+1. **Begin first:** the form's first call is begin, and its result is an
+   argument of every swap and of the collect.
+2. **No-swap form:** begin and the collect, no swap and no restore; the
+   collect is given the form.
+3. **Selection:** for one wrapper over `(Fn [Int Float Bool String] Int)`,
+   the parameter calls are `_int`, `_float`, `_bool` and `_described` in
+   order, the `_float` argument is a bit-cast and the `_bool` argument an
+   `icmp`; the exit is `_int`. A wrapper with no described value has no
+   descriptor data.
+4. **`Io` marker:** the descriptor baked for an `IO` result has kind `Io`; an
+   ADT result keeps `Adt` (control).
+5. **Root display** (§4.5 rows 4 and 5, carried) through the typed collect.
+6. **A nested form:** `(trace (trace (ident 42)))` returns a recorded root
+   whose children hold the inner form's call, with the inner form's own root
+   unrecorded (`::untraced::`). The runtime's rows decide the kinds; this row
+   shows the backend's sequence reaches them. Its two forms are distinct sites.
+7. **A site re-entered while it records:** §5.1's example, one site, `f(2)`.
+   It returns 42; the recorded root's children hold `f(1)` and, beneath it,
+   `f(0)`; the inner forms' results display `::untraced::` roots. Under an
+   emitted fill the unrecorded inner form stores the wrapper as the original
+   and the wrapper calls itself until the stack faults, so the row runs in a
+   child process (`test_child.rs`). Row 6 covers only the distinct-site
+   variant of nesting; same-site re-entry is the variant that shares buffers
+   ([Principle 23](../arch/principles/23-tests-mirror-module-composition.md)).
+8. **A form that does not record leaves another site's buffers usable:** at
+   site S2 inside a recording at S1, both over one function, then S2
+   recording alone. S2's tree holds each call once, so S2's wrapper did not
+   call S1's.
+9. **No emitted store:** the form's function contains no `store` and no load
+   whose address derives from a GOT base. Each swap call's fifth and sixth
+   arguments are the `global_value`s of the site's `wrappers` and
+   `originals` symbols, and the `originals` symbol is not otherwise referenced
+   in the form's function.
+10. **`wrappers` is relocated read-only data:** a form compiled through
+    `compile_to_module::<ObjectModule>` emits its `wrappers` symbol in a
+    read-only-with-relocations section (`.data.rel.ro` or `__DATA,__const`),
+    8-byte aligned, with one absolute relocation per entry, each against
+    that entry's wrapper. Its `originals` symbol is writable and carries no
+    relocation.
+11. **The cache-hit loader relocates data** (`cache/linker/tests.rs`, under
+    §5.1.1): an object whose read-only data holds
+    a function-address relocation against a local function, loaded through
+    `Linker::load_object`, reads that function's loaded address. The negative
+    leg is the same object's `__cranelisp_got_` range, which still reads zero
+    after the load.
+12. **A cache-restored form records** (a `cache/tests.rs` row, or `qa`'s warm cell
+    if one already exercises it): a module holding a trace form, compiled to
+    an object, restored through `load_cached_object`, and run, records its
+    callee's frame and returns the body's value.
+13. **The wrapper's fence:** in each wrapper a `fence` precedes the load of
+    `originals[i]`, and no load of `originals` precedes the fence.
+14. **Accessors from the catalog** (`compiler/apply.rs`'s tests): a `nanos`
+    accessor call in a compiled body calls the catalog's declared
+    `cranelisp_trace_nanos`, and the accessor path makes no
+    `declare_function` call (§5.4). A second all-word declaration links, so
+    this row reads the call path, not the module's declarations.
+
+- **Detection proofs.**
+  - *Row 7:* plant the earlier emitted fill (load each slot, store it to
+    `originals[i]`, before the swap). Row 7 fails with a stack fault, and
+    rows 6 and 8 still pass. Remove it and all pass.
+  - *Row 9:* the same planted fill fails row 9.
+  - *Rows 11 and 12:* with the loader's data-relocation step removed, row 11
+    reads zero and row 12 faults in its child. Restored, both pass.
+  - *Row 13:* deleting the emitted `fence` fails it. No row executes the race
+    itself; §5.1 grades that claim as asserted.
+- **The redefinition case is the runtime's.** Recording through a site,
+  redefining a traced callee with the same type and recording again shows
+  that the second trace calls the new body. Under row TR-3 the swap does that
+  fill, so the backend has no variant for this case to separate. `qa` decides
+  whether to allocate it end to end
+  ([S126 evidence delta](../../tests/plan/s126-evidence-delta.md) §11,
+  condition 23).
+- **The round-trip tests take the role through begin.** The `fmt` helper
+  (§2) acquires the role with the public begin entry, closes it with the
+  collect, and wraps no slot.
+- End to end, `qa` allocates the cells
+  ([S126 evidence delta](../../tests/plan/s126-evidence-delta.md)).

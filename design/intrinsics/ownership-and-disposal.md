@@ -4,6 +4,10 @@ Owner: `/design` (intrinsics). The interior design for how this crate holds,
 mints and releases counted references to runtime heap values, and how it tears
 the two tag-directed node families down.
 
+**S126 status:** the anchored borrows and typed entries of §2 (row B18) are in
+the uncommitted tree (read 2026-12-01), as is the per-force poll-leaf state of
+§6.4 (row PR-1).
+
 Consumes without restating: [intrinsics bounded context](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics), invariants 2
 (intrinsics owns the runtime heap layout) and 3 (the atomic-RC discipline and
 its per-site ordering table); `design/runtime/s119-typed-consume-funnel.md` (the
@@ -40,8 +44,8 @@ Out of scope here: reactor scheduling and executor lifetime
    own (§6.1); an `Effect` force *borrows* the thunk rather than consuming it
    (§6.2); a `Launch` force *mints* the strand's reference to its sub-tree
    (§6.3). No node word is written after publication. `EffectPoll` writes no
-   node word either, but its force re-enters one mutable state closure; that
-   closure's reuse is §6.4's.
+   node word either, and each force polls its own copy of the state closure's
+   environment (§6.4).
 
 ## 2. The typed handle vocabulary
 
@@ -53,8 +57,53 @@ operation sets, which are not widened here:
   unwind-safe drop bomb. Discharge it by consuming it, by storing it into a
   structure whose glue will discharge it, or by returning it across an ABI shim.
   The move checker enforces *not twice*; the drop bomb reports *not never*.
-- `Borrowed<'a>::{from_abi, to_owned, raw_for_read}` — the copyable read view,
-  with no discharge operation.
+- `Borrowed<'a>::{from_abi, field, to_owned, raw_for_read}` — the copyable
+  read view, with no discharge operation.
+
+**No public function returns a `'static` borrow of a runtime value** (row
+[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) part 5; in the
+uncommitted tree, which no longer has a `Borrowed<'static>` return):
+
+- `Borrowed::from_abi` takes the variable that holds the raw word and returns
+  a borrow that cannot outlive it.
+- `Borrowed::field` reads a child word at an offset and returns a borrow
+  scoped to the parent's. It is the one parent-borrow projection, replacing
+  the three private copies in primitives, the binary and this crate's `io`.
+- `heap_string::read_string_as_str` takes the `Borrowed` that reached the
+  string and returns bytes that live as long as it. `heap_string::string_read`,
+  which handed out the same bytes with no lifetime, is removed.
+- The Vec-of-String pair takes and yields handles (below).
+
+All stay `unsafe`: a `Borrowed` does not say which layout it points to.
+
+**Emitted-call entries take the handles** (row B18). An entry that receives a
+counted reference states it as `Owned` or `Borrowed<'_>` in its Rust
+signature, and one that returns a fresh value returns `Owned`. Both are
+ABI-identical to the word, so the emitted code does not change; what changes
+is that the entry's body starts from a handle, and adoption at the entry is
+no longer a site the trusted base enumerates. The allocation and teardown
+entries stay raw words until
+[ACT-0959](../../sprints/actions/ACT-0959-public-allocation-api-redesign.md)
+gives them vocabulary.
+
+**The Vec copy and drop entries come in scalar and counted pairs** (row B18
+part 3). The backend chooses the entry from the element's category instead of
+passing a glue word that may be zero.
+
+- **One body per operation.** Each pair shares one copy, push or drop body,
+  parameterised in Rust by its element policy: a scalar element is a word the
+  Vec stores and never reads; a counted element is retained on copy and
+  released on drop through the non-null glue function the entry receives. The
+  pair differs only in that policy, so the copy loop and the growth rule exist
+  once ([Principle 07](../arch/principles/07-single-source-of-truth.md)).
+- **The index is in range.** `vec_set_copy_*` take an index the emitting site
+  has already checked against the length, because the robust `vec-set`
+  returns `None` before any entry is called (row
+  [RP-1](../arch/interfaces.md#robust-primitive-schemes-row-rp-1)). The
+  entries state that obligation in their rustdoc and check it with a debug
+  assertion; they report no failure.
+- **The drop entries keep the allocation as a word.** Their count has reached
+  zero, so it is neither `Owned` nor `Borrowed` (ACT-0959's question).
 
 Nine consuming entries take `Owned`: `rc::consume_shallow`;
 `drop::{consume_slist, consume_sexp, consume_vec_with, consume_vec_of_string,
@@ -69,8 +118,7 @@ models a live counted reference.
 
 `ResultDisposer` remains a compiler-provided raw `extern "C" fn(i64)` drop-glue
 address, distinct from the Rust element callback. JIT closure calls, poll
-functions and backend/platform emitted signatures likewise stay raw; the typed
-vocabulary stops at this crate's Rust bodies.
+functions and platform signatures likewise stay raw.
 
 **The trusted base is enumerated executably, not in prose.**
 `crates/cranelisp-intrinsics/src/handle/tests.rs::typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list`
@@ -90,11 +138,14 @@ function.
 **The Vec-of-String boundary.** `vec_runtime::{vec_strings_from_owned,
 with_vec_strings}` are the purpose-specific crossing of
 [intrinsics bounded context](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics),
-invariant 17; their rustdoc states the caller obligations. Construction owns the
-transferred String references and every unpublished allocation from entry,
-writes `len` last, and its unwind guard releases each exactly once. The read
-view validates `len`/`cap`/`data_ptr` before forming a callback-scoped slice and
-performs no RC action. A generic erased-`i64` Vec builder is rejected: partial
+invariant 17; their rustdoc states the caller obligations. Construction takes
+the String references as `Owned` handles and returns the Vec as `Owned`; it
+owns every unpublished allocation from entry, writes `len` last, and its
+unwind guard releases each exactly once. The read view takes the Vec as a
+`Borrowed`, validates `len`/`cap`/`data_ptr`, and hands its callback a slice of
+`Borrowed` elements scoped to the callback; it performs no RC action. Row B18
+makes both take handles; primitives' wrapper that converted handles to words
+and back is deleted. A generic erased-`i64` Vec builder is rejected: partial
 cleanup cannot recover the element drop operation from a word.
 
 The primitives half of the pair — its produced-owner adapter, its
@@ -132,8 +183,8 @@ Three collaborating pieces per family:
   deallocates the outer node; under the existing `CRANELISP_RC_DEC_CHECK` gate it
   raises the crate's located seam message and hard-fails before deallocation.
   There is no unconditional debug assertion. Its original reason, that
-  teardown could follow a recovered language error, lapsed once panics ended
-  the process: no teardown follows a language panic
+  teardown could follow a recovered language error, lapsed once faults ended
+  the process: no teardown follows a fault
   ([`process-lifecycle.md`](process-lifecycle.md) §1). Whether to add the
   assertion is a separate, open decision.
 - **A per-tag declared field list** — data, not control flow: for each tag, the
@@ -451,34 +502,34 @@ regression attributable to this arm.
 | The node and each strand discharge the sub-tree once each | *Measured* by the §8 balance cells |
 | No write to a published `Launch` node | *Asserted, with a named falsifier*: any non-construction store to a `Launch` node's field in intrinsics (R20's falsifier). The arm makes none |
 
-### 6.4 The `EffectPoll` state closure — a confirmed reuse defect
+### 6.4 The `EffectPoll` state closure — copied per force
 
 `await_poll_node` writes no node word. It takes one extra counted reference to
-the state closure for the life of the effect, and the poll function re-enters
-the closure's state on every poll. Nothing resets that state per force, so a
-force of a reused leaf starts from the state a previous force left.
+the state closure for the life of the effect, and each force polls its own
+copy of the closure's environment, so a force of a reused leaf starts from the
+constructed state (row
+[PR-1](../arch/interfaces.md#per-force-poll-leaf-state-row-pr-1);
+[`reactor.md`](reactor.md) §2.5 is the mechanism), so a leaf that keeps its
+phase in the result slot never finds a previous force's phase (safety register
+R20).
 
-**Confirmed defect, open and carried** (safety register R20; the `EffectPoll`
-row of `total-concreteness.md` §3.4;
-[evidence delta §28.2](../../tests/plan/s125-evidence-delta.md#282-reuse-of-a-poll-shape-leaf-reproduced-sequential-and-in-flight)). A leaf that keeps
-its phase in the closure's result slot, as the timer leaves do, does not
-interpret a second force as the first (`spec/10-io.md` §10.8.1):
-
-- a second sequential force finds the slot set and completes at once without
-  suspending —
+- **Ownership of the copy.** The per-force block is not a counted value. It
+  holds the result slot, borrowed argument words and scratch; the closure's
+  reference, kept by the keep-alive, owns the arguments. The block is freed,
+  with no drop glue, when the keep-alive reference is released. A heap result
+  the poll function wrote is read from the block on `Ready` and transferred to
+  the consumer exactly as before.
+- **The failing guards** close with it:
   `tests/spec_10_io.rs::run_mode_reused_poll_leaf_suspends_on_each_sequential_force`
-  is the failing guard;
-- two forces in flight together on a capacity-1 token are not serialised
-  (`spec/10-io.md` §10.12.4.1) —
-  `tests/spec_10_io.rs::run_mode_reused_poll_leaf_in_flight_capacity_one_serialises`
-  is the failing guard.
-
-A leaf that keeps no phase in the closure reuses correctly
-(`tests/spec_10_io.rs::run_mode_reused_read_line_reads_each_input_with_fresh_control`).
-Both forces run on the reactor thread, so the shared closure is not a data
-race. The state-closure contract between the backend, this crate and platform
-authors is `arch`'s; this crate makes no interior change until that contract
-says what a second force starts from.
+  and `tests/spec_10_io.rs::run_mode_reused_poll_leaf_in_flight_capacity_one_serialises`.
+  The control is
+  `tests/spec_10_io.rs::run_mode_reused_read_line_reads_each_input_with_fresh_control`.
+  The refutation `qa` named stands: a build that gives each force its own
+  zeroed state and still prints the wrong log refutes the mechanism.
+- **Module rows** in `io/tests.rs`: two sequential forces of one node each see
+  a zero result slot on their first poll; two forces in flight hold distinct
+  blocks; the node's closure bytes are unchanged after a force; and allocations
+  balance after a force completes and after one is dropped while pending.
 
 ## 7. Trampoline ownership transitions
 
@@ -499,9 +550,8 @@ two stories is a normal-completion breach of `spec/12-runtime.md` §12.3.1.
 
 `io.rs::read_bind_transition` applies this once for both the synchronous and the
 asynchronous dispatcher. It materialises the frame-owned parent as `Owned` and
-uses one private parent-borrow projection — the sole `Borrowed::from_abi`
-assertion in the crate — narrowed to the live parent and immediately discharged
-through `Borrowed::to_owned`. The `SpineTransferred` release remains correct for
+uses the parent-borrow projection `Borrowed::field` from the live parent,
+immediately discharged through `Borrowed::to_owned`. The `SpineTransferred` release remains correct for
 fresh nodes whose fields have already transferred under their own rules, but it
 is not the fresh-`Bind` descent operation.
 
@@ -607,10 +657,6 @@ Module attribution and public acceptance are distinct, and both belong to
 
 ## 9. Potential extensions, with triggers
 
-- **A callback-scoped borrow.** `Borrowed::from_abi` is `'static`-branded and so
-  unbranded in practice; only the `as_borrowed`-derived form carries the escape
-  check. The extension, on the `with_vec_strings` precedent, is triggered by a
-  real storing hazard appearing — none has.
 - **Deriving the hand-written extern shims.** The crate's extern shims carry
   their ownership facts as rustdoc rather than deriving them; the natural
   derivation home is `intrinsics_table()`

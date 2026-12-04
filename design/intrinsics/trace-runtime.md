@@ -1,22 +1,53 @@
-# The trace runtime — recording thread, strict extent and the root's result
+# The trace runtime — the form bracket, the recording thread and the root
 
 **Owner:** `design`, narrow-deployed to the primitives + intrinsics surface.
-**Subordinate to:** [tracing](../arch/tracing.md) §3.6 (the root's result,
-row B17), §4 (the runtime family, its stack and the trace role) and §7
-(strict evaluation within the trace extent).
+**Subordinate to:** [tracing](../arch/tracing.md) §3.3–§3.6 (the emitted
+sequence and the root's result), §4 (the runtime family, its stack and the
+trace role), §6 (nested trace) and §7 (strict evaluation within the trace
+extent).
 
-**Status:** describes source at the close of S124 (read 2026-11-22). §1–§6
-landed in `3cdca9dc` (row D8); §7 in `ecae99c9` and the backend's `3c5e41ca`
-(row B17). The user's rulings of 2026-11-22 on an unrecorded form (spec
-§4.12.5, §4.12.6) are not yet in source; [ACT-1110](../../sprints/actions/ACT-1110-an-unrecorded-trace-root-is-named-skipped-with-an-empty-result-intake.md)
-carries them, and §7.3 states where they differ.
+**Status:** the S126 design for rows
+[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) (the trace
+family),
+[TR-1](../arch/interfaces.md#display-markers-in-a-trace-row-tr-1) and
+[TR-2](../arch/interfaces.md#the-forms-start-row-tr-2) and
+[TR-3](../arch/interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3), and for
+ACT-1110 (resolved in S126; Git history is the record).
+Rows B18 (the trace family), TR-1, TR-2 and TR-3 are in the uncommitted tree
+(read 2026-12-01): the bracket, the wrapper and collect entries, the markers,
+§2, and the six-parameter swap of §7.3 that fills `originals` for a recording
+form only, with the backend's emitted sequence passing it the site's buffers.
+§5 lists the rows.
 
-**Authority:** spec §4.12.2, §4.12.3, §4.12.5 and §4.12.6; tracing §3.6 and
-§7 rules 1–4;
+**Authority:** spec §4.12.2, §4.12.3, §4.12.5 and §4.12.6, and §12.9.1 for the
+markers; tracing §6 and §7 rules 1–4;
 [BC §4b](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
 invariants 6 and 12 and the named-intrinsic convention rows. The backend's half
 is [trace codegen](../backend/trace-codegen.md) and
 [lenient evaluation](../backend/lenient-eval.md) §2.3.
+
+## Overview
+
+A trace form is one bracket: `begin`, a swap per covered table, the body, the
+restores, one `collect`. `begin` decides once whether the form records, and
+returns a `TraceForm` that the form's swaps and collect read. Nothing in the
+runtime works out which form a call belongs to from thread state. A thread
+records exactly when it holds the trace role, which only a recording form's
+`begin` takes and only its `collect` releases. A recording form's swap is the
+one writer of the site's `originals` buffer, the words its wrappers call
+through; an unrecorded form writes nothing. Wrappers hand each value to the
+runtime once; the runtime formats it only on the recording thread.
+
+| § | Topic |
+|---|---|
+| 1 | The one recording predicate |
+| 2 | Rule 1: spark admission declines on the recording thread |
+| 3 | Rule 2: values are formatted only on the recording thread |
+| 4 | What stays concurrent during a trace |
+| 5 | Evidence |
+| 6 | Public surface and documented contracts |
+| 7 | The form bracket, the stack and the root |
+| 8 | Display markers |
 
 ---
 
@@ -24,34 +55,33 @@ is [trace codegen](../backend/trace-codegen.md) and
 
 - **A thread records exactly when it holds the trace role**, that is, when
   `TRACE_THREAD_ID` holds the calling thread's id (tracing §4.2).
-- **One crate-private predicate in `trace` answers it**
-  (`trace::this_thread_records`). Its readers are the formatting entry (§3),
-  `cranelisp_trace_enter`, `cranelisp_trace_exit`, spark admission (§2) and,
-  under §7, `cranelisp_collect_trace`. None reads the role word itself, except
-  role arbitration in `cranelisp_trace_swap_got` and the collect's release,
-  which write it. Spark admission makes `ivar` depend on `trace` inside the
-  crate.
+- **One crate-private predicate answers it** (`trace::this_thread_records`).
+  Its readers are `cranelisp_trace_enter`, the `cranelisp_trace_param_*` and
+  `cranelisp_trace_exit_*` entries (§3) and spark admission (§2). Spark
+  admission makes `ivar` depend on `trace` inside the crate.
+- **Two writers.** `cranelisp_trace_begin` takes the role with a
+  compare-and-swap from 0 when it starts a recording form, and that form's
+  collect clears it (§7). No other code writes the role word, and the collect
+  entry decides what to do from its form, not from the predicate.
 - **A relaxed load is sufficient.** A thread compares the role word with its
-  own id. Only that thread writes its id there (the acquire CAS) or clears it
-  (`cranelisp_collect_trace`), and a thread always observes its own writes. A
-  stale view of another thread's change reads 0 or a foreign id, and both mean
-  "not recording".
-- **The role changes on a thread only inside a trace form's own sequence:**
-  acquired by its first `cranelisp_trace_swap_got`, released by
-  `cranelisp_collect_trace` (tracing §3.3).
+  own id. Only that thread writes its id there or clears it, and a thread
+  always observes its own writes. A stale view of another thread's change
+  reads 0 or a foreign id, and both mean "not recording".
 
 ## 2. Rule 1 — spark admission declines on the recording thread
 
 - **The decision.** `cranelisp_spark_budget_try_reserve` consults the predicate
-  before the depth and budget checks. On the recording thread it returns 0
+  before the depth and budget checks. On the recording thread it declines
   without reserving. The create-gate then takes its direct arm, the site's
-  sequential lowering, which allocates nothing. The caller's obligation for a 0
-  is unchanged.
+  sequential lowering, which allocates nothing. Under row B18 the entry's
+  result is a truth value; the caller's obligation for a decline is unchanged.
 - **Per thread, not "while any trace is active".** The extent is the
   evaluation reached from the body. No spark is admitted on the recording
   thread, so the extent never leaves it. Evaluation on other threads is outside
-  the extent and keeps its parallelism, including a second thread's own skipped
-  trace form (spec §4.12.6, tracing §7 rule 4).
+  the extent and keeps its parallelism, including the body of a form that
+  another thread enters and that does not record (tracing §7 rule 4).
+- **The extent starts at `begin`.** The role is taken there, before the first
+  swap, so no spark from the form's own sequence is admitted.
 - **Complete because it is the only admission point** (asserted, with a named
   falsifier). An IVar is created and sparked only in the lenient arm of a
   granted reservation, which the backend reaches only through
@@ -65,48 +95,59 @@ is [trace codegen](../backend/trace-codegen.md) and
   line, and not `serial_continues`, so evidence can tell a trace decline from a
   budget or depth decline. The line carries counts only.
 
-## 3. Rule 2 — the formatting entry formats only for the recording thread
+## 3. Rule 2 — values are formatted only on the recording thread
 
-- **The decision.** `cranelisp_trace_format` consults the predicate. Off the
-  recording thread it returns 0 and allocates nothing. On it, it walks the
-  descriptor and returns a fresh String.
-- **The descriptor walk stays pure.** It reads only the baked descriptor and
-  the heap value, with no symbol-table access and no role state (BC §4b
-  invariant 12). It is the crate-private `trace_format::format_with_descriptor`;
-  the extern gates and allocates. The collect entry (§7) is the walk's second
+A wrapper calls `cranelisp_trace_enter` with the frame's name, then one
+`cranelisp_trace_param_*` per argument, then the original, then one
+`cranelisp_trace_exit_*` with the result (row B18). Each takes the value, and a
+descriptor where the representation needs one; none returns anything to the
+wrapper.
+
+- **The decision.** Each entry reads the predicate first. Off the recording
+  thread it returns at once: it pushes nothing, formats nothing and allocates
+  nothing. On it, enter pushes a frame (§7.1), a param entry renders the value
+  and appends the String to the top frame's parameters, and an exit entry
+  renders the result, pops the frame, builds its `TraceCall` and appends it to
+  the parent's children.
+- **Rule 2 holds by construction.** A wrapper never holds a String, so a
+  wrapper reached on any thread cannot allocate before there is a consumer.
+  The formatting entry, its 0 result and the wrapper's parameter array are
+  gone with it.
+- **One formatter per representation.** The `_int`, `_float` and `_bool`
+  entries render through the same per-kind formatters that the descriptor walk
+  uses for an `Int`, `Float` or `Bool` descriptor, so a scalar renders the same
+  whether it is a root, an argument or a field. `_described` renders through
+  the walk (`trace_format::format_with_descriptor`), which reads only the baked
+  descriptor and the borrowed heap value: no symbol table and no role state
+  (BC §4b invariant 12). The collect entries (§7.3) are the walk's other
   caller.
-- **`cranelisp_trace_enter` and `cranelisp_trace_exit`** return without storing
-  off the recording thread, and there they receive zero words, so there is
-  nothing to release.
-- **Why the formatting entry.** The emitted wrapper formats its arguments
-  before it calls `cranelisp_trace_enter`, so the decision must be made no later
-  than formatting, and the formatting entry is the first intrinsic the wrapper
-  calls. Rejected:
-  - *A query export with an emitted branch.* It adds an export and makes the
-    backend a second reader of a fact this crate owns.
-  - *Releasing the Strings in enter and exit off the recording thread.* That
-    is leak-free but allocates without a consumer, which rule 2 forbids.
-  - *Gating on "a trace is active anywhere".* A thread that loaded a wrapper
-    pointer before the restore can run the wrapper after the collect. It would
-    then format with no consumer.
+- **A described value is borrowed.** The param and exit entries read the value
+  through the `Borrowed` they are given and take no reference; the wrapper
+  keeps its own ownership story for arguments and the result.
 - **Consistency within one wrapper call** (asserted, with a named falsifier).
-  The predicate is read by each `cranelisp_trace_format` and by the
-  `cranelisp_trace_enter` or `cranelisp_trace_exit` that consumes its result,
-  and the reads agree. The wrapper emits nothing between a format and its
-  consuming call. A callee that runs a trace form between enter and exit has
-  released the role before it returns, and a re-entrant swap on the recording
-  thread ends the process (tracing §6). *Falsifier:* a recorded frame with a 0
-  parameter or result word, or a non-zero String reaching enter or exit off the
-  recording thread, which shows as an allocation-parity imbalance in a traced
-  run with concurrent callers.
+  Enter, every param call and the exit of one wrapper call read the predicate
+  separately, and the reads agree. The role changes on a thread only inside a
+  form that the same thread opens and closes (§7), so a form run inside the
+  original call has released any role it took before the original returns,
+  and a form entered on a thread that already records does not record.
+  *Falsifier:* a recorded frame with a missing parameter or an empty result,
+  or a frame left on the stack after its form's collect.
+
+**Rejected.**
+
+- *A query entry and an emitted branch on recording state.* It adds an export
+  and makes the backend a second reader of a fact this crate owns.
+- *Gating on "a trace is active anywhere".* A thread that loaded a wrapper
+  pointer before the restore can run the wrapper after the collect, and would
+  then format with no consumer.
 
 ## 4. What stays concurrent during a trace
 
 - **Callers outside the extent may run installed wrappers.** Examples: the
   sibling of a sparked binding whose initializer contains the trace form, a
-  spark started before the trace began, or a second thread's skipped trace
-  form. Their calls are unrecorded and allocate nothing (§3). That is correct,
-  because they are outside the extent.
+  spark started before the trace began, or the body of a form another thread
+  entered, which does not record. Their calls are unrecorded and allocate
+  nothing (§3). That is correct, because they are outside the extent.
 - **Residual — a force of an IVar created outside the extent** (asserted; the
   falsifier is in [trace codegen](../backend/trace-codegen.md)). If the
   recording thread claims the cell, the thunk runs there and is recorded. If a
@@ -115,164 +156,208 @@ is [trace codegen](../backend/trace-codegen.md) and
 
 ## 5. Evidence
 
-Row D8's module rows, in source.
+The module rows `dev` writes with the change, in
+`crates/cranelisp-intrinsics/src/trace/tests.rs` and
+`crates/cranelisp-intrinsics/src/trace_format/tests.rs`, all in the uncommitted
+tree. Of row TR-3's three swap rows, the fill and empty-slot rows were written
+first and seen to fail against the five-parameter swap. The write-nothing row
+cannot fail against that swap, which had no `originals` to write; its proof is
+the planted mutation below (filling `originals` for an unrecorded form).
+`qa` allocates the
+end-to-end cells, and adds none for row TR-3
+([S126 evidence delta](../../tests/plan/s126-evidence-delta.md) §12.4).
 
 | Seam | Positive | Negative and control |
 |---|---|---|
-| Spark admission | On the recording thread it returns 0, the in-flight count is unchanged, and `trace_declines` advances under stats | The same call on a thread that does not record, with budget available, returns 1 |
-| Formatting entry | On the recording thread the String renders | Off it, the result is 0 and the allocation count is unchanged |
-| Enter and exit | — | Off the recording thread with zero words: no frame pushed, no allocation |
+| Spark admission (in source) | On the recording thread it declines, the in-flight count is unchanged, and `trace_declines` advances under stats | The same call on a thread that does not record, with budget available, reserves |
+| `begin`, free role | Returns a recording form; the predicate holds; the stack holds one `::trace::` root | — |
+| `begin`, role held elsewhere | Returns an unrecorded form; the foreign owner keeps the role; the stack depth is unchanged | — |
+| `begin` on the recording thread | A second `begin` returns an unrecorded form; the role and the stack are unchanged | Its collect returns `::untraced::`; the outer form's collect then returns `::trace::` with the frames recorded between |
+| S124-Q18 | Inside an open unrecorded form on this thread, `begin` returns an unrecorded form even after the foreign owner has released the role | With no unrecorded form open, the same `begin` returns a recording form |
+| Swap and restore | A recording form's swap installs the wrappers and its restore puts the table back | An unrecorded form's swap leaves the table byte-for-byte unchanged and its restore does nothing |
+| Recording swap fills `originals` (TR-3) | Over a GOT the test owns, with `originals` pre-filled with a sentinel, each `originals[i]` equals the table's entry at `slots[i]` before the swap, which is the saved table's entry | The `wrappers` buffer is byte-for-byte unchanged |
+| Unrecorded swap writes nothing (TR-3) | — | `originals` keeps its sentinel and `wrappers` is unchanged, as well as the table |
+| Empty slot (TR-3) | Among `slots`, one whose table entry is empty: after the swap that entry is still empty, and every non-empty slot holds its wrapper | Its `originals` word is the empty entry, not the sentinel; restore leaves the table equal to the saved one |
+| Unrecorded collect | `::untraced::`, no parameters, no children, the body's value rendered, elapsed time from `begin` | The role, the stack and a planted foreign frame are unchanged |
+| Recorded collect | `::trace::` with its children and the value rendered; afterwards the predicate is false and the stack is empty | A heap value's count is unchanged by the call; after the node is consumed, allocations balance |
+| Enter, param and exit off the recording thread | — | No frame pushed and the allocation count unchanged |
+| Markers | An `Io` descriptor renders `#io`; a `Fn` descriptor renders `#closure` | An ADT descriptor still renders its constructor |
 
-- The rows exercise the real predicate through `RecordingRole`, which acquires
-  the role by the public swap path on a GOT the test owns.
-- Rule 1 makes ACT-1038's premise, that a worker ran a traced call,
-  unsatisfiable; `trace_declines` tells that correction apart from an absence
-  of sparking.
+- Recorded rows take the role through the public `begin` path on a GOT the
+  test owns, as `RecordingRole` does today; foreign-owner rows install the
+  owner on a second thread.
+- **Detection proofs.** Dropping the unrecorded-depth check flips the
+  S124-Q18 row; deciding the kind from the predicate in collect flips the
+  second-`begin` row's control; letting an unrecorded swap install flips the
+  swap row; dropping the render flips both collect rows. For row TR-3: filling
+  `originals` from the installed copy instead of the saved table flips the
+  fill row (each word is then the wrapper); filling it for an unrecorded form
+  flips the write-nothing row; installing at every slot flips the empty-slot
+  row.
+- **Not a module row.** That a site's wrapper never reaches itself on
+  re-entry is an emitted-sequence property, held by `qa`'s condition 23
+  (evidence delta §11.3) and the backend's re-entry row.
+- **ACT-1110 closed on these rows**: its completion evidence is the
+  unrecorded-collect row.
 
-## 6. Public surface — packet row D8
+## 6. Public surface and documented contracts
 
-- **Signatures and catalog rows** are the crate's facade and `arch`'s
-  (tracing §4.1); their rustdoc states the contracts this document realises.
-- **Documented contracts realised in source:**
-  `cranelisp_spark_budget_try_reserve` returns 0, reserving nothing, on the
-  recording thread; `cranelisp_trace_format` returns 0 and allocates nothing
-  off it; enter and exit receive zero words off it; `[SPARK_STATS]` ends with
-  `trace_declines`.
+- **Signatures and catalog rows** are `arch`'s: rows B18, TR-1, TR-2 and TR-3
+  state them. Their rustdoc states the contracts this document realises.
+- **Contracts the rustdoc carries:**
+  - `cranelisp_trace_begin` is called once per form, before any swap. The
+    returned `TraceForm` is passed to every swap of the form and to exactly
+    one collect, on the same thread, and is invalid after it.
+  - A swap for an unrecorded form reads and writes nothing, neither the table
+    nor either buffer; its `SavedGot` is still passed to restore.
+  - A recording form's swap writes `originals[i]` from the table it saves for
+    every `i`, before it installs, and installs `wrappers[i]` only at a slot
+    whose saved entry is not empty. `wrappers` and `slots` are read-only
+    program-lifetime arrays; `originals` is the site's, `n_slots` long.
+  - A collect closes the form it is given and returns a fresh `TraceCall`
+    owned by the caller. The value is borrowed. A recording form's collect
+    ends the role.
+  - Enter, param and exit do nothing off the recording thread.
+  - `cranelisp_spark_budget_try_reserve` declines, reserving nothing, on the
+    recording thread; `[SPARK_STATS]` ends with `trace_declines`.
 
-## 7. The collect entry and the root's result (row B17)
-
-`cranelisp_collect_trace(value, descriptor_ptr)` closes every trace form. It
-returns the node the form evaluates to, whose result is the canonical display
-of the body's value (spec §4.12.2, tracing §3.6). The backend passes the value
-borrowed and releases it after the call; the entry neither consumes nor
-retains it.
+## 7. The form bracket, the stack and the root
 
 ### 7.1 Who touches the trace stack
 
-- **Only the role holder pushes or pops `TRACE_STACK`.** The root is pushed by
-  the acquiring swap, frames by enter and exit on the recording thread, and the
-  root is popped by that thread's collect while it still holds the role. The
-  stack therefore holds exactly the recording form's frames, and its bottom
-  frame is that form's root. This is what makes tracing §4.2's "the single
-  stack stays coherent" true.
-- **What the rule excludes.** A skipped swap records its form in a per-thread
-  mark, not a frame on the shared stack; a collect on a thread that does not
-  record reads no shared state; and the recording collect pops its root before
-  it releases the role, so no second thread can push between the two. Any of
-  these, reversed, makes the recorded tree and both forms' roots depend on
-  scheduling, without a memory hazard: a frame's Strings move into whichever
-  node is built, once. The §7.5 rows catch each.
+- **Only the role holder pushes or pops `TRACE_STACK`.** A recording `begin`
+  pushes the root while it holds the role, enter and exit push and pop call
+  frames on the recording thread, and the recording collect pops the root
+  before it releases the role. The stack therefore holds exactly the recording
+  form's frames, and its bottom frame is that form's root. This is what makes
+  tracing §4.2's "the single stack stays coherent" true.
+- **Calls inside an unrecorded form on the recording thread** go through the
+  recording form's wrappers and push their frames above whatever frame is open,
+  so they appear in the recording form's tree (spec §4.12.5). The unrecorded
+  form itself pushes nothing.
+- **A frame owns what it holds.** A frame's parameters, its result and its
+  children are owned references in the handle vocabulary
+  ([ownership and disposal](ownership-and-disposal.md#2-the-typed-handle-vocabulary)),
+  and every frame is consumed into exactly one `TraceCall`.
 
-### 7.2 Three states, read in a fixed order
+### 7.2 `begin` decides once
 
-The collect reads which state its form is in, first match wins:
+`cranelisp_trace_begin` is the form's first call and its only decision.
 
-| State | How the collect reads it | Name | Children | Elapsed | Result |
-|---|---|---|---|---|---|
-| **Recorded** | The predicate holds | `::trace::` | the root frame's | from the acquiring swap | the value, rendered |
-| **Skipped** | This thread's skip mark is set | `::skipped::` | none | from the first skipped swap | empty (ruled otherwise; §7.3) |
-| **Unswapped** | Neither | `::trace::` | none | 0 | the value, rendered |
+1. If the calling thread has an unrecorded form open, the form is unrecorded
+   (S124-Q18).
+2. Otherwise it tries to take the role, 0 to this thread's id. On success the
+   form records: the root frame is pushed under the role.
+3. Otherwise the role is held, by another thread or by this one, and the form
+   is unrecorded.
 
-- **The skip mark is per thread and per form.** The first swap of a form that
-  finds the role held by another thread sets the calling thread's mark, holding
-  that swap's start time, and pushes nothing. While the mark is set, every
-  further swap on that thread returns the sentinel saved-GOT without
-  arbitrating. A form is therefore wholly recorded or wholly skipped: a later
-  swap of the same form cannot acquire a role the owner has meanwhile released.
-  The collect takes the mark, clearing it.
-- **The recorded sequence.** Stamp the root's elapsed time, pop the root, then
-  release the role, lower the boundary flag and clear the swapped-base set, and
-  only then render and build the node.
-  - *Elapsed is stamped before rendering,* so a root's `nanos` measures the
-    form's swaps, body and restores and not the display of its value. Rendering
-    a large value is this entry's cost, not the body's.
-  - *Popped before release,* so no other thread can push onto the stack while
-    this thread's root is still on it.
-  - *Rendered after release.* The walk touches no shared or role state, so
-    holding the role or the stack lock across it buys nothing.
-- **One build.** Each state supplies a root frame — popped, synthesised from the
-  mark, or synthesised empty — and the existing node builder marshals it. The
-  rendered value becomes the frame's result String; a frame with no result
-  marshals the empty string, which is how the skipped state's result arises.
-- **Rendering** is the crate-private walk (§3), never `cranelisp_trace_format`:
-  that entry declines off the recording thread, and the unswapped state is off
-  it. The result is a fresh String owned by the node. A zero descriptor renders
-  the bare word, as the walk does for any caller.
-- **Value and descriptor arrive in every state.** The skipped state does not
-  read them as built.
+An unrecorded form increments the thread's **open unrecorded depth**; its
+collect decrements it. The depth is the one per-thread fact the bracket keeps,
+and only `begin` reads it. Unrecorded forms on one thread close in reverse
+order of opening, because a form's body is evaluated on the thread that
+entered it and runs to completion before the collect.
 
-### 7.3 Where source differs from the 2026-11-22 rulings
+**What a `TraceForm` holds.** The form's kind and its start time, in a record
+`begin` allocates and the collect frees. The word is a pointer to that record.
 
-- **An unrecorded form (spec §4.12.6).** The ruling names its root
-  `::untraced::` and gives it the body's displayed value. The skipped state
-  still names its root `::skipped::` and gives it the empty result. The repair
-  is interior to the collect entry: the value and descriptor already arrive.
-  [ACT-1110](../../sprints/actions/ACT-1110-an-unrecorded-trace-root-is-named-skipped-with-an-empty-result-intake.md)
-  holds it, including whether the unswapped state is also unrecorded.
-- **A form entered inside an unrecorded form (spec §4.12.5)** raises no error.
-  The skipped state's mark already makes the inner form skipped without
-  arbitration (§7.4).
-- **An unswapped root's elapsed time.** No start event exists for a form that
-  swaps no slot, so its `nanos` is 0. Spec §4.12.2 gives the root
-  `elapsed_nanos` without exception. Measuring it needs a start call, an
-  interface change for `arch`; no cell reads it.
-- **Typed value entries.** The collect and formatting entries take raw words;
-  [ACT-1111](../../sprints/actions/ACT-1111-typed-runtime-entry-points-for-trace-values.md)
-  carries row B18's typed replacement to `arch`.
+- The record is the form's whole state, so a swap or a collect reads the kind
+  from the value it is given (row TR-2, *strongly typed*).
+- The kind is a two-variant sum, recording or unrecorded, with no third state
+  for "not yet decided" or "swapped nothing".
+- The record is an ordinary Rust allocation, outside the counted heap and the
+  allocation-parity ledger, like the saved GOT buffers.
+- **Rejected: a tag word with the start time kept per thread.** It avoids the
+  allocation, but the unrecorded start would be read from thread state in
+  opening order, which is the inference row TR-2 removes.
 
-### 7.4 Residuals (asserted, with named falsifiers)
+### 7.3 Swap, restore and collect
 
-- **A recorded collect closes the form that acquired.** The guard in
-  `cranelisp_trace_swap_got` (tracing §6) stops a nested swapping form, but a
-  nested form that swaps no slot calls no swap, so its collect on the recording
-  thread would pop the enclosing form's frame and release the role mid-body.
-  Discovery covers the form's own module, so a form inside a named function
-  has at least that function's slot and swaps; the shape needs a form whose
-  covered modules hold no slot, reached inside a recording body. *Falsifier:* a
-  program in which a trace form compiled through the no-swap path runs inside
-  another trace's body. This is §4.12.5's obligation, not B17's.
-- **Nesting on a skipped thread.** A trace form entered inside a skipped form
-  on the same thread is skipped too and takes the mark, so the enclosing form
-  then reads as unswapped: named `::trace::`, with its value rendered. No error
-  is raised, as §4.12.5 now requires. *Falsifier:* such a program returning
-  anything other than two childless roots.
-
-### 7.5 Module rows
-
-In `crates/cranelisp-intrinsics/src/trace/tests.rs`, written first and observed
-failing at step 3 (`ecae99c9`). Recorded rows acquire the role through
-`RecordingRole`; the unswapped and skipped rows install a foreign owner.
-
-| Seam | Positive | Negative and control |
+| | Recording form | Unrecorded form |
 |---|---|---|
-| Recorded, `Int` | A collect of `42` with an `Int` descriptor returns a `::trace::` node whose result reads `"42"` | Afterwards the predicate is false and the stack is empty |
-| Recorded, with a child | After one enter and exit, the root holds the child and its own result is the rendered value | The child's result is the String its exit passed |
-| Recorded, heap value | A String value renders by its descriptor | Its reference count is unchanged by the call; after the node is consumed, allocations balance |
-| Unswapped | With no role and no mark, the node is `::trace::`, rendered, with no children and `nanos` 0 | With a foreign owner and a planted frame on the stack, the stack's depth and top frame are unchanged |
-| Skip mark | A swap under a foreign owner returns the sentinel and leaves the stack depth unchanged | After the owner clears, a second swap on the same thread still returns the sentinel and does not acquire |
-| Skipped | The collect returns `::skipped::` with no children and the empty result, and clears the mark | A following collect on the same thread reads unswapped; the foreign owner still holds the role |
+| Swap | Saves the table, fills `originals` from it, installs the wrapper copy over it in one copy, returns the saved table | Reads and writes nothing; returns a `SavedGot` that holds no table |
+| Restore | Copies the saved table back and frees it | Does nothing |
+| Collect | Stamps the elapsed time, pops the root, releases the role; then renders | Decrements the open unrecorded depth; then renders |
+| Root | `::trace::`, no parameters, the recorded children | `::untraced::`, no parameters, no children |
+| Result | The body's value rendered (§3) | The same |
+| Elapsed | From `begin` | From `begin` |
 
-- **Tests:** `recorded_collect_renders_the_value`,
-  `recorded_collect_keeps_children_and_renders_its_own_result`,
-  `recorded_collect_borrows_a_heap_value`,
-  `unswapped_collect_renders_a_childless_root`,
-  `unswapped_collect_leaves_the_shared_stack_alone`,
-  `skip_mark_pushes_nothing_and_holds_for_the_form` and
-  `skipped_collect_returns_skipped_root_and_clears_the_mark`.
-- **Detection proofs.** Dropping the render flips the recorded and unswapped
-  rows; popping the shared stack off the recording thread flips the unswapped
-  row's control; restoring the sentinel push flips the skip-mark row.
-- **End to end.** T-TRACE-ROOT's nine subjects
-  (`tests/trace.rs::s124_trace_root_call_cold` and its siblings) and the four
-  child controls exercise the recorded state only. No fixture reaches the
-  skipped state (ACT-1110).
+- **Elapsed is stamped before rendering,** so a root's `nanos` measures the
+  form's swaps, body and restores, not the display of its value.
+- **Popped before release,** so no other thread can take the role and push
+  while this form's root is still on the stack.
+- **Rendered after release.** The walk touches no shared or role state.
+- **One build.** Both kinds supply a root frame, popped or made fresh, and the
+  one node builder marshals it. The rendered value is the frame's result
+  String.
+**The recording swap, in order (row TR-3).**
 
-### 7.6 The entry's documented contract
+1. Save the whole table into a fresh allocation.
+2. For every `i`, write the saved entry at `slots[i]` to `originals[i]`,
+   including an empty entry.
+3. Build the installed copy from the saved table, putting `wrappers[i]` at
+   `slots[i]` only where the saved entry is not empty
+   ([tracing §5](../arch/tracing.md#5-discovery--swap-every-symbol-table)).
+4. Issue a release fence, then copy the installed copy over the table in one
+   copy.
+5. Return the saved table.
 
-`cranelisp_collect_trace(value, descriptor_ptr) -> i64`; the catalog row
-declares two parameters ([tracing §3.6](../arch/tracing.md#36-the-roots-result)).
-Its rustdoc states: the value is borrowed; the descriptor follows
-`cranelisp_trace_format`'s descriptor contract; the returned node is fresh,
-owned by the caller, and carries the value's display as its result except for a
-skipped form; the entry ends the role on the recording thread and touches no
-shared state elsewhere.
+- **Why the saved table holds no wrapper.** Only the role holder installs,
+  the role is held from `begin` to collect, and every restore precedes the
+  collect. A recording form's swap therefore saves a table its own and every
+  earlier form have restored, and `originals` receives the slots' bodies. A
+  re-entered site, or a form at the same site on another thread, is
+  unrecorded and writes nothing, so it cannot store a wrapper as an original.
+  *Grade:* the single writer is structural, since emitted code holds no
+  store; the wrapper-free saved table rests on the backend emitting every
+  restore before the collect.
+- **Refilled on every recording.** A same-type REPL redefinition reaches the
+  next recording because step 2 reads the live table each time.
+- **The empty-slot rule lives here, not in emitted code.** The swap reads the
+  saved entry it already holds; emitted code reads no slot.
+- **Originals before install.** Steps 2 and 4 make every `originals` word
+  written before any wrapper is reachable through the table, on this thread;
+  §7.6 states the cross-thread reading.
+- **The swap's tables go through the allocation-error path.** The saved and
+  installed tables are ordinary Rust allocations, so a failed allocation ends
+  with Rust's one-line report (row SD-1's allocation reading). `originals`
+  and `wrappers` are the site's static data and are never allocated here.
+
+### 7.4 What the bracket removes
+
+The boundary flag, the swapped-base set, the skip mark and the arbitration
+that read them; the nested-trace panic; the collect entry's unswapped state
+with its elapsed time of 0; the `::skipped::` root with its empty result; and
+`cranelisp_trace_format`. A form that swaps no slot still has a start and a
+root, so it needs no special case.
+
+### 7.5 Residual (asserted, with a named falsifier)
+
+**A form is collected once, on the thread that began it.** The runtime cannot
+check this without thread state, and the emitted sequence guarantees it: the
+backend emits one collect last in every form, and a pure body runs to
+completion on its thread. *Falsifier:* a body that suspends across threads, for
+example a future change that forces IO inside a pure expression on a worker;
+it would show as a role released by a thread that does not hold it.
+
+### 7.6 Residual: a wrapper on another thread (asserted, with a named falsifier)
+
+**A wrapper reached on another thread reads its original after it was
+written.** A thread outside the extent may load an installed wrapper from the
+table and call it (§4); the wrapper loads its `originals` word with a plain
+load. Step 4's release fence orders the writes on the swapping thread, but the
+reading thread takes no acquire, so on a weakly ordered target only the
+indirect call separates its two loads. The window is the first recording at a
+site, when the word is still empty; a later recording rewrites the same body
+unless the slot was redefined. *Falsifier:* a call through an empty
+`originals` word, or a superseded body, on a thread outside the extent while a
+recording form's swap runs. The reading side is the backend's emitted wrapper.
+
+## 8. Display markers (row TR-1)
+
+- **`DescriptorKind::Io`** renders `#io` with no children and no payload read.
+  The backend bakes it for any `IO` type, so the walk never treats an IO node
+  as an ADT.
+- **`DescriptorKind::Fn`** renders `#closure`.
+- The descriptor layout does not change. The kind is listed at `trace::` and
+  `trace_format::`, the two paths the enum already has.
+- The REPL's display shares the format, not the code (tracing §3.4).

@@ -381,45 +381,203 @@ for sym in defined_symbols(&shared.symbol_tables[scope]) {
 - `Some(map)` iff `RunMode::Repl`.
 - `None` in production batch (`--run`, `--link`).
 
-**The mode discriminator is the explicit `RunMode` carrier on `SharedState`, not the store's presence.** `RunMode::populates_introspection()` decides the `Option` once at session construction and gates every population site; `CRANELISP_CODEGEN_TRACE` does not enable the store. The earlier `introspection.is_some()` proxy was retired by `design/arch/d1-introspection-repl-only.md` §4 — a store's presence is not a readable statement of session intent, and two facts keyed on one field drift. Production batch pays zero per-symbol metadata cost.
+**The mode discriminator is the explicit `RunMode` carrier on `SharedState`.** `RunMode::populates_introspection()` decides the `Option` once, at session construction (`src/session_v4/lifecycle.rs`), and that is the store's only constructor; `CRANELISP_CODEGEN_TRACE` does not enable the store ([D1 §4](../arch/d1-introspection-repl-only.md)). The population and capture sites then ask whether the store is present (`shared.introspection.is_some()`, or the writer's `Option` argument). That answer is equivalent to the `RunMode` test because the one constructor reads `run_mode`; a second constructor would break the equivalence. Production batch pays zero per-symbol metadata cost.
 
 **`Introspection` shape** (`src/session_v4/types.rs`):
 - `source: Option<String>` — per-defn source snippet (Decision 39); replaces module-global source store.
 - `sexp: Option<Sexp>` — post-expansion s-expression.
-- `clif_ir: Option<String>` — CLIF IR text (when trace mode); **eagerly captured** post-codegen.
-- `code_size: Option<usize>` — native code size in bytes; **eagerly captured** post-codegen.
-- `compile_duration: Option<Duration>` — codegen wall-clock.
+- **`pieces`, the compiled pieces** (`code_facts::Pieces`, a map ordered by target) — one `cranelisp_backend::FunctionArtifacts` per `CallableTarget` the owner compiled to, held exactly as `compile_to_module` returned it ([row PF-1](../arch/interfaces.md#per-function-compile-artifacts-row-pf-1)): that function's CLIF, its own code size and its JIT address. An ordinary function has one piece, keyed by its binding; an overloaded declaration has one per arm; a macro has one per clause. The map's order is the one order every reader composes them in. The field is written only by the one writer (§4.3.1) and read only through the one read (§4.3.2); no record carries a whole compile's CLIF or a summed size.
+- The authored-form fields (position, origin, macros used, entry keys) that persistence reads ([session persistence §2.4](session-persistence.md#24-authored-form-records)).
 
-> **No `disasm` field.** Native disassembly is NOT a stored introspection
-> field — it is **re-derived on demand** (Decision 41 on-demand model). Disasm
-> is the most expensive metadata (a full capstone pass over the finalised
-> machine code) and is needed only when a human types `/disasm`; persisting it
-> for every compiled symbol would tax every REPL eval to serve a rare query.
-> The GOT slot already holds the live code address and `code_size` is already
-> captured, so `cranelisp_backend::produce_disasm(fq, code_size, symbol_tables)`
-> reconstructs the disassembly from the same allocation the backend finalised,
-> on the `/disasm` keystroke. This mirrors the eager/lazy split: cheap, often-read
-> metadata (`source`/`sexp`/`clif_ir`/`code_size`) is captured at codegen;
-> expensive, rarely-read metadata (disasm) is derived at read time.
->
-> *Historical note:* an earlier `Introspection.disasm: Option<String>` field +
-> a `CompilerSession::symbol_disasm()` accessor were introduced under the
-> assumption the backend would write disasm eagerly. The backend never
-> populated it (`worker.rs` step 7 sets only `clif_ir` + `code_size`), so the
-> field is permanently `None` and the `/disasm` handler reading it always hits
-> the dead "no disassembly available" path (S86 defect, ledger guard
-> `disasm_command_shows_native_code_for_compiled_fn`). The field + dead accessor
-> are vestigial and SHOULD be removed when `/disasm` is rewired (S87 Stage A);
-> if removed they cease to be a read site below.
+The binary stores the backend's type unchanged rather than unwrapping it: the
+artifact carries the address-and-size pairing `produce_disasm` checks, and
+only the backend can construct one, so every artifact in the store came from a
+real finalised function
+([compile-to-module §8](../backend/compile-to-module.md#8-returned-artefacts)).
 
-**Population sites** (all conditional on `shared.introspection.is_some()`):
+> **No `disasm` field.** Native disassembly is NOT stored — it is
+> **re-derived on demand** (Decision 41). It is the most expensive metadata
+> (a full capstone pass over the machine code) and only a human typing
+> `/disasm` needs it. `/disasm` passes the owner's recorded artifact to
+> `cranelisp_backend::produce_disasm(fq, &artifact, symbol_tables)`, which
+> reads the code only while `fq`'s live GOT slot holds that artifact's address
+> and otherwise refuses
+> ([compile-to-module §11.1](../backend/compile-to-module.md#111-the-slot-check)).
+> Cheap, often-read metadata is captured at codegen; disassembly is derived
+> at read time.
+
+**Population sites** (each runs only when the store is present):
 - Publication installs the authored-form records that form processing staged for the generation's ordinary definitions, only after that generation publishes; the macro checkpoint writer records macros ([session persistence §2.4.1](session-persistence.md#241-who-writes-a-record)).
 - Backing-file rehydration fills absent authored-form records for entries installed from the object cache, on first read ([session persistence §2.4.2](session-persistence.md#242-backing-file-rehydration)).
-- `compile_to_module` per-symbol call (Decision 41): backend writes `clif_ir`, `code_size`, `compile_duration` directly into the introspection map via the `Option<&DashMap<FQSymbol, Introspection>>` parameter — no int-side post-processing. Disasm is NOT among them (re-derived on demand, above).
+- The compiled pieces: the one code-facts writer (§4.3.1), called by publication and by the drain's trace recompile. Disassembly is not among them.
 
-**Read sites**: slash-command accessors on `CompilerSession` (`symbol_source`, `symbol_sexp`, `symbol_clif`, `symbol_code_size`, `symbol_compile_duration`) read the stored fields; `Sess::format_error` for rich inline display; `Sess::regenerate_backing_file` for source emission. `/disasm` is NOT a stored-field read — `handle_disasm` calls `cranelisp_backend::produce_disasm` on demand (see §8.2.1).
+**Read sites**: the slash-command accessors on `CompilerSession` (`symbol_source`, `symbol_sexp`, `symbol_clif`); `/info`, `/clif` and `/disasm` through the one owner-code read (§4.3.2); `Sess::format_error` for rich inline display; `Sess::regenerate_backing_file` for source emission.
 
 Cited principles: P1 (Decoupling), P6 (Complexity has a budget — production carries no overhead), P7 (Single source of truth — one place per-symbol metadata lives), P11 (Single pipeline — one mode discriminator at the integration layer).
+
+#### 4.3.1 The one code-facts writer
+
+[REPL §3.1](../../repl/spec/03-slash-commands.md#31-command-inventory) and
+§3.6 require `/clif`, `/disasm` and `/info` to describe the code a name
+currently runs. Two paths install freshly compiled code in a session:
+publication (`src/worker.rs`, step 3 of
+`publish_prepared_generation_with`) and the drain's trace recompile
+(`src/trace_recompile.rs::recompile`). A cache hit installs linker code and
+compiles nothing (§4.3.2). One crate-private writer,
+`code_facts::record_installed_code` (`src/code_facts.rs`), records the
+pieces for both JIT paths, and no other site writes them. Built in S126
+Phase 5, uncommitted.
+
+- **Input.** The store (`None` in batch modes, when the writer returns at
+  once), the body movements the install committed, and the compile's
+  per-target artifacts. A movement (`BodyMovement`) names the target it
+  displaced, if any, and the target it installed, if any.
+- **Rule.** First remove the piece of every target any movement displaced
+  or installed, then insert each installed target's artifact under its
+  owner. All removals finish before any insertion, because a target
+  identity is reused across generations, so one movement may install what
+  another displaces. An installed target with no artifact is left with no
+  piece, which the reader refuses rather than shows.
+- **Publication** (`worker::record_publication`, step 4 of
+  `publish_prepared_generation_with`) passes the movement each per-body
+  `PublishedSlotWords` carries, mapped in step 3 from its
+  `PublicationRecord`'s prior and published target. Every compiled
+  target is some movement's published target, because
+  `publish_compiled_staged` refuses an owner map that differs from the staged
+  body set. A movement that displaces a body and installs none removes that
+  body's piece and adds nothing.
+- **The drain** (`trace_recompile::recompile`, after `install` and
+  retention) passes one in-place movement per installed target, displacing
+  and installing the same target. Owed targets refused at install, and those
+  after them, keep their old code and therefore their old pieces
+  ([binary clean §6.2](s125-binary-clean.md#62-1087-the-owed-trace-recompile)).
+- **Record identity.** A piece is filed under its target's owner, the
+  `FQSymbol` the target names, not a symbol re-keyed under the batch module.
+  Every batch target lives in the batch module's table (`CoveredBatch::derive`
+  reads each origin there), so the two agree today; keying by the owner keeps
+  the record correct without that coincidence
+  ([Principle 24](../arch/principles/24-resolve-once.md)).
+- **Capture.** Both paths ask the backend for CLIF exactly when the session
+  populates introspection. The discriminator as built is the store's
+  presence, `shared.introspection.is_some()`, which is equivalent to the
+  `RunMode` test (§4.3). The drain's `compile_from_view` returns the
+  compile's per-target artifacts to the writer. Batch modes record nothing
+  and pay nothing.
+- **When.** After the module's write guard is released, from settled state
+  ([Principle 26](../arch/principles/26-record-from-settled-state.md)).
+  A refused publication, a failed compile, a `Pending` drain and a stale
+  generation install nothing and record nothing.
+- **Test-only path.** `worker::inline_jit_codegen_for_names` has no
+  production caller. Its step 7 calls the writer, with one in-place movement
+  per installed target, and keeps no write of its own.
+
+#### 4.3.2 Reading an owner's code
+
+One read, `code_facts::read_owner_code` (`src/code_facts.rs`, built in S126
+Phase 5, uncommitted), serves all three commands and the session's
+`symbol_clif` accessor. The handler resolves the written name once
+(`introspection_key`); the read takes the owner's live bodies from its
+module's table, drops the table guard, and pairs each body with its
+recorded piece. A piece is **current** when its JIT address equals the word
+its target's live GOT slot holds. The read answers one of four ways
+(`OwnerCode`):
+
+| Answer | When | `/clif` | `/info` size line | `/disasm` |
+|---|---|---|---|---|
+| Current | Every live body has a current piece | Each piece's CLIF, in target order: one `function` per body | `N bytes`, the sum of the owner's own pieces' sizes | With exactly one body, `produce_disasm` given that piece. With several, a refusal naming the count and pointing to `/clif` |
+| Restored | A live body's code owner is `Code::Linker` | Refusal naming the object cache as the cause | `? bytes (restored from the object cache)` | The same refusal as `/clif` |
+| No code | The owner has no live concrete body, such as a template, a type or a primitive | The no-CLIF refusal | No size line | The no-disassembly refusal |
+| Not recorded | Any other case: a body without a piece, or with one that is not current | The no-CLIF refusal | `? bytes` | The no-disassembly refusal |
+
+The refusal wording is `dev`'s; each line lets the user tell the answers
+apart where the table distinguishes them. A template, which has no compiled
+body of its own, therefore shows no size line, the same as a macro, a type
+or a trait, for which `/info` asks for no size at all.
+
+- **Owner to pieces.** The record is keyed by the owner, while a piece is
+  keyed by its target. The owner's live bodies decide which pieces count, so
+  a piece left by an earlier generation is never shown. `/clif` of an
+  overloaded name shows every arm, and of a macro every clause, because the
+  name runs all of them; each arm's CLIF is its own text, with nothing from
+  another member of the compile. The size of an overloaded name is its arms'
+  total, which the caller computes from its own pieces, as
+  [compile-to-module §8](../backend/compile-to-module.md#8-returned-artefacts)
+  intends.
+- **`/disasm` of several bodies.** `produce_disasm` resolves only the owner's
+  own callable slot, so it refuses an arm or a clause
+  ([compile-to-module §11.1](../backend/compile-to-module.md#111-the-slot-check)).
+  The binary refuses before calling it rather than choosing one body to show.
+  Potential extension: disassembling each arm needs a backend entry keyed by
+  `CallableTarget`, an `arch` row. Trigger: a ruling that `/disasm` of an
+  overloaded name shows its arms.
+- **Code restored from the object cache.** A cache hit maps an object and
+  publishes the linker's addresses; no compile runs, so no artifact exists
+  and no CLIF was ever rendered. The binary records nothing for it, and the
+  read classifies it from the live table, which is the one home of which code
+  is installed (§5.4 allows consulting `Code` for presence). The three
+  commands therefore refuse, naming the cause, instead of showing a compile
+  the name does not run. `/mod M` recompiles a cache-installed module from
+  source ([session persistence §2.4.5](session-persistence.md#245-editing-a-cache-installed-module)),
+  and that publication records its pieces, so every command answers for M
+  afterwards.
+  - *Rejected: recompile on demand for introspection.* It would show a
+    compile that is not installed, contrary to REPL §3.1, and would run
+    codegen outside both install paths.
+  - *Potential extension:* sizes and addresses for restored functions read
+    from the cached object's symbols. That is a backend change through
+    `arch`. Trigger: a ruling that `/info` or `/disasm` must answer for
+    restored code without `/mod`. CLIF would still be absent.
+- **Why the read checks currency.** The writer keeps the record current on
+  both install paths, but that is a property of two call sites. The read
+  check makes a stale piece, from any install path that forgets the writer, a
+  refusal rather than wrong output; for `/disasm` the backend's own slot
+  check already makes it one. It costs one slot load per body, and only on a
+  command. Detection proof: module row 4 (§4.3.3).
+- **Residual, asserted with a falsifier.** Between an install and its
+  record, the record is stale. Every reader of the store and every drain runs
+  on the evaluation thread, so no reader observes the window
+  ([binary clean §6.2](s125-binary-clean.md#62-1087-the-owed-trace-recompile)).
+  If one did, the currency check would refuse rather than show the displaced
+  compile. *Falsifier:* a reader of the store off the evaluation thread.
+- **Address reuse** ([compile-to-module §11.2](../backend/compile-to-module.md#112-why-the-read-is-sound)).
+  A stale piece could pass the address comparison only if its code were freed
+  and the same target's new code placed at the same address. The session
+  retention pool keeps every displaced owner mapped for the session's life,
+  which the drain's generation token already relies on, so no address is
+  reused while the record can name it. *Falsifier:* a displacement through
+  one of the two paths that do not pool
+  ([session transaction §6.1](session-transaction.md#61-the-pool)).
+
+#### 4.3.3 Evidence
+
+`dev`(`src/`) wrote these module rows red first, with the change that
+consumes row PF-1, and reports them green. Rows 1 to 3 are in
+`src/worker/tests.rs`; row 4 is in `src/code_facts/tests.rs`, beside the
+owner-code read. The binary cannot construct a `FunctionArtifacts`, so
+each row compares artifacts from real compiles and uses the live slot word
+as its discriminator.
+
+| Row | Setup, action and observation | Red before the change |
+|---|---|---|
+| `a_publication_records_each_target_its_own_artifact` (row 1) | A REPL-mode session publishes one module holding `aa` (`add-i64`) and `bb` (`mul-i64`) in one batch. Each owner's record holds exactly one piece, keyed by its binding; its CLIF holds exactly one `function` header, naming that owner; its address equals its slot word; the two sizes differ, and each equals the size the same body records when published alone. | The aggregate: both records hold both functions and the sum |
+| `a_republication_moves_an_owners_pieces` (row 2) | One batch publishes a two-arm overload `f`, a concrete `t` and a concrete `k`. A republication restates `f`'s two arms in place, republishes `t` as a template (`(defn t [x] x)`) and omits `k`. Each of `f`'s arms then holds exactly one piece, with a new address, and current. `t`'s record holds no piece: its concrete body was displaced and nothing installed. Negative leg: `k` keeps its piece unchanged and current. The REPL refuses any change to an overload's arm list (two arms to one is not in `ChangeAbi`, three to two not in `PreserveAbi`; the commit gate's
+[slot policy](session-transaction.md#71-the-commit-gate-is-the-single-slot-policy-authority)), so displace-without-install is covered by the template, not by dropping an arm. | A displaced body's piece is never removed |
+| `a_drain_records_the_code_it_installed` (row 3) | Replaces the sentinel form of the [binary clean §6.2](s125-binary-clean.md#62-1087-the-owed-trace-recompile) row. A REPL-mode session publishes `TWO_TRACE_TARGETS` from a flagged batch; each target's piece is kept. `REFUSE_RECOMPILED_OWNER` refuses the second target, and the drain fails. The first target's piece now differs from the kept one, is current, and has exactly one `function` header. The second's equals the kept piece and is still current against its restored word. With the hook cleared, a second drain makes the second target's piece new and current too. | The drain records nothing: the first piece is no longer current |
+| `a_stale_piece_is_refused_by_every_command` (row 4) | Publish `aa`; keep its piece. Republish `aa` through a path that does not call the writer (a test-local install), so the record still holds the old piece. `/clif`, `/info`'s size and `/disasm` each give the not-recorded answer. Negative leg: after the writer records the new install, all three answer, and `/disasm`'s output has one `ret`. A restored leg: an owner whose live body is a `Code::Linker` owner gives the restored answer for all three. | The handlers show the stale record |
+
+Row 4 is the currency check's detection proof. `dev` ran it with the
+comparison removed, saw the stale leg fail because the old CLIF was shown,
+and restored the comparison.
+
+**Acceptance.** Condition 45
+([S126 evidence delta §27.10](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)):
+`tests/repl_introspection.rs::s126_intro_per_fn_neg_no_batch_aggregate`
+turns green, and its control
+`s126_intro_per_fn_single_function_control` stays green. Condition 43
+(C-CLIF-CURRENT) is fixed through the drain's call to the one writer (row
+3). `dev` reports both conditions green in the full suite; `review` of the
+change-set is pending. Condition 44 (`/disasm` stopping at inline data) is
+backend's and unaffected.
 
 ---
 
@@ -850,7 +1008,7 @@ turn and every body-bearing concrete target still lacking code — synthesised c
 accessors and monomorphic instances — so a constructor used as a value has a populated GOT
 slot.
 
-**Macro-turn heap ownership** — the marshal/invoke boundary inside Pass-1 expansion (`src/expander.rs::invoke_clause` + `src/marshal.rs`) follows `design/int/macro-turn-ownership.md`. The clause ABI is pinned all-Owned at clause preparation; the marshaller produces **single-owner** argument trees and **transfers** them by crossing the C ABI (nothing is protected, retained or released by int); the expansion result is an **owned** word int observes via `runtime_to_sexp` and then discharges exactly once through `cranelisp_intrinsics::consume_sexp`. A clause that panics or traps does not return: the process ends, and int installs no signal handler and recovers nothing (Rule 8). No marshal handle outlives its invocation frame, which keeps the protocol orthogonal to both the immediate macro publication checkpoint and its source-continuation retry.
+**Macro-turn heap ownership** — the marshal/invoke boundary inside Pass-1 expansion (`src/expander.rs::invoke_clause` + `src/marshal.rs`) follows `design/int/macro-turn-ownership.md`. The clause ABI is pinned all-Owned at clause preparation; the marshaller produces **single-owner** argument trees and **transfers** them by crossing the C ABI (nothing is protected, retained or released by int); the expansion result is an **owned** word int observes via `runtime_to_sexp` and then discharges exactly once through `cranelisp_intrinsics::consume_sexp`. A clause that faults or traps does not return: the process ends, and int installs no signal handler and recovers nothing (Rule 8). No marshal handle outlives its invocation frame, which keeps the protocol orthogonal to both the immediate macro publication checkpoint and its source-continuation retry.
 
 ### 6.3 Gap production
 
@@ -997,12 +1155,9 @@ producer arm whose module takes a third form is caught only by a failing row.
 Nothing structurally forces a newly added type position into the lookup; the
 unit rows pin each carrier.
 
-**Residual (unexecuted; `qa`).** A `Type` gap reaches the member-absent arm
-only when its module becomes terminal between typecheck's miss and int's
-check, which needs a concurrent load. Int would then report "no member" for a
-type that may exist. Value gaps raised for an absent module share this window.
-Falsifier: two modules that load concurrently, where one names the other's
-type and loads it.
+**The verdict's read order** is §6.3.2. The window this section once carried as
+an unexecuted residual, a module that becomes ready between typecheck's miss
+and int's check, was observed in S126 and is designed there.
 
 **Unit rows,** in
 `src/process_form/tests.rs` beside
@@ -1022,6 +1177,115 @@ type and loads it.
    `z/f`. This is the member-absent gap, whose module is the written qualifier.
 
 Every row and the existing variable-search rows are GREEN; FT-4 is GREEN on every leg.
+
+#### 6.3.2 The gap verdict reads readiness before the tables
+
+Status: **designed 2026-12-02** (S126 intake,
+[QA §17.2](../../tests/plan/s126-evidence-delta.md#172-intake-module-pb-has-no-member-bf-once));
+not in source.
+
+- **Rule.** A gap is refused because its module lacks the member only when
+  that module was ready for declaration (§6.11) before the attempt that raised
+  the gap read any table, and is still ready. A module that became ready since
+  then takes the load arm, which retries the attempt.
+- **The fault, placed by reading.** In `finalize_cluster`, typecheck reads the
+  target's live table and yields a gap when the member is absent. Only then
+  does `fq_module_is_loaded` read readiness. The publisher writes the live
+  table before it marks the module published
+  ([s125 §6.1](s125-binary-clean.md#61-read-publication-before-the-tables-1090)).
+  So a module that publishes between the two reads answers *ready* although
+  typecheck saw it unpublished, and a legal reference is refused with
+  `module 'p.b' has no member 'bf'`. The session continues because the
+  refusal is an ordinary turn error.
+  - Typecheck saw either an empty table or no table. A fresh module's table
+    exists, empty, from its claim to its publication. A restore can install
+    and publish inside the window too.
+  - This is 1090's read-order class with the reader reversed. Pass-0 import
+    reads in the safe order: readiness first, through *satisfied*
+    (§7.1), then `install_imports` reads the table.
+  - Three sites decide a gap this way: `finalize_cluster`'s gap arm,
+    `macro_checkpoint_gap_target`, and `/type`'s `gap_error`
+    (`src/process_form/type_query.rs`). The platform pre-resolve and
+    `drive_module_dep` read readiness before they use a table, so they are
+    unaffected.
+- **Why *satisfied means published* does not close it.** That rule decides
+  `try_cache_hit_load`'s answer on the load routes. This refusal is decided
+  before any load route is consulted. It already uses the same readiness
+  predicate. The predicate is right, but the code reads it too late. The claim
+  does not narrow the window: a fresh module's empty table is by design
+  (*The walk waits for a claimed table*, §7.1).
+- **Shape.**
+  - At the start of each attempt, before the attempt reads any table, the
+    attempt takes one readiness observation under the scheduler lock. These
+    starts are the entry of `process_cluster_once` and of `/type`'s check. The
+    observation answers `fq_module_is_loaded`'s scheduler composition for any
+    module at that instant: a registered module must be ready for declaration;
+    an untracked module must have reached a terminal state, or be seeded. Only
+    the scheduler constructs it, as with 1090's snapshot.
+  - One verdict reads a gap's module against the observation and the live
+    state. It answers *absent* when the module was ready at the observation and
+    is loaded now. Otherwise it answers *load*. The three gap sites take the
+    verdict, and the verdict requires the observation, so a gap site cannot
+    decide without one (Principle 18; Principle 07, one predicate).
+  - At the gap arm and the macro checkpoint, *load* means the existing drive.
+    For a module that is now ready, `drive_module_dep`'s loaded arm returns at
+    once. The eval thread retries itself, and a pool referrer is blocked and
+    unblocked, so it is requeued. No caller branch is added.
+  - `/type` loads nothing. For a module that was not ready at the observation,
+    it reports its not-loaded error, which is true of what the check read. It
+    does not retry.
+  - Termination (§6.3) holds. A retry follows only a module's change from
+    unready at the observation to ready at the verdict. The retry's
+    observation sees the module ready, so a member that is genuinely absent is
+    refused on that attempt. Only a reset or reload can make the module unready
+    again, so those events bound any further retries.
+- **Rejected.**
+  - *Re-probe the member after the readiness read.* This regrows an int copy
+    of typecheck's resolution, which the 0609 shim removal retired.
+  - *Retry once whenever the module is ready.* A second attempt cannot know
+    that it is the second without the same observation.
+  - *A session-wide publication counter.* It costs one read, but every
+    unrelated publication repeats a whole cluster's typecheck, and start-up
+    publishes many modules.
+  - *Cost.* The observation costs one scheduler lock and a copy of the
+    registered set for each attempt, which is small beside a cluster's
+    typecheck. Revisit it only if a profile shows it is material.
+- **Evidence, for `dev`(`src/`), red first.** A `#[cfg(test)]` hook,
+  *gap decided*, runs on its own thread after an attempt's typecheck returns a
+  gap and before the verdict. Rows sit with `process_cluster_once`'s module
+  rows. Fixture: a module `d` registered fresh, whose table exists and which
+  has not published, with `d.cl` defining `f`. Rows G1 to G4 hold the window by
+  hook, never by sleep:
+  1. *Published since the observation.* For `(d/f)` on the eval path, the
+     hook publishes `d` in the publisher's order: `d`'s table holds `f`, then
+     `d`'s generation is marked published. The test then asserts three things:
+     the attempt returns a gap on `d`, not an error; `d` is not failed; and the
+     retry evaluates `(d/f)`. As built, the attempt fails with
+     `module 'd' has no member 'f'`, so the row is red.
+  2. *Genuine absence.* `d` has published without `g` before the attempt.
+     `(d/g)` is refused with "has no member 'g'" on the first attempt. The
+     row has a second leg: the hook publishes `d` without `g`. The first
+     attempt then gaps, and its retry refuses. This rejects an implementation
+     that always retries, which would never end.
+  3. *Pool referrer.* Row G1 with a pool module as the referrer. The referrer
+     is requeued, not failed, and reaches `Done`. As built, the referrer fails,
+     so the row is red.
+  4. *`/type`.* The hook publishes `d` during `/type`'s check of `(d/f)`. The
+     answer is the not-loaded error, not "has no member". As built, the answer
+     is "has no member", so the row is red.
+
+  The verdict's signature, not a row, covers the macro checkpoint. Review
+  rejects any gap site that calls `fq_module_is_loaded` directly.
+- **What `qa` re-reads.** Rows G1 to G4 red, then green. Closure follows
+  §17.2's own measurement: five untraced rounds of the pair stress, 42,000
+  restarts, with no refusal of any text. §17.2's second refutation clause,
+  "`p.b` restored and not compiled", does not refute this mechanism, because
+  a restore can install and publish inside the window. Only its first clause
+  refutes it: `p.b` published before the turn's typecheck began.
+- **Assurance.** *Structural* once built: no gap is decided without an
+  observation. *Measured* by rows G1 to G4. *Asserted, with a falsifier*, as
+  for 1090: the publisher writes the live table before it marks publication.
+  A reading that shows the reverse order falsifies it.
 
 ### 6.4 `notify_*` cadence
 
@@ -1155,14 +1419,16 @@ driven by `process_form/macro_resolution.rs::try_expand_sexp`) keeps these rules
   calling module, not the home.
 - **Recognition never compiles from source.** A macro's clauses compile when its
   checkpoint publishes (`s117-conformance-recovery.md` §2.1). The cluster
-  recogniser has one side effect: when the home module was restored from cache
-  and its object is not yet loaded, it asks the scheduler for that load's
-  claim ([one load entry](#71-cache-hit-flow-inside-register_module)). It runs
-  the load when it holds the claim. While the load is held or claimed
-  elsewhere it waits and asks again, and it proceeds once the object is
-  loaded or the module has failed. `/expand` has no side effect. If a recognised clause is still not in memory,
-  execution fails with an aborted-expansion diagnostic. It is never skipped
-  silently.
+  recogniser has one side effect. Before a clause runs, the recogniser asks
+  the scheduler for the cached-object load of every module the clause can
+  reach: the home module and its reference edges, transitively. It runs
+  each load it is granted, and waits while a load is held or claimed
+  elsewhere. It refuses the expansion when a reached load has failed
+  ([§7.1, *Load before clause execution*](#71-cache-hit-flow-inside-register_module);
+  `SymbolTableMacroResolver::settle_clause_reach` in
+  `process_form/macro_resolution.rs`). `/expand` has no side effect. If a
+  recognised clause is still not in memory, execution fails with an
+  aborted-expansion diagnostic. It is never skipped silently.
 - **Borrow scope.** The recogniser borrows only the committed tables and the
   resolution scope. It drops before the expanded form is built and checked, and
   never holds check state or staging.
@@ -1530,7 +1796,7 @@ a pool cluster fails its module, and a rebuild fails and locks it.
     declarations. Without the refusal, a member that a follow-on rebuilt after
     a refused cycle member compiled against that member's failed table,
     although a restart fails it. QA measured this with `a` and `b` on a
-    qualified cycle (2026-09-30, `.local/s122-helper-followon-qa-scratch/`).
+    qualified cycle (2026-09-30).
   - An unsettled member's standing is pre-plan, so it is skipped here as in
     the walk. Otherwise a module saved together with the repair of its failed
     dependency would be refused before that repair runs.
@@ -1864,12 +2130,18 @@ parent restored from cache too (§7.5).
   declared children are enrolled, and the enrolment discards a child that
   misses. A reader of the parent's completion then runs before the child
   publishes. Two faces:
-  - a child that misses while the parent's key matches: its `.o` is absent,
-    the decoder refuses a sidecar, or a platform or trait home is
-    unrestorable. A child with no stored `.meta` already makes the parent
-    miss (§7.6.3, *Validating*, rule 3);
+  - a child that misses while the parent's key matches. The parent's key
+    for the child now carries the child's restore verdict
+    ([§7.6.5](#765-a-regenerated-modules-key-r-meta-span), *A member that
+    will not restore*). An absent `.o`, a refused sidecar and a missing
+    `.meta` therefore make the parent miss with the child. The routes that
+    remain are §7.6.5's *Residual*: the trait-home preparation, the platform
+    re-resolution, and a source edit between the two queries. Rule 1 of
+    §7.6.3 opens no deterministic route for a child of this shape (§7.6.3,
+    *Tables that have not published*);
   - the interval inside one restore between the parent's registration and
-    the enrolment of a child that hits.
+    the enrolment of a child that hits. Every warm restore of a parent with
+    declared children reaches it.
 - **Observed** (`design`, 2026-11-18, the debug build at `9580856a`). `P.cl`
   declares `(deftrait Tr (tr [self] Int))` and `(mod c)`; `P/c.cl` imports
   `super`'s `Tr` and implements it for `Int` with result 7; the entry imports
@@ -2000,10 +2272,15 @@ parent restored from cache too (§7.5).
   `a_failed_walk_fails_a_restored_module_without_declared_children`
   (`src/scheduler/tests.rs`); it replaces the row that pinned such a module
   terminal at registration.
-- **Cells for `qa` to allocate:** the observation above in `--run`, `--link`
-  and the REPL, with its two controls (cold; both of the child's files
-  removed). Turn green: those legs. Stay green: the REPRO-1081 cells, the
-  partial-cache legs `test` already ran, and
+- **End-to-end cells.** The observation above runs in `--run`, `--link`
+  and the REPL as `tests/cache.rs::s124_restored_parent_child_object_removed_run`
+  and its `_link` and `_repl` twins,
+  with its two controls (cold; both of the child's files removed). Under
+  §7.6.5's rule the removed child object makes `P` miss, so these cells no
+  longer reach face 1. They witness §7.6.5's missing-object face for a
+  declared child, and the module rows above are the race's guard
+  ([S126 evidence §26.8](../../tests/plan/s126-evidence-delta.md#268-addendum-the-restore-verdict-read-in-one-full-run-2026-12-02)).
+  Stay green: the REPRO-1081 cells, the partial-cache legs, and
   `tests/test_runner.rs::run_neg_refuses_discover_tests_reference_restored_from_cache`.
 - **Falsifier.** `CRANELISP_SCHEDULER_TRACE` shows a restored parent turning
   terminal before a declared child, a completion reader of a restored parent
@@ -2174,8 +2451,7 @@ the turn's staged edges and owed lookups, never its earlier generations.
     negative. With `w` compiled, both install as before and record nothing.
     It is GREEN before and after.
   - With the fail-fast planted absent, the positive row is RED on all four
-    legs and the negative stays GREEN (`dev`'s report,
-    `.local/s122-helper-followon-dev-result.md`).
+    legs and the negative stays GREEN (`dev`'s report).
 - Failed dependency, built at `f95f0a3a` as
   `worker::tests::failed_dependency_refusal::*`:
   - A rebuild of `M` whose staged callee is in `w`, while `w` stands `Failed`
@@ -2263,13 +2539,11 @@ remedy the spec names.
   2026-09-30 on the delivered binary (`b3015064…`), with `x.cl` holding
   `(import [prelude []])` and the prelude importing `x`: `/mod x` then
   `(defn k [] 2)` is refused as `x -> prelude -> x`, and a save of either
-  file fails, ordering the prelude before `x` (probes N2–N4 in
-  `.local/s122-reload-tails-design-probe/`). The same misreading reaches a
+  file fails, ordering the prelude before `x` (probes N2–N4). The same misreading reaches a
   fresh load in every mode: a prelude that imports a null-importing helper
   and publishes a definition is refused as `prelude -> mymod -> prelude` by
   the publication check at its own cluster, while an import-only prelude
-  publishes nothing and passes (face C, `test`'s probe of 2026-09-30,
-  `.local/s122-prelude-ruling-test-result.md`). The publication check reads
+  publishes nothing and passes (face C, `test`'s probe of 2026-09-30). The publication check reads
   the reload predicate, so this correction removes face C with no further
   site. The cache-validity edge set keeps null imports
   ([§7.6](#76-dependency-record-and-validity)); over-invalidation there is
@@ -2892,16 +3166,22 @@ restored module's own imports, so cached and fresh modules mix in any combinatio
 
 ```text
 register dependency M:
+  if M has a table and is published:  satisfied
+  if M is registered (claimed elsewhere, or tabled and unpublished):  in flight
   if try_cache_hit_load(M):           # valid record (§7.6), .meta.json (+ .o unless generic-only)
-    install M's decoded table
-    re-resolve M's platform declarations
-    register M with the scheduler as typechecked-from-cache, its object load held
-    recurse into M's imports, re-export targets and callee modules (§7.6.1);
-      never its lookup dependencies (§7.6.2)
+    claim M                           # lost: in flight
+    re-resolve M's platform declarations   # failed: miss, the claim passes to the fresh load
+    install M's decoded table into a vacant entry
+    publish M as typechecked-from-cache; the claim becomes M's restore,
+      which owns M's held object load and M's end
+    walk M's reference edges (§7.6.1), never its lookup dependencies (§7.6.2):
+      each is installed, restored, registered fresh, or claimed elsewhere
+      and waited on until its table exists
     enrol M's written trait impls and declared children
-    release M's object load            # on every exit path of the restore
+    end M's restore with the walk's result, then release M's object load
+                                      # unwinding ends it as failed, then releases
   else:
-    register M for a fresh typecheck
+    claim M and register it for a fresh typecheck
 
 LoadObject(M) — run only by the holder of M's claim; claimable once M's load
 is released, unclaimed and M has not failed:
@@ -2927,19 +3207,23 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
   registration, because that registration releases waiters that read it.
 - **Restore before load.** The restorer holds `M`'s object load from `M`'s
   registration until `M`'s restore returns.
-  - The walk restores every cache-hit dependency synchronously, so every table
-    that `M.o` references through a walked edge exists when the hold releases.
-  - The hold is scoped to the restore: every exit path releases it, including a
-    failed dependency registration. A table still missing then fails `M`'s load
-    loudly (*No swallowed failures*, below).
-  - The walk borrows the hold, so the hold cannot be released before the walk
-    returns. Binding it to an unused name would make that ordering depend on
-    the binding's spelling.
+  - Every table that `M.o` references through a walked edge exists when the
+    hold releases. The walk restores a cache-hit dependency and creates a
+    fresh one's table synchronously, and waits for the table of one claimed
+    elsewhere (*One claim per load*, *The walk waits for a claimed table*).
+  - The hold is scoped to the restore: every exit path releases it. A walk
+    that cannot obtain a referenced table fails `M` before the hold releases,
+    so `M`'s load is never claimed against a missing table.
+  - The walk borrows the restore, so the hold cannot be released before the
+    walk returns. Binding it to an unused name would make that ordering depend
+    on the binding's spelling.
   - Typecheck readiness keeps its position. Registration still releases
     signature waiters at once, and every reader sees the same scheduler state as
     before; only the load is deferred.
-  - The walk never processes a cluster or waits on another module, so a hold
-    always ends when its restorer's synchronous walk returns.
+  - The walk never processes a cluster or waits on another module's
+    typecheck. Its one wait is for a claimed dependency's table, which ends
+    with a claimant section that itself never waits, so a hold always ends
+    when its restorer's walk returns.
   - RR-1 face (i) was the unheld form: a worker claimed `a.o` between `a`'s
     registration and the walk's installation of its callee `c`
     (`tests/plan/s122-evidence-delta.md`
@@ -2982,8 +3266,9 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
   face (ii)
   ([QA attribution](../../tests/plan/s122-evidence-delta.md#rr-1-face-ii--attribution-and-readiness-correction-evidence-2026-09-27)).
   - Before the REPL runs compiled code, it waits until no cached-object load
-    is held, claimable or claimed. At shutdown it returns an outstanding load
-    as incomplete, never as readiness. The steps that run code are an expression
+    is held, claimable or claimed and, since row DQ-2, until no load at all
+    is in flight (*No load in flight*, below). At shutdown it returns an
+    outstanding load as incomplete, never as readiness. The steps that run code are an expression
     turn's execution, the `/run-tests` and `/run-all-tests` commands, and
     `--test`'s `run_tests` ([test runner §6.1](test-runner.md#61-prepare)). For
     the test runner, the wait precedes test discovery; an eligible test whose
@@ -3006,7 +3291,7 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
   - The wait holds no symbol-table guard and no REPL check-state lock, because
     the loads it waits for take them.
   - `--run` already waits for every module before executing, which is
-    stronger. The linked stub links statically and needs no wait. REPL and
+    stronger: it also refuses on any failed module. The linked stub links statically and needs no wait. REPL and
     `--run` thus share one condition: no code runs before every cached load
     it could reach has ended (Principle 11).
   - Coverage by cache-hit entry. Every entry calls `try_cache_hit_load`, which
@@ -3026,18 +3311,10 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
     | Walk-nested restore (`cache_restore::register_cached_dependency`) | covered | covered |
     | Trait-home restore (`cache_restore::prepare_cached_trait_homes`) | covered | covered |
 
-  - **Not covered (open residuals).** None is observed.
-    - *Fresh work still in flight.* The wait does not cover a fresh module
-      that a restore walk registered after a cache miss and that no turn has
-      waited for. This is the execution half of the fresh-dependency residual
-      below, and its falsifier covers it.
-    - *Installed but not yet registered.* `try_cache_hit_load` installs a
-      table before it registers the module. A second restorer of the same
-      module in that window treats the table as satisfied (*Concurrent
-      discovery is idempotent*, below). A turn could then execute before the
-      first restorer registers the load. Falsifier: a face (ii) session on
-      the corrected build whose module trace shows that module restored by a
-      pool worker during the turn.
+  - **Not covered (open residuals).** The former *fresh
+    work still in flight* residual, a fresh module a restore walk registered
+    after a cache miss, is closed by row DQ-2: the wait now covers every
+    module in a typecheck pool.
     - *Forgotten failed load.* Every failed-module reset (after a failed
       dependency wait, a failed code turn, or a failed load's
       record at startup or for `/mod`) also resets a failed cached load, but it leaves the
@@ -3046,13 +3323,308 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
       unfilled slot. This predates RR-1. Falsifier: force a cached load
       failure, trigger a failing dependency wait, such as an import of a fresh
       module that imports the failed one, then call into the failed module.
-    - *Macro clause execution.* The recogniser loads only the macro's home
-      module. A clause that calls a function in another restored module with
-      an outstanding load is outside this wait, and a pool worker cannot use
-      it without claiming loads itself. Trigger: an aborted expansion or a
-      crash in a clause that calls into another restored module.
+    - *Macro clause execution* is outside this wait, because a clause runs
+      inside a typecheck. It was observed as R-MACRO-WARM and moved out of
+      this list: it is covered below (*Load before clause execution*).
     - *Claim and re-registration* moved out of this list: it is designed
       below (*A claim ends inside its registration*).
+- **No load in flight (row DQ-2; built S126 Phase 5 Wave 3; `qa` accepted,
+  [S126 evidence delta §23](../../tests/plan/s126-evidence-delta.md#23-row-dq-2-adequacy-and-r24-property-4-2026-12-02)).**
+  The execution wait covers every load that can still run compiled code, not
+  only cached loads
+  ([interfaces, row DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1),
+  *Row DQ-2*).
+  - *Why.* A turn that names an unloaded module waits for it only to
+    declaration readiness, so, with a cached-only wait, it could execute
+    while a priority worker compiled the module's declared children and ran
+    their macro clauses
+    ([io integration §3](io-integration.md#3-open-gaps)). A load an earlier
+    turn left compiling overlapped the same way. That broke the program
+    driver's second caller obligation, that no other host thread runs
+    compiled code during a call
+    ([io integration §1.3](io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call)).
+    `--run` and REPL startup run code only after every load has settled; the
+    REPL now matches them
+    ([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md)).
+  - *In flight.* A registered module is in flight while it sits in a
+    typecheck pool, queued, worked or blocked: `TypecheckFirst`,
+    `TypecheckNext`, `TypecheckWorking` or `TypecheckBlocked`. That covers a published parent
+    driving its declared children, a restored parent awaiting its children,
+    a blocked module and a queued one. A module in `TypecheckDone`,
+    `Complete` or `Failed` runs no more clauses for its generation: a fresh
+    module notifies in-memory completion before it turns terminal, and a
+    failure ends its attempt. The pool is the one classification; it needs no
+    second flag
+    ([Principle 07](../arch/principles/07-single-source-of-truth.md)). The
+    classifier, `ModulePool::is_in_flight`, matches every pool explicitly, so
+    a pool added later must be classified before the scheduler compiles.
+  - *The wait* (`CompileScheduler::wait_execution_ready`). Under the
+    scheduler lock it reads every module. A failed cached load anywhere
+    refuses the step, checked before anything in flight is waited for.
+    Otherwise the wait returns readiness when no cached load is outstanding
+    and no module is in flight, and parks on `completion` while either
+    remains. At shutdown an in-flight module returns as incomplete, as an
+    outstanding cached load does.
+  - *Which turns are refused did not change.* The wait refuses for one
+    reason, a failed cached load, read by the classification above. A fresh
+    module that fails before or during the wait is settled, not a refusal;
+    whatever reported it before row DQ-2 reports it unchanged. Waiting longer
+    can make the wait observe a cached load that fails during it. With the
+    cached-only wait a turn could pass that load's failure in a race, and the
+    next code-running step would then be refused. The rule and its report
+    are unchanged; only the race went. A turn refused in the widened wait is
+    one the cached-only rule refused in some interleaving, so the change
+    needed no ruling from `spec`.
+  - *The wait cannot deadlock.* Three facts carry it.
+    - The REPL module is never in flight. The eval thread drives it without
+      moving it out of its terminal pool (Invariant SW,
+      [signature-body prepass](signature-body-prepass.md#invariant-sw--single-writer-single-orchestrator-per-module)),
+      so the wait never waits on the module the turn publishes into. A load
+      that waits on the REPL module through a whole-module edge is requeued
+      at once, because a terminal module is ready for declaration
+      (`block_for_typecheck`). A load that needs a name the turn has not
+      published gets an unresolved name, not a wait.
+    - No module in flight is driven by the eval thread
+      (`register_dep_for_eval`). A queued or working module is driven by the
+      priority pool. A module in `TypecheckBlocked`, a restored parent
+      awaiting its children included, holds no worker: the sweep that runs
+      when the module it waits on turns terminal or fails releases it,
+      requeueing it or advancing the restored parent. The eval thread holds
+      no symbol-table guard or check-state lock at the wait. The
+      pool and the sweep together therefore drain each load to a terminal
+      pool or `Failed`: a wait edge
+      ends at a terminal module (requeued), at a failed one (fails fast) or
+      on a cycle (detected and failed). REPL startup's whole-world wait
+      already relies on this.
+    - Every transition out of an in-flight pool wakes `completion`: the
+      typecheck-done sweep, a failure, a completion and a restored parent's
+      advance notify it. A transition that did not would leave the wait
+      parked; rows E1 to E4 below park the wait first, so they detect a lost
+      wakeup.
+
+    The wait is bounded by the longest compile in flight. A macro clause that
+    never returns holds the turn, as it holds REPL startup and `--run`.
+  - *Cost.* A turn that loads a module with declared children returns after
+    those children load. `/time` and `/mem` include that wait, because their
+    windows contain the turn's evaluation; the `/mem` window then closes on
+    a settled state. A turn may also wait for a load an earlier turn left
+    compiling.
+  - *Not chosen.*
+    - Waiting for every module in memory, as REPL startup does. Its failure
+      report returns any `Failed` module, which would refuse every code turn
+      while any module stands failed, and so would change which turns are
+      refused.
+    - Raising the turn's dependency wait to in-memory completion. It covers
+      only the loads the turn itself names, not one an earlier turn left
+      compiling or a restore walk registered, and it would need a second
+      wait at each dependency site rather than one at the execution point.
+    - Narrowing the driver's postcondition to the call's own tasks. `arch`
+      declined it with the row.
+  - *As built*, all in the root crate, which has no baseline; no item was
+    added to or removed from any crate's public surface, and no schema or ABI
+    changed. `src/scheduler.rs` holds the wait,
+    `pub fn wait_execution_ready(&self) -> Result<ExecutionReadiness,
+    SchedulerError>` (formerly `wait_cached_loads_settled`, cached loads
+    only), and the crate-private classifier `ModulePool::is_in_flight`.
+    `ExecutionReadiness` has a private field, and the wait's ready arm is its
+    one constructor. The production callers are
+    `src/eval.rs::codegen_and_execute` and
+    `src/session_v4/test_runner/run.rs::run_tests`; the consumers of the
+    value are `pipeline::execute_compiled_expr`, which takes it by value, and
+    the test runner's `prepare`, which borrows it. The test callers in
+    `src/scheduler/tests.rs` and in the test module of
+    `src/process_form/cache_restore.rs` assert the widened meaning.
+  - *Evidence* (allocated by `qa`, accepted in
+    [S126 evidence delta §23](../../tests/plan/s126-evidence-delta.md#23-row-dq-2-adequacy-and-r24-property-4-2026-12-02)).
+    The module rows are in `src/scheduler/tests.rs` and park the wait on its
+    own thread, confirming the park by a test-only counter before the
+    transition:
+    - E1. A fresh module in a queued pool parks the wait, which returns once
+      the module turns terminal. Red before row DQ-2: the wait returned at
+      once.
+    - E2. A parent whose generation has published, driving a declared child
+      in flight, parks the wait until both are terminal. This is the
+      refuted path's scheduler shape. Red before row DQ-2.
+    - E3. A module blocked on another in-flight module parks the wait until
+      both are terminal. Red before row DQ-2.
+    - E4. A fresh module that fails while the wait is parked lets it return
+      readiness, not a refusal. Its detection proof is a planted wait that
+      refuses on any `Failed` module, which turns it red. The cached-load
+      refusal rows stay green.
+    - E5. A module in `TypecheckDone` whose in-memory completion is unset,
+      with no cached load, does not park the wait. A planted whole-world
+      in-memory wait turns it red. This is the deadlock leg: a terminal
+      module, such as the REPL's, is never waited on.
+    - E6. At shutdown, a module in flight returns incomplete. Red before row
+      DQ-2.
+    - S1, the session-tier row (`src/eval/execution_wait_tests.rs`): a turn
+      that names an unloaded `p` declaring `(mod c)`, with `c`'s compile held
+      open by a test hook, does not reach `execute_compiled_expr` until `c`
+      is terminal. Red before row DQ-2.
+    - End to end, `qa`'s cell
+      `s126_declared_child_macro_mem_is_settled_before_code_turn_returns`
+      (`tests/repl_load_quiescence.rs`), a REPL turn naming a module whose
+      declared child's macro clause sparks, was red 10 of 10 before row DQ-2
+      and is green on it. The REPL cells of §6.11's row 1, where a child
+      imports `super`, stay green as the deadlock regression in a real
+      session.
+    - With these rows, safety register R24 property 4 is `unconstructable`
+      at the execution point for the REPL and the test child
+      ([safety invariants](../arch/safety-invariants.md), R24). That the wait
+      suffices stays asserted, with
+      [io integration §1.3](io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call)'s
+      falsifiers.
+- **Load before clause execution (R-MACRO-WARM; designed 2026-12-03; built
+  in S126 Phase 5, uncommitted; `review` pending).** A macro clause is
+  compiled code that runs during a typecheck, so the execution wait cannot
+  cover it. Before the cluster recogniser runs a clause, it claims or
+  awaits the cached-object load of every module the clause can reach
+  (§6.8). `SymbolTableMacroResolver::recognize` calls `settle_clause_reach`
+  once it has recognised a macro, and `settle_cached_load` settles one
+  module (`src/process_form/macro_resolution.rs`).
+  - *Why.* A clause restored in `c` called `p/f` through a slot that still
+    held 0, because the recogniser awaited only `c`'s load. Every warm launch
+    crashed the compiler; cold and `--no-cache` runs exit correctly
+    ([S126 evidence delta §27.8](../../tests/plan/s126-evidence-delta.md#278-addendum-the-returns-r-macro-warms-attribution-and-the-checkpoint-list-2026-12-03)).
+    A fresh home has the same gap: a clause compiled at a fresh `c`'s
+    checkpoint can call a restored `p` whose load has not run.
+  - *The reach.* The reach starts at the macro's home module and adds the
+    reference edges of each module it reaches, transitively
+    ([§7.6.4](#764-reference-edges-and-the-covered-trace-set-row-b10)'s
+    one enumerator, read from the live table; Principle 07). The restore
+    walk relies on the same edges to install the tables an object links
+    against. Each module is visited once, so a module cycle ends the walk.
+    The edges of a fresh module are followed too, because fresh code can
+    call restored code. The expanding module itself is never asked for a
+    claim, because it is fresh.
+  - *Order.* A module's load is settled before its edges are read. A module
+    still held is inside its restore walk, which may not yet have
+    registered its own edges.
+  - *Each module's answer.*
+    - *Loaded:* continue.
+    - *Claimed:* load it on this thread and complete the claim before
+      asking about the next module. The recogniser never holds two claims,
+      and never waits while holding one.
+    - *Pending:* wait, then ask again. This is the existing claim-or-await,
+      unchanged.
+    - *No cached load:* the module is fresh or installed by the session.
+      There is no load to wait for, so continue.
+    - *Refused:* the load failed, or the scheduler is shutting down. The
+      expansion fails with the aborted-expansion diagnostic, naming the
+      module and its load failure, and the clause does not run (*No
+      swallowed failures*).
+
+    The scheduler's answer, `CachedLoadAnswer` in `src/scheduler.rs`,
+    carries *no cached load* (`NoCachedLoad`) and *refused* (`Refused`,
+    with the scheduler's error naming the module) as separate variants;
+    the split is interior. `claim_or_await_cached_load` does the waiting,
+    so it never answers *pending* to the walk. The home module is the
+    first module of the reach and follows the same rule; it replaced the
+    recogniser's former gate on its home's clause code alone. A clause
+    still missing after the walk fails as before.
+  - *Fast path.* When the scheduler reports no cached load outstanding or
+    failed (`has_unsettled_cached_load`), there is nothing to wait for and
+    the walk is skipped. The check reads the same classification as the
+    claim and the execution wait, not a second flag.
+  - *Guards.* No symbol-table guard is held across a claim request, a wait
+    or a load, because a load writes the tables. This is the borrow rule
+    the home's load already keeps (§6.8, *Borrow scope*).
+  - *Why it cannot deadlock.* Four facts carry it.
+    - The recogniser holds nothing that a load or a restore waits for.
+      A hold is scoped to a restore call, and a restore walk never expands
+      a macro, so no hold is open on the expanding thread. A registration
+      claim ends before its module's typecheck. A cached-load claim is held
+      only while this thread runs its load, which waits on nothing. No
+      table guard is held.
+    - Every wait is for a hold or for another thread's claim. A hold ends
+      when its restorer's walk returns. That walk never waits on a cached
+      load, a typecheck or an expansion; its one wait is for a claimed
+      table, and that claimant section never waits. A claim ends when its
+      load returns. No wait therefore points at an expanding thread, and no
+      wait cycle forms, however many modules the reach holds and whatever
+      cycles the module graph contains.
+    - The walk never waits for a module's typecheck or in-memory
+      completion. A fresh module in the reach may itself be expanding a
+      macro homed in the reach, which is the deadlock *Fresh dependency of
+      a restored module* names.
+    - Each wait is bounded as the existing claim's wait is, and the reach is
+      finite and visited once.
+  - *Not chosen.*
+    - The home's load only: this is the defect.
+    - The home's direct edges only: this misses `p/f` calling `q/g`.
+    - The execution wait. Its in-flight set includes the worker's own
+      module, and it waits on claimable loads without claiming them, so
+      parked workers would starve the ladder.
+    - Claiming or awaiting every outstanding cached load in the session.
+      It is complete without the enumerator. But a refusal could not be
+      scoped to the reach, so one failed load would refuse every expansion,
+      including definition turns that never touch it. This is the
+      extension to take if the enumerator's completeness is refuted.
+    - Taking the reach from the GOT bases the backend linker bound for each
+      object. This is exact for objects, but it needs a cross-crate item,
+      and the enumerator already carries the fact.
+  - *Residuals.*
+    - *A fresh module in the reach whose code is not yet compiled.* The
+      slot-layout key makes this rare, because a module whose dependency
+      will build fresh misses (*Fresh dependency of a restored module*).
+      It remains for a dependency already being built in the session, such
+      as a reloaded one. Trigger: an aborted expansion, or a null-slot
+      fault in a clause frame, after a reload of a module that a restored
+      macro's clause calls.
+    - *Forgotten failed load* (above) also reaches a clause.
+  - *Evidence, in the module rows, written red first by `dev`(`src/`) and
+    reported green with the fix.* They sit
+    beside the `recognize` rows in `src/process_form/tests.rs` and drive
+    the production walk, not a copy. A referenced load is held outstanding
+    by having the test take its claim. The recogniser runs on its own
+    thread, and the test confirms it parked with
+    `await_claim_waits_parked` before completing that claim.
+    1. `recognize_awaits_a_referenced_restored_load`: `c`'s macro reaches
+       `p`, and `p` is registered from cache with its claim held by the
+       test. `recognize` parks until the test completes the claim as loaded,
+       and then returns the macro. Before the fix it returned without
+       parking, so the park check failed within its bound and did not hang.
+       This was the first red.
+    2. `recognize_awaits_a_transitively_referenced_restored_load`: the
+       reach is `c` to `p` to `q`, `p` is loaded, and `q`'s claim is held.
+       `recognize` parks on `q`. Red before the fix.
+    3. `recognize_refuses_a_clause_whose_reach_failed_to_load`: `p`'s
+       cached load has failed. `recognize` returns the aborted-expansion
+       error naming `p`. Before the fix it returned the macro.
+    4. The negative leg, `recognize_does_not_wait_on_a_settled_or_fresh_reach`:
+       every reached module is loaded or fresh. `recognize` returns without
+       parking, and the parked count stays 0.
+
+    Detection proofs, planted by `dev` and then reverted, each detected: a
+    walk of the home only turns row 1 red; a walk of the direct edges only
+    turns row 2 red; and a walk that treats *no cached load* as pending
+    turns row 4 red within its bound.
+  - *Evidence, end to end.* `tests/cache.rs::s126_macro_warm_cross_module_expansion`
+    and its transitive twin,
+    `s126_macro_warm_transitive_cross_module_expansion`, were red before the
+    fix and `dev` reports both green with it. In the
+    twin, `q.cl` defines `g`, `p.cl` imports `q` and defines `f` by calling
+    `g`, `c`'s clause is `(SexpInt (p/f 1))`, and `app` is unchanged. The
+    cold run and the `--no-cache` run exit 42. The warm run reports cache
+    hits for `c`, `p` and `q` and exits 42. Before acceptance, the twin is
+    run against the direct-edges plant, and it must be red there. If it is
+    not, `q`'s load ended first and the twin does not measure transitivity.
+    The R-MACRO-WARM cells cite this section.
+  - *Assurance.*
+    - *Structural:* only the scheduler grants claims, as for every load.
+    - *Measured:* rows 1 to 4, with their plants, and the two end-to-end
+      cells.
+    - *Asserted, with a named falsifier:* the enumerator's completeness for
+      code a clause can reach (§7.6.1). It is falsified by a null-PC fault
+      in a clause frame (`expand_scoped` into `invoke_clause`) on a warm
+      launch, with every module in the enumerated reach loaded. Shapes the
+      cells do not cover are where to look first: a trait method's
+      implementing module, a function value, and a monomorphic instance
+      placed in a caller's object.
+    - *Asserted, with a named falsifier:* a restore walk never expands, so
+      no expanding thread holds a hold. It is falsified by a recogniser
+      parked on a hold its own thread holds. That would show as a hung row,
+      or as a module trace in which one thread both restores and expands.
 - **A claim ends inside its registration (designed S124, ACT-0994; not in
   source and not scheduled: deferred past S124 by the user).** Import turns
   do not wait for cached loads, so today a watcher reload can re-register a
@@ -3093,24 +3665,295 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
     once. Negative legs: a fresh registration and a module whose load has
     ended settle at once. Neither row shows that a real session reaches the
     window.
-- **Fresh dependency of a restored module (open residual).** When the walk
-  registers a dependency fresh because its cache entry misses, that
-  dependency's table need not exist when the hold releases. `M`'s load can then
-  fail with an unresolved GOT symbol although the program is valid. `M.o` also
-  embeds slot indices from the build that wrote it, and nothing yet shows that
-  a fresh rebuild of unchanged source assigns the same ones. The slot half
-  closes with the slot-layout key
+- **Fresh dependency of a restored module.** `M.o` embeds slot indices from
+  the build that wrote it, and nothing shows that a fresh rebuild of unchanged
+  source assigns the same ones. The slot-layout key closes that
   ([§7.6.3](#763-slot-layout-identity-act-1052)): a dependency that will be
-  built fresh has no layout to match, so `M` misses. The table-existence half
-  stays open.
-  - Not observed. Falsifier: after a cold run, delete only `c`'s cache entry,
-    then restore `a` warm in the REPL and under `--run`, and compare with
-    `--no-cache`.
-  - Holding the load until such a dependency leaves typecheck is not designed:
-    it deadlocks when that dependency expands a macro homed in `M`.
-- **Concurrent discovery is idempotent.** A dependency whose table is already
-  installed, by a concurrent restore or the prelude preload, is satisfied
-  without a re-read.
+  built fresh has no layout to match, so `M` misses. A dependency already
+  being built has its live table's layout. One not yet loaded is keyed by
+  its stored `.meta` only if its own restore verdict holds
+  ([§7.6.5](#765-a-regenerated-modules-key-r-meta-span), *A member that will
+  not restore*). Before that rule, a stored `.meta` whose module then
+  missed was taken as the layout (condition 33). The table half is closed
+  by the claim: a fresh load creates its table before its claim ends, and the
+  walk waits for a claim's end, not for the dependency's typecheck
+  (*The walk waits for a claimed table*). Holding the load until such a
+  dependency leaves typecheck stays undesigned: it deadlocks when that
+  dependency expands a macro homed in `M`.
+  - Falsifier for both halves: after a cold run, delete only `c`'s cache
+    entry, then restore `a` warm in the REPL and under `--run`, and compare
+    with `--no-cache`.
+- **One claim per load (S126 intake, designed 2026-12-01; built in S126
+  Wave 2; its three review findings designed 2026-12-02 and not yet in
+  source).**
+  A module is loaded by exactly one claimant, and the claim precedes every
+  table for it. This replaces the earlier assertion that concurrent discovery
+  is idempotent, which the S126 restart fault refutes
+  ([QA intake](../../tests/plan/s126-evidence-delta.md#163-intake-a-call-through-an-unset-slot-on-a-restarted-repl)).
+  - *The fault, read from a checkpoint core* (`fail-1-153` of `qa`'s pair
+    stress, `cfb2eae1`). The `(p.b/bf)` turn's JIT binds
+    `__cranelisp_got_p_db` to a live, allocated, all-null slab in the
+    eval thread's heap. No code for `bf` exists anywhere in the image, the one
+    priority worker is parked for want of work and the nice worker is parked.
+    Nothing will ever fill the slot, so the fault is not a turn released
+    before an in-progress publication, and qa's provisional mechanism is
+    refuted. The eval thread's heap also holds the path of `p/b.o`, and that
+    pair's cache holds a valid `p.b` entry and a stale `p.a` entry, so in
+    that pair `p.b` was the restored child.
+  - *Mechanism, placed by reading.* A restore is three separate steps with no
+    claim: `cache_restore.rs::try_cache_hit_load` tests
+    `symbol_tables.contains_key`, then `install_cached_table` inserts
+    unconditionally (`cranelisp_types::install_module`, which replaces a live
+    table), then `register_module_cached` registers, and returns no hold when
+    the module is already registered (`scheduler.rs`, its idempotency guard).
+    Two restorers, or a restore of a module already registered, therefore
+    leave standing a table whose slots are allocated with null words and
+    whose load nobody holds. The execution wait finds nothing outstanding
+    and the turn runs. Each face follows:
+    - *Zero word:* the standing table's unloaded slot.
+    - *Non-zero word:* the replacing insert drops the earlier table and frees
+      its 8 KiB slab while a JIT built before the replacement still names it.
+      glibc writes free-list links into a freed chunk's first words, which
+      point into `main_arena` (a C-library data page) or at another heap
+      chunk, as the 20 cores show. This is the same cause, not a second one.
+    - *`in-memory codegen incomplete for 'p.b'`:* the eval thread drives
+      `p.b` between another thread's table install and its registration. The
+      table is visible, so the drive waits as for a module in flight, and the
+      scheduler, which has no entry, answers `InmemIncomplete`. A fresh load
+      has the same window: `register_dep` creates the table before
+      `register_module`.
+  - *Not placed: the second route.* Which thread restores or registers `p.b`
+    beside the turn's own drive is not read from source. The observation that
+    places it: rerun the pair stress with `CRANELISP_MODULE_TRACE=1` and the
+    thread name on each `cache hit (.meta valid) for` and registration line;
+    a failing pair shows the two `p.b` loads and their threads. The repair
+    below does not depend on the answer.
+  - *Why one child misses on the first restart.* Each child's manifest entry
+    is written when its object pass ends. The child that finishes while `p`
+    is still waiting on its children is deferred and re-recorded at shutdown
+    against the saved `p`; the one written after `p` settles records `p`
+    before the turn's `(defn fresh)` and save, so it misses next start. The
+    order varies, so either child can miss: qa's traced pair missed `p.b`,
+    the failing pair above missed `p.a`. The miss is safe and is not a
+    defect; it is what puts a restored and a compiled sibling into one
+    restart. A written entry whose member republishes is not re-recorded;
+    the trigger to change that is a measured start-up cost.
+  - **The claim.** Under the scheduler lock, a load registers the module as
+    claimed and unpublished, with its object load held for a restore, if and
+    only if the module is not registered. Every load route takes it before it
+    creates or installs any table for the module: restore (dependency,
+    import, export, declared child, trait home, prelude) and fresh
+    registration alike.
+    - The winner installs its table into a vacant entry only. A load never
+      replaces a live table. An occupied entry under a won claim is a
+      contradiction: the restore withdraws the claim and fails the module.
+    - The winner runs the platform re-resolution before the install, so a
+      failed re-resolution leaves no table (*A failed platform
+      re-resolution*, below, closes with it).
+    - Publication follows the install and the session environment: the
+      generation publishes and the typecheck waiters are satisfied then,
+      as now. *Table before readiness* keeps its meaning; registration no
+      longer implies readiness.
+    - The loser installs nothing and registers nothing. It answers *in
+      flight*, and the caller waits on the module through the dependency
+      edge exactly as for any module in flight. The eval drive waits to
+      publication, the execution wait then covers the winner's held load,
+      and a pool referrer is requeued by the publication. A restore walk is
+      the exception: it needs the table, not the publication (*The walk
+      waits for a claimed table*, below).
+    - A table exists only for a registered module. `register_dep_for_eval`
+      no longer seeds a table before its wait; the claimant creates it.
+    - The claimant's section from its won claim to its table performs no
+      dependency load and no wait: a restore re-resolves its platforms and
+      installs, and a fresh load reads, parses and creates its table. A
+      thread therefore never waits on a claim it holds, and every wait for a
+      claimed table is bounded by that section.
+    - A refused restore (session-environment refusal, failed walk) ends its
+      claim through the scheduler's failure path, which wakes every waiter.
+  - **Satisfied means published.** `try_cache_hit_load` answers *satisfied*
+    only for a module whose table exists and which is ready for declaration
+    (§6.11): the one predicate the Pass-0 declaration gate reads
+    (`dependency_table_is_ready`), so a restore and a declaration cannot
+    disagree on one module (Principle 07). A table for a module that is not
+    ready answers *in flight*. That covers a fresh dependency's table
+    between its claim's end and its publication, which holds no
+    definitions yet. Before this rule an importer took the existing table as
+    satisfied and `install_imports` reported a false `'name' not found in
+    module 'dep'`, the Sprint 60 Round 4 shape. Every caller already handles
+    *in flight* by waiting, so the rule adds no caller branch. A module the
+    scheduler does not track, such as `primitives`, is ready and satisfied.
+    - The rule does not cover a qualified reference's
+      `has no member` refusal
+      ([QA §17.2](../../tests/plan/s126-evidence-delta.md#172-intake-module-pb-has-no-member-bf-once)).
+      That refusal is decided before any load route is consulted, so it is
+      designed in [§6.3.2](#632-the-gap-verdict-reads-readiness-before-the-tables).
+  - **The walk waits for a claimed table.** Relocating `M.o` needs each
+    referenced table, not its publication (*Tables before link*). A walked
+    reference edge that answers *in flight* without a table is claimed by a
+    load inside its claimant section. The walk waits on the scheduler until
+    that claim ends: by publication of a restore, by a fresh load's queueing,
+    or by failure. Each of those ends after the table exists, or with no
+    table only through failure. The walk then requires the table: a
+    dependency that stands `Failed`, or has no table, fails the walk with its
+    cause, and `M` fails with it before its hold releases.
+    - *Why the walk waits rather than defer the load.* The alternative keeps
+      `M`'s load unclaimable until the scheduler sees each awaited claim end.
+      That adds a per-module awaited set that the ladder, the recogniser's
+      claim and the execution wait must all read. The wait is bounded by the
+      claimant section above, so a parked walk costs one thread for that
+      section. One wait, in one place, is the smaller mechanism
+      (Principle 06).
+    - The wait ends at the claim's end, not at the dependency's typecheck,
+      so the macro deadlock that rules out holding the load through typecheck
+      (*Fresh dependency of a restored module*, above) cannot form.
+    - The wait holds no symbol-table guard and no check-state lock, because
+      the claimant section takes table entries.
+    - An edge with a table at the walk needs no wait, whatever its readiness.
+  - **A published restore owns its end.** Publication ends the claim, so the
+    claim's drop no longer fails the module, and before this rule a panic
+    during the walk skipped `end_restore`. The module then stayed published
+    and awaiting its walk forever, and the worker's panic guard failed only
+    the module it was processing. The rule makes publication return the
+    restore's remaining obligation as one value. That value owns the
+    object-load hold and the module's end, and nothing else can end the
+    restore.
+    - The walk borrows it, and the restore ends it by value with the walk's
+      result, as `end_restore` does now. The hold is released after the
+      end, so a failing walk fails `M` before its load could become
+      claimable.
+    - Dropping it unended, including while unwinding out of the walk, fails
+      `M` with a restore-abandoned error through the scheduler's failure
+      path, then releases the hold. Every waiter wakes, `M`'s load is
+      unavailable, and the execution wait reports the failure.
+    - A nested restore inside the walk owns its own end the same way, so an
+      unwind fails each published restore on the stack, innermost first.
+    - This is the claim's ownership rule carried across publication: from
+      the won claim to the restore's end, exactly one value owns the
+      module's outcome.
+  - **Mode parity.** All three rules sit in `try_cache_hit_load` and the
+    scheduler, which the REPL, `--run` and the `--link` precompile share. The
+    linked stub restores nothing (Principle 11).
+  - **Consistency with S126 Wave 2.** The repair touches only the load
+    routes, not publication
+    ([§6.3 there](s125-binary-clean.md#63-publish_prepared_generation_with-decomposed-not-excepted)).
+    The drain
+    ([§6.2 there](s125-binary-clean.md#62-1087-the-owed-trace-recompile))
+    stays before the execution wait; a restored module is never owed, since
+    it is loaded, not planned. The claim removes the one path that replaced a
+    live table, so the canonical slab the drain's generation token and
+    install name can no longer be swapped out under them. The three
+    review-finding rules keep this: the walk's wait and the restore's owned
+    end run inside a restore, which ends before any turn's execution wait,
+    and *satisfied* changes only which load-route answer a caller waits on.
+  - **Evidence, for `dev`(`src/`), red first.** Two `#[cfg(test)]` hooks in
+    `cache_restore.rs`, in the style of §6.1's hook after the table copy:
+    *before install* (validity passed, nothing installed or claimed) and
+    *table visible* (the restorer's table is in `symbol_tables`, before the
+    restore returns). The rows sit with `cached_project` in that file's tests.
+    1. *Two restorers.* The before-install hook runs a second restore of the
+       same module on the same thread. After both return: the slab base read
+       inside the hook is the standing table's (nothing replaced it), exactly
+       one registration holds the module's load, and after the execution
+       wait the standing table's slot word for each restored callable is
+       non-null. As built, the outer restore replaces the inner table and its
+       registration returns no hold: red on the first two clauses.
+    2. *Table visible.* The table-visible hook asserts the module is
+       registered, then, after the restore returns, the eval drive of the
+       module and its declaration wait succeed. As built the module is
+       unregistered in the hook and the wait answers `InmemIncomplete`: red.
+    3. *Fresh window.* Row 2 for a fresh declared child, with the hook after
+       `register_dep`'s table creation. Red as built.
+    4. *Control.* Both hooks idle: one restore, one hold, the slot filled,
+       the wait succeeds. This separates "the loser yielded" from "no second
+       load ran".
+    Wrong implementations the rows reject: the source as it stands; a
+    vacant-only install with registration still after it (row 2); a loser
+    that falls through to a fresh registration, which seeds an empty table
+    (row 1, slot clause); a claim taken after the install (rows 1 and 2).
+    A re-check of `contains_key` just before an unconditional insert passes
+    row 1 and is still a race; review rejects it against the rule that the
+    claim is the scheduler's registration.
+  - **Evidence for the review findings, for `dev`(`src/`), red first.** Rows
+    1 to 4 stay. The fixture is a `cached_project` whose `a.o` references
+    `b` and whose `a` walks a cache-hit `c`, all three valid. Three more
+    `#[cfg(test)]` hooks sit in `cache_restore.rs`:
+    - *claimed*, thread-local, runs on a restorer after its won claim and
+      before its platform re-resolution: claimed, with no table;
+    - *walk waits*, thread-local, runs on a walker as it begins to wait for
+      a claimed dependency's table;
+    - *load released*, runs on a restorer at the moment its object-load hold
+      releases, and records, for each reference edge, whether its table
+      exists, and whether the restored module stands `Failed`.
+
+    Each row drives the interleaving through hooks and reads state, never a
+    sleep or a timeout. A row that holds a thread releases it on every
+    path, so a red row fails rather than hangs.
+    5. *Walk waits for a claimed table (finding 1).* Thread Y restores `b`
+       and parks in *claimed* until signal S. Thread X restores `a`; X's
+       *walk waits* sends S. After X returns, the test sends S again, which
+       is idempotent, and joins Y. Assert: *load released* on X recorded
+       `b`'s table present and `a` not failed, and after the execution wait
+       `a`'s slot word for each restored callable is non-null. As built,
+       the walk accepts *in flight*, *walk waits* never fires and *load
+       released* records `b`'s table absent: red.
+    6. *A failed claimant fails the walk (finding 1, failure leg).* Row 5,
+       except that Y's *claimed* panics after S, and Y catches the unwind.
+       Assert: X's restore of `a` returns an error naming `b`, `a` stands
+       `Failed`, *load released* recorded `a` failed, and a claim request
+       for `a`'s load answers *unavailable*. As built, X's restore returns
+       `Ok` and `a` is not failed: red. Row 5 is this row's negative leg.
+    7. *Satisfied means published (finding 2).* A fresh load of `b` parks in
+       *table visible*, after `register_dep` creates `b`'s table and before
+       its claim ends. From the hook, a second thread with its own
+       `ModuleCompiler` calls `try_cache_hit_load(b)` and then runs a Pass-0
+       `(import [b [g]])` for a module `d`, and the hook joins it. Assert:
+       the answer is *in flight* and the import blocks on `b`. As built the
+       answer is *satisfied* and the import fails with `'g' not found in
+       module 'b'`: red. Negative legs: once `b` publishes, the same two
+       calls answer *satisfied* and install `g`; `primitives` answers
+       *satisfied* at once.
+    8. *A walk that unwinds fails its restore (finding 3).* *Table visible*
+       panics when its module is `c`, which fires inside `a`'s walk. The test
+       catches the unwind around the restore of `a` and reads state only.
+       Assert: `a` stands `Failed` with the restore-abandoned error, a claim
+       request for `a`'s load answers *unavailable*, and `c` stands `Failed`.
+       As built `a` stays published and awaiting its walk, not `Failed`:
+       red. Row 4 is the negative leg: with no panic, `a` completes.
+
+    Wrong implementations these rows reject: a walk that still accepts
+    *in flight* (row 5); a wait that returns on a failed claim as if it
+    had a table (row 6); a readiness test added to only some callers of
+    `try_cache_hit_load`, rather than its answer (row 7); a restore whose
+    end stays a separate call after publication (row 8). Review also rejects
+    two shapes no row separates:
+    - a walk that waits for the dependency's publication or typecheck
+      instead of its claim's end, which passes row 5 but reopens the macro
+      deadlock;
+    - an unwind guard in the walk beside the published restore's own
+      ownership, which is a second owner of the module's end.
+  - **What `qa` should allocate.** Rows 1 to 8 are the deterministic
+    evidence, at the module tier. Each window lies inside one thread's
+    claimant or walk section, which a process test cannot hold open, so
+    there is no deterministic public reproduction. The pair stress is
+    corroboration, not the measurement. For the review findings it adds
+    one count: zero cached loads failed on an unresolved
+    `__cranelisp_got_*` symbol, read from the session's error output. The
+    fresh-dependency falsifier above remains the end-to-end check for a
+    restored module beside a fresh dependency. Its `--run` and REPL legs
+    carry parity.
+  - **Closure.** `qa` reruns the 8,400-pair stress at 28 workers on the
+    repaired build: zero `SIGSEGV` and zero `(p.b/bf)` refusals, against 129
+    and 11 at the checkpoint. *Refuted if* the repaired build still deviates;
+    the trace observation above then names the route the claim missed.
+  - *Assurance.* Structural once built: a table is installed only by a won
+    claim into a vacant entry, no route seeds a table for an unregistered
+    module, and one value owns a module's outcome from its won claim to its
+    restore's end. Measured by rows 1 to 8. The pair stress corroborates.
+    *Asserted, with a named falsifier:* the claimant section performs no
+    dependency load and no wait, so no walk waits on its own thread's claim.
+    A walk parked on a claim that its own thread holds refutes it, and it
+    would appear as a hung row 5 or a hung restore whose module trace shows
+    one thread both claiming and waiting.
 - **Generic-only modules have no object.** A module whose only definitions are
   slot-less templates writes no `.o`; its metadata restores and it registers with
   nothing to load. A missing `.o` with codegen targets is a miss.
@@ -3118,14 +3961,14 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
   define is a hard load error. A published NULL slot would be reachable from its
   callers.
 - **A failed platform re-resolution is a cache miss.** If a recorded DLL cannot be
-  loaded, the restore returns a miss and the caller takes the fresh path. The
-  decoded table is already installed at that point. Nothing yet shows that the
-  fresh path replaces it, or that a later handler does not take it as satisfied
-  (§16.0).
+  loaded, the restore returns a miss and passes its claim to the fresh load.
+  The re-resolution precedes the install, so no decoded table is left
+  standing (*One claim per load*). No test exercises the branch (§16.0).
 - **Restoration parity.** A restored world must match a fresh one ([restoration parity](#75-restoration-parity)).
 - **Assurance.**
   - *Structural:* the hold is released on every exit and spans the whole
-    walk; every cached-object load holds a claim; every claim ends, including
+    walk; a published restore's end is owned by one value, which an unwind
+    ends as failed; every cached-object load holds a claim; every claim ends, including
     by unwinding; every REPL code-running step has passed the execution wait.
     Review confirms that the claim value and the readiness value have no
     constructor outside the scheduler.
@@ -3795,18 +4638,70 @@ source hash together with a fingerprint of its authored slot layout.
   (as today) and the layout of the version the session will link the
   importer against:
   1. the member's live table, when the session holds one: a terminal table,
-     a restored table, or the entry after its slot preload;
-  2. otherwise the authored layout of the member's stored `.meta`;
+     a restored table, the entry after its slot preload, or the table of a
+     load still in flight;
+  2. otherwise the authored layout of the member's stored `.meta`, when
+     the member's own restore verdict is that it restores from that
+     `.meta` ([§7.6.5](#765-a-regenerated-modules-key-r-meta-span), *A
+     member that will not restore*);
   3. otherwise none, which is a miss.
 
-  A member still being built fresh holds an empty or prior-generation live
-  table, so its key does not match and the importer misses. That is the
-  sound answer, because fresh numbering is not shown to reproduce a stored
-  layout (§7.1, fresh-dependency residual).
+  Rule 1 reads whatever table the session holds, published or not
+  (*Tables that have not published*, below).
 - **One current-key source.** Today's current-hash source becomes the
   current-key source, and every validity query goes through it: the
   dependency handlers' restore check, the index worker and the lifecycle's
   own query. No caller compares layouts itself (Principle 7).
+
+**Tables that have not published.** Rule 1 accepts a member's table whether
+or not the member has published. `ModuleSources::live_layout`
+(`src/cache/dependency_record.rs`) reads any table in the session's tables
+and consults no scheduler state. The record builder is different: it
+requires a fresh member's terminal typecheck, because it records the edges
+the member settled (Principle 26). Validation needs only the layout the
+importer will link against, which is the live table's at any moment. A
+session holds a table that has not published in three windows:
+
+| Window | Table | Matches the importer's record when |
+|---|---|---|
+| A fresh load, from `register_dep` (`src/process_form/dependency.rs`) to its publication | Empty: no authored slot | The recorded layout is empty too, that is, the member has no function, implementation method or macro clause |
+| A fresh load, from the publication's table write (`worker.rs::publish_prepared_generation_with`) to `notify_source_pass_ready`, which spans the batch's JIT | Complete | Fresh numbering reproduces the recorded layout, as it does for an unedited module compiled cold |
+| A restore, from `install_cached_table` (`src/process_form/cache_restore.rs`) to the restored module's registration | The stored table | Always, for the layout the member's own restore validated |
+
+Each match is sound: the importer's object embeds only the member's slot
+numbers, those numbers equal the recorded ones, and the slots hold code
+before the program runs.
+
+What this means for the two races the module rows guard:
+
+- *The restored-parent race* ([§6.11](#611-module-cycles-at-publication),
+  *A restored parent*, face 1). A declared child imports `super`, so its
+  publication waits on its parent's signatures, and the child cannot be in
+  the second window when its parent is validated. Only the first window
+  applies, and only to a child with an empty authored layout that some other
+  route registered before the parent was checked. The S124 fault needs a
+  child method that the parent's completion reader resolves, and such a
+  child has a non-empty layout. No deterministic end-to-end route opens.
+- *The mixed-restore race*
+  ([binary design §6.1](s125-binary-clean.md#61-read-publication-before-the-tables-1090)).
+  A restored `m` whose member `p` is in the second window is keyed by `p`'s
+  complete table and restores, while `p` is still unpublished. That is the
+  mixed state. Reaching it needs `p` registered by a fresh module before
+  `m` is validated, and `m`'s check must fall inside `p`'s JIT interval.
+  The interleaving decides it, and an end-to-end cell cannot hold the window
+  open. A fresh module that registers `p` and is in the trace form's static
+  closure also makes the body wait for `p`'s publication, which closes the
+  planning window. The module rows remain the race's only discriminating
+  guard.
+
+*Evidence for `qa`.* No end-to-end cell is owed. One module row would pin the
+second window, which no row covers: in `src/cache/dependency_record/tests.rs`,
+a member whose table holds a complete matching layout while its scheduler
+state is not terminal keys its importer `Valid`, and the same member with an
+empty table keys it `Stale`. *Falsifier for this answer:* a deterministic
+launch sequence in which a restored module's validated record names a member
+that publishes after the module restores, observed as a module-trace hit for
+the importer while the member is still compiling.
 
 **Why not the alternatives.**
 
@@ -4313,6 +5208,371 @@ C2:
 `src/process_form/dependency.rs`, so ACT-1079 is not drawn in and stays
 carried.
 
+#### 7.6.5 A regenerated module's key (R-META-SPAN)
+
+**Status: built and accepted (S126 Phase 5).** The regeneration key
+(`src/cache.rs::regeneration_key`) and the restore verdict
+(`ObjectCache::restore_verdict` in `src/cache.rs`, over `ValidityQuery` in
+`src/cache/dependency_record.rs`, and read by `try_cache_hit_load` in
+`src/process_form/cache_restore.rs`) are built in the
+uncommitted tree. `qa` accepted the fix and condition 33's rule
+([S126 evidence §26.8](../../tests/plan/s126-evidence-delta.md#268-addendum-the-restore-verdict-read-in-one-full-run-2026-12-02)).
+Both are private to `src/`: no cross-crate item, no persisted field and no
+`CACHE_SCHEMA_VERSION` step.
+
+**The invariant.** A module's manifest key is the hash of a text only when
+reading that text built the module's table. A restore installs the decoded
+table whole, spans included, so a hash-matched restore is sound only for
+such a table. This is the premise that
+[session persistence §2.4.2](session-persistence.md#242-backing-file-rehydration)
+and [io integration §1.4](io-integration.md#14-each-definitions-written-origin-row-wo-1)
+rely on.
+
+**The fault** (R-META-SPAN, confirmed by `qa` in
+[S126 evidence delta §25.4](../../tests/plan/s126-evidence-delta.md#254-lead-1-r-meta-span-confirmed)).
+After a REPL definition turn, `write_backing_file`
+(`src/session_v4/lifecycle.rs`) records the regenerated file's hash as the
+module's loaded source and marks its object stale. The `.meta` is then
+written from the live table under that hash. The table's spans describe
+the text as the session read or entered it, so a later restore of the module
+as a dependency locates refusals at pre-rewrite offsets. The located
+positions can lie past the end of the file. Regeneration renders every form again
+([session persistence §1](session-persistence.md)). As a result, no offset
+shift maps the old spans onto the new text.
+
+**The rule.**
+
+- **The regeneration key.** A successful regeneration write records, as the
+  module's loaded source, a key derived from the written file's hash. Its
+  private string form is never equal to any plain source hash or to any
+  derivation key built from one. Every reader of the module's loaded source
+  gets this key: the module's own manifest entry (`record_loaded_module`)
+  and every importer's member key (`build_dependency_record`). No plain
+  hash for the module escapes until a read replaces the key.
+- **A read restores the plain key.** A load, reload, `/mod` recompile or
+  entry recompile records the plain hash it read, as today
+  (`record_source_hash`). Only a read makes positions the file's.
+- **Faithful writes continue.** The `.o` and `.meta` are still written from
+  the live table after every definition turn, so slot numbers persist
+  ([session transaction §8.2](session-transaction.md#82-faithful-writes);
+  [ownership inference §5.6](../arch/ownership-inference.md), persistence
+  facts (i) and (ii)). Only the key changes.
+- **A wholesale restore refuses it.** `try_cache_hit_load` validates
+  against the plain current hash. The key cannot match, so the module is
+  missed and compiled from its file. That compile writes a read-built entry
+  only in a session that drains its object work: a run whose `main`
+  returns, whatever its exit code, a `--link`, or a REPL at exit. A `--run`
+  refused at the batch gates returns before the manifest flush and writes
+  nothing, so each refused run compiles the module again. The first
+  draining session writes the entry, and the run after it hits
+  ([S126 evidence §26.7](../../tests/plan/s126-evidence-delta.md#267-addendum-the-warm-hit-clause-the-importer-evidence-and-reviews-finding-2026-12-02),
+  the warm-hit clause).
+- **Importers miss.** Recompiling the edited module and its dependents is
+  what [REPL §14.7](../../repl/spec/14-file-watching.md) describes.
+  - *An importer recorded after the write* keys the module by the
+    regeneration key. Its next current key for the module is built from the
+    plain hash, so the importer is missed.
+  - *An importer recorded before the write* keys the module by its plain
+    hash, so the key alone does not reach it. The next rule does.
+
+**A member that will not restore (condition 33).** An importer is keyed
+against a member's stored `.meta` only when that `.meta` will be restored.
+
+- **The fault.** `q` imports `m`. `q` was recorded against `m`'s plain hash
+  and its persisted layout, and then a REPL definition turn rewrote `m.cl`
+  byte-identically. `m`'s entry now holds the regeneration key, and its
+  `.meta` is rewritten with the same layout. In the next batch run, `q` is
+  validated before the session holds a table for `m`. Rule 2 of
+  [§7.6.3](#763-slot-layout-identity-act-1052) therefore keys `m` by the
+  file's plain hash and the stored layout, which match `q`'s record, so
+  `q` restores. `m` then misses on its own entry and is compiled with fresh
+  numbering, and `q`'s object calls slots that fresh `m` never filled
+  (`qa`, condition 33: SIGSEGV where the uncached run exits 20).
+- **The general gap.** Rule 2 treats the stored `.meta` as a prediction of
+  the version the session will link `q` against. The prediction is right
+  only if `m` itself restores from that `.meta`. The regeneration key is one
+  way it fails. Others exist without a regeneration: `m`'s entry deferred and
+  then dropped (§7.6) while its `.meta` stands; and a `.meta` whose object is
+  missing (§7.7, the failure rows). Each is the
+  [§7.1 fresh-dependency residual](#71-cache-hit-flow-inside-register_module)
+  reached through rule 2. The harm needs a persisted layout that differs
+  from fresh numbering, which REPL language-type redefinitions produce.
+- **The rule.** A member's restore verdict is the answer `try_cache_hit_load`
+  would reach from the stored files and the current sources:
+  - its manifest entry validates (`validate`: the global keys, its own
+    source key against its file's plain hash, and the current key of each
+    member its entry records); and
+  - its stored `.meta` decodes, its macro clauses pass the clause-ABI gate,
+    and the object gate does not answer *missing*.
+
+  Rule 2 of §7.6.3 keys a member by its stored `.meta`'s layout only when
+  the member's restore verdict is *restores*. Otherwise the member has no
+  current key, and the importer is a miss. Rule 1 is unchanged: a member
+  with a live table is keyed by that table's layout, whatever its own entry
+  says, because the live table is the version the session links against.
+- **One decision (Principle 07).** `try_cache_hit_load` reads its own
+  module's verdict through the same function, and the member keys read it
+  through the current-key source. A prediction for a member and its own
+  restore therefore cannot disagree on any gate the verdict holds. Every
+  validity reader inherits the rule: the dependency handlers, the index
+  worker, the nice worker's generation check and the entry slot preload.
+  *Grade:* structural for the gates the verdict holds, since the prediction
+  and the restore are one function, and pinned at the session tier by
+  test 5's invariant. The residual below is asserted with a named
+  falsifier.
+- **Recursion.** A member's verdict validates the member's own record, whose
+  tableless members need their verdicts in turn. Within one validity query:
+  - a module whose verdict is in progress is taken as *restores* when it is
+    met again. A cycle of mutual imports then restores exactly when every
+    member's own conditions hold, and the query terminates;
+  - each module's verdict and plain hash are computed once and reused.
+- **Why this is not the recursion §7.6 rejects.** §7.6 rejects validating
+  an importer through its members' current entries *instead of* its own
+  transitive record, because a rebuilt member rewrites its entry. Here the
+  importer's own record is still compared member by member. The member's
+  verdict is an added conjunct, so it can only turn a hit into a miss.
+- **Cost.** A member's record is, apart from version conflicts (§7.6, gap
+  2), a subset of its importer's transitive record. With the per-query memo,
+  a query therefore hashes about the same files it hashes today. The
+  verdict's decode is the decode rule 2 already holds for the layout
+  (§7.6.3, *Cost*), so no decode is added. The added work is one
+  comparison of each tableless member's record. Not measured. *Falsifier:*
+  a warm debug `--run exemplar/tests.cl` materially above the 0.89–0.94 s
+  measured at `2d3a5b3e`, or a profile showing more source hashes per
+  query than the importer's record holds. `dev` measures the warm run once
+  with the change, as part of it.
+- **Constraints for `dev`.**
+  - `validate` runs under the cache state's lock. The verdict recursion
+    runs inside that same call, against the manifest it already holds. It
+    never takes the lock again.
+  - The verdict reads the held decode for its gates and releases the decode
+    map's guard before it recurses.
+  - The verdict has no session effect. Recording the source state for the
+    watcher, the claim, platform re-resolution and the trait-home
+    preparation stay in `try_cache_hit_load`, after the verdict.
+- **Residual.** `try_cache_hit_load` has gates that act on the session and
+  so stay outside the verdict: the platform-declaration scope gate, the
+  trait-home preparation and the platform re-resolution. A member whose
+  verdict is *restores* can still miss at one of these.
+  - The scope gate refuses only a module whose fresh build also refuses the
+    form, so the run fails on that refusal, not on a wrong slot.
+  - The other two, and a source file edited between the importer's query and
+    the member's (§7.6, gap 4), remain. They are graded *asserted, with a
+    named falsifier*: a process in which a restored module's validated
+    record names a member that the session then loads fresh, with a layout
+    other than the recorded one. A module-trace run shows it as a hit for
+    the importer and no hit for that member.
+- **Measured against `qa`'s fixture** (`design`, 2026-12-02, debug binary
+  from the working tree, which carries the key and not this rule). The
+  four files and two REPL sessions are those of
+  [§26.7](../../tests/plan/s126-evidence-delta.md#267-addendum-the-warm-hit-clause-the-importer-evidence-and-reviews-finding-2026-12-02),
+  rebuilt in a session scratch directory that is not retained.
+  - *Subject, as built:* `--run p.cl` ends on SIGSEGV (139), with a hit
+    for `q` and none for `m`. `--no-cache` exits 20. *Control:* exit 20,
+    with hits for `q` and `m`.
+  - *The verdict on the stored state after session B.* It was evaluated by
+    a script over the manifest and the files, computing the own-source and
+    recursive member conjuncts. The binary's own run shows that the
+    existing conjuncts pass for `q`. In the subject, `m`'s entry holds
+    `regenerated:6883…`, and `m.cl`'s plain hash is `6883…`, so `m`'s verdict
+    is *does not restore* and `q` is a miss. In the control, `m`'s entry holds
+    the plain hash, so both restore, as the binary showed.
+  - *The outcome under the rule.* The subject's stored state was copied,
+    and `q`'s recorded key for `m` was replaced so that `q` misses as the rule
+    directs. Run 1 restored neither module and exited 20. Runs 2 and 3 hit
+    `q` and `m` and exited 20.
+  - *The R-META-SPAN sequence* (§26.1, with the settling session). It is
+    unchanged under the rule, because `p` is the entry and no cached importer
+    records `m`. The hot run misses `m` and locates at `m.cl:3:1`,
+    `66..72`. After the settling session, the warm run hits `m` and locates
+    the same.
+- **The entry slot preload inherits the rule.** An entry whose record
+  names a member written by a regeneration, such as a module defined into
+  through `/mod` in the previous REPL session, is no longer preloaded. The
+  entry is then compiled with fresh numbering. That is the cache-invalid
+  path, which renumbers and yields no wrong value
+  ([ownership inference §5.6](../arch/ownership-inference.md), fact (ii)).
+  A regenerated entry whose members were not regenerated is still
+  preloaded, as test 4 below requires.
+  - *Potential extension:* the preload asks only for the entry's own key and
+    stored layout, since it recompiles the entry from source and links
+    nothing against the members' stored layouts. *Trigger:* a requirement
+    for slot stability across restarts, or a measured cost from the lost
+    preload.
+- **The entry slot preload accepts it.** The preload
+  (`preload_entry_slot_assignments`) accepts the current hash in either form.
+  It keeps the persisted slots and recompiles the entry from source over the
+  decoded table. That recompile records every form's declaration and written
+  origin again. Regeneration round-trips every definition (REPL §15.4
+  rule 1), so no decoded position survives. This keeps the REPL's slot
+  stability across restarts.
+  - *Grade:* asserted with a named falsifier, plus a module test.
+  - *Measured on one case* (`design`, 2026-12-02, binary at the working tree):
+    the R-META-SPAN fixture run with `m.cl` as the entry after the REPL
+    rewrite. The preload loaded and the refusal located at `m.cl:3:1`,
+    `66..72`, which is the rewritten file's position.
+  - *Falsifier:* a preloaded entry whose table, after its recompile, holds
+    a span that is not a position in the file.
+- **Other validity readers.** The index worker and the nice worker's
+  generation check validate against the plain hash, and they treat the key
+  as stale. Each then takes its uncached path. That is conservative, and
+  nothing more is designed.
+- **Divergence is unchanged.** A regeneration that does not write still
+  diverges the module and retires its files
+  ([§4.3 there](s125-binary-clean.md#43-the-cache-never-ahead-of-the-file-1102)).
+
+**Why not the alternatives.**
+
+- *Re-span the table against the regenerated text.* Positions include
+  more than origins: they include declaration spans, template bodies and
+  macro clause forms. The regenerated text is a new rendering, so
+  recovering them means reading the file again. That would be a second
+  producer of positions beside the read path (Principle 7), and it would
+  cost a compile at every turn.
+- *Retire the module's files at the write, which is the divergence path.*
+  The `.meta` would be gone after every REPL definition. The entry would lose
+  its slot preload, and the arch facts that REPL definitions persist would no
+  longer hold. Green cells pin those facts, for example
+  `tests/repl_persist_redefine.rs::persist_abi_change_redefinition_restart_runs_correctly_from_cache`.
+- *Keep the startup hash.* A later save that restores the original text
+  would then hit a table holding the REPL's definitions.
+
+For condition 33:
+
+- *Refuse a member whose entry holds a regeneration key.* This closes the
+  regeneration face only. A deferred-and-dropped entry and a missing object
+  would still be predicted as restoring. It would also be a second copy of
+  part of the validity decision (Principle 07).
+- *Sweep importers' entries when a regeneration writes.* This is the
+  invalidation sweep that §7.6.3 rejects: it is a second mechanism beside
+  validation, it acts only at the next flush, and it cannot see the other
+  faces.
+- *Load every member before the importer is validated, and use rule 1
+  only.* This replaces the prediction with the fact, but it reorders the
+  load protocol. The importer's restore would wait on each member's load,
+  which risks the deadlock §7.1 names for a member that expands a macro
+  homed in the importer (*Fresh dependency of a restored module*). It also
+  loads members for an importer that may then miss.
+
+**What changes for evidence.** A dependency rewritten by a REPL definition turn is
+no longer restored on the next run. Some cells assert that it is, and `test`
+revises them:
+
+- R-META-SPAN's cell,
+  `tests/spec_09_macros.rs::s126_meta_span_after_repl_backing_file_rewrite`,
+  asserts `cache hit (.meta valid) for m` as a precondition. Under this rule
+  that clause can never pass. The cell keeps its location clauses, which are
+  red today. It replaces the precondition with these clauses:
+  - the hot run does not restore `m` from the REPL-written entry. This
+    clause comes after the location clauses, so the red stays on location;
+  - a further unchanged run hits `m` and locates at the same position. This
+    is the positive control that the hash-matched restore resumes and stays
+    sound.
+- `tests/cache.rs::cache_repl_rewrite_of_restored_module_then_lookup_change_matches_uncached_run`,
+  the edge-supplied leg with `hit_after_rewrite`, asserts that the
+  unchanged run after `DEFINE_H` hits `a`. Under the rule that run misses
+  and rewrites `a`'s entry from a read, and a second unchanged run hits. The
+  lookup-change discrimination then runs against that read-built entry.
+- Any other cell that asserts a hit for a module after a REPL definition
+  turn whose regeneration wrote it. `qa` attributes each such flip to this
+  rule and not to a regression.
+- Under condition 33's rule, a cell that asserts a hit for an importer
+  whose recorded member then misses. K-6's importer already misses on the
+  layout move, and `test`'s condition-33 cell in `tests/cache.rs` asserts
+  the value, which flips green. The rule reaches beyond the cells that cross
+  a regeneration write: a member whose object is missing no longer
+  restores, so its importer misses. Two fixtures remove a dependency's
+  object, and `test` revises both
+  ([S126 evidence §26.8](../../tests/plan/s126-evidence-delta.md#268-addendum-the-restore-verdict-read-in-one-full-run-2026-12-02)):
+  - `tests/cache.rs::s124_restored_parent_child_object_removed_run` and its
+    `_link` and `_repl` twins remove a declared child's object and asserted
+    that the parent hits.
+    The parent now misses with its child, so the cells assert `!parent_hit`
+    and keep their value clauses. They become the end-to-end witness of the
+    missing-object face. The race they guarded keeps its module rows
+    ([§6.11](#611-module-cycles-at-publication), *A restored parent*);
+  - `tests/trace.rs::s124_1090_mixed_restore_subject` removes `p.o` and
+    asserted that `m`, which records `p`, restores. With no live table for
+    `p` when `m` is checked, `m` misses. The subject reaches the mixed
+    restore by rule 1 instead: the entry also imports `p`, so `p` holds a
+    live table when `m` is checked. It no longer reaches the publication
+    window (§7.6.3, *Tables that have not published*).
+
+**Module tests** (`dev`(`src/`)). All six are built in the uncommitted tree
+and were red first on `dev`'s record: tests 1 to 4 in
+[§26.7](../../tests/plan/s126-evidence-delta.md#267-addendum-the-warm-hit-clause-the-importer-evidence-and-reviews-finding-2026-12-02),
+tests 5 and 6 in
+[§26.8](../../tests/plan/s126-evidence-delta.md#268-addendum-the-restore-verdict-read-in-one-full-run-2026-12-02),
+which accepted them.
+
+1. `src/session_v4/persistence_tests.rs::a_regenerated_dependency_is_compiled_from_its_rewritten_file`.
+   - *Fixture:* `m.cl` is the R-META-SPAN fixture, with blank lines before
+     `(make)`.
+   - *Session 1 (REPL):* `(import [m [bad]])`, `/mod m`, `(defn extra [] 1)`,
+     then `wait_object_complete` and `shutdown`. The test asserts as
+     preconditions that the file was rewritten and that `m`'s `.meta`
+     exists.
+   - *Session 2 (batch):* registers an entry that imports `m`.
+   - *Assertions:* `m` is not a cached module, and
+     `written_origin("bad")` is `(make)`'s span in the rewritten file.
+   - *Before the change:* `m` restores with the pre-rewrite span.
+2. `an_importer_of_a_regenerated_module_is_not_restored`, in
+   `persistence_tests.rs`. `q` imports `m` after the definition turn, so its
+   record holds the regeneration key. The batch session does not restore
+   `q`.
+3. `src/cache.rs`, unit tests:
+   - an entry recorded under a regeneration key is `Stale` against the plain
+     hash of the same text, and the key's string form differs from both the
+     plain hash and a derivation key built from it;
+   - a read recorded after it (`record_source_hash`) restores the plain key;
+   - a member keyed by a regeneration key does not match its plain current
+     key.
+4. `a_regenerated_entry_preloads_its_slots_and_relocates_from_its_file`,
+   in `persistence_tests.rs`, the preload leg. Session 2 registers `m` as
+   the entry. The preload ran: `bad`'s slot equals the slot in session 1's
+   `.meta`. `written_origin("bad")` is the rewritten span. It was red at the
+   step that introduced the key before the preload accepted it.
+5. `an_importer_recorded_before_a_regeneration_is_not_restored_over_a_fresh_member`,
+   in `persistence_tests.rs`: condition 33 at the session tier.
+   - *Fixture:* `m.cl` holds `(defn a [] 10)` and `(defn f [] 20)`; `w.cl`
+     is empty; `q.cl` imports `m`'s `f` and defines `(defn qf [] (f))`;
+     `p.cl` imports `q`'s `qf`, and its `main` returns
+     `(primitives/pure (qf))`.
+   - *Session A (REPL, entry `m`):* `(defn f [] "s")` and then
+     `(defn f [] 20)`, so `f`'s persisted slot differs from fresh numbering.
+     Drain the objects, then shut down.
+   - *Session B (REPL, entry `m`):* `/mod w`, `(import [q [qf]])`, then
+     `/mod m` and `(defn f [] 20)`. Drain the objects, then shut down.
+     *Preconditions:* the entry preload ran for `m`; `m.cl` is
+     byte-identical before and after the definition; `q`'s `.meta` exists;
+     and `q`'s manifest entry records `m`.
+   - *Session C (batch):* `batch_registering(root, "p")`.
+   - *Assertions.* The invariant is stated over the session, not the
+     fixture: for every module restored from the cache, each member of its
+     validated record is either restored too or holds a live table whose
+     authored layout equals the recorded one. Then `q` is not a cached
+     module.
+   - *Control.* The same sequence without session B's `/mod m` definition.
+     `q` and `m` are both cached modules. This arms the restore path.
+   - *Before the change:* `q` is cached and `m` is not, so the invariant
+     fails on `q`'s member `m`.
+6. Restore-verdict unit rows, in `src/cache/dependency_record/tests.rs`,
+   over a project fixture with a stored `.meta` and manifest. Each is a
+   validity query for an importer `q` whose recorded key for `m` matches
+   `m`'s file and stored layout:
+   - `m`'s own entry holds a regeneration key: `q` is `Stale`. Red before
+     the change;
+   - `m` has a `.meta` and no manifest entry, as a deferred-and-dropped
+     entry leaves it: `q` is `Stale`. Red before the change;
+   - `m`'s `.meta` has codegen targets and its object is missing: `q` is
+     `Stale`. Red before the change;
+   - `m`'s own entry is valid: `q` is `Valid`. This is the negative leg;
+   - `m` holds a live table whose layout matches, and its own entry is
+     stale: `q` is `Valid`. Rule 1 does not consult the member's entry;
+   - `a` and `b` import each other and both entries are valid: each is
+     `Valid`, and the query terminates. With `b`'s entry under a
+     regeneration key, `a` is `Stale`.
+
 ### 7.7 One generation beside an entry (ACT-1083)
 
 **Status (read at `79a8c94c`).** Retirement and the index's removal are
@@ -4361,7 +5621,7 @@ as the refusal's location states.
     never read: restore reads only the object path.
   - *The failure.* A direct write to the object path can stop part-way: a
     short write, a full disk, or the process ending, as a `--test` child
-    does at a panic ([test runner §6.5](test-runner.md)). The restore treats
+    does at a fault ([test runner §6.5](test-runner.md)). The restore treats
     any non-empty object file as present (§7.1). An entry that is still
     valid for the current sources can then key a truncated object. That
     happens when the pass rewrote a restored module whose sources did not
@@ -4450,7 +5710,7 @@ as the refusal's location states.
     without waiting.
     - Taken: the session is the owner. It holds the lock for its life, and
       the operating system releases it when the process ends, including at
-      a panic or a kill.
+      a fault or a kill.
     - Not taken, for any reason: the session uses a fresh private cache
       directory, outside the project, removed when the session ends. It
       reads nothing from the project's cache and writes nothing to it. This
@@ -4575,19 +5835,18 @@ Per `facades/int.md` invariants 9 + 10: definitions append to `current_repl_modu
 
 ### 8.2 Introspection populate (Decision 38, mode-conditional)
 
-After `process_form` succeeds for an eval, when `shared.introspection.is_some()`:
+After `process_form` succeeds for an eval, when the session populates introspection (§4.3):
 
 ```text
 introspection.insert(fq, Introspection {
-  source: Some(eval_text),                     // for REPL evals; for file-based modules, sliced from file Arc<str> at parse-time
+  source: Some(eval_text),     // for REPL evals; for file-based modules, sliced from file Arc<str> at parse-time
   sexp: Some(expanded.clone()),
-  clif_ir: ...,                                // populated post-codegen in worker (Decision 41 — backend writes directly)
-  code_size: ..., compile_duration: ...,       // populated post-codegen in worker
+  // the compiled pieces: written after publication by the one code-facts writer (§4.3.1)
   // NB: no `disasm` field — derived on demand (§4.3, §8.2.1)
 })
 ```
 
-Production batch (`shared.introspection == None`) skips the populate path entirely.
+Production batch (`RunMode` without introspection) skips the populate path entirely.
 
 ### 8.2.1 `/disasm` — on-demand disassembly (Decision 41)
 
@@ -4596,49 +5855,38 @@ Production batch (`shared.introspection == None`) skips the populate path entire
 
 ```text
 handle_disasm(name):
-  if name empty            -> usage line
-  fq = FQSymbol { module: current_module_path(), symbol: name }   // same resolution as /clif's get_introspection
-  code_size = introspection[fq].code_size                          // captured at codegen
-      else -> "Error: no disassembly available for '<name>'"       // not compiled / no metadata
-  match cranelisp_backend::produce_disasm(&fq, code_size, &shared.symbol_tables):
-    Ok(text) -> "; disasm for <name>\n{text}"                      // header + capstone lines
-    Err(_)   -> "Error: no disassembly available for '<name>'"     // slot empty / not compilable
+  if name empty -> usage line
+  fq = introspection_key(name)                   // the resolution /clif and /info read through (REPL §3.10)
+  match read_owner_code(fq):                     // the one owner-code read, §4.3.2
+    Current, one body (piece) ->
+      match cranelisp_backend::produce_disasm(&fq, &piece, &shared.symbol_tables):
+        Ok(text) -> "; disasm for <name>\n{text}"
+        Err(_)   -> "no disassembly available for '<name>'"   // the slot holds other code
+    Current, several bodies -> refusal naming the count, pointing to /clif
+    Restored                -> refusal: restored from the object cache
+    No code | Not recorded  -> "no disassembly available for '<name>'"
 ```
 
 Design points:
 
-- **`produce_disasm` is ALREADY public** (`crates/cranelisp-backend/public-api.txt`;
-  def `crates/cranelisp-backend/src/lib.rs`). The S87 fix is pure wiring at the
-  int boundary — **no backend surface change, no `cranelisp-types` edit**
-  (/arch Phase-2 confirmed: no interface delta).
-- **`code_size` is the bridge.** `produce_disasm` requires the caller to supply
-  `code_size` (the backend does not persist it; §"The caller supplies code_size"
-  in `lib.rs`). int already captures `code_size` eagerly into the introspection
-  record (`worker.rs` step 7), so the handler reads it from there and forwards it.
-  A name with no `code_size` (never compiled, or batch mode with no introspection
-  map) yields the graceful "no disassembly available" line — same shape as the
-  other introspection handlers.
-- **Symbol-table lookup is backend-side.** `produce_disasm` itself resolves the
-  GOT slot from `shared.symbol_tables` and reads the live code bytes; int hands
-  it the `FQSymbol` + `code_size` + a `&DashMap` of the symbol tables. The
-  module of `fq` is the current REPL module (identical resolution to `/clif`'s
-  `get_introspection`), so `/disasm` and `/clif` resolve the same symbol.
+- **The artifact is the bridge.** `produce_disasm` takes the
+  `FunctionArtifacts` the binary recorded for that body, so size and address
+  arrive as one compile's facts about one function. The backend reads the code
+  only while `fq`'s live slot holds the artifact's address
+  ([compile-to-module §11.1](../backend/compile-to-module.md#111-the-slot-check)).
+  The binary's currency check selects the piece; the backend's check guards
+  the memory read. A name with no current piece, or a batch session, gets a
+  refusal and no read.
+- **Symbol-table lookup is backend-side.** `produce_disasm` resolves `fq`'s
+  slot itself; int hands it the `FQSymbol`, the artifact and the symbol
+  tables. `fq` is `introspection_key`'s resolution, so a module-qualified
+  spelling names the same symbol for `/disasm` as for `/clif` and `/info`.
 - **Why not eager?** See the §4.3 disasm note — disasm is the most expensive
   metadata and rarely read; deriving it on the keystroke keeps every REPL eval
   cheap (Principle 6 — complexity has a budget; the production-batch path pays
   nothing, the REPL pays only when asked).
-- **Contrast with `/clif` (the working sibling).** `/clif` reads the eagerly
-  captured `intr.clif_ir` (cheap to capture, captured at codegen). `/disasm`
-  cannot mirror that path because no `disasm` field is populated — and per
-  Decision 41 it SHOULD NOT be. `/disasm`'s correct shape is the re-derivation
-  above, not "populate the field too."
-- **Vestigial accessor.** `CompilerSession::symbol_disasm()` reads the dead
-  `intr.disasm` field; it has no correct caller after this rewire and should be
-  removed alongside the field (§4.3 historical note). `/dev` removes both in the
-  same change-set or leaves a one-line `// dead — see int.md §4.3` if removal is
-  scoped out; the design intent is removal.
 
-This closes the S86 ledger guard `disasm_command_shows_native_code_for_compiled_fn`
+This closed the S86 ledger guard `disasm_command_shows_native_code_for_compiled_fn`
 (spec: `repl/spec.md §3.1`).
 
 ### 8.2.2 `/info` macro card — clause-count line (`repl/spec.md §11.2.2`)
@@ -4708,7 +5956,7 @@ Cited principle: P7.
 
 Per `facades/int.md` invariants 7 + 8 + bounded-context §6.2:
 
-1. REPL startup loads the entry module and waits for every registered module's in-memory readiness before the first prompt. Afterwards, a REPL step waits only for outstanding cached loads, and only before it runs compiled code ([load before execution](#71-cache-hit-flow-inside-register_module)).
+1. REPL startup loads the entry module and waits for every registered module's in-memory readiness before the first prompt. Afterwards, a REPL step waits only before it runs compiled code, until no load is in flight ([load before execution](#71-cache-hit-flow-inside-register_module), *No load in flight*).
 2. `set_repl_input_active(true)` opens the watcher window during `read_line`; `set_repl_input_active(false)` closes on input submission.
 3. Watcher events do NOT flow directly into compilation. They cross to the REPL cadence at a poll point and become one reload plan: each changed module and its dependents is rebuilt whole from its saved file, in dependency order ([REPL lifecycle §1.2](repl-lifecycle.md#12-poll-and-reload); [session transaction §7.3](session-transaction.md#73-the-watcher-and-reload-path)).
 
@@ -4982,7 +6230,7 @@ live-state snapshot (a fifth instrument, not a sink) is in its §8.
 | Scheduler trace | `CRANELISP_SCHEDULER_TRACE=1\|*\|<module-list>` | Worker lifecycle, scheduler dispatch, pool transitions, `is_typechecked` hit/miss | `src/observability.rs` (+ `observability/tests.rs`) |
 | IO trace | `CRANELISP_IO_TRACE=1\|*` | IO trampoline transitions, platform effects, Par fork-join | `src/io_trace.rs` |
 | GOT trace | `CRANELISP_GOT_TRACE=1\|*` | GOT-slot writes: JitWrite, LinkerWrite, Redefinition, SlotFreeze | `src/got_trace.rs` |
-| Introspection store | `RunMode::Repl` only (D1 §4) | Per-symbol metadata: source, sexp, clif_ir, code_size, compile_duration | `SharedState.introspection` |
+| Introspection store | `RunMode::Repl` only (D1 §4) | Per-symbol metadata: source, sexp, the compiled pieces (§4.3) | `SharedState.introspection` |
 
 The first three are per-thread `VecDeque<Event>` ring buffers with FIFO overflow; activated by env-var; flushed to stderr at session end (with merge-sort across threads via shared `TRACE_ANCHOR` `Instant`; the IO sink's cross-thread half is currently unreachable — `observability.md` §10). Sinks 2 + 3 are reached via observer-callback contracts owned by their originating crates: `cranelisp_intrinsics::register_io_observer(...)` (Decision 40 — the registration host moved to intrinsics with the D43 split of the former `cranelisp-runtime`) and `cranelisp_backend::register_got_observer(...)` (FIXME 0099). `main` registers the observers when the activator is on, no-ops otherwise; the relaxed-load null check costs one branch per call site in the unregistered case.
 
@@ -5140,6 +6388,67 @@ dispositions never executed, and on files since deleted.
 The S121 C6 visit delivered most of its bundles; these obligations remain open
 in source. Each owning filing stays the tracker; this list is the design intent.
 
+- **S126: R-MACRO-WARM, load before clause execution (designed 2026-12-03;
+  built in S126 Phase 5, uncommitted; `review` pending).** Before a macro
+  clause runs, the cluster recogniser claims or
+  awaits the cached-object load of every module in the clause's reach: the
+  home module and its reference edges, transitively. It refuses the
+  expansion when a reached load has failed
+  ([§7.1, *Load before clause execution*](#71-cache-hit-flow-inside-register_module)).
+  The four module rows there and both end-to-end cells, the transitive
+  twin `s126_macro_warm_transitive_cross_module_expansion` included, are
+  reported green. No inter-crate public-API change. Open until commit.
+
+- **S126: introspection of the running code, on row PF-1 (P5-5 and
+  condition 45; designed 2026-12-03; built in S126 Phase 5, uncommitted;
+  `review` pending).** Each owner's record holds
+  its compiled pieces, one backend `FunctionArtifacts` per target. One writer
+  records them from publication and from the drain's recompile
+  (§4.3.1). One read serves `/clif`, `/info` and `/disasm`, shows a piece
+  only while its target's slot holds its address, and refuses restored code
+  and a name with several bodies under `/disasm` (§4.3.2). The writer is
+  `code_facts::record_installed_code` and the read
+  `code_facts::read_owner_code`. The §4.3.3 module rows were written red
+  first; `dev` reports them and conditions 43 and 45 green. Open until
+  commit and the phase's public-API baseline regeneration for row PF-1.
+
+- **S126: R-META-SPAN, a regenerated module's key (designed 2026-12-02;
+  the key is built in the uncommitted tree; condition 33's rule is not in
+  source).** A regeneration write keys the module so that no wholesale
+  restore or importer accepts the REPL-written entry. The entry slot
+  preload still accepts it. An importer is keyed against a member's stored
+  `.meta` only when that member will itself restore
+  ([§7.6.5](#765-a-regenerated-modules-key-r-meta-span)). `dev`(`src/`)
+  builds module tests 5 and 6 there red first, then the rule. `test` revises
+  the cells listed there.
+
+- **S126: no load in flight at execution, and the test runner on the
+  driver (designed 2026-12-02; built in S126 Phase 5 Wave 3; `qa` accepted,
+  [S126 evidence delta §23](../../tests/plan/s126-evidence-delta.md#23-row-dq-2-adequacy-and-r24-property-4-2026-12-02);
+  awaits commit).** Row DQ-2 widens the REPL's
+  execution wait to every load that can still run compiled code
+  ([§7.1, *No load in flight*](#71-cache-hit-flow-inside-register_module)),
+  so the REPL meets the program driver's second caller obligation
+  ([io integration §1.3](io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call)).
+  The test runner calls each test through the driver
+  ([test runner §6.2](test-runner.md#62-execute)).
+
+- **S126 intake: one claim per load (designed 2026-12-01; built in S126
+  Wave 2).** A restarted REPL calls through an unset or freed GOT slot
+  because a module restore installs its table and registers it without a
+  claim
+  ([§7.1, *One claim per load*](#71-cache-hit-flow-inside-register_module)).
+  Present at `cfb2eae1`. Review of the build found three faults, designed
+  2026-12-02 in the same section and not yet in source: a walk that accepts
+  a dependency claimed elsewhere before its table exists, *satisfied* for
+  an unpublished table, and a published restore whose end an unwind skips.
+  `dev`(`src/`) builds them red first against rows 5 to 8; `qa` allocates
+  those rows and closes with the pair stress. The pair stress's one
+  `has no member` refusal is a separate fault: the gap verdict reads
+  readiness after the tables. It was designed 2026-12-02 in
+  [§6.3.2](#632-the-gap-verdict-reads-readiness-before-the-tables), is not in
+  source, and `dev`(`src/`) builds it red first against rows G1 to G4.
+
 - **S125 (designed 2026-11-26, Phase 3; not in source at `4c844f62`).**
   [The binary clean and green](s125-binary-clean.md) designs the focus band:
   - opaque `IO` (row IO-T): `IO` is seeded with no constructors, and
@@ -5153,9 +6462,9 @@ in source. Each owning filing stays the tracker; this list is the design intent.
   - the anchored module-file resolver, per-expansion qualification, a
     complete index, and a reference through a mount loading its owner
     (1079, designed in §6.13);
-  - commit planning's read order (1090) and the costed 1087 control. Both
-    left S125 with the trace deferral (user, 2026-11-26), and are designed
-    but not scheduled;
+  - commit planning's read order (1090) and the 1087 control. Both left
+    S125 with the trace deferral (user, 2026-11-26) and were built in S126
+    Wave 2 (§6 there, with §6.3's decomposition owed);
   - Defect A: caller text inside a macro argument is never qualified
     ([expansion qualification §2.7](expansion-qualification-scope.md#27-caller-text-is-never-qualified),
     built in Phase 6b), and its `--run` location
@@ -5194,8 +6503,9 @@ in source. Each owning filing stays the tracker; this list is the design intent.
     - C1, the object pass waits for the prelude (ACT-1087), in
       [§7.6.4](#764-reference-edges-and-the-covered-trace-set-row-b10);
       landed at `fe385164` for the restored and linked launches. The first
-      launch is `arch`'s accepted residual, carried by ACT-1087's failing
-      cell.
+      launch is fixed by the owed trace recompile
+      ([S125 binary clean §6.2](s125-binary-clean.md#62-1087-the-owed-trace-recompile)),
+      built in S126 Wave 2.
     - C2, a form's coverage from its module of origin (ACT-1086), in the
       same section, as `arch`'s row B10-C2; landed with the backend's half
       at `94749709`.
@@ -5238,10 +6548,13 @@ in source. Each owning filing stays the tracker; this list is the design intent.
       `arch` and the user's gate;
     - Face 1's fresh-load gap (§6.11, *Failed dependency*).
   - *Designed, waiting on the user:* the
-    location of the `--link` refusal of a stopped object pass (§7.7), and
-    ACT-1036's residual, a macro-produced function restored from cache that
-    a `discover-tests` refusal reports at `0..0`
-    ([test runner §7.3](test-runner.md#73-batch-refusal-of-discover-tests)).
+    location of the `--link` refusal of a stopped object pass (§7.7).
+  - *Built in S126 Wave 5 and reviewed:* row WO-1, each module's
+    table carrying its definitions' written origins, which `qa` observed
+    missing as T-1036: a macro-produced function restored from cache that a
+    `discover-tests` refusal reports at its expansion's synthetic offset
+    ([io-integration §1.4](io-integration.md#14-each-definitions-written-origin-row-wo-1);
+    [test runner §7.3](test-runner.md#73-batch-refusal-of-discover-tests)).
   - *Designed, not scheduled; waits on the user:* a qualified reference through a mount loads
     the mount's owner (ACT-1079,
     [§6.13](#613-import-and-export-entries-and-export-mounts-s124)), with
@@ -5259,9 +6572,9 @@ in source. Each owning filing stays the tracker; this list is the design intent.
   - *`main` refusal location (ACT-1036), including a `main` that is not a
     function:* [io-integration §1](io-integration.md#1-running-a-program).
     Each refusal about an existing `main` is located at the written form
-    that declared it, read from a definition-origin span the session keeps
-    in every mode. The declaration's own span is synthetic for a
-    macro-produced `main`.
+    that declared it, read from the definition's written origin
+    ([io-integration §1.4](io-integration.md#14-each-definitions-written-origin-row-wo-1)).
+    The declaration's own span is synthetic for a macro-produced `main`.
   - *`HeapCategory::Value` removed (D4).* The result owner's two `Value` arms
     delete ([result owner §1.1](result-owner.md#11-classification-is-a-shared-predicate-not-an-absence-test)).
     The value display's flattened-word arm deletes in the same change-set:
@@ -5426,7 +6739,7 @@ in source. Each owning filing stays the tracker; this list is the design intent.
 
 - **S123 (designed 2026-11-15, Phase 3).** Designed to the
   user's Phase 3 rulings (`sprints/archive/sprint-123.md`) and arch's
-  [panic and environment contract](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) (bounded contexts §4b invariants 13 and 18, and §6).
+  [fault and environment contract](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) (bounded contexts §4b invariants 13 and 18, and §6).
   Each item's design, and its build status, lives in the section named here.
   - *Agent on by default:* [agent §6.3–§6.4](agent.md#63-provider-selection).
     The default feature set gains `agent`, the provider fallback is removed,
@@ -5434,12 +6747,13 @@ in source. Each owning filing stays the tracker; this list is the design intent.
   - *Environment files and baked switches:* [environment](environment.md).
     The supply is built (W3); environment §2.4–§2.5 record the readings
     taken on `dev`'s open points.
-  - *Panics end the process (host side):*
-    [io-integration §1.2](io-integration.md#12-a-runtime-panic-ends-the-process-the-host-side),
+  - *Faults end the process (host side):*
+    [io-integration §1.2](io-integration.md#12-a-fault-ends-the-process-the-host-side),
     [observability §7.1](observability.md#71-process-exit-and-panic-wiring)
     and [test runner §6.5](test-runner.md#65-the-test-child). This deletes
-    ACT-1041's host locus. Macro-expansion panics and platform dispatch faults
-    end the process too.
+    ACT-1041's host locus. S126 row PN-1 removed the language panic itself,
+    so a fault in a macro clause or a platform dispatch is what ends the
+    process.
   - *Broken symbols:* [session transaction §5.2](session-transaction.md#52-no-symbol-is-left-broken).
     The redefinition guard is the compile-time refusal. The superseded
     residue was deleted in W4, and P13 is built in the W4 tree.
@@ -5458,12 +6772,10 @@ in source. Each owning filing stays the tracker; this list is the design intent.
        `capture_runtime_switches` at `--link`, the startup stub imports
        `cranelisp_install_runtime_switches`, and `cranelisp-exe-bundle` adds
        its `pub use`. Int names no switch.
-    2. Packet row P11: intrinsics publishes `panic::PANIC_REPORT_PREFIX`
-       and `panic::PANIC_EXIT_STATUS` for the test supervisor
-       (`src/session_v4/test_runner/`), a new root → intrinsics consumer edge
-       to two items; intrinsics `public-api.txt` +2. If the user declines it,
-       int keeps a private copy guarded by the end-to-end panic cell
-       ([test runner §6.5](test-runner.md#65-the-test-child)).
+    2. Packet row P11, withdrawn by S126 row PN-1: intrinsics no longer
+       publishes `PANIC_REPORT_PREFIX` or `PANIC_EXIT_STATUS`, and the test
+       supervisor classifies an ending by exit status or signal and the final
+       stderr line only ([test runner §6.5](test-runner.md#65-the-test-child)).
     3. Rows P1–P5 and P9 remove items the binary consumes today. Int deletes
        those consumers in the same change-sets: the REPL's trap arm and
        `runtime error:` display, `trampoline`'s slot read, the expander's
@@ -5510,16 +6822,15 @@ in source. Each owning filing stays the tracker; this list is the design intent.
     - *Baked switches:* a runtime switch set at `--link` takes effect in the
       executable without being in its environment; set only at run time, it
       has no effect; agent variables are absent from the executable's bytes.
-    - *Panics, host side:* the ACT-1041 `--run` cell (the message once, no
-      `codegen error`, no `0..0`, exit non-zero), then the
-      `error: runtime panic:` prefix, plain on stderr, in every mode. A REPL
-      panic ends the process after the output already written. TTY history
-      keeps the panicking line. Trace sinks flush on a panic exit. A macro
-      clause that panics ends `--run` and the REPL with its message. A
-      platform dispatch fault ends the process with its message.
-    - *Test runner:* a panicking test is `PANIC: <message>` and the run
-      continues, in `--test` and `/run-tests`; a test after it still runs. A
-      child dying by signal while a test is open is one failed test. A
+    - *Faults, host side:* a fault ends the process with its one report, no
+      `codegen error` and no `0..0`, in every mode, after the output already
+      written. TTY history keeps the line that ended the REPL. Trace sinks
+      flush on a fault exit. A platform dispatch fault ends the process with
+      its message. The panic cells were retired with the panic category in
+      S126.
+    - *Test runner:* a test that ends its child is one failed test, by
+      status or by signal, and the run continues in `--test` and
+      `/run-tests`; a test after it still runs. A
       `/run-tests` whose test references `discover-tests` fails with the
       §16.6 diagnostic and runs no test. A REPL child writes no cache file.
       Negative leg: a passing run's report is unchanged from today's.
@@ -5707,13 +7018,14 @@ in source. Each owning filing stays the tracker; this list is the design intent.
   [§6.9](#69-bare-module-names-in-import-and-export) is the correction. It is
   built, independently reviewed and QA-adequate, with no public API, carrier,
   schema or ABI change. The residuals in §6.9 retain their QA intake status.
-- **Abandoned restore after platform failure (verified 2026-09-24).**
-  `reresolve_cached_platforms` runs after `install_cached_table`, so a
-  platform-load miss returns `Ok(false)` with the decoded table installed
-  ([cache-hit flow](#71-cache-hit-flow-inside-register_module)). No test exercises this branch. The falsifier: a cached module whose
-  recorded DLL is absent at restore. Check whether the fresh build replaces the
-  table and reports the load error, and whether a second importer's
-  already-installed guard takes the stale table as satisfied. Attribution
+- **Restore after platform failure (re-verified 2026-12-02).**
+  `reresolve_cached_platforms` now runs after the claim and before
+  `install_cached_table`, so a platform-load miss leaves no table and passes
+  its claim to the fresh load
+  ([cache-hit flow](#71-cache-hit-flow-inside-register_module)). No test
+  exercises this branch. The falsifier: a cached module whose recorded DLL is
+  absent at restore. The fresh build must report the load error, and no
+  importer may install from the module before it publishes. Attribution
   belongs to `qa`.
 
 ---

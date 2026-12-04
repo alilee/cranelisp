@@ -390,8 +390,8 @@ Retired at S123 W4 with packet row P13. A call to a symbol a redefinition
 would leave broken is refused at compile time (user ruling, 2026-11-15;
 `spec/12-runtime.md` §12.7.1), and int installs no stub
 ([session transaction §5.2](../int/session-transaction.md#52-no-symbol-is-left-broken)).
-The backend no longer emits one; the raise helper's consumers are the three
-source messages ([backend.md §7](backend.md#7-runtime-failure)).
+The backend emits none, and emitted code calls nothing that ends the process
+([backend.md §7](backend.md#7-runtime-failure)).
 
 ### 8.2 Fresh slots and frozen slots
 

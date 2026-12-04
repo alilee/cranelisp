@@ -121,7 +121,7 @@ holds no argument reference.
 
 - Nothing is released at turn exit, so there is no turn-exit ordering question
   and no aliasing analysis.
-- A clause that panics or traps does not return to int (Rule 8), so no
+- A clause that faults or traps does not return to int (Rule 8), so no
   failure path needs a release either.
 
 ### Rule 4 — the result tree is owned by int and discharged exactly once
@@ -174,25 +174,24 @@ code-lifetime guard (**Principle 22**), not a heap handle.
 The clause call is a plain `extern "C"` call. Int installs no signal handler,
 holds no jump target and has no recovery arm around it.
 
-- **A panic** ends the process in the runtime's funnel (spec §9.12, §12.7.2;
-  [io integration §1.2](io-integration.md#12-a-runtime-panic-ends-the-process-the-host-side)).
+- **A runtime fault**, such as a Rust panic inside runtime code, ends the
+  process in the runtime's terminator
+  ([io integration §1.2](io-integration.md#12-a-fault-ends-the-process-the-host-side)).
+  The language has no panic (spec §12.7.2).
 - **A hardware trap** (`SIGFPE`, `SIGILL`, `SIGBUS`, `SIGSEGV`) reaches the
   process's installed action. That is intrinsics' guard once a platform effect
   has run, and the prior action before then. The guard does not own an unarmed
   trap and forwards it to the prior action
   ([process lifecycle §1.8](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread)),
   so the outcome is the same before and after the first platform force.
-  - *Stack exhaustion* reaches the Rust runtime's overflow handler, which
-    reports and aborts. The spec makes it a runtime panic with the
-    `error: runtime panic:` report (§12.7.2.1, §12.7.5), so the report text is
-    a known nonconformance in every mode, not only here. It is `qa`'s to
-    evidence.
+  - *Stack exhaustion* reaches intrinsics' handler, which the binary's
+    `main` installs first. It writes the one-line exhaustion diagnostic where
+    it recognises the fault (spec §12.7.5;
+    [row SD-1](../arch/interfaces.md#the-exhaustion-diagnostic-row-sd-1)).
   - *Any other trap* comes from a compiler or runtime defect, and ends the
-    process on its signal. Whether that outcome is required behaviour is
+    process on its signal (spec §12.7.8;
     [S125-Q12](../../spec/appendix-d-open-questions.md#s125-q12-what-happens-when-a-macro-clause-raises-an-otherwise-unspecified-hardware-trap),
-    which the user holds. An answer that needs a report or recovery is a new
-    `arch` row: intrinsics would publish its guard and the binary would call
-    it. Int must not regain a guard of its own.
+    closed on option A). Int must not regain a guard of its own.
 - **Intrinsics' guard is the process's one writer of the four dispositions**
   (bounded contexts §4b invariant 14). A second writer here would reinstall
   the guard's handler without `SA_SIGINFO` and `SA_ONSTACK`. While a clause

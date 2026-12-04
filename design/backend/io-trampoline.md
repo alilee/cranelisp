@@ -796,9 +796,9 @@ reachable effect-leaf tag, then **composes the two existing dispatchers** (gate 
 **do not fork a third dispatcher**):
 
 - **blocking partition** (`IO_TAG_EFFECT` branches) → the **existing** rayon
-  `dispatch_par_branches_with_trace` (it already does token-grouping +
-  `SerialGroup` ordering + the worker-side `take_runtime_error()` → join-side
-  `set_runtime_error()` error-ferry — nothing to re-build);
+  `dispatch_par_branches_with_trace` (it already does token-grouping and
+  `SerialGroup` ordering — nothing to re-build; a branch fault ends the process
+  from its thread, so no error crosses the join);
 - **poll-shape partition** (`IO_TAG_EFFECT_POLL` branches) → the **existing** reactor
   `futures::future::join_all` of `run_io_trampoline_inner_async`;
 - **top-level join** merges the two partition-futures by binding index.

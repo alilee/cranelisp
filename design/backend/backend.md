@@ -114,7 +114,7 @@ attention is to be re-measured after the S124 retirements, not before.
 **Drop-glue builders stay separate.** ADT glue
 (`DropGlueRegistry`), the two capture-envelope glues (one shared envelope,
 `emit_capture_dec_glue`) and Vec release (`emit_vec_rc_dec_with_drop` over
-`runtime/vec_drop`) keep their own builders. What must agree among them is
+the Vec drop entries, scalar or counted after row B18) keep their own builders. What must agree among them is
 already single-sourced: glue identity, the nullary guard, field discharge only
 on the last reference, and release by type through `emit_typed_rc_dec`. What
 differs is real: capture glue builds in its own context before the enclosing
@@ -163,10 +163,15 @@ already visible — CLIF, RC traffic, last-use decisions, GOT-slot population.
   compilation, plus on-demand capture for the REPL. The capture flag is a
   parameter the caller sets only when introspection is live, so batch runs skip
   the rendering rather than producing it and dropping it unread. The stderr dump
-  is independent of that flag. Cache-hit paths do not re-codegen, so CLIF for
-  them comes from the introspection store, not the dump.
+  is independent of that flag. The capture is per function: each compiled
+  target gets its own CLIF, code size and JIT address, and nothing is joined
+  ([compile-to-module](compile-to-module.md) §8). Cache-hit paths do not
+  re-codegen, so restored code has no CLIF; how the binary answers for it is
+  int's ([int §4.3.2](../int/int.md#432-reading-an-owners-code)).
 - **Disassembly is never stored.** It is re-derived on demand, because it costs
-  far more than CLIF capture and is asked for rarely.
+  far more than CLIF capture and is asked for rarely. The read happens only
+  while the target's live GOT slot holds the address its artefact recorded
+  ([compile-to-module](compile-to-module.md) §11).
 - **RC** — tracing of inc/dec events and a live-allocation check that catches
   double frees; per-site tallies behind their own gate.
 - **GOT-slot population has a first-class observer.** The backend owns only the
@@ -237,123 +242,441 @@ interior facts worth stating once here:
 
 ## 7. Runtime failure
 
-**A runtime panic reports its message and ends the process, in every mode,
-the REPL included; nothing propagates or recovers** (user ruling, 2026-11-15;
-the normative text is `spec`'s, `spec/12-runtime.md` §12.7). The architecture
-is [process-ending panics](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) (§4b invariant 13): one
-terminal funnel in intrinsics, no slot, no sentinel and no ferry. The backend's
-part is its §1.3 emitted half: a raise is never followed by reachable code.
+**Emitted code raises nothing and calls nothing that ends the process.** Every
+primitive reports failure through its type, runtime panics are not a language
+category, and a defect may end the process on its signal
+([spec §12.7](../../spec/12-runtime.md#127-error-model), §12.7.2.1, §12.7.3,
+§12.7.8; user rulings S125-Q12, S126-Q1, S126-Q2 and S126-Q5). The backend's
+share is rows [RP-1](../arch/interfaces.md#robust-primitive-schemes-row-rp-1)
+and [PN-1](../arch/interfaces.md#the-panic-entry-removed-row-pn-1).
 
-**Status: the emitted half is built (S123 W1).** Every raise ends its block
-with a trap, and no raising frame returns a sentinel. `qa` closed ACT-1040
-(the SIGSEGV on a sentinel) and ACT-1042 (the resumed caller) on their
-end-to-end cells; their filings were deleted at `5995023c`.
+**Status.** Rows RP-1 (§7.1–§7.2) and PN-1 (§7.4–§7.6) are both in the
+uncommitted S126 Phase 5 working tree (read 2026-12-02). Division goes
+through its slot, the Vec forms return their failure value, the match
+fallthrough is a bare trap, and the operator spelling map and the `raise`
+module are gone. Intrinsics no longer exports `runtime/panic`. §7.8 holds the
+evidence and the one module row still owed.
 
-- **Shape.** Place the message bytes, call `runtime/panic(msg_ptr, msg_len)`,
-  and end the block with a trap. There is no sentinel and no return.
-  - The trap never executes, because `runtime/panic` never returns (below).
-    If that contract were broken, the process would stop at the trap instead
-    of resuming a caller with a fabricated value. That is the safer failure.
-  - No other site emits a trap. An unguarded `sdiv` stays excluded, because a
-    hardware fault would bypass the message.
-- **One emission helper.** `raise::emit_raise` emits the message, the call and
-  the trap together (Principle 07, Single source of truth). Its consumers
-  are the match-failure block, the division guard and the shared Vec index
-  guard, each placing one of the spec's §12.7.2.1 messages in an anonymous
-  data object. The redefinition trap stub, a former fourth consumer, retired
-  at S123 W4 ([ownership codegen](ownership-codegen.md) §8.1).
-- **One handle (P-15; safety register R13).** Built at `ff227dea`, after row
-  D2 made the `compiler` module crate-private (`b89c6186`).
-  - `raise::PanicHandle` wraps the declared panic funnel. Its `FuncId` is
-    private to `raise`, only `raise` constructs one, and only `emit_raise`
-    opens it. `CompileContext`, the intrinsic declaration result and every
-    consumer (the match-failure block, the division guard in
-    `primitives_inline`, the Vec index guard, the value-position wrappers)
-    hold and pass the handle, never a `FuncId`.
-  - **No second path to the id.** The intrinsic declaration loop hands the
-    funnel's catalog entry to `raise::claim` and keeps it out of the by-name
-    map, so no compile's `func_ids` contains it and no by-name lookup yields
-    it.
-  - **Grade: structural** for reuse of the declared id. Code outside `raise`
-    holds no value from which to build the call.
-  - **Measured, lexically, for one residual.** Cranelift's `declare_function`
-    returns the same id for a symbol declared again by name, so a by-name
-    re-declaration anywhere in the crate would bypass the handle. That cannot
-    be made unwritable inside this crate.
-    `raise::tests::panic_symbol_is_named_only_in_raise` counts production
-    mentions of the panic symbol's name outside `raise`. Its detection proof,
-    `raise::tests::panic_symbol_census_detects_a_planted_declaration`, plants
-    one by-name declaration and stays silent without it. The grade is safety
-    register R13's.
-  - **The census's blind spot** is a declaration whose name is computed and
-    never spelled, such as a second loop over the intrinsics catalog. The
-    intrinsic declaration loop stays the crate's one catalog-driven
-    declaration site; `review` rejects a second (R13).
-  - No public item was added.
-- **What the backend relies on, in intrinsics' terms.** `runtime/panic` never
-  returns, on any thread, and its catalog entry declares no result (ACT-1033's
-  derived pair). The import is declared from that entry. The exit path, the
-  message's rendering, a spark worker's panic and the order among concurrent
-  panics (open question S123-Q7) are `design`(intrinsics)'s and `spec`'s.
-- **A missing `runtime/panic` declaration** is a located codegen error.
-- **Sites.** Non-exhaustive match (`"match failed"`), division by zero
-  (`"division by zero"`), and Vec bounds. The messages are
-  the spec's §12.7.2.1 table and are observable. A call to a symbol a
-  redefinition would leave broken is refused at compile time
-  (`spec/12-runtime.md` §12.7.1), so no backend site raises for it. A new
-  trapping operation, such as a remainder primitive, adopts the same shape.
-- **One Vec index guard.** Load the length and raise the panic shape when the
-  index is negative or not below it. The `vec-get` and `vec-set` emission cores
-  each open with this one guard, before any element load, RC operation,
-  uniqueness probe or runtime-helper call.
-  - Status: built for both operations; `qa` closed ACT-1037 on 2026-10-01
-    ([closure record](../../tests/plan/s122-evidence-delta.md#act-1037-vec-set-bounds-check-closed)
-    states the `--link` limit).
-  - The `vec-set` core is the only lowering of `vec-set`. The static site
-    and the value-position and auto-curry wrappers all reach the element write
-    or `vec-set-copy` through it, so the guard dominates both copy-on-write
-    arms by construction.
-  - The rc probe always runs after the guard. No static proof elides it
-    ([uniform-counting.md](uniform-counting.md) §2.2).
-  - Both operations report the spec's single message,
-    `"vec-get: index out of bounds"`. A `vec-set`-specific message is a `spec`
-    question.
-  - `vec-set-copy` is never called out of range. It cannot raise the panic
-    itself: its result is a Vec that the emitted code consumes before
-    returning. So the check lives only in emission.
-  - "Before any RC operation" holds inside the core, not across the whole
-    static site. Counts raised before the core are never undone, which is
-    moot once the process ends at the raise. The structure test checks only
-    the core.
-- **`i64::MIN / -1` wraps to `i64::MIN`**, like `+`, `-` and `*` (user ruling,
-  2026-11-15; spec §12.7.3). Only a zero divisor raises. `emit_checked_div` keeps the
-  hardware-faulting pair away from `sdiv`: a divisor of `-1` is replaced by
-  `1`, and the result is selected as the wrapping negation of the dividend.
-  Every other divisor keeps `sdiv`'s truncation. The out-of-line `div-i64`
-  primitive (`a.wrapping_div(b)` after its zero test) behaves the same, so a
-  value-use call and an inline call agree.
-- **`+`, `-` and `*` wrap unguarded** (spec §12.7.3). Only an operation that would
-  fault in hardware earns a guard; checked arithmetic would be stricter than the
-  language requires.
-- **What the ruling removed from this crate.**
-  - The sentinel return after every raise, and with it every question of what a
-    caller does with a panicking callee's result. The S122 propagation
-    options are withdrawn (Git history).
-  - The leak caveats on the raise paths.
-  - Module cells that ran a panicking JIT body and then read the error slot. A
-    raise now ends the process, so the executing cells run the body in a child
-    process (`test_child`) and observe its exit and its single message. The
-    structure cells read the CLIF: the guard dominates the core, and the raise
-    is followed by the trap.
-  - No backend site lowers `catch-runtime-error`, so its removal has no
-    emission counterpart here.
-- **Messages (ACT-1041, ACT-1036).** The backend supplies only the message
-  bytes at each site. The doubled `runtime panic:` prefix and the codegen
-  category in `--run` come from the binary's two slot readers (ACT-1041), and
-  the `0..0` location of the `main`-return refusal is raised in `src/exe.rs`
-  (ACT-1036); neither is a backend site. The backend's own registry errors
-  are located at the requesting frame
-  ([release contract](non-concrete-release-contract.md) §7.2.1, Rule 2).
+| § | Topic |
+|---|---|
+| 7.1 | Division: one realisation, through its slot |
+| 7.2 | The robust Vec forms |
+| 7.3 | A uniquely held vector's update loop stays linear — the measurement |
+| 7.4 | The match fallthrough is a trap |
+| 7.5 | The operator spelling map goes |
+| 7.6 | What leaves the crate |
+| 7.7 | Arithmetic emitted inline |
+| 7.8 | Build order, cache and evidence |
+| 7.9 | Stack probes |
+
+### 7.1 Division: one realisation, through its slot
+
+- **`div-i64` is never lowered inline.** It is in neither name list of
+  `primitives_inline` (the dispatch match and `is_known_builtin`), and the
+  backend emits no checked divide (S126-Q2). Every site reaches primitives'
+  extern body through the GOT like any other extern row: a direct call, a
+  value use and a partial application
+  ([primitives design](../primitives/primitives.md) §2.5; RP-1 condition 1).
+- **The backend knows nothing about division's result.** The body builds the
+  `Option Int` value, so the backend neither names `Option` nor tests the
+  divisor. A call costs more than an inline `sdiv`; that is a constant factor,
+  which the dev tier does not keep
+  ([Principle 27](../arch/principles/27-dev-tier-optimises-only-against-blow-up.md)).
+- **An inline shortcut never changes a row's result representation.** The
+  shortcut may stand in only for an extern row whose scheme's result is `Int`,
+  `Float` or `Bool`, because its emission returns a bare word. *Measured* by a
+  module census that compares the shortcut's name set with the schemes in
+  `PRIMITIVES_TABLE`; its detection proof plants `div-i64` back in the set.
+- **Trace trees change.** An extern row holds a slot, so a traced program now
+  records a `primitives/div-i64` frame for each division
+  ([spec §4.12.3](../../spec/04-expressions.md#4123-what-is-traced): inline
+  primitives are invisible; extern primitives are recorded). `qa` re-reads any
+  trace cell that divides.
+
+### 7.2 The robust Vec forms
+
+`vec-get` and `vec-set` stay inline, because a polymorphic operation has no
+slot. Spec §12.7.2.1 fixes their results; primitives' declaration rows fix the
+schemes and ownership facts (primitives §2.5, §3.2).
+
+**The result's constructors are read from the declaration (RP-1 condition 2;
+[Principle 24](../arch/principles/24-resolve-once.md)).**
+
+- Each site already holds the primitive's key in `primitives`. One keyed fetch
+  of that row gives its scheme; the scheme's result type names the sum; the
+  sum's constructors come from `constructor_metas`, as for any ADT.
+- The sum must have exactly two constructors: one bare tag, which is failure,
+  and one with a single field, which is success. Tags come from the
+  constructors' metadata. Any other shape is a located keying error at the
+  call. No constant and no constructor name is spelled in the backend.
+- This single-sources the result type with the declaration
+  (the S126 architecture review's risk 2, a primitive's type written in three
+  places):
+  the backend does not restate it, so a declaration and a lowering that
+  disagree fail compilation at the call rather than reading a heap pointer as
+  an element.
+
+**`vec-get`.** The index guard compares the index with the length.
+
+- In range: load the element, duplicate it by its category, and construct the
+  success node with the element as its one field. The node owns its own
+  reference, so its lifetime is independent of the vector's.
+- Out of range: the failure tag.
+- Both arms join, and the vector is released after the join, after the
+  duplicate.
+
+**`vec-set`.** The index guard compares the index with the length.
+
+- In range: the copy-on-write core is unchanged. The `rc == 1` probe chooses
+  in place or the copy entry, which then releases the source. The updated
+  vector is moved into a new success node.
+- Out of range: release the vector through its rc-checked teardown, release
+  the new element through the element type's canonical release (the adapter
+  the in-place arm already uses for the overwritten element), and yield the
+  failure tag. Failure does not return the original vector (§12.7.2.1).
+- The copy entries are reached only in range, which is their stated
+  precondition ([intrinsics ownership §2](../intrinsics/ownership-and-disposal.md#2-the-typed-handle-vocabulary)).
+  Which copy entry is chosen is [compile-to-module](compile-to-module.md) §18.3.
+
+**One core per operation.** The static site, the value-position wrapper and
+the partial-application wrapper all reach the same builder-parameterised core,
+whose guard's out-of-range target is the failure arm. Construction goes
+through the one ADT construction helper used by generated wrapper bodies.
+
+**The declarations stay true.** Emission reads no summary
+([ownership codegen](ownership-codegen.md); safety register R1). What this
+lowering does is what makes primitives' rows true: `vec-get` consumes its
+vector and returns a fresh node or the canonical tag; `vec-set` moves its
+vector and its element into the result in place, and consumes both on the
+copy and failure arms.
+
+**Cost.** Every successful `vec-get` and `vec-set` allocates a node
+(architecture review risk 4). That is a constant factor.
+
+### 7.3 A uniquely held vector's update loop stays linear — the measurement
+
+**The claim.** Under [uniform counting](uniform-counting.md) §4, the loop
+
+```clojure
+(match (vec-set v i x)
+  [(Some w) (fill w (+ i 1) n)]
+  [None (empty)])
+```
+
+keeps `w` uniquely held. `vec-set` is `v`'s last use, so `v` moves in at count
+1 and takes the in-place arm, and the vector moves into the success node. At
+arm entry the match duplicates `w` (count 2) and drops the scrutinee; the
+node's glue releases its field (count 1) before the body runs. The next
+`vec-set` again takes the in-place arm.
+
+- `design`(primitives) offered another reading: `w` is a borrowed field of a
+  node kept alive to its last use, so the count is 2 at the next update. The
+  counting rule has no borrowed binder (uniform counting §1, reading U′), so
+  the design predicts otherwise. Root `AGENTS.md` §Assurance makes the claim
+  unbinding until it is measured.
+- **A failure arm that names the original vector is quadratic.** `[None v]`
+  extends `v`'s last use past `vec-set`, so `v` is duplicated before the call
+  and every update copies. That follows from §12.7.2.1 (failure does not
+  return the original vector) and is a point for `docs` and `training`.
+
+**The measurement runs on today's source.** The robust form's ownership path
+is emulated at the site by wrapping the current `vec-set`'s result in the
+success constructor: `(match (Some (vec-set v i x)) …)`. The vector moves into
+a fresh node and the match takes it apart exactly as the built form will.
+
+| Program | Shape | Purpose |
+|---|---|---|
+| M0 | `(fill (vec-set v i i) (+ i 1) n)`, a tail self-call | control: today's linear loop |
+| M1 | `(match (Some (vec-set v i i)) [(Some w) (fill w (+ i 1) n)] [None <a fresh empty vector>])` | subject |
+| M2 | M1 with the failure arm `[None v]` | detection proof: the observable sees a copying loop |
+
+Each builds its vector of length `n` with a `vec-push` loop first, then fills
+every index once, and its `main` prints the vector's length. Write them with
+qualified `primitives` names, with no dependency on the standard library.
+
+- **Observable.** With `CRANELISP_RC_STATS=1` under `--run`, the
+  `[RC_STATS]` line's `reuse_hit` and `reuse_miss`, at `n = 10000`. The build
+  loop's `vec-push` adds hits only.
+- **Threshold.** M0 and M1 each report `reuse_miss=0`; M2 reports
+  `reuse_miss` of at least `n`. Then, with statistics off and one run each,
+  M1's wall time at `n = 100000` is under 30 times its time at `n = 10000`
+  (linear is about 10, quadratic about 100).
+- **Pass:** the ruling holds and §7.2 is built as designed; `qa` re-runs M1 on
+  the built form as a cell. **Fail** (M1 misses): the shape returns to `arch`
+  and the user with N2, as architecture review §5 risk 1 states.
+- **Requested from `sprint`**, for the single agent that runs tests.
+
+### 7.4 The match fallthrough is a trap
+
+- **Compile-time exhaustiveness stands; no runtime safety net is required**
+  ([spec §6.5.3](../../spec/06-pattern-matching.md#653-runtime-safety-net);
+  S126-Q5).
+- **The block reached when every arm's test fails ends in a trap
+  instruction**, with no call and no message. A match with no arms jumps to
+  it.
+- **Zero cost.** The block exists because the last arm's test branches to it;
+  a path that matches executes nothing more than today.
+- **Why a trap rather than eliding the last test.** Reaching the block means a
+  defect, such as a tag outside the type from a host-built value or keying
+  drift. A trap ends the process on its signal (§12.7.8). An elided test would
+  read the fields of the wrong constructor. Eliding saves one comparison per
+  match, a constant factor.
+- The trap carries its own user trap code, `user1`
+  (`compiler/match_codegen.rs`, `MATCH_FALLTHROUGH`), so a CLIF dump names
+  the block. The block owes no release, because the trap ends the process.
+  Intrinsics' handler forwards the signal to its recorded action, as it does
+  any trap that is not stack exhaustion
+  ([process lifecycle §1.8](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread)).
+- *Measured* by `compiler/match_codegen/fallthrough_trap_tests.rs`: the
+  fallthrough block is one trap and the match emits no call and places no
+  message; a match with no arms jumps from its scrutinee's block to the trap.
+
+### 7.5 The operator spelling map goes
+
+**Rule.** An operator spelling in value position is an ordinary name. A
+typecheck-resolved trait method takes `compile_var`'s `resolved_call` arm
+(`compiler/literals.rs`); any other operator spelling, such as a user's
+`(defn / …)`, takes the keyed function-as-value path like every other name.
+No spelling-to-primitive map and no operator wrapper path exist.
+
+- **Why there is no map.** The map that stood here bound `+`, `/`, `=` and
+  seven more spellings to `Int` primitives (architecture review §5 risk 3).
+  It was reachable only by a global whose own name is an operator spelling,
+  and it then bound the primitive in place of the user's function: a second
+  resolution by spelling
+  ([Principle 24](../arch/principles/24-resolve-once.md)). After RP-1 a
+  bound `div-i64` would also return `(Option Int)` where its type says
+  otherwise. Every row had the same fault, so the whole map went.
+- **A program that relied on the map** fails at `compile_var`'s terminal arm
+  with a located error. That is a request to `arch`: typecheck would have to
+  publish more, not the backend resolve by spelling.
+- *Measured* by `compiler/literals/operator_spelling_tests.rs`: a global
+  function named `/`, and one named `+`, used as a value, each call their
+  own body.
+- No public item changed.
+
+### 7.6 Nothing emitted ends the process by a call
+
+- The crate has no raise path: no panic handle, panic message source or
+  handle field on the compile context. Intrinsics' catalog has no
+  `runtime/panic` row, and the declaration loop declares only catalog rows
+  (`jit.rs::declare_intrinsics_generic`), so no compile can declare the
+  entry through the loop.
+- Nothing emitted calls intrinsics' terminator. A defect that emitted code
+  detects is a trap (§7.4), and a faulting operation is a failure value
+  (§7.1–§7.2, §7.7).
+- Safety register R13 states the emitted half
+  ([R13](../arch/safety-invariants.md#4-the-foundational-invariant-register);
+  `arch`'s): emitted code names no entry that ends the process.
+- *Residual.* A site that declares a name itself, outside the loop, is not
+  stopped by construction. §7.8's owed module row measures it.
+
+### 7.7 Arithmetic emitted inline
+
+Spec §12.7.3: an operation behaves as Cranelift defines it unless it would
+fault, and a faulting case is reported through the result type.
+
+- `add-i64`, `sub-i64` and `mul-i64` wrap: `iadd`, `isub`, `imul`, unguarded.
+- Shifts take Cranelift's semantics, the amount modulo 64, which the existing
+  `shift_count_mod_64` row pins.
+- Float division follows IEEE 754 and does not fault.
+- After §7.1 no inline integer operation can fault: `sdiv` and `srem` are not
+  emitted. A future primitive whose operation can fault is an extern row with
+  an `Option` result, or an inline form that reads its result's constructors
+  as §7.2 does.
+
+### 7.8 Build order, cache and evidence
+
+**Order.** Built in the order of architecture review §7: row B18's Vec
+entries, then RP-1 (division, `vec-get`, then `vec-set` after §7.3 passed),
+then the backend's PN-1 step with its own `CACHE_SCHEMA_VERSION` bump, then
+intrinsics' removal of the export. All are in the uncommitted working tree.
+
+**Module rows `dev` writes, each seen to fail first.**
+
+- Division: the CLIF of a static `div-i64` call is a slot call with no `sdiv`;
+  in the JIT, `Int.MIN / -1` and a zero divisor give the failure value and an
+  ordinary quotient gives success; the inline census of §7.1 with its planted
+  detection proof.
+- `vec-get`: out of range gives the failure tag with allocations balanced; in
+  range gives a success node whose element survives the vector's release; a
+  fixture declaration whose result is not a two-constructor sum is a keying
+  error at the call.
+- `vec-set`: out of range releases both owned arguments, with a counted
+  element, and balances; in range at count 1 takes the in-place arm
+  (`reuse_hit`); at count 2 it copies and the original is unchanged.
+- Match: the fallthrough block is a trap with no call (§7.4, in source).
+- §7.5's row (in source).
+- **Owed:** no compile declares `runtime/panic`. Compile, through the
+  production entry and in both module modes, a body that reaches every
+  former raise site: a match, a static `div-i64` call, and a `vec-get` and a
+  `vec-set` with their guards. Then read every function declaration in the
+  finished module and assert that none is named `runtime/panic`.
+  *Detection proof:* declare `runtime/panic` as an import in the same module
+  before the read, and the assertion fails naming it.
+
+The end-to-end cells are `qa`'s
+([S126 evidence delta](../../tests/plan/s126-evidence-delta.md)).
+
+**Frame size, for the record.** After row B18 the backend allocates no
+explicit stack slot; the trace wrapper's parameter array was the only one.
+A frame is spill area, which grows with the values live across a call (for
+example a vector literal's elements, live across `runtime/vec_new`), so it is
+not bounded by construction. Exhaustion recognition does not depend on a
+bound (row SD-1; `arch`, 2026-12-01). Because the frame is unbounded, §7.9
+probes it.
+
+### 7.9 Stack probes
+
+**Rule.** No emitted frame can move the stack pointer past a thread's guard
+region without touching it. A frame that would reach past the guard faults
+on the guard instead of writing beyond it. This is a memory-safety control
+(user ruling, 2026-12-01, "yes"; [interfaces row SP-1](../arch/interfaces.md#stack-probes-in-emitted-code-row-sp-1);
+safety register row R23, [§4](../arch/safety-invariants.md#4-the-foundational-invariant-register)).
+It is separate from the exhaustion diagnostic: row SD-1 neither needs nor
+reads it.
+
+**Status: in source, uncommitted (S126 Phase 5 Wave 1, 2026-12-01).**
+`cache/object.rs::build_isa` sets the three flags below, and
+`cache/object/stack_probe_tests.rs` carries the module rows and the planted
+detection proof. The flags are named explicitly because Cranelift 0.116.1
+(the `Cargo.lock` pin) defaults `enable_probestack` to false.
+
+**Settings.** `build_isa` sets three flags, each named explicitly so that a
+change of Cranelift default cannot move them:
+
+| Flag | Value | Why |
+|---|---|---|
+| `enable_probestack` | `true` | Turns probing on. |
+| `probestack_strategy` | `inline` | The only strategy both supported targets admit. |
+| `probestack_size_log2` | `12` (4 KiB) | Must not exceed the smallest guard region of any thread that runs language code. |
+
+- **Why inline.** Under `outline`, aarch64's `gen_probestack` is
+  `unimplemented!`, so the compiler would panic on the first frame of 4 KiB
+  or more. On x86-64, `outline` calls Cranelift's `Probestack` libcall, which
+  neither the JIT's symbol map nor the linked executable provides. Supplying
+  it would add a runtime symbol and a call to every large frame. Inline
+  probing needs no symbol and no call.
+- **Why 4 KiB.** A probe interval no larger than the guard region guarantees
+  that the guard is touched. The smallest guard in use is one page on a
+  4 KiB-page host: glibc's default thread guard, which Rust's `std` threads
+  inherit. Hosts with larger pages, such as 16 KiB on macOS arm64, have
+  larger guards, so 4 KiB is safe on every supported host. A larger interval
+  would cut probes only on those hosts, at the cost of a host-dependent
+  setting. One value keeps emission the same across hosts.
+
+**Guard assumed per target.** The probe interval is 4 KiB on every target.
+"At least" is the assumption; the sources are the host's defaults, not
+verified per thread.
+
+| Target | Page | Main-thread guard | Spawned-thread guard assumed |
+|---|---|---|---|
+| x86-64 Linux | 4 KiB | the kernel's stack guard gap, far above 4 KiB | at least one page, 4 KiB (glibc default, inherited by `std` threads) |
+| aarch64 Linux | 4, 16 or 64 KiB | as above | at least one page, 4 KiB or more |
+| aarch64 macOS | 16 KiB | at least one page | at least one page, 16 KiB |
+
+The unprobed case needs the same assumption. A frame under 4 KiB leaves an
+untouched span under 4 KiB between its top store and the next call's store,
+so it is safe while every guard is at least 4 KiB. The guard of a spawned
+thread that runs language code is not verified. It is the first falsifier
+under Grade below.
+- **One construction point.** Every ISA in the crate comes from `build_isa`,
+  and no other crate or the binary builds one (read 2026-12-01). The JIT and
+  the object pass therefore probe identically. Probes are machine code
+  emitted after register allocation, so the CLIF is unchanged: JIT/object
+  convergence, CLIF dumps and the golden-CLIF oracle are unaffected
+  ([JIT/object convergence](jit-object-convergence.md) §1).
+
+**What Cranelift emits** (0.116.1, `machinst/abi.rs` prologue; per-target
+`gen_inline_probestack`). The emitted probe size counts spill area, clobber
+saves and outgoing arguments, plus the setup area of a non-leaf function.
+
+| Frame | x86-64 | aarch64 |
+|---|---|---|
+| Under 4 KiB | No probe; machine code unchanged | No probe; machine code unchanged |
+| 4 KiB up to the unroll limit | Up to four pairs, each lowering `rsp` by 4 KiB and storing at it, then one `rsp` restore | Up to three pairs, each lowering `sp` by 4 KiB and storing at it, then one `sp` restore |
+| Above the unroll limit | A loop of the same pairs, five instructions | A loop that stores at `sp` minus a falling offset while `sp` stays put |
+
+The S126 ruling records the first row: frames under a page carry no probe.
+Without a probe the untouched span between one frame's top store and the
+next call's store is under 4 KiB on both targets. So no 4 KiB guard can lie
+entirely inside it.
+
+**Cost on execution that does not fail.**
+
+- Frames under 4 KiB, which by the §7.8 reading are nearly all emitted
+  frames, run identical machine code. Their cost is zero.
+- A frame of *n* KiB, *n* ≥ 4, executes about *n*/4 stores and stack-pointer
+  adjustments per call: one store per 4 KiB, each to a page the frame
+  occupies anyway.
+- Compile time and code size grow only for those frames, by at most one
+  probe sequence each.
+- The bound is structural: it follows from the probe-count rule above, and
+  no benchmark gates it.
+
+**Cache.** One `CACHE_SCHEMA_VERSION` bump in this change-set
+([module caching](module-caching.md) §14.2, a safety property of every
+frame). Without a bump, an unprobed cached object could restore under the
+empty-fingerprint residual of [module caching](module-caching.md) §12.
+
+**Sequencing.** This is its own change-set. It carries, together, the
+setting in `build_isa`, the bump, R23's detection proof (the module rows
+below), and the bounded-contexts §3 invariant, whose text `arch` applies.
+None of these lands without the others. It has no code dependency on the
+B18 cascade, RP-1 or PN-1 (§9), and every evidence run after it, including
+row SD-1's T-STACK cells, measures the shipping frame shape. Its bump is its
+own unless the change-set lands together with another backend change-set
+(§9, Cache).
+
+**Module rows `dev` writes.** The positive rows are seen to fail against the
+current `build_isa` first:
+
+- `build_isa(false)` and `build_isa(true)` each report `enable_probestack`
+  true, `probestack_strategy` inline and `probestack_size_log2` 12.
+- Compile three functions through `build_isa`, with explicit stack slots of
+  about 2 KiB, 8 KiB and 64 KiB, and read their machine code through the
+  crate's host disassembler, the one `produce_disasm` uses. Run this under
+  both modes' ISA settings (`is_pic` false for the JIT, true for objects):
+  - 8 KiB shows the unrolled probe and 64 KiB shows the probe loop.
+  - 2 KiB is byte-identical to the same function compiled with probing off.
+    This is the negative leg: frames under a page pay nothing.
+- *Detection proof.* With `enable_probestack` planted false, the 8 KiB and
+  64 KiB assertions fail and the 2 KiB assertion holds. This is R23's unit
+  form of the proof; it moves R23 off `asserted-but-unproven`.
+
+**Grade.**
+
+- *Structural.* Each emitted frame is probed through the one ISA
+  construction point.
+- *Measured.* The module rows above, with their detection proof.
+- *Asserted, with named falsifiers.*
+  - Every thread that runs language code has a guard of at least 4 KiB.
+    *Falsifier:* such a thread created with a smaller guard or none, for
+    example a thread builder that sets the guard size, in the binary or in
+    the linked runtime.
+  - Cranelift's inline sequence leaves no untouched span of 4 KiB or more.
+    *Falsifier:* a disassembled frame just above a multiple of 4 KiB whose
+    touches are 4 KiB or more apart.
+- *Outside this design.* Rust-compiled frames, including primitives,
+  intrinsics and the host, carry rustc's own probes.
+
+**For row SD-1.** Every probe on x86-64, and every unrolled probe on
+aarch64, stores at the lowered stack pointer, so a probe fault lies at the
+interrupted stack pointer. That falls within any window. The aarch64 loop,
+used for frames above 12 KiB, stores below an unmoved `sp`. Its fault can
+lie up to the frame size from `sp`, outside the window. That is SD-1's safe
+direction: the process ends on its signal without the line. The window and
+its falsifiers are intrinsics'
+([process lifecycle §1.9](../intrinsics/process-lifecycle.md#19-stack-exhaustion-row-sd-1)).
+
+**Evidence for `qa` to allocate.** One end-to-end condition: a program whose
+emitted function has a frame of at least two guard intervals, for example a
+long vector literal whose elements are spilled across the allocation call,
+and which recurses to exhaustion. Run it in `--run`, `--link` and the REPL.
+In each mode the process must end on its stack-fault signal rather than run
+on. A fixture's frame size must be confirmed from its disassembly. A
+fixture whose frame stays under 4 KiB tests nothing. Whether the SD-1 line
+also appears is row SD-1's cell, not this one.
 
 ## 8. Subordinate designs
 
@@ -361,7 +684,7 @@ end-to-end cells; their filings were deleted at `5995023c`.
 |---|---|---|
 | Uniform reference counting | `uniform-counting.md` | **Built (S123 W2); W2 evidence adequate.** Reading U′: every binder owns, last-use move and in-place update at count 1 are the only retained rules, one ownership plan per body. The backend's one counting design. |
 | S122 delivery record | `s122-closure.md` | Retired: anchors only, each pointing at its rule's current home; the record is in Git history. |
-| Compilation entry shape | `compile-to-module.md` | The one entry's contract and phase order, constructor codegen, GOT emission, finalisation and publication, and its error contract. |
+| Compilation entry shape | `compile-to-module.md` | The one entry's contract and phase order, constructor codegen, GOT emission, finalisation and publication, and its error contract. §8 and §11, per-function artefacts and the slot-checked disassembly (row PF-1): built in the uncommitted Phase 5 working tree. §18, intrinsic calls (one catalog-driven declaration per entry, values converted at the call, the Vec scalar and counted entries, the poll leaf as an address; row B18): S126 design, in the uncommitted Phase 5 working tree. |
 | JIT/object convergence | `jit-object-convergence.md` | The convergence invariant, what may differ at the fixup boundary, and the falsifier that has no executing guard. §3: the JIT compiles every call far (built, row B13, `790f4c9a`). |
 | Per-module GOT | `per-module-got.md` | The two-GOT model as emitted, and why it is shaped that way. |
 | Module caching | `module-caching.md` | Cache keys, serialisation, invalidation, the load path. |
@@ -375,104 +698,40 @@ end-to-end cells; their filings were deleted at `5995023c`.
 | S115 carrier and RC record | `s115-carrier-and-rc-sweep.md` | Retained S115 carrier-attribution and RC-leak evidence, the auto-curry emission totality table and the R4 mangle-family census. |
 | Failed-member attribution | `s117-failed-member-attribution.md` | Retired: anchors only; the contract is `compile-to-module.md` §15. |
 | IO trampoline / scheduling | `io-trampoline.md`, `io-scheduling.md` | The IO node and effect machinery, including `pure` codegen and `IO` as an ABI layout in the platform schema (`io-trampoline.md` §2.1, §1.5). |
-| Lenient evaluation | `lenient-eval.md` | Spark admission (M-static default), the create-gate budget and depth decline, the IVar runtime contract, emission and the error ferry; the S124 trace-extent decline (§2.3). Open depth/contention work is in `design/arch/backlog/performance.md`. |
-| Trace codegen | `trace-codegen.md` | The backend's interior decisions for `(trace …)`: the traced set fixed by slot claims over the modules a form covers, carried per target (built, rows B10 and B10-C2, §1.3), an instance frame's name by its template (built, row B16, §1.4), the backend's half of strict evaluation and allocation-free wrappers (built), constructor field types paired by declared parameter (built, row B14, §3), and the root's result (built, row B17, §4). |
+| Lenient evaluation | `lenient-eval.md` | Spark admission (M-static default), the create-gate budget and depth decline, the IVar runtime contract, emission and IVar disposal; the S124 trace-extent decline (§2.3). Open depth/contention work is in `design/arch/backlog/performance.md`. |
+| Trace codegen | `trace-codegen.md` | The backend's interior decisions for `(trace …)`: the traced set fixed by slot claims over the modules a form covers, carried per target (§1), an instance frame's name (§1.4), the trace extent (§2), constructor field types by declared parameter (§3) and the root's result (§4), all built; the S126 sequence of rows B18, TR-2, TR-1 and TR-3 (§5), with its cache-hit loader change (§5.1.1), in the uncommitted Phase 5 working tree. |
 | IO trace contract | `archive/io-trampoline-trace.md` | The IO event taxonomy and its off-path performance bound — a live contract despite its location. |
 
-## 9. S124 open work and its order
+## 9. S126 open work and its order
 
-The backend is S124's focus module (`sprints/METHOD.md` §Delivery
-principles): it exits with no failing test attributed to it, no build warning
-and no open review finding. This section lists every S124 backend item still
-open, its design and what it waits on. A row leaves when its change lands.
-Verified against source at `bf630d9f` on 2026-11-22.
+Designed in S126 Phase 3. Every row is in the uncommitted Phase 5 working
+tree (read 2026-12-02). A row leaves when its change is committed. The cascades and their order are `arch`'s
+(the S126 architecture review §7, and the rows' build orders in
+[interfaces](../arch/interfaces.md#approved-changes-not-yet-in-source-s124)).
 
-No S124 backend design item is open. S125's opaque `IO` (row IO-T) is built
-in the W5 change-set; its rules live in [io-trampoline.md](io-trampoline.md)
-§1.5 and §2.1 and the [release contract](non-concrete-release-contract.md)
-§5.3. Each row of this section landed and is
-listed under *Landed in S124* below. The typed trace entries (ACT-1111, row
-B18) are carried to a later sprint with `arch`.
+| Item | Authority | Design | Waits on |
+|---|---|---|---|
+| Inline stack probes at 4 KiB, set in `build_isa`; lands first | Row SP-1; register row R23 | §7.9 | nothing |
+| Catalog-driven declarations, register classes at the call, Vec scalar and counted entries, the spark gate's truth value, the poll leaf as an address | Row B18 parts 1, 3, 4 | [compile-to-module](compile-to-module.md) §18 | `dev`(intrinsics)'s step of the B18 cascade |
+| The trace form's begin, typed trace entries, the `Io` marker | Rows B18 part 2, TR-2, TR-1 | [trace codegen](trace-codegen.md) §5 | the same cascade; one bump with the row above |
+| Division through its slot; robust `vec-get` and `vec-set` | Row RP-1; S126-Q1, Q2 | §7.1–§7.2 | `vec-set`: §7.3's measurement |
+| The match fallthrough trap, the operator map and the `raise` module removed | Row PN-1; S126-Q5; review risk 3 | §7.4–§7.6 | §7.8's owed module row |
 
-B16 (`c9f573e0`) landed after the Phase 5 checkpoint (`ee65d9aa`); its
-report is `arch`'s
-([interfaces](../arch/interfaces.md#an-instances-template-owner-row-b16)).
-B17 (`3c5e41ca`) changed no backend public item.
+**Cache.** `CACHE_SCHEMA_VERSION` is 41 in the working tree (read 2026-12-02;
+read the constant, not this line). Each S126 backend change-set above bumps it
+once; two share a bump only when they land together (architecture review risk
+7).
 
-**What stays RED, and is not the backend's.** `qa`'s standing state at
-`128255fc` attributes no failing test to the backend, which meets its three
-exit clauses ([evidence delta](../../tests/plan/s124-evidence-delta.md) §14,
-§14.9; the carried defects are §14.15).
-`match_field_parameter_order::s124_1062_e_subject_repl` is the binary's
-display reader, carried with `dev`(`src/`). S125 replaced that reader's own
-pairing with `cranelisp_types::ctor_field_types_at`
-([interfaces](../arch/interfaces.md) row D-1). ACT-1067's stage is not attributed, and the backend is one of
-its four candidate stages (§14.15).
+**Notes for `dev` from the S126 reading of source.**
 
-**FIXME 0915's backend half** is built: Rules 1–3 and row B15
-([release contract](non-concrete-release-contract.md) §7.2.1). The filing
-was re-targeted to `arch` in S125 for the subject carrier.
-
-- **Landed in S124.** Each change-set that moved a golden carried its own
-  scoped re-baseline.
-  - B6: row D2 (`b89c6186`), then the panic handle (`ff227dea`; §7).
-  - B7: rows R10-1, -2, -5 and -7 (`06210347`), and R10-3 (`1e4b0ce4`).
-    R10-2 was built as a deletion of the `artefact` module, `LinkerArtefact`
-    and `ObjectArtefact`, which had no producer once R10-1 removed
-    `load_object`. `arch` approved the deletion on 2026-11-19.
-  - B9: the spark density axis (`4b8660c9`;
-    [ownership codegen](ownership-codegen.md) §13.4).
-  - B10's ACT-1038 half: `in_trace_body` was deleted with intrinsics' row D8
-    (`3cdca9dc`), and module row M-1038 landed at `997c6c2d`
-    ([trace codegen](trace-codegen.md) §2).
-  - B11: heap layouts read from intrinsics (`e83adaf0`; §9.1).
-  - B12: host-promised primitives as values and partially applied
-    (`777412a7`; [compile-to-module](compile-to-module.md) §12.1).
-  - B14: constructor fields pair with declared parameters (`4d2bd8a4`;
-    [trace codegen](trace-codegen.md) §3).
-  - B13: the JIT compiles every call far (`790f4c9a`;
-    [JIT/object convergence](jit-object-convergence.md) §3).
-  - B8: the borrowed-sibling carrier left, rows D6, D9 and D13 (`07bb8e84`;
-    [ownership codegen](ownership-codegen.md) §9).
-  - B10: the traced set over the covered modules, after int's enumerator
-    step (`69cd9c18`, then `f8c55626`; [trace codegen](trace-codegen.md) §1).
-  - The pattern-constructor refusal row of ACT-0968 item 1 (`9bb1f0aa`).
-  - FIXME 0915's Rules 1–3: one prefix (`a9a8c0c6`), located registry
-    errors and the subject named once (`36e64f27`;
-    [release contract](non-concrete-release-contract.md) §7.2.1).
-  - Trace order within a covered module (`e8a9cac5`;
-    [trace codegen](trace-codegen.md) §1.3).
-  - B15: an unattributed codegen failure is `ModuleFailed` (`9bee5930`;
-    [release contract](non-concrete-release-contract.md) §7.2.1).
-  - K11-d: test fixtures build lenient views through
-    `cranelisp_types::test_support` (`994137dd`).
-  - The trace reader leaves `is_extern_primitive` (`717dd3a1`, step 3a);
-    intrinsics removed the export in a separate commit (`c95affc2`, step 3b).
-  - B10-C2: the covered set travels with each target (`94749709`;
-    [trace codegen](trace-codegen.md) §1.3).
-  - Every call to a slotted function goes through its slot (`1238b31c`,
-    ACT-1088; [compile-to-module](compile-to-module.md) §12.2).
-  - An instance's trace frame is named by its template (`2ffc84d3`,
-    ACT-1091, after types' row B16 at `c9f573e0`;
-    [trace codegen](trace-codegen.md) §1.4).
-  - The slot-call relocation row and its detection proof (`4407b008`,
-    `39db1bb1`; [compile-to-module](compile-to-module.md) §12.2).
-  - Comments naming items that do not exist removed (`5a9c4f07`).
-  - B17: a trace root's result is the body's value (`3c5e41ca`, ACT-1094;
-    [trace codegen](trace-codegen.md) §4).
-- `CACHE_SCHEMA_VERSION` is 37 (read in the S125 W5 tree). B8 took it from 34
-  (`07bb8e84`), B17 to 36 (`3c5e41ca`), and S125's IO-T cascade to 37, because
-  `CallableOrigin` is persisted and a pre-cascade sidecar describes `IO`
-  constructors that no longer exist. B13, B14, B10, B10-C2, the slot change and the frame name
-  changed no persisted shape
-  ([trace codegen](trace-codegen.md) §1.3, *Cache*).
-- `CachedModuleRef::dependency_hashes` (`cache/manifest.rs`) holds opaque
-  validity keys whose form is int's, not source hashes. `check_manifest`'s
-  parameter keeps its older name, `dependency_source_hashes`; the design
-  names the values by what they are ([module caching](module-caching.md) §3).
-- ACT-1018 has no backend item. Its residual measured 2 blocks after
-  ACT-1050's correction, unchanged by it (O-1018 at `8667a868`,
-  [evidence delta](../../tests/plan/s124-evidence-delta.md) §14.4).
+- `compiler/trace_codegen.rs`: the wrapper's doc comment (around
+  `compile_trace_wrapper_fn`) is attached to `emit_ro_data`, and it says the
+  original pointer is an `iconst`; it is loaded from the originals buffer.
+  The module comment's §"Nested-trace guard" describes the guard row TR-2
+  removes. `compile_trace`'s `_modules` parameter is unread. All three go with
+  [trace codegen](trace-codegen.md) §5.
+- The design does not restate S124's landed record; it is in Git history at
+  the S125 close (`cfb2eae1`).
 
 ### 9.1 Heap layouts are intrinsics'
 

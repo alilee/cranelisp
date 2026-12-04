@@ -72,6 +72,39 @@ Four properties an author must be able to rely on:
   timer leaf is the degenerate case: no handle, no token, no acquire — just
   `register_timer` → `Pending` → `Ready`.
 
+### 2.1 Failure is a value; the poll path has no fault channel
+
+A poll leaf reports failure through its declared result type, as every
+platform operation does (`spec/12-runtime.md` §12.7.6): a forged descriptor, a
+refused connection or an exhausted resource is a `Ready` with a failure value
+the program can match. There is no other way for a leaf to say "this failed".
+
+- **`Poll` has two outcomes, `Ready` and `Pending`.** Unlike the blocking path,
+  whose DLL-local catch turns a panic into an `EffectOutcome` fault for the
+  dispatch guard (`platform.md` §4.2, §5 invariant 10), the poll path carries no
+  fault value, and the host does not wrap the call in the trap guard
+  ([the trap guard](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread)
+  wraps the effect thunk only).
+- **A leaf that panics or traps is a platform defect.** A Rust panic cannot
+  unwind out of the `extern "C"` poll-fn, so it aborts the process with no
+  attribution; a hardware trap other than stack exhaustion goes to the action
+  the trap handler recorded. Both are the defect ending `spec/12-runtime.md`
+  §12.7.8 permits, not a contract a test fixture should exercise.
+- **No host entry is a leaf's error channel.** A leaf imports nothing from the
+  host by link name; everything it calls arrives through `HostCtx` and `Waker`.
+  The `runtime/panic` export a test leaf once imported as a side channel is gone
+  (`design/arch/interfaces.md` row PN-1), and with it the deliberately faulting
+  `poll-fault` leaf: the error model of `spec/12-runtime.md` §12.7 leaves no
+  supervisor-survival behaviour for it to witness, and the blocking-path
+  dispatch fault it would duplicate is already exercised by `platforms/boom`.
+  *Grade: asserted, with a named falsifier* — a `link_name` import of a host
+  symbol in any platform crate. Nothing measures it.
+
+*Rejected:* a fault outcome on `Poll`, so a poll-path failure could reach the
+terminator as an attributed dispatch fault. It changes the platform ABI
+(`arch`'s decision) to serve a failure the language model says platforms
+express as values. Its trigger is recorded in `platform.md` §8.
+
 ---
 
 ## 3. The four roles
@@ -191,7 +224,7 @@ wants convenience wrappers over its own ADTs follows the same split.
 | Platform | What it demonstrates |
 |---|---|
 | `platforms/async-demo` | the minimum leaf — one poll fn, `role: None`, no token |
-| `platforms/poll-pool` | eight leaves across `Produce`/`Consume` roles with self-`acquire`, plus fault, block and no-interest paths — the in-tree exercise of the general seam |
+| `platforms/poll-pool` | leaves across `Produce`/`Consume` roles with self-`acquire`, plus block and no-interest paths — the in-tree exercise of the general seam |
 | `platforms/stdio` | one blocking effect and one poll leaf in one manifest, with the singleton-resource manifest-static token |
 | `exemplar/platforms/web` | the full shape: typed handles across poll leaves, `Produce` establishment and `Consume` operation, an embedded schema — built entirely on this contract with no platform-crate extension |
 

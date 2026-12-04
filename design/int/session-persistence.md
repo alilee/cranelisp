@@ -153,8 +153,9 @@ successful definition. Otherwise that module is not written (§2.4.3).
   none), the checked AST of a function, and the text. The text is the
   verbatim slice when the module file is the source, otherwise the form's
   render until the REPL turn records its input. No carrier can therefore keep
-  an earlier generation. CLIF and code size are codegen facts, written by the
-  same publication step.
+  an earlier generation. The compiled pieces are codegen facts, written after
+  publication by the one code-facts writer
+  ([int §4.3.1](int.md#431-the-one-code-facts-writer)).
 - **Removal.** A whole-file rebuild's prologue deletes the record of every
   definition of the displaced generation; the rebuild's publication then
   installs its own
@@ -173,7 +174,8 @@ cache-installed generation (§2.4.5). A later turn or reload replaces a filled
 record through the publication writer.
 A cache hit requires the file's hash to equal the manifest
 `source_hash`, so the file is exactly the source of the restored table
-(`int.md` §7.3). Rehydration is lazy and reads the file once.
+(`int.md` §7.3). A regeneration write does not produce that key
+([int §7.6.5](int.md#765-a-regenerated-modules-key-r-meta-span)). Rehydration is lazy and reads the file once.
 
 - **Scope.** Rehydration applies to every top-level native definition form:
   `defn`, `deftype`, `deftrait` and `defmacro`, each with its private variant,

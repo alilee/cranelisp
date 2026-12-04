@@ -14,7 +14,7 @@ semantics, §11 observability, Appendix B the delivered status);
 especially invariant 15 (argument lifetime across suspension is runtime-owned);
 `design/arch/platform-interface.md` §6.8 (the async-leaf ABI);
 `spec/10-io.md` §10.12.7–§10.12.10 and `spec/12-runtime.md` §12.4.4 and
-§12.7.9 (the observable contract). Panic termination and the runtime switch
+§12.7.9 (the observable contract). Fault termination and the runtime switch
 source are [`process-lifecycle.md`](process-lifecycle.md).
 
 Out of scope: the emitted node layouts and their drop glue
@@ -32,12 +32,15 @@ Section numbers are stable: source comments and sibling designs cite them.
 The binary (`src/`, `design/int/`) is a host client of this runtime. Its whole
 contact surface:
 
-- **Force an IO tree through `cranelisp_run_io`.** JIT code reaches it as the
-  catalog import `runtime/run_io`; a `--link`ed program's startup object calls
-  the unaliased symbol. `cranelisp_run_io` builds the reactor, pool,
-  supervisor and bridge join itself (§6), drives the tree, then consumes the
-  caller's tree. The binary constructs no reactor, `HostCtx`, waker, pool or
-  supervisor.
+- **Run a program through `cranelisp_run_program`.** `--run`, the REPL and a
+  `--link`ed program's startup stub all call this one driver. When `main`
+  returns IO, the driver forces it through the same drive that serves
+  `cranelisp_run_io`, which JIT code reaches as the catalog import
+  `runtime/run_io`. The drive builds the reactor, pool, supervisor and bridge
+  join itself (§6), drives the tree, then consumes the caller's tree. The
+  driver returns only once no spark task is live
+  ([process lifecycle §3](process-lifecycle.md#3-the-driver-returns-quiescent)).
+  The binary constructs no reactor, `HostCtx`, waker, pool or supervisor.
 - **Propagate the platform loader's `ABI_VERSION` refusal.** The constant is
   `cranelisp-platform`'s; the loader in `src/` only enforces it.
 - **The strand sink (§3) is not part of this seam.** It is crate-private; a
@@ -109,14 +112,15 @@ under Stacked and Tree Borrows.
 
 `block_on_reactor` builds, in one place, the reactor, the task waker, the bridge
 join, the permit pool (sized by the degree knob, §2.13), the `HostCtx` and the
-supervisor. It then repeats:
+root supervisor, which is the root cancellation context (§2.19). It then
+repeats:
 
 1. clear the pending-wake flag, then poll the top future until it completes;
-2. drive the supervisor once (§2.12);
-3. **return only when the top future has completed, the supervisor is empty
-   and the bridge join count is zero** — so a finite program's detached
-   strands drain before exit, and no blocking worker is still reading the
-   caller's tree (§2.21);
+2. drive the root supervisor once (§2.12);
+3. **return only when the top future has completed, no detached strand is
+   live in any context and the bridge join count is zero** — so a finite
+   program's detached strands drain before exit, and no blocking worker is
+   still reading the caller's tree (§2.21);
 4. evaluate the `OneShot` backstop and the deadlock detector (§8);
 5. turn the reactor.
 
@@ -140,16 +144,42 @@ synchronously between awaits.
   order, then leaf scratch.** The poll-fn writes its single i64 result — a
   scalar or a heap base pointer — to the result slot before returning `Ready`.
   This layout is part of the ABI governed by `ABI_VERSION`.
+- **Each force polls its own state (row
+  [PR-1](../arch/interfaces.md#per-force-poll-leaf-state-row-pr-1)).** The node's closure is never written after construction. At
+  establishment the force copies the closure's environment, result slot,
+  arguments and scratch, into a per-force state block of the same layout, and
+  every poll of that force passes the block, not the closure, to the poll-fn.
+  - The copy is the constructed state: the result slot is zero and the
+    arguments are as built, because nothing writes the closure. So every force
+    interprets the leaf as the first (`spec/10-io.md` §10.8.1), and two forces
+    in flight together each hold their own phase.
+  - The block borrows the arguments. The closure owns them, and the
+    keep-alive reference ([§2.20](#220-state-closure-keep-alive-across-suspension)) keeps it alive for the force's whole life, so
+    the copy takes no reference and its release runs no drop glue.
+  - The `EffectPoll` owns the block. It reads the result from the block on
+    `Ready` and frees the block when it releases the keep-alive reference, on
+    `Ready` or on drop. The block is a plain runtime allocation sized from the
+    closure's header, outside the counted heap.
+  - One allocation and one copy per force of a poll leaf: a constant factor
+    the dev tier accepts
+    ([Principle 27](../arch/principles/27-dev-tier-optimises-only-against-blow-up.md)).
+  - **Rejected: zeroing the closure's result slot per force.** It leaves two
+    in-flight forces sharing one phase and keeps a published node mutable.
+  - **Potential extension.** No platform supplies a `drop_state` hook and
+    nothing calls one. When one is wired, it runs on the force's block when
+    the force ends, not on the node's closure, because leaf-private state is
+    per force. *Trigger:* the first leaf that declares `drop_state`; its
+    meaning is `arch`'s (row PR-1).
 - **Establishment** (`await_poll_node`) reads only field 0. It takes the
-  keep-alive reference (§2.20), mints a registrant id and constructs the future.
-  It reads no scheduling state (§7.5).
+  keep-alive reference (§2.20), copies the force's state, mints a registrant id
+  and constructs the future. It reads no scheduling state (§7.5).
 - **Each poll** emits `EffectDispatched` (first poll) or `EffectResumed`,
   projects the waker, brackets the poll-fn call with the registrant id,
   and clears the bracket through a drop guard so a panicking poll-fn cannot
   leave a stale id behind.
-- **On `Ready`** it reads the result slot, releases the keep-alive reference
-  and eagerly releases every permit the effect holds (§2.9), then returns the
-  value. **On `Pending`** it emits `EffectSuspended`.
+- **On `Ready`** it reads the force's result slot, releases the keep-alive
+  reference and eagerly releases every permit the effect holds (§2.9), then
+  returns the value. **On `Pending`** it emits `EffectSuspended`.
 - **Drop is the cancellation path.** Two fields' drop glue releases the
   effect's permits, deregisters its reactor interest (§2.16) and releases the
   keep-alive reference (§2.20). **There is no hand-written `Drop for
@@ -175,10 +205,13 @@ synchronously between awaits.
 - **Never block the reactor on rayon.** `block_on(rayon_join)` on the reactor
   thread starves every poll leaf; the wakeable bridge is the only rayon→reactor
   handoff.
-- **A branch panic ends the process where it is raised**
+- **A fault in a branch ends the process where it is raised**
   ([`process-lifecycle.md`](process-lifecycle.md) §1.2). No worker-to-join
   error ferry exists at either dispatch site, the async blocking branch or the
   synchronous dispatcher.
+- **A `Par` establishes no cancellation context.** Its async branches run in
+  the context the `Par` executes in, so a launch inside one joins that context
+  (§2.19).
 - **Nested `Par` on a worker** uses the synchronous dispatcher, which still
   groups branches by token and runs each non-zero-token group serially.
 - **Blocking I/O is uncapped by design.** A slow but completing blocking branch
@@ -262,23 +295,26 @@ that nothing joins. The backend's independence analysis bakes the node
    reference to the sub-tree, leaving the node untouched, so the same node can
    be forced again ([`ownership-and-disposal.md`](ownership-and-disposal.md)
    §6.3). It also reads the result disposer from field 1;
-4. spawns the supervised strand, which owns its reference to the sub-tree, the
-   disposer, the global permit and a cloned `ReactorEnv`;
+4. spawns the supervised strand into the cancellation context the launch
+   executes in ([§2.19](#219-cancellation-contexts-cancel-on-disconnect-and-graceful-shutdown)). The strand owns its reference to the sub-tree, the
+   disposer, the global permit and a cloned `ReactorEnv` that names the same
+   context;
 5. yields `Unit` at once.
 
 | | `Par` (§2.6) | Launch (§2.11) |
 |---|---|---|
 | Join | all branches before the continuation | none |
 | Result | merged by binding index | discarded; the node yields `Unit` |
-| Panic (S123) | ends the process | ends the process; no supervisor policy (§2.12) |
-| Lifetime | the expression's | as built, the supervisor's; the spec requires its cancellation context's (§2.19) |
+| Fault | ends the process | ends the process; no supervisor policy (§2.12) |
+| Lifetime | the expression's | its cancellation context's (§2.19) |
 | Bound | per-token permits | the global budget |
 
 ### 2.12 The supervisor
 
-The supervisor is the single-threaded equivalent of a `JoinSet`: a
-`FuturesUnordered` of supervised strand futures, built in the drive (§2.4) and
-reached through `ReactorEnv`.
+A supervisor is the single-threaded equivalent of a `JoinSet`: a
+`FuturesUnordered` of supervised strand futures, reached through `ReactorEnv`.
+There is one per cancellation context (§2.19); the drive builds the root one
+(§2.4).
 
 Each supervised strand:
 
@@ -290,18 +326,24 @@ Each supervised strand:
   released exactly once whether the strand completes or is dropped first, and
   drops its global permit the same way.
 
-**No failure policy (S123; `spec/12-runtime.md` §12.7.9).** A language panic
-in a strand ends the process where it is raised. A Rust panic caught by the
-strand's `catch_unwind` is a runtime defect, and goes to the same terminator
+**No failure policy (`spec/12-runtime.md` §12.7.9).** A fault in a strand
+ends the process where it is raised. A Rust panic caught by the strand's
+`catch_unwind` is a runtime defect, and goes to the terminator
 ([`process-lifecycle.md`](process-lifecycle.md) §1.1). The strand has no
 error to take at its completion boundary and emits no failure event.
 
-The supervisor does not decide when a strand is cancelled; that is its
+A supervisor does not decide when a strand is cancelled; that is its
 cancellation context's (§2.19).
 
-**Drive.** The supervisor's set is borrowed only for each synchronous
-`poll_next`. A non-empty supervisor counts as armed for the deadlock detector,
-but does not hold off the `OneShot` backstop (§8.2).
+**Drive.** A supervisor's set is borrowed only for each synchronous
+`poll_next`. A spawn never borrows the set: it appends to the supervisor's
+intake, which the next drive moves into the set before it polls. So a launch
+from inside a strand that the same supervisor is polling, and a winner's
+context joined to a supervisor that is being polled, need no second borrow.
+A live strand in any context counts as armed for the deadlock detector, but
+does not hold off the `OneShot` backstop (§8.2). The drive keeps one count of
+live strands across every context: a spawn increments it and the strand's drop
+guard decrements it.
 
 ### 2.13 Admission budget and degree
 
@@ -320,11 +362,13 @@ Both are parameterisations of the §2.8 pool, not new machinery.
 
 ### 2.14 Strand drop releases its resources
 
-A supervised strand ends by completion or a `clear()` of the supervisor (a
-fault ends the process instead, §2.12). Each path drops the strand future, and with it any in-flight
-`EffectPoll` (permits, interest, keep-alive), any parked `AcquirePermit`
-(§2.17), the trampoline frame (§2.15.1) and the global permit. No release path
-is specific to supervision.
+A supervised strand ends by completion, by the drop of its cancellation
+context (§2.19) or by a `clear()` of the root supervisor (a fault ends the
+process instead, §2.12). Each path drops the strand future, and with it any
+in-flight `EffectPoll` (permits, interest, keep-alive, the force's state), any
+parked `AcquirePermit` (§2.17), the trampoline frame (§2.15.1), the contexts
+of any `select` it was running, and the global permit. No release path is
+specific to supervision.
 
 ### 2.15 `race`/`select` — cancellation is drop
 
@@ -337,13 +381,21 @@ The runtime arm:
 1. reads the branch pointers from the vector **without RC**. The node owns the
    vector for the tree's lifetime, and `consume_io_tree` later reclaims every
    branch, winner and losers alike. Nothing is moved out;
-2. raises the empty-select runtime error when there are no branches (§9);
-3. builds one async-trampoline future per branch under a fresh child strand;
+2. with no branches, awaits a future that never completes (§9);
+3. builds one branch future per branch, under a fresh child strand and in a
+   fresh cancellation context nested in the one the `select` executes in
+   (§2.19). A branch future runs the async trampoline over its branch and
+   drives its context's supervisor beside it, and completes when the
+   trampoline completes;
 4. races them with `select_all`, which re-polls every pending branch on each
    turn;
-5. emits `StrandCancelled { reason: RaceLost }` for each loser, then drops the
-   losers. **The drop is the cancellation.**
-6. returns the winner's value to the surrounding `Bind`.
+5. emits `StrandCancelled { reason: RaceLost }` for each loser and, while
+   strand events are recorded (§3), for each live strand in a loser's
+   context, then drops the losers. **The drop is the
+   cancellation**, of the branch and of everything launched within it;
+6. joins the winner's context to the enclosing one, so the strands it
+   launched keep running (§2.19);
+7. returns the winner's value to the surrounding `Bind`.
 
 A dropped branch releases through whichever point it was suspended at:
 
@@ -415,11 +467,70 @@ the next live waiter.
   `(map-io Some io)` against `sleep` mapped to `None`. The losing arm is
   cancelled by the §2.15 drop, so `timeout` adds no runtime mechanism.
 
-### 2.19 Cancel-on-disconnect, graceful shutdown and cancellation ownership — open
+### 2.19 Cancellation contexts, cancel-on-disconnect and graceful shutdown
 
-`spec/10-io.md` §10.12.10 requires both patterns, and both are `race`
-compositions. The cancellation-ownership rule they rest on is
-`spec/10-io.md` §10.12.9 and `effect-concurrency.md` §9.
+**A launched strand belongs to the cancellation context it was launched in**
+(`spec/10-io.md` §10.12.7 item 5 and §10.12.9; `effect-concurrency.md` §9).
+This realises defect 0977's correction:
+`tests/concurrency_cancellation.rs::s124_0977_race`, `s124_0977_select` and
+`s124_0977_timeout` are its guards, with `s124_0977_winner_control`,
+`s124_0977_launched_control` and `s124_0977_inline_control` as their controls.
+
+- **A context is a supervisor.** The root context is the drive's supervisor
+  (§2.4). Executing a `select` creates one child context per branch, nested in
+  the context the `select` executes in (§2.15). `ReactorEnv` names the context
+  that code executes in; a branch's trampoline and every strand launched
+  within it carry an env naming the branch's context, so a strand launched
+  from a strand joins the same context.
+- **Only `select` creates a context.** A `Par`, a `Bind`, a function call or a
+  launched strand runs in the context it was reached in.
+- **A branch future drives its own context.** It polls its trampoline and its
+  context's supervisor together, and completes when the trampoline completes.
+  A strand in a branch's context therefore runs while the branch runs, as it
+  would in the root.
+- **Losing drops the context.** A loser's branch future owns its context, so
+  dropping the loser drops every strand launched within it, and every context
+  nested within those, through §2.14's release paths. Cancelling a context
+  cancels every context nested within it, by ownership.
+- **Winning joins the context to its parent.** The `select` arm adds the
+  winner's context, if it holds any strand, to the enclosing context's intake
+  (§2.12) as one member that drives it and completes when it is empty. The
+  strands stay in the winner's context, and a later launch from one of them
+  spawns there, so the member drives it too. A winner's strands therefore keep
+  running and are cancelled only if an enclosing context is (§10.12.9, last
+  bullet), because the parent owns the member and dropping the member cancels
+  the context; no strand is ever left in a context nobody drives.
+- **Why the strands are not moved.** A strand's stored wakers, for its timer,
+  its fd interest or a parked acquire, were taken while its context's set
+  polled it, and each points at that set's ready queue. Moved into another
+  set, the strand is woken into a queue nobody drives and hangs. Joining the
+  context whole keeps every stored waker live: the set still polls its own
+  strands, and its wake reaches the parent through the member.
+- **Draining on normal completion** (§10.12.7 item 6) stays §2.4 step 3: by the
+  time the top future completes, every `select` has returned and joined its
+  winner, so every live strand is reachable from the root, and a joined member
+  completes only once its context is empty.
+- **Rejected: one supervisor with a context tag per strand, cancelled by a
+  scan.** It duplicates the ownership the future tree already has, and a scan
+  must find nested contexts by walking tags.
+- **Cost.** One supervisor and one intake per executed `select` branch, one
+  count update per launch, and one member per winning context that still
+  holds a strand. A program with no `select` pays nothing new.
+
+**Evidence seams.** Module rows in `reactor/tests.rs` and `io/tests.rs`:
+
+- a strand launched in a losing branch is dropped with it, releasing its
+  permit, its interest and its sub-tree reference;
+- a strand launched in a winning branch keeps running after the `select`
+  returns and is drained before the drive returns;
+- a strand launched from a strand of a joined context runs to completion;
+- a context nested two `select`s deep is dropped when the outer branch loses;
+- a launch from inside a strand while its supervisor is being polled succeeds;
+- controls: an inline effect in a losing branch is cancelled as today, and a
+  launch with no `select` runs to completion in the root.
+
+**Cancel-on-disconnect and graceful shutdown** (`spec/10-io.md` §10.12.10) are
+both `race` compositions over the contexts above.
 
 - **Cancel-on-disconnect** is `race handler (await-disconnect conn)`. The
   runtime half is §2.15. **No platform ships a disconnect-detection leaf.**
@@ -429,14 +540,6 @@ compositions. The cancellation-ownership rule they rest on is
   program-visible cancel surface. `CancelReason::Shutdown` has no producer;
   `Supervisor::clear` runs only when the backstop or the deadlock detector
   terminates the drive.
-- **As-built narrower than the spec: a launched strand is not owned by its
-  cancellation context.** Launch (§2.11) spawns into the one per-drive
-  supervisor with no link to the `race`/`select` branch it executes in. The
-  §2.15 drop therefore cancels a loser's inline and worker effects and leaves
-  the strands it launched running to completion, contrary to §10.12.7 item 5.
-  Widens when per-context ownership of launched strands is designed here; no
-  mechanism is chosen yet.
-- **Drain on normal completion** (§10.12.7 item 6) is §2.4 step 3.
 
 ### 2.20 State-closure keep-alive across suspension
 
@@ -448,8 +551,9 @@ poll-fn.
 - **Establishment takes one extra reference** on the state closure (`rc_inc`)
   and hands it to the `EffectPoll`. Field 0 is left untouched, so the node's
   own teardown still releases the node's reference.
-- The `EffectPoll` releases the extra reference exactly once: after reading
-  the result slot on `Ready`, or on drop. The closure is freed at the later of
+- The `EffectPoll` releases the extra reference exactly once, with the
+  force's state block (§2.5): after reading the result slot on `Ready`, or on
+  drop. The closure is freed at the later of
   node release and effect resolution.
 - **Rejected: move-out with a sentinel.** It frees every poll closure eagerly
   on `Ready`, including an `accept` closure that captures the listener, and so
@@ -485,12 +589,11 @@ walking the caller's tree.
   nested synchronous `Par`. A call already entered runs to completion. A value
   produced on a cancelled path is disposed through the branch's result
   authority
-  ([trampoline ownership transitions](ownership-and-disposal.md#7-trampoline-ownership-transitions)),
-  and its runtime error is suppressed: cancellation is not a fault.
+  ([trampoline ownership transitions](ownership-and-disposal.md#7-trampoline-ownership-transitions));
+  cancellation is not a fault.
 
 **Order:** cancel the loser → mark cancelled → release reactor resources → the
-worker stops at its next boundary → its result is disposed and its error
-suppressed → the lease drops and wakes → the executor observes zero → caller-tree
+worker stops at its next boundary → its result is disposed → the lease drops and wakes → the executor observes zero → caller-tree
 teardown. The same count drives armedness, the backstop hold-off and the return
 gate (§2.4). The worker→reactor release/acquire edge also orders a worker's
 last read of a branch node before root teardown discharges that node
@@ -504,8 +607,25 @@ a time bound.
 
 `StrandId` (`ROOT = 0`; `next_strand` mints from 1) correlates every dispatch,
 suspension, launch and cancellation. Events go to a process-global buffer.
-While not recording, `emit_strand_event` costs one lock and an `is_none` check.
 `start_strand_recording` and `drain_strand_events` are the reader interface.
+
+**Ordinary execution takes no lock.** A process-wide
+recording flag, read with a relaxed load, guards the buffer: `emit_strand_event`
+returns after that one load while nothing records, and takes the buffer's lock
+only while a recording is open. Starting a recording sets the flag after the
+buffer exists; draining clears it before taking the buffer. An event emitted
+on another thread across a start or a drain may be missed or kept, which is
+the buffer's present contract for a racing emitter. Event construction stays
+at the emitting site, so the recorded sequence a test reads is the production
+one.
+
+- **Rejected: compiling the sink out of non-test builds.** The emitting sites
+  would then differ between the build the tests exercise and the one that
+  ships, and a later production reader, such as a `/strand` dump, would need
+  them back.
+- **Evidence:** the existing strand-event module tests stay green; a module row
+  emits with no recording open while another thread holds the buffer's lock,
+  and observes the emit return and the buffer untouched.
 
 | Event | Emitted by |
 |---|---|
@@ -527,6 +647,26 @@ process-per-test isolation.
 
 ## 4. IO node dispatch
 
+**One owner per common transition.** The two drivers share every transition that does not suspend, and
+differ only in the arms that do:
+
+- **The frame owns the shared transitions.** `TrampolineFrame` selects the
+  edge disposer, forces a `Pure` or blocking `Effect` node, descends a `Bind`
+  with its events and its continuation push, and feeds a produced value to the
+  next continuation. Each is one operation on the frame, called by both
+  drivers.
+- **Each driver owns only its own arms.** The async driver awaits
+  `EffectPoll`, the two-pool `Par`, `Launch` and `Select`; the synchronous
+  stepper runs its token-grouped `Par` and checks its cancellation probe.
+  Neither restates the shared arms, and an unknown tag is reported in one
+  place.
+- **Not one generic driver.** Making the suspending arms a parameter would
+  thread an async abstraction through the synchronous stepper for no shared
+  behaviour; the shared part is exactly the non-suspending transitions.
+- **Evidence:** the existing trampoline tests in `io/tests.rs` and the
+  ownership rows of [`ownership-and-disposal.md`](ownership-and-disposal.md)
+  §8 stay green, in both drivers.
+
 | Tag | Async trampoline (reactor thread) | Synchronous stepper (rayon worker) |
 |---|---|---|
 | `Pure`, `Bind` | interpreted inline | interpreted inline |
@@ -545,10 +685,6 @@ produces one — is not handled (§5).
 
 ## 5. Known limits and potential extensions
 
-- **Nested launch.** A launch from inside a supervised strand re-enters the
-  supervisor's borrow during `drive` and panics. Launches are reached only from
-  the top-level accept loop. *Trigger:* a program that launches from a launched
-  strand or from a `race` branch; the design opens with `arch`.
 - **Mixed-shape `Par` branches.** Routing is by root tag. A poll-rooted branch
   forces its nested blocking effects synchronously on the reactor thread, and a
   rayon-routed branch cannot interpret poll, launch or select nodes (§4).
@@ -566,8 +702,9 @@ produces one — is not handled (§5).
   *Trigger:* a measured per-drive construction cost that matters to a delivered
   workload (`effect-concurrency.md` §6).
 - **The deadlock detector panics** (§8.2), unlike the backstop's clean exit.
-  *Trigger:* a production report where the panic's abort path costs time, as
-  the backstop's did.
+  The one-line deadlock diagnostic of `spec/12-runtime.md` §12.7.5 replaces it;
+  [ACT-1118](../../sprints/actions/ACT-1118-runtime-deadlock-diagnostic.md)
+  carries the build, which `arch` places first.
 
 ## 6. Single construction site
 
@@ -679,7 +816,7 @@ these holds:
 - a live fd waiter or a live **timer waiter** — not a `timer_heap` entry, which
   may be a tombstone and would read falsely armed;
 - a live bridge;
-- a non-empty supervisor;
+- a live detached strand, in any cancellation context (§2.12);
 - a parked permit waiter.
 
 **`OneShot`** (the default, for `--run`, `--link` and REPL evaluation) adds a
@@ -721,10 +858,21 @@ propose the flag to `arch`.
 
 ## 9. Empty `select`
 
-`(select [])` raises the panic `select over empty collection`
-(`spec/10-io.md` §10.12.8; `spec/12-runtime.md` §12.7.2) before constructing the
-race. The arm calls the terminator, which ends the process
-([`process-lifecycle.md`](process-lifecycle.md) §1.1).
+`(select [])` never completes and stays cancellable by its enclosing context
+(`spec/10-io.md` §10.12.8, user ruling S126-Q3).
+
+- **The arm awaits a future that never completes.** It registers no interest,
+  holds no permit and owns nothing, so dropping it, when an enclosing branch
+  loses, releases nothing and needs no rule.
+- **Nothing else changes.** A program whose only remaining work is an empty
+  `select` is a top future `Pending` with nothing armed, which the deadlock
+  detector already reports (§8.2). The one-line deadlock diagnostic the spec
+  asks for is carried by
+  [ACT-1118](../../sprints/actions/ACT-1118-runtime-deadlock-diagnostic.md);
+  until it is built, the detector's present ending stands.
+- **Evidence seams:** a module row in `io/tests.rs` races an empty `select`
+  against a completing branch and observes the branch's value, with nothing
+  leaked; its control is the same race with a non-empty loser.
 
 ## 10. Cross-references
 
