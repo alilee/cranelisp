@@ -48,7 +48,13 @@ solution   --solution-page---->  HTML page
 
 - `Cell` is `Given`, `Solved` or `Candidates`. Candidates is a 9-bit mask
   where digit *d* is bit *d*−1 and `full-mask` is 511.
-- `(Grid cells-type)` holds the 81 cells as a flat Vec.
+- `(Grid cells-type)` holds the 81 cells as a flat Vec. `make-grid` builds
+  exactly 81 and `set-cell` keeps the count, but `Grid` is a public
+  constructor, so neither accessor assumes an index is in range: `cell-at`
+  returns `(Option Cell)` and `set-cell` returns `(Option Grid)`, each `None`
+  outside the grid. A walk over the cells steps with `walk-step`, which
+  separates the end after the 81st cell from a grid of another size; `solve`
+  reports a grid of another size as `Unsolvable`.
   `(SolveResult grid-type)` is `Success` or `Unsolvable`.
 - `Grid` and `SolveResult` are deliberately explicit generics (spec §5.2.4).
   Spelling the field as `(Vec Cell)` is legal, but it would force the
@@ -62,8 +68,11 @@ solution   --solution-page---->  HTML page
 
 ### Solving
 
-- `eliminate` and `propagate` return `(Option Grid)`, where `None` means a
-  contradiction. Propagation repeats until the grid stops changing. Each step
+- `eliminate` and `propagate` return `(Option Grid)`, where `None` means the
+  grid has no consistent elimination: a contradiction, or an index outside the
+  grid, which `eliminate` passes on from either accessor rather than treating
+  as an elimination that changed nothing. `solve` maps `None` to
+  `Unsolvable`. Propagation repeats until the grid stops changing. Each step
   depends on the previous grid, so propagation is sequential.
 - When propagation stalls, `solve` picks the unfixed cell with the fewest
   candidates (MRV). It then maps each candidate digit to a recursive solve
@@ -84,16 +93,21 @@ solution   --solution-page---->  HTML page
 - Routes: `GET /` form, `POST /solve` solution or error page, `GET /slow`
   a page served after a fixed delay for the fan-out demonstration. Any other
   path gets 404, and any other method gets 405.
-- `handle` (`Request → Response`) has no `IO` in its result type and must not
-  panic on any request:
-  a runtime panic ends the server process
-  ([runtime panics](../spec/12-runtime.md#1272-runtime-panics)). It holds by
-  construction. `parse-form-body` bounds its only `get`s by `count` and always
+- `handle` (`Request → Response`) has no `IO` in its result type and answers
+  every request with a response value. Operation failures are typed values
+  ([error model](../spec/12-runtime.md#127-error-model)), and the core matches
+  each one: `parse-form-body` matches the `Option` of every `get` and always
   yields 81 characters of `.` and `1`–`9`; `make-grid` turns anything else
-  into `None`, which renders an error page; the solver sees only 81-cell grids,
-  divides by constants and matches exhaustively.
+  into `None`, which renders an error page; the solver reports a failed
+  elimination, including an index outside the grid, as `Unsolvable`.
   `form/test-malformed-body` pins the parser on input a browser would not
   send.
+- Two outcomes are not operation failures and end the server process with no
+  recovery: resource exhaustion, such as stack overflow or failed allocation
+  ([§12.7.5](../spec/12-runtime.md#1275-error-message-format)), and a compiler
+  or runtime defect
+  ([§12.7.8](../spec/12-runtime.md#1278-implementation-requirements)). A
+  defect is filed, not routed around ([design decisions](#design-decisions)).
 - The platform passes the request target through raw, and the 404 page echoes
   it, so `not-found-page` escapes `&`, `<`, `>` and `"` (`escape-html`).
   Any page that echoes request input must escape it the same way.
@@ -127,8 +141,18 @@ solution   --solution-page---->  HTML page
   importing the position-domain `bit-clear`/`bit-set` would collide with them.
   The native operations are 64-bit two's-complement; the masks never use the
   sign bit.
-- **`rem-i64` stays inline.** `num.int/rem` has the same semantics. One local
-  arithmetic identity reads more clearly in `col-of` than a cross-module import.
+- **Grid indices without division.** `row-of` counts whole rows, `col-of`
+  subtracts them, and `box-of` maps each to its third with `band-of`. Each is
+  total, so no unreachable `None` arm appears. `num.int/quot` would allocate
+  its `Some` on every call in the peer scan; on 2026-12-02 that multiplied the
+  warm `smoke.cl` solve's allocations by about nine.
+- **`Option` accessors cost one node per `Some`.** `get`, `cell-at` and
+  `set-cell` return `Option`, and every `Some` is one heap node; `None`
+  allocates nothing. Matching those results instead of reading defaults took
+  the warm `smoke.cl` solve from 14,867 to 39,781 allocations. That is the
+  declared design, and the exemplar accepts it. A change of representation
+  belongs to `arch`
+  ([ACT-1121](../sprints/actions/ACT-1121-release-tier-option-cost.md)).
 - **HTML is built with `str-concat`, not the `str` macro.** This keeps
   `show`-dispatch overhead out of production output. For the same reason, the
   `Display Cell` implementation serves the REPL, debug output and test
@@ -153,15 +177,31 @@ solution   --solution-page---->  HTML page
 `set-cell`/`assoc` copy the 81-cell Vec on every guess. That makes hard-puzzle
 search quadratic, and under parallel evaluation it causes allocator and
 atomic-RC contention, so parallel search is slower than serial.
-`solver/test-hard-puzzle` passes but runs about ten times longer than
-`solver/test-easy-puzzle` (about 7 s against 0.7 s on a debug build, measured
-2026-11-20), so it stays out of `tests.cl` until a hard puzzle solves in
-fast-test time. The analysis, proposed fix and re-entry trigger are in the
-[performance backlog](../design/arch/backlog/performance.md) under 0408.
+`solver/test-hard-puzzle` passes but stays out of `tests.cl` until a hard
+puzzle solves in fast-test time. The analysis, proposed fix and re-entry
+trigger are in the [performance backlog](../design/arch/backlog/performance.md)
+under 0408.
+
+Measured 2026-12-03 on a debug build: warm (a cold run first fills the
+cache), serial (`CRANELISP_NO_LENIENT=1`), single-shot, in a scratch copy of
+the exemplar. Wall times come from runs with statistics off; allocations come
+from a separate `CRANELISP_RC_STATS=1` run. Each test row runs a one-line
+entry that calls the test.
+
+| Entry | Warm wall time | Allocations |
+|---|---|---|
+| Zero-work entry (startup) | 1.08 s | 1 |
+| `smoke.cl` | 1.17 s | 39,781 |
+| `solver/test-easy-puzzle` | 1.12 s | 38,747 |
+| `solver/test-hard-puzzle` | 23.3 s | 20,561,418 |
+
+- The easy solve takes under 0.1 s after startup.
+- The hard puzzle takes about 22 s after startup and about 530 times the easy
+  puzzle's allocations.
 
 ### Stdlib adoption
 
 - The nested `(if a true b)` disjunctions wait for the planned `control`
   `and`/`or` (`stdlib/plan-stdlib.md`).
 - `smoke.cl` chains `bind` with a discarded result; it moves to the prelude's
-  `do` when defect ACT-1018, carried on that entry, is fixed.
+  `do` when defect 1018 (S127), carried on that entry, is fixed.

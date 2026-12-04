@@ -19,9 +19,9 @@
 ;; analysis and silently serialises the server; helpers such as `slow-ms` and
 ;; `handle`, whose result types contain no `IO`, compute leaf arguments only (plan-exemplar.md, "Web server").
 ;;
-;; A runtime panic ends the server, so `handle` must not panic on any request.
-;; Every value a request supplies reaches only total operations; bad input
-;; renders the error page (plan-exemplar.md, "Web server").
+;; `handle` answers every request with a response value: each operation failure
+;; a request can cause is a typed value it matches, and bad input renders the
+;; error page (plan-exemplar.md, "Web server").
 
 (platform web)
 

@@ -86,13 +86,17 @@
 
 ;; Render a single cell of the solution.
 ;; original is the pre-solve grid — Given cells are styled differently from Solved.
+;; An index outside the solved grid shows as "?".
 (defn solution-cell [original solved idx]
-  (let [orig-cell (cell-at original idx)
-        solved-cell (cell-at solved idx)
-        digit (int-to-string (cell-value solved-cell))]
-    (match orig-cell
-      [(Given _) (td "given" digit)
-       _ (td "solved" digit)])))
+  (let [digit (match (cell-at solved idx)
+                [(Some c) (int-to-string (cell-value c))
+                 None "?"])]
+    (match (cell-at original idx)
+      [(Some c)
+         (match c
+           [(Given _) (td "given" digit)
+            _ (td "solved" digit)])
+       None (td "solved" digit)])))
 
 (defn solution-rows [original solved]
   (nine

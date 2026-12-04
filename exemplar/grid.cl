@@ -37,13 +37,6 @@
 ;; All 9 digits set: bits 0..8 = 0b111111111 = 511
 (defn full-mask [] 511)
 
-;; ── Arithmetic helpers ──────────────────────────────────────────────────
-
-;; Integer remainder: a - b * (a / b). Same as `num.int/rem`; kept local
-;; (plan-exemplar.md, "`rem-i64` stays inline").
-(defn rem-i64 [a b]
-  (- a (* (/ a b) b)))
-
 ;; ── Bitmask operations (digit-domain adapters over num.bits) ────────────
 
 ;; 2^n — single set bit at position n.
@@ -76,29 +69,57 @@
 
 ;; ── Grid index helpers ─────────────────────────────────────────────────
 
-;; Row index (0-8) from flat index (0-80).
-(defn row-of [idx] (/ idx 9))
+;; Row index (0-8) from flat index (0-80): the number of whole 9-cell rows
+;; before `idx`. Counting rows rather than calling `num.int/quot` keeps the hot
+;; peer scan free of the quotient's `Option`.
+(defn row-of [idx]
+  (if (< idx 9) 0 (+ 1 (row-of (- idx 9)))))
 
 ;; Column index (0-8) from flat index (0-80).
-(defn col-of [idx] (rem-i64 idx 9))
+(defn col-of [idx] (- idx (* (row-of idx) 9)))
 
-;; Box index (0-8) from flat index (0-80).
-;; Box is a 3x3 region. Box row = row/3, box col = col/3.
-;; Box index = box_row * 3 + box_col.
+;; Which third (0-2) of a row or column index (0-8) holds it.
+(defn band-of [i]
+  (cond
+    (< i 3) 0
+    (< i 6) 1
+    2))
+
+;; Box index (0-8) from flat index (0-80): the 3x3 region at box row
+;; `band-of row`, box column `band-of col`.
 (defn box-of [idx]
-  (let [r (row-of idx)
-        c (col-of idx)]
-    (+ (* (/ r 3) 3) (/ c 3))))
+  (+ (* (band-of (row-of idx)) 3) (band-of (col-of idx))))
 
 ;; ── Grid accessors ─────────────────────────────────────────────────────
 
-;; Access cell at flat index (0-80).
+;; `make-grid` builds 81 cells and `set-cell` keeps the count, but `Grid` is a
+;; public constructor, so the accessors report an index outside the grid as
+;; `None` rather than assume one cannot occur. A walk over the cells steps with
+;; `walk-step`, which separates its end from a grid of the wrong size.
+
+;; The cell at flat index `idx`, or `None` when `idx` is outside the grid.
 (defn cell-at [g idx]
   (match g [(Grid cells) (get cells idx)]))
 
-;; Functional update: return new grid with cell at idx replaced.
+;; The grid with the cell at `idx` replaced, or `None` when `idx` is outside it.
 (defn set-cell [g idx c]
-  (match g [(Grid cells) (Grid (assoc cells idx c))]))
+  (match g
+    [(Grid cells)
+       (match (assoc cells idx c)
+         [(Some cells2) (Some (Grid cells2))
+          None None])]))
+
+;; One step of a walk from index 0: the cell to visit, the end after all 81
+;; cells, or a grid that holds more or fewer than 81 cells.
+(deftype (WalkStep cell-type)
+  (Visit [:cell-type cell])
+  WalkEnd
+  WrongSize)
+
+(defn walk-step [g i]
+  (match (cell-at g i)
+    [(Some c) (if (< i 81) (Visit c) WrongSize)
+     None (if (= i 81) WalkEnd WrongSize)]))
 
 ;; ── Peer calculation ───────────────────────────────────────────────────
 
@@ -142,15 +163,18 @@
 
 ;; ── Grid solved check ──────────────────────────────────────────────────
 
-;; Check if all cells are determined (Given or Solved).
+;; Whether the grid holds exactly 81 cells, each Given or Solved.
 (defn is-solved
   ([g] (is-solved g 0))
   ([g i]
-   (if (= i 81) true
-     (match (cell-at g i)
-       [(Given _) (is-solved g (+ i 1))
-        (Solved _) (is-solved g (+ i 1))
-        (Candidates _) false]))))
+   (match (walk-step g i)
+     [WalkEnd true
+      WrongSize false
+      (Visit c)
+        (match c
+          [(Given _) (is-solved g (+ i 1))
+           (Solved _) (is-solved g (+ i 1))
+           (Candidates _) false])])))
 
 ;; ── Cell value extraction ──────────────────────────────────────────────
 
@@ -160,13 +184,6 @@
     [(Given v) v
      (Solved v) v
      (Candidates _) 0]))
-
-;; Check if a cell is determined (Given or Solved).
-(defn cell-determined? [c]
-  (match c
-    [(Given _) true
-     (Solved _) true
-     (Candidates _) false]))
 
 ;; ── Display Cell ─────────────────────────────────────────────────────────
 ;; Renders a Cell at the REPL, in debug output and in test messages, for example
@@ -244,7 +261,9 @@
     (assert-eq 0 (box-of 0))
     (assert-eq 0 (box-of 2))
     (assert-eq 1 (box-of 3))
+    (assert-eq 2 (box-of 6))
     (assert-eq 3 (box-of 27))
+    (assert-eq 5 (box-of 33))
     (assert-eq 8 (box-of 80))))
 
 ;; --- Peers ---
@@ -274,25 +293,47 @@
     (assert-eq "invalid" (parsed-cell-name "x"))
     (assert-eq "invalid" (parsed-cell-name "12"))))
 
-;; Every row of the hand-built grid holds the givens 1–9 in column order.
-(defn build-given-grid []
-  (Grid (vec-map (fn [i] (Given (+ (col-of i) 1))) (range 0 81))))
+;; `n` cells in which every row holds the givens 1–9 in column order.
+(defn given-grid [n]
+  (Grid (vec-map (fn [i] (Given (+ (col-of i) 1))) (range 0 n))))
+
+(defn build-given-grid [] (given-grid 81))
+
+;; The cell at `idx` of `g` as `show` renders it, or "outside".
+(defn cell-name [g idx]
+  (match (cell-at g idx)
+    [(Some c) (show c)
+     None "outside"]))
 
 (defn test-cell-at []
   (let [g (build-given-grid)]
     (check
-      (assert-eq 1 (cell-value (cell-at g 0)))
-      (assert-eq 9 (cell-value (cell-at g 80)))
-      (assert-true (cell-determined? (cell-at g 40))))))
+      (assert-eq "Given 1" (cell-name g 0))
+      (assert-eq "Given 9" (cell-name g 80))
+      (assert-eq "Given 5" (cell-name g 40))
+      (assert-eq "outside" (cell-name g 81))
+      (assert-eq "outside" (cell-name g -1)))))
 
-(defn test-is-solved-all-given []
-  (assert-true (is-solved (build-given-grid))))
+(defn test-is-solved-needs-81-determined []
+  (check
+    (assert-true (is-solved (build-given-grid)))
+    (assert-false (is-solved (given-grid 80)))
+    (assert-false (is-solved (given-grid 0)))
+    (assert-false (is-solved (given-grid 82)))))
 
 (defn test-is-solved-with-candidates []
-  (assert-false (is-solved (set-cell (build-given-grid) 0 (Candidates (full-mask))))))
+  (match (set-cell (build-given-grid) 0 (Candidates (full-mask)))
+    [(Some g) (assert-false (is-solved g))
+     None (Some "set-cell should accept index 0")]))
+
+(defn set-cell-outcome [idx]
+  (match (set-cell (build-given-grid) idx (Solved 7))
+    [(Some g) (cell-name g idx)
+     None "set-cell refused"]))
 
 (defn test-set-cell []
-  (let [g (set-cell (build-given-grid) 5 (Solved 7))]
-    (match (cell-at g 5)
-      [(Solved v) (assert-eq 7 v)
-       _ (Some "cell 5 should be Solved")])))
+  (check
+    (assert-eq "Solved 7" (set-cell-outcome 5))
+    (assert-eq "Solved 7" (set-cell-outcome 80))
+    (assert-eq "set-cell refused" (set-cell-outcome 81))
+    (assert-eq "set-cell refused" (set-cell-outcome -1))))

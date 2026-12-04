@@ -13,17 +13,20 @@
 (import [collections.vec [count get conj range vec-map vec-reduce]])
 (import [collections.parallel [par-map-reduce]])
 (import [primitives [char-at str-concat not]])
-(import [text.string [digit-to-char]])
-(import [testing.assertions [assert-eq assert-false]])
+(import [text.string [digit-to-char char-to-digit]])
+(import [testing.assertions [check assert-eq assert-false]])
 
 (import [grid [Grid Given Solved Candidates Success Unsolvable
                full-mask bit-set? bit-clear bit-count bit-lowest
-               cell-at set-cell peers is-solved cell-value make-grid]])
+               cell-at set-cell peers is-solved cell-value make-grid
+               walk-step Visit WalkEnd WrongSize]])
 
 ;; ── Constraint Propagation ─────────────────────────────────────────────
 
 ;; Eliminate digit d from the candidates of cell at index idx.
-;; Returns (Some grid) on success, None on contradiction.
+;; Returns (Some grid) on success. Returns None when the grid has no consistent
+;; elimination: a contradiction, or an `idx` outside the grid, which no peer
+;; index is but which must not pass as an elimination that changed nothing.
 ;;
 ;; If the cell is Given or Solved, no change needed.
 ;; If it's Candidates:
@@ -32,33 +35,37 @@
 ;;   - If bitmask has exactly 1 bit: cell is determined -> Solved
 ;;   - Otherwise: cell still has multiple candidates
 (defn eliminate [g idx d]
-  (let [cell (cell-at g idx)]
-    (match cell
-      [(Given v)  (if (= v d) None (Some g))
-       (Solved v) (if (= v d) None (Some g))
-       (Candidates mask)
-         (if (not (bit-set? mask d))
-           ;; Digit not in candidates, no change
-           (Some g)
-           (let [new-mask (bit-clear mask d)]
-             (if (= new-mask 0)
-               ;; Contradiction: no candidates left
-               None
-               (if (= (bit-count new-mask) 1)
-                 ;; Determined: exactly one candidate remains
-                 (Some (set-cell g idx (Solved (bit-lowest new-mask))))
-                 ;; Reduced: still multiple candidates
-                 (Some (set-cell g idx (Candidates new-mask)))))))])))
+  (match (cell-at g idx)
+    [None None
+     (Some cell)
+       (match cell
+         [(Given v)  (if (= v d) None (Some g))
+          (Solved v) (if (= v d) None (Some g))
+          (Candidates mask)
+            (if (not (bit-set? mask d))
+              ;; Digit not in candidates, no change
+              (Some g)
+              (let [new-mask (bit-clear mask d)]
+                (if (= new-mask 0)
+                  ;; Contradiction: no candidates left
+                  None
+                  (if (= (bit-count new-mask) 1)
+                    ;; Determined: exactly one candidate remains
+                    (set-cell g idx (Solved (bit-lowest new-mask)))
+                    ;; Reduced: still multiple candidates
+                    (set-cell g idx (Candidates new-mask))))))])]))
 
 ;; Eliminate a digit from all peers of a given cell.
 ;; Used when a cell becomes determined (Given or Solved with value d).
 ;; Returns (Some grid) on success, None if any elimination causes contradiction.
+;; `get`'s `None` marks the end of the peer list.
 (defn eliminate-from-peers-helper [g peer-list d i]
-  (if (= i (count peer-list)) (Some g)
-    (let [peer-idx (get peer-list i)]
-      (match (eliminate g peer-idx d)
-        [None None
-         (Some g2) (eliminate-from-peers-helper g2 peer-list d (+ i 1))]))))
+  (match (get peer-list i)
+    [None (Some g)
+     (Some peer-idx)
+       (match (eliminate g peer-idx d)
+         [None None
+          (Some g2) (eliminate-from-peers-helper g2 peer-list d (+ i 1))])]))
 
 (defn eliminate-from-peers [g idx d]
   (eliminate-from-peers-helper g (peers idx) d 0))
@@ -67,44 +74,55 @@
 ;; For every determined cell (Given or Solved), eliminate its value
 ;; from all peers' candidates.
 ;;
-;; Returns (Some grid) with propagated constraints, or None on contradiction.
+;; Returns (Some grid) with propagated constraints, or None on contradiction
+;; or when the grid does not hold 81 cells.
 (defn propagate-pass-helper [g i]
-  (if (= i 81) (Some g)
-    (let [cell (cell-at g i)]
-      (match cell
-        [(Given v)
-           (match (eliminate-from-peers g i v)
-             [None None
-              (Some g2) (propagate-pass-helper g2 (+ i 1))])
-         (Solved v)
-           (match (eliminate-from-peers g i v)
-             [None None
-              (Some g2) (propagate-pass-helper g2 (+ i 1))])
-         (Candidates _)
-           (propagate-pass-helper g (+ i 1))]))))
+  (match (walk-step g i)
+    [WalkEnd (Some g)
+     WrongSize None
+     (Visit cell)
+       (match cell
+         [(Given v)
+            (match (eliminate-from-peers g i v)
+              [None None
+               (Some g2) (propagate-pass-helper g2 (+ i 1))])
+          (Solved v)
+            (match (eliminate-from-peers g i v)
+              [None None
+               (Some g2) (propagate-pass-helper g2 (+ i 1))])
+          (Candidates _)
+            (propagate-pass-helper g (+ i 1))])]))
 
-;; Check if any cell was changed during propagation by comparing
-;; candidate masks. Returns true if grids differ.
+;; Whether two cells differ: in kind, or as candidate sets in their masks.
+(defn cells-differ [c1 c2]
+  (match c1
+    [(Candidates m1)
+       (match c2
+         [(Candidates m2) (!= m1 m2)
+          _ true])
+     (Given _)
+       (match c2
+         [(Given _) false
+          _ true])
+     (Solved _)
+       (match c2
+         [(Solved _) false
+          _ true])]))
+
+;; Check if any cell was changed during propagation, comparing cell by
+;; cell with `cells-differ`. Returns true if grids differ, including in size.
 (defn grids-differ-helper [g1 g2 i]
-  (if (= i 81) false
-    (let [c1 (cell-at g1 i)
-          c2 (cell-at g2 i)]
-      ;; Compare cells: if both are Candidates, compare masks
-      (match c1
-        [(Candidates m1)
-           (match c2
-             [(Candidates m2) (if (= m1 m2)
-                                (grids-differ-helper g1 g2 (+ i 1))
-                                true)
-              _ true])
-         (Given _)
-           (match c2
-             [(Given _) (grids-differ-helper g1 g2 (+ i 1))
-              _ true])
-         (Solved _)
-           (match c2
-             [(Solved _) (grids-differ-helper g1 g2 (+ i 1))
-              _ true])]))))
+  (match (cell-at g1 i)
+    [None
+       (match (cell-at g2 i)
+         [None false
+          _ true])
+     (Some c1)
+       (match (cell-at g2 i)
+         [None true
+          (Some c2)
+            (if (cells-differ c1 c2) true
+              (grids-differ-helper g1 g2 (+ i 1)))])]))
 
 ;; Propagate constraints to fixpoint.
 ;; Repeatedly applies propagate-pass until no changes occur or contradiction.
@@ -122,19 +140,21 @@
 
 ;; Find the index of the unfixed cell with the fewest candidates.
 ;; This is the Minimum Remaining Values (MRV) heuristic.
-;; Returns (Some idx) or None if all cells are determined.
+;; Returns (Some idx), or None when no cell can be guessed: every cell is
+;; determined, or the grid does not hold 81 cells.
 (defn find-min-helper [g i best-idx best-count]
-  (if (= i 81)
-    (if (= best-idx -1) None (Some best-idx))
-    (let [cell (cell-at g i)]
-      (match cell
-        [(Candidates mask)
-           (let [cnt (bit-count mask)]
-             (if (if (= best-idx -1) true (< cnt best-count))
-               (find-min-helper g (+ i 1) i cnt)
-               (find-min-helper g (+ i 1) best-idx best-count)))
-         (Given _) (find-min-helper g (+ i 1) best-idx best-count)
-         (Solved _) (find-min-helper g (+ i 1) best-idx best-count)]))))
+  (match (walk-step g i)
+    [WalkEnd (if (= best-idx -1) None (Some best-idx))
+     WrongSize None
+     (Visit cell)
+       (match cell
+         [(Candidates mask)
+            (let [cnt (bit-count mask)]
+              (if (if (= best-idx -1) true (< cnt best-count))
+                (find-min-helper g (+ i 1) i cnt)
+                (find-min-helper g (+ i 1) best-idx best-count)))
+          (Given _) (find-min-helper g (+ i 1) best-idx best-count)
+          (Solved _) (find-min-helper g (+ i 1) best-idx best-count)])]))
 
 (defn find-min-candidates [g]
   (find-min-helper g 0 -1 10))
@@ -187,7 +207,7 @@
 ;;
 ;; Algorithm:
 ;; 1. Propagate constraints
-;; 2. If contradiction -> Unsolvable
+;; 2. If contradiction, or the grid does not hold 81 cells -> Unsolvable
 ;; 3. If all cells determined -> Success
 ;; 4. Otherwise: pick cell with fewest candidates (MRV),
 ;;    try each candidate recursively
@@ -199,28 +219,29 @@
          (Success g2)
          ;; Need to guess: find cell with minimum candidates
          (match (find-min-candidates g2)
-           [None
-              ;; No unfixed cells but is-solved returned false?
-              ;; This shouldn't happen, but handle gracefully.
-              Unsolvable
+           [None Unsolvable
             (Some idx)
-              (let [cell (cell-at g2 idx)]
-                (match cell
-                  [(Candidates mask)
-                     ;; Guess: parallel map-reduce over the candidate digits —
-                     ;; map each digit to its recursive solve, reduce the
-                     ;; results with `first-success` (identity `Unsolvable`).
-                     ;; `par-map-reduce`'s independent halves spark the per-digit
-                     ;; subtrees onto the thread pool (no `spark` in the source).
-                     (let [digits (mask-to-digits mask)]
-                       (if (= (count digits) 0)
-                         Unsolvable
-                         (par-map-reduce
-                           (fn [d] (solve (set-cell g2 idx (Solved d))))
-                           first-success
-                           Unsolvable
-                           digits)))
-                   _ Unsolvable]))]))]))
+              (match (cell-at g2 idx)
+                [None Unsolvable
+                 (Some cell)
+                   (match cell
+                     [(Candidates mask)
+                        ;; Guess: parallel map-reduce over the candidate digits —
+                        ;; map each digit to its recursive solve, reduce the
+                        ;; results with `first-success` (identity `Unsolvable`).
+                        ;; `par-map-reduce`'s independent halves spark the per-digit
+                        ;; subtrees onto the thread pool (no `spark` in the source).
+                        (let [digits (mask-to-digits mask)]
+                          (if (= (count digits) 0)
+                            Unsolvable
+                            (par-map-reduce
+                              (fn [d] (match (set-cell g2 idx (Solved d))
+                                        [(Some g3) (solve g3)
+                                         None Unsolvable]))
+                              first-success
+                              Unsolvable
+                              digits)))
+                      _ Unsolvable])])]))]))
 
 ;; ── Board Formatting ──────────────────────────────────────────────────
 ;;
@@ -242,6 +263,13 @@
 ;; Convert a cell value (1-9) to its string digit, or "." for 0.
 (defn digit-string [v]
   (if (= v 0) "." (digit-to-char v)))
+
+;; The digit of the cell at `i` of `g`, "." when undetermined, or "?" when `i`
+;; is outside the grid.
+(defn cell-digit [g i]
+  (match (cell-at g i)
+    [(Some c) (digit-string (cell-value c))
+     None "?"]))
 
 ;; One puzzle-string character for display: `0` shows as `.`.
 (defn format-cell-char [s i]
@@ -269,7 +297,7 @@
 
 ;; Format a Grid as a board; an undetermined cell shows as `.`.
 (defn format-board [g]
-  (format-board-with (fn [i] (digit-string (cell-value (cell-at g i))))))
+  (format-board-with (fn [i] (cell-digit g i))))
 
 ;; ── Tests ───────────────────────────────────────────────────────────────
 ;;
@@ -284,11 +312,14 @@
   (Grid (vec-map (fn [i] (if (= i 0) (Candidates mask) (Given 1))) (range 0 81))))
 
 ;; Eliminate `d` at `idx` of the test grid whose cell 0 holds `mask`, and show
-;; the resulting cell, or "contradiction".
+;; the resulting cell, or "no elimination" when `eliminate` returns `None`.
 (defn eliminated-cell [mask idx d]
   (match (eliminate (make-test-grid-with-mask mask) idx d)
-    [None "contradiction"
-     (Some g) (show (cell-at g idx))]))
+    [None "no elimination"
+     (Some g)
+       (match (cell-at g idx)
+         [(Some c) (show c)
+          None "outside"])]))
 
 (defn test-eliminate-removes-digit []
   (assert-eq "Candidates 495" (eliminated-cell (full-mask) 0 5)))
@@ -300,9 +331,13 @@
 (defn test-eliminate-determines-cell []
   (assert-eq "Solved 3" (eliminated-cell 68 0 7)))
 
-;; {5} is the mask 16.
-(defn test-eliminate-contradiction []
-  (assert-eq "contradiction" (eliminated-cell 16 0 5)))
+;; Removing the last candidate is a contradiction ({5} is the mask 16), and an
+;; index outside the grid is a failure, not an elimination that changed nothing.
+(defn test-eliminate-fails []
+  (check
+    (assert-eq "no elimination" (eliminated-cell 16 0 5))
+    (assert-eq "no elimination" (eliminated-cell (full-mask) 81 5))
+    (assert-eq "no elimination" (eliminated-cell (full-mask) -1 5))))
 
 ;; --- Solver tests ---
 ;;
@@ -314,7 +349,7 @@
 ;; Flatten a solved grid to its bare 81-digit string (no separators).
 (defn solution-digits [g]
   (vec-reduce
-    (fn [acc i] (str-concat acc (digit-string (cell-value (cell-at g i)))))
+    (fn [acc i] (str-concat acc (cell-digit g i)))
     ""
     (range 0 81)))
 
@@ -327,10 +362,14 @@
          [(Success solution) (solution-digits solution)
           Unsolvable "unsolvable"])]))
 
-;; The puzzle `user.cl` and `smoke.cl` print; propagation alone solves it.
+;; The solution of the puzzle `user.cl` and `smoke.cl` print.
+(defn easy-solution []
+  "483921657967345821251876493548132976729564138136798245372689514814253769695417382")
+
+;; Propagation alone solves this puzzle.
 (defn test-easy-puzzle []
   (assert-eq
-    "483921657967345821251876493548132976729564138136798245372689514814253769695417382"
+    (easy-solution)
     (solve-to-digits
       "003020600900305001001806400008102900700000008006708200002609500800203009005010300")))
 
@@ -364,8 +403,23 @@
     (solve-to-digits
       "800000000003600000070090200050007000000045700000100030001000068008500010090000400")))
 
-;; Two 5s in row 0.
+;; The first `n` cells of the easy solution, as givens.
+(defn solution-grid [n]
+  (Grid (vec-map (fn [i] (Given (char-to-digit (char-at (easy-solution) i))))
+                 (range 0 n))))
+
+(defn solve-outcome [g]
+  (match (solve g)
+    [(Success _) "solved"
+     Unsolvable "unsolvable"]))
+
+;; Two 5s in row 0 is a contradiction. A grid missing cells has no solution
+;; either, although every cell it holds is determined.
 (defn test-unsolvable []
-  (assert-eq "unsolvable"
-    (solve-to-digits
-      "550000000000000000000000000000000000000000000000000000000000000000000000000000000")))
+  (check
+    (assert-eq "unsolvable"
+      (solve-to-digits
+        "550000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+    (assert-eq "solved" (solve-outcome (solution-grid 81)))
+    (assert-eq "unsolvable" (solve-outcome (solution-grid 80)))
+    (assert-eq "unsolvable" (solve-outcome (solution-grid 0)))))
