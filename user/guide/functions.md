@@ -4,10 +4,29 @@ Cranelisp has two ways to write a function: the anonymous lambda `fn`, and the
 named definition `defn`. They differ in one place that trips up newcomers —
 **multiple arities** — so it is worth pinning down which form supports what.
 
-Read [getting started](../getting-started.md) first for expressions, annotations
-and REPL output. The REPL saves a multi-signature family as one definition;
+Read [getting started](../getting-started.md) first for expressions and REPL
+output. Start with one named function, then a function value, then multiple
+signatures. The REPL saves a multi-signature family as one definition;
 see [persistence](live-development.md#persistence-and-failed-turns) for how
 replacements and macro-generated definitions are saved.
+
+## Define and call a function
+
+`defn` gives a function a name. Its parameter vector introduces names for the
+arguments, and its body computes the result:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (defn increment [x] (primitives/add-i64 x 1))
+:(Fn [primitives/Int] primitives/Int) user/increment ; defn
+user> (increment 4)
+:primitives/Int 5
+```
+
+Here `add-i64` fixes `x` and the result to `Int`. You can also write a type
+annotation before a parameter: `[:Int x]` declares one parameter named `x`,
+and `[:Int x :Bool enabled]` declares two. An annotation applies to the next
+form. See [parameter annotations](../../spec/05-definitions.md#51-function-definition-defn--defn--tested).
 
 ## `fn` is single-arity
 
@@ -41,6 +60,9 @@ site — and an anonymous value has no name to dispatch on. When you want more t
 one arity, give the function a name with `defn`.
 
 ## `defn` supports multiple arities
+
+The examples below use user-defined types; read [constructors](constructors.md)
+first if `deftype` is new to you.
 
 A `defn` may provide several **variants**, each a parenthesised `([params] body)`
 clause with a different parameter list. The compiler dispatches to the matching

@@ -289,6 +289,39 @@ still have failing reproductions. A refused cluster can also leave a registered
 implementation shell (ACT-1073); restart from corrected source after such a
 failure.
 
+## Numeric operators and integer division
+
+The reference prelude's `Num` trait supplies `+`, `-` and `*` for `Int` and
+`Float`. `/` belongs to `Fractional`, which has a `Float` implementation only.
+Use floating-point operands for `/`, or import `quot` for integer division:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (/ 7.0 2.0)
+:primitives/Float 3.5
+user> (import [num.int [quot rem]])
+user> (quot 7 -2)
+:(primitives/Option primitives/Int) (Option.Some -3)
+user> (quot 10 0)
+:(primitives/Option primitives/Int) Option.None
+user> (quot -9223372036854775808 -1)
+:(primitives/Option primitives/Int) Option.None
+user> (rem 7 -2)
+:(primitives/Option primitives/Int) (Option.Some 1)
+user> (rem 10 0)
+:(primitives/Option primitives/Int) Option.None
+user> (rem -9223372036854775808 -1)
+:(primitives/Option primitives/Int) (Option.Some 0)
+```
+
+`quot : (Fn [Int Int] (Option Int))` truncates toward zero. Match its result
+before using the quotient, as in [getting started](../getting-started.md#handle-operation-failures-as-values).
+`rem` has the dividend's sign and fails only for a zero divisor. These are
+library choices, rather than compiler-supplied traits; see
+[spec §7.5](../../spec/07-traits.md#75-operators-as-trait-methods),
+[§7.7.1](../../spec/07-traits.md#771-num) and
+[primitive arithmetic policy](../../spec/12-runtime.md#1273-arithmetic-policy).
+
 ## Standard-library implementations
 
 With the standard library, `Option`, `Result`, `Pair`, `List` and `Either`

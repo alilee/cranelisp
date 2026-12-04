@@ -78,34 +78,6 @@ state — use `cranelisp --run script.cl` (see the
 [CLI reference](cli-reference.md)) or run the REPL in an empty directory. The
 normative model is [`repl/spec.md §15.2.1`](../repl/spec.md).
 
-## Panics end the process
-
-A runtime panic, such as primitive integer division by zero, prints a diagnostic
-to stderr and ends the process with status `1`. In the REPL it ends the session,
-so later input does not run. Use a checked operation when failure is an expected
-result. In a fresh REPL with the default prelude:
-
-<!-- sample: {"kind":"repl"} -->
-```
-user> (primitives/checked-quot 7 -2)
-:(primitives/Option primitives/Int) (Option.Some -3)
-user> (primitives/checked-quot 10 0)
-:(primitives/Option primitives/Int) Option.None
-user> (primitives/checked-quot -9223372036854775808 -1)
-:(primitives/Option primitives/Int) Option.None
-user> (primitives/div-i64 -9223372036854775808 -1)
-:primitives/Int -9223372036854775808
-```
-
-`checked-quot` returns `None` for zero divisors and for `Int.MIN / -1`.
-Primitive `div-i64` wraps that latter pair to `Int.MIN`; its zero divisor panics.
-These primitive operations have their own contract; a standard-library trait
-such as `Num` supplies library policy. See [runtime arithmetic and panics,
-spec §12.7](../spec/12-runtime.md#127-error-model)
-and [library numeric traits, §7.7.1](../spec/07-traits.md#771-num).
-The [testing guide](guide/testing.md) explains how the compiler runner isolates
-a test panic so the remaining tests can still run.
-
 ## Your first program
 
 A runnable program defines an ordinary zero-argument `main` returning IO and
@@ -248,6 +220,118 @@ hello
 
 An ordinary expression such as `(+ 1 2)` prints no notice. The presentation is
 specified in [`repl/spec/01-display-format.md` §1.2.1](../repl/spec/01-display-format.md#121-io-expression-results).
+
+## Handle operation failures as values
+
+Integer division returns an `Option`: match `Some` for a quotient or `None`
+when division cannot produce one. In a fresh REPL with the default prelude:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (primitives/div-i64 7 -2)
+:(primitives/Option primitives/Int) (Option.Some -3)
+user> (primitives/div-i64 10 0)
+:(primitives/Option primitives/Int) Option.None
+user> (primitives/div-i64 -9223372036854775808 -1)
+:(primitives/Option primitives/Int) Option.None
+user> (match (primitives/div-i64 7 2) [(Some q) q None 0])
+:primitives/Int 3
+```
+
+The last expression chooses `0` as its own fallback. The primitive does not
+choose one for you. `div-i64` is the sole integer-division primitive;
+`checked-quot` has been removed. With the reference prelude, `/` is Float-only;
+import `num.int/quot` for library integer division and `num.int/rem` for
+remainder. Both return `(Option Int)`. See [numeric traits](guide/traits.md#numeric-operators-and-integer-division).
+
+Operation failures are typed values in every mode, including macro expansion.
+They do not raise runtime panics. Resource exhaustion and compiler or runtime
+defects can still end the process, including a REPL session, without recovery.
+Exhaustion may produce a cause diagnostic on stderr and end by signal or a
+non-zero status. See the [error model, spec §12.7](../spec/12-runtime.md#127-error-model).
+The [test runner](guide/testing.md) isolates abnormal test-process endings so
+remaining tests can run.
+
+### Read and update a vector
+
+`vec-get` returns `Some` of an element or `None` for a bad index. `vec-set`
+returns `Some` of an updated vector or `None`; it preserves the original.
+Handle the result before using the element or updated vector:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (primitives/vec-get [10 20] 1)
+:(primitives/Option primitives/Int) (Option.Some 20)
+user> (primitives/vec-get [10 20] -1)
+:(primitives/Option primitives/Int) Option.None
+user> (primitives/vec-set [10 20] 2 99)
+:(primitives/Option (primitives/Vec primitives/Int)) Option.None
+user> (let [original [10 20]] (match (primitives/vec-set original 1 99) [(Some updated) [(primitives/vec-get original 1) (primitives/vec-get updated 1)] None []]))
+:(primitives/Vec (primitives/Option primitives/Int)) [(Option.Some 20) (Option.Some 99)]
+```
+
+The standard-library equivalents are `collections.vec/get` and
+`collections.vec/assoc`, imported explicitly or called with their module names.
+They return the same `Option` shapes:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (import [collections.vec [get assoc]])
+user> (get [10 20] 1)
+:(primitives/Option primitives/Int) (Option.Some 20)
+user> (assoc [10 20] 2 99)
+:(primitives/Option (primitives/Vec primitives/Int)) Option.None
+```
+
+For the bounds and update contract, see
+[spec §12.7.2.1](../spec/12-runtime.md#12721-panic-sources)
+and [pure Vec updates](../spec/12-runtime.md#1233-vec-copy-on-write).
+
+## Work with Unicode strings
+
+String length and indices count Unicode scalar values. A visible character
+can contain several scalars: `"é"` below is `e` followed by a combining accent.
+`substring` takes a start and a **length**, so `(substring s 1 2)` selects two
+scalars starting at index 1:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (import [primitives [str-len char-at substring split join replace]])
+user> (str-len "aé🦀")
+:primitives/Int 3
+user> (str-len "é")
+:primitives/Int 2
+user> (char-at "aé🦀" 1)
+:primitives/String "é"
+user> (char-at "aé🦀" 3)
+:primitives/String ""
+user> (substring "aé🦀z" 1 2)
+:primitives/String "é🦀"
+user> (substring "aé🦀z" 3 99)
+:primitives/String "z"
+user> (substring "aé🦀z" 4 2)
+:primitives/String ""
+user> (substring "aé🦀z" 1 0)
+:primitives/String ""
+user> (split ",a,,b," ",")
+:(primitives/Vec primitives/String) ["" "a" "" "b" ""]
+user> (join "," (split ",a,,b," ","))
+:primitives/String ",a,,b,"
+user> (split "aé🦀" "")
+:(primitives/Vec primitives/String) ["a" "é" "🦀"]
+user> (split "" "")
+:(primitives/Vec primitives/String) []
+user> (replace "aé🦀" "" "-")
+:primitives/String "a-é-🦀"
+```
+
+`substring` selects the intersection of the requested scalar range with the
+string. `split` preserves empty pieces for a non-empty separator, so joining
+with that separator reconstructs the input. An empty separator produces only
+one-scalar pieces. `replace` composes split and join: `(replace x old new)`
+has the result of `(join new (split x old))`, inserting between scalars when
+`old` is empty. See [String, spec §3.1](../spec/03-types.md#31-primitive-types)
+and the [string primitive reference](../spec/appendix-a-builtins.md#a3-primitive-functions-host-implemented).
 
 ## Automatic parallelism
 

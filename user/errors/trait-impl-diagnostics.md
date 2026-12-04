@@ -131,7 +131,7 @@ Error: parse error at 9..10: `/` here has no module name before it — a qualifi
 ```
 
 The message deliberately separates this from the **division operator**: a lone `/`
-with whitespace around it (`(/ 6 2)`) is arithmetic and stays legal — only a `/`
+with whitespace around it (`(/ 6.0 2.0)`) is arithmetic and stays legal — only a `/`
 *immediately* followed by a name is the dangling-qualifier error.
 
 > At the bare REPL prompt, `/bar` is read as a REPL **slash-command** (you get

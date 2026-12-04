@@ -78,6 +78,66 @@ visibility is rejected; choose a new name or restart with revised source.
   atomically. It must stand on its own; an omitted required method or other
   rejected replacement leaves the previous pair dispatching.
 
+## Inspect the code that is running
+
+Use `/source f` for the authored definition and `/sig f` for its signatures.
+`/info f` combines those with the compiled code size when known. It reports
+`? bytes (restored from the object cache)` when the body came from the object
+cache; for several concrete bodies, a known size is their total.
+
+To see generated code, use `/clif f` for Cranelift IR or `/disasm f` for native
+instructions. Each command answers only when the name identifies exactly one
+concrete compiled body. After a successful edit or recompile, it shows the
+current body. A REPL turn waits for modules still loading before it answers.
+
+### Choose one body by type
+
+An overloaded function can have several bodies. A bare name is then refused,
+with a command for each body:
+
+<!-- sample: {"kind":"repl","group":"inspect"} -->
+```
+user> (defn f ([:Int x] (primitives/add-i64 x 1)) ([:String x] x))
+:(Fn [primitives/Int] primitives/Int) user/f ; defn
+:(Fn [primitives/String] primitives/String) user/f
+user> /clif f
+Error: no CLIF IR for 'f': it has 2 compiled bodies; select one by its type:
+  /clif :(Fn [primitives/Int] primitives/Int) f
+  /clif :(Fn [primitives/String] primitives/String) f
+```
+
+Paste a listed command, or use the shorter in-scope type names:
+
+<!-- sample: {"kind":"illustrative","reason":"Inspection commands; generated IR and instruction output depends on the compilation target"} -->
+```
+/clif :(Fn [Int] Int) f
+/disasm :(Fn [Int] Int) f
+```
+
+The same selection works for instances of a generic function. For example,
+`(defn identity [x] x)` can acquire an `Int` body after `(identity 7)` and a
+`String` body after `(identity "hello")`. Select one with
+`/clif :(Fn [Int] Int) identity` or `/disasm :(Fn [String] String) identity`.
+A template without a compiled instance has no body to inspect; call it at the
+concrete type you need first. A qualifier must identify exactly one body.
+Module-qualified names work too, such as `/clif :(Fn [Int] Int) math/f`.
+
+### When there is no body to show
+
+A macro expands instead of supplying a compiled body for these commands.
+Use `/expand` to examine its expansion, then inspect the symbols that expansion
+defines by their own names. Types and primitives are also refused with a reason.
+
+Code restored from the object cache has no recorded IR or disassembly for this
+session. The refusal names the object cache and tells you how to recompile:
+use `/mod math` for a function in `math`, then repeat the inspection command.
+Bare `/mod` returns to the entry module. `/info` remains useful before the
+recompile, even though its cached code size is unknown.
+
+The precise contracts are [REPL §3.1](../../repl/spec/03-slash-commands.md#31-command-inventory),
+[§3.6](../../repl/spec/03-slash-commands.md#36-info-output-tested-testsrepl_introspectioninfo_resolves_trace_special_form)
+and [§3.10](../../repl/spec/03-slash-commands.md#310-module-qualified-arguments-to-introspection-commands-s102).
+
 ## Editing module files while the REPL runs
 
 The REPL watches every module file it has loaded. When you save one, the REPL

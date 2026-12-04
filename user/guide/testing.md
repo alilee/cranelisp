@@ -20,8 +20,15 @@ is exactly `(Fn [] (Option String))`. It returns `None` when it passes and
   (if (= (+ 2 2) 4) None (Some "2 + 2 should be 4")))
 
 (defn test-div [] :(Option String)
-  (if (= (/ 10 0) 0) None (Some "unreachable")))
+  (match (primitives/div-i64 10 0)
+    [(Some _) None
+     None     (Some "expected a quotient")]))
 ```
+
+`test-div` deliberately expects a quotient from a zero divisor, so it returns a
+failure message. Division itself returns `None` normally; it does not end the
+process. A test for the correct zero-divisor behavior would return `None` in
+that branch. See [typed operation failures](../getting-started.md#handle-operation-failures-as-values).
 
 For the other-module transcripts below, also create `mathx.cl` in the same
 project directory with this default-prelude setup:
@@ -46,7 +53,7 @@ convention is
 A `test-` function with any other type is not run. The runner warns, naming it,
 so a mistyped test cannot pass silently:
 
-<!-- sample: {"kind":"illustrative","reason":"Output-only runner warning; focused evidence: tests/test_runner.rs, mistyped_test_warns_once_beside_panicking_test"} -->
+<!-- sample: {"kind":"illustrative","reason":"Output-only runner warning; focused evidence: tests/test_runner.rs, s126_abnormal_child_warning_once"} -->
 ```
 ; warning: `user/test-wrong` is not run as a test: its type is `(Fn [] Int)`, and a test must have type `(Fn [] (Option String))`
 ```
@@ -56,31 +63,29 @@ so a mistyped test cannot pass silently:
 `/run-tests` runs the tests of the current module. Each line names a test by its
 fully-qualified name; a summary follows:
 
-<!-- sample: {"kind":"illustrative","reason":"Runner elapsed time varies and panic stderr is relayed; exact replay is unsupported. Focused evidence: tests/test_runner.rs, panicking_test_does_not_end_run_or_repl"} -->
+<!-- sample: {"kind":"illustrative","reason":"Runner elapsed time varies; focused evidence: tests/test_runner.rs, test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests"} -->
 ```
 user> /run-tests
   user/test-add ........................... ok
-  user/test-div ........................... PANIC: division by zero
+  user/test-div ........................... FAILED: expected a quotient
 
 1 passed, 1 failed in 2576.90ms
 ```
 
 - A test that returns `(Some reason)` reports `FAILED: reason`.
-- A test that hits a runtime error, such as division by zero, reports
-  `PANIC: message` and counts as failed.
-- A failure never stops the run; every selected test runs. The compiler runner
-  executes tests in a child process. A panic ends that child; the parent records
-  the result and starts another child for the remaining tests. The REPL parent
-  survives. This is process isolation, not panic recovery.
-- A child's panic diagnostic also appears on stderr as
-  `error: runtime panic: division by zero`; the `PANIC:` line above is stdout.
+- A returned failure does not stop the run; every selected test runs.
+- If a child process ends abnormally, the runner records `FAILED:` with its
+  exit status or signal, counts the interrupted test as failed, and runs the
+  remaining tests in a fresh child. Completed tests are not rerun. The REPL
+  parent survives, and child stderr is relayed as it arrives. This isolates
+  exhaustion or defects; the runner does not recover inside the failed process.
 - When the selected modules hold no test, the report is `No tests found`.
 
 Give a module name to run another module's tests, or use `/run-all-tests` for
 every loaded project module. Library modules, found through the lib search path,
 are left out:
 
-<!-- sample: {"kind":"illustrative","reason":"Runner elapsed time varies and panic stderr is relayed; exact replay is unsupported. Focused evidence: tests/test_runner.rs, panicking_test_does_not_end_run_or_repl"} -->
+<!-- sample: {"kind":"illustrative","reason":"Runner elapsed time varies; focused evidence: tests/test_runner.rs, test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests"} -->
 ```
 user> /run-tests mathx
   mathx/test-square ....................... ok
@@ -89,7 +94,7 @@ user> /run-tests mathx
 user> /run-all-tests
   mathx/test-square ....................... ok
   user/test-add ........................... ok
-  user/test-div ........................... PANIC: division by zero
+  user/test-div ........................... FAILED: expected a quotient
 
 2 passed, 1 failed in 2149.11ms
 ```
@@ -110,7 +115,7 @@ otherwise:
 $ cranelisp --test .
   mathx/test-square ....................... ok
   user/test-add ........................... ok
-  user/test-div ........................... PANIC: division by zero
+  user/test-div ........................... FAILED: expected a quotient
 
 2 passed, 1 failed in 2540.82ms
 $ echo $?
@@ -134,7 +139,9 @@ in the same default-prelude session:
 
 The trace holds the call tree and the formatted returned failure. See the
 [tracing reference](tracing.md) for accessors, coverage limits and timing. Calling or tracing
-`test-div` directly panics and ends the REPL process; it does not return a trace.
+`test-div` directly returns `(Some "expected a quotient")`, which a trace can
+record normally. Exhaustion or a defect can end the tracing process before it
+returns a tree.
 See
 [`repl/spec/16-test-discovery.md` §16.4](../../repl/spec/16-test-discovery.md#164-tracing-failures).
 
@@ -142,10 +149,10 @@ See
 
 At the REPL, import `primitives/discover-tests` to obtain test names and
 zero-argument callables for a module. Invoke a callable normally and inspect its
-returned `None` or `(Some reason)`. A direct panic ends this process; there is no
-`catch-runtime-error` builtin. To keep running after a test panic, use the
-compiler's `/run-tests`, `/run-all-tests` or `--test` runner and its child-process
-isolation. The programmatic discovery interface is described in
+returned `None` or `(Some reason)`. Calling it directly provides no process
+isolation. There is no `catch-runtime-error` builtin. Use the compiler's
+`/run-tests`, `/run-all-tests` or `--test` runner to keep running other tests
+after exhaustion or a defect ends a test child. The programmatic discovery interface is described in
 [§16.5](../../repl/spec/16-test-discovery.md#165-programmatic-use).
 `discover-tests` is available only in the REPL: `--run`, `--test` and `--link`
 refuse a program that references it

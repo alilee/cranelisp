@@ -120,7 +120,7 @@ the composed effect runs only when it is sequenced into the program.
 |---|---|---|
 | `sleep` | `(Fn [Int] (IO Int))` | Park for *d* milliseconds, then resume with `0`. |
 | `race` | `(Fn [(IO a) (IO a)] (IO a))` | Run both; the first to complete wins, the **loser is cancelled**. |
-| `select` | `(Fn [(Vec (IO a))] (IO a))` | N-ary race over a non-empty `Vec`; first to finish wins, all losers cancelled. An **empty** `Vec` raises a fatal error (see below). |
+| `select` | `(Fn [(Vec (IO a))] (IO a))` | N-ary race over a `Vec`; first to finish wins, all losers cancelled. An **empty** `Vec` never completes, but can be cancelled (see below). |
 | `timeout` | `(Fn [Int (IO a)] (IO (Option a)))` | Stdlib: `(Some v)` if the work wins, `None` if the *d*-ms timer fires first (cancelling the work). |
 
 `sleep`, `race`, and `select` are `primitives` builtins — no platform DLL, no
@@ -178,15 +178,17 @@ never a List:
 cranelisp --run select.cl   # exit code 7
 ```
 
-**Empty `select` ends the process.** `(select [])` over an empty `Vec` has no
-branch that can win, so running that effect panics. It ends the REPL session,
-`--run` process or linked program with status `1`. Wrapping it in a thunk only
-defers the panic. Give `select` a non-empty Vec.
+**Empty `select` waits without completing.** `(select [])` has no branch
+that can win. Its enclosing context can cancel it, for example when another
+branch of a `race` wins. Give it a non-empty Vec when you expect a result.
+The current runtime does not diagnose a stalled empty selection; a standalone
+one can wait indefinitely (ACT-1118).
 
-A panic in a detached handler also ends the whole process. Cancellation of a
-losing branch is a separate operation: it discards work without being a panic.
-See [spec §10.12.8](../../spec/10-io.md#10128-structured-control-combinators--race--select--timeout) and the
-[process-ending panic contract](../../spec/12-runtime.md#127-error-model).
+Detached handlers represent operation failures through values too. Exhaustion
+or a compiler/runtime defect can still end the whole process. Cancellation
+of a losing branch instead discards its work. See
+[spec §10.12.8](../../spec/10-io.md#10128-structured-control-combinators--race--select--timeout)
+and the [error model](../../spec/12-runtime.md#127-error-model).
 
 ### `timeout` — bound work by a deadline
 
@@ -299,7 +301,7 @@ normative cancellation semantics are
 
 A handler the runtime launches without waiting for it (see
 [The server with no `spawn`](#the-server-with-no-spawn)) belongs to the
-cancellation context it was launched in. Under the language rules:
+cancellation context it was launched in:
 
 - If that context is cancelled — for example because the `race` branch containing
   the launch lost — the launched handlers are cancelled with it.
@@ -308,9 +310,7 @@ cancellation context it was launched in. Under the language rules:
 - When the program's top-level effect finishes normally, the program waits for every
   launched handler to finish before it exits.
 
-The rules are [`spec/10-io.md §10.12.7`](../../spec/10-io.md) items 5 and 6.
-**The current compiler does not yet apply the first rule.** See
-[Honest scope](#honest-scope--current-limitations).
+The rules are [`spec/10-io.md §10.12.7`](../../spec/10-io.md#10127-launch-and-continue-detached-effects-s124--partial-rollup-was-s96-evidence-delta-1414-row-64) items 5 and 6.
 
 ### Reference patterns
 
@@ -327,8 +327,7 @@ written today.
   work against an effect that completes when the process is told to stop. When the
   signal wins, the server's work is cancelled, together with the handlers launched
   inside it; they are not abandoned mid-effect or left to run to completion. No
-  platform provides that shutdown-signal effect yet, and the compiler does not yet
-  cancel launched handlers with their context. See
+  platform provides that shutdown-signal effect yet. See
   [Honest scope](#honest-scope--current-limitations).
 
 The observable contract of all three is specified in
@@ -358,15 +357,6 @@ state them plainly rather than imply production-unattended readiness.
   signal. Until one does, a program cannot race a handler against a disconnect, and
   it cannot react to a shutdown request. An external kill (for example `SIGTERM` from
   a process manager) ends the process without running any cancellation.
-- **Launched handlers are not yet cancelled with their context.** The language
-  specifies that a handler launched inside a `race` branch or a `timeout` is
-  cancelled when that branch loses or the deadline fires (see
-  [Launched work and cancellation](#launched-work-and-cancellation)). The current
-  compiler does not do this yet. Cancelling a `serve` loop, for example because it
-  lost a `race`, stops new accepts, but handlers it already launched keep running to
-  completion. Do not rely on `race` or `timeout` to stop launched work. The
-  program's own awaited work inside a losing branch is cancelled as described
-  above.
 
 ## See also
 

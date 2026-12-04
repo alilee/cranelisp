@@ -81,7 +81,7 @@ example introduces a binding around the supplied body:
 
 The bracket needs two elements for this clause. `(with-value [n] n)` produces a
 compile-time macro error saying no clause matches; the REPL remains usable.
-This is a rejected source shape, rather than a runtime panic.
+This source shape is rejected at compile time.
 
 A macro can provide several clauses, selected in definition order by argument
 count and bracket shape. A bracket pattern can itself end in `& rest` to collect
@@ -202,10 +202,10 @@ until you redefine or reload it. `/sig`, `/doc`, `/info` and `/list` inspect
 installed macros. See [live development](live-development.md#other-definitions)
 and [REPL §18.4](../../repl/spec/18-redefinition.md#184-macro-redefinition).
 
-A panic while executing an expansion ends the **compiler process**, including
-the REPL; there is no panic-capture wrapper. Validate a caller's source shape
-through clauses and ordinary compile-time diagnostics where possible. The
-runtime rule is [spec §12.7](../../spec/12-runtime.md#127-error-model).
+Macro execution uses the same typed operation failures as other code. Resource
+exhaustion or a compiler/runtime defect during expansion can still end the
+compiler process, including the REPL. Validate a caller's source shape through
+clauses and ordinary compile-time diagnostics where possible. See [spec §12.7](../../spec/12-runtime.md#127-error-model).
 
 The [traits guide](traits.md#standard-library-implementations) shows `derive`
 for generating implementations from a type declaration.

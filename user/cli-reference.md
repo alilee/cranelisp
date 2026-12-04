@@ -84,6 +84,26 @@ user> /type (twice 3)
 :primitives/Int
 ```
 
+#### Inspect compiled code — `/info`, `/clif`, `/disasm`
+
+Use `/info f` for signatures, source and code size: `N bytes` when known,
+or `? bytes (restored from the object cache)` for cached code. A known size
+for several concrete bodies is their total. `/clif f` shows Cranelift IR and
+`/disasm f` shows native instructions, each only for a name with exactly one
+concrete compiled body. Several bodies cause a refusal listing their types;
+select one with `/clif :(Fn [Int] Int) f` or
+`/disasm :(Fn [Int] Int) f`. This works for overload arms and generic instances,
+and with module-qualified names.
+
+A macro is refused: inspect the symbols its expansion defines. Cached code is
+also refused, naming the object cache; `/mod <module>` recompiles it so you can
+repeat the command. A turn waits for modules still loading before it answers.
+Follow the [inspection workflow](guide/live-development.md#inspect-the-code-that-is-running)
+for examples and recovery steps. The contracts are
+[REPL §3.1](../repl/spec/03-slash-commands.md#31-command-inventory),
+[§3.6](../repl/spec/03-slash-commands.md#36-info-output-tested-testsrepl_introspectioninfo_resolves_trace_special_form)
+and [§3.10](../repl/spec/03-slash-commands.md#310-module-qualified-arguments-to-introspection-commands-s102).
+
 #### Recall language syntax — `/syntax`
 
 Run bare `/syntax` to list the available core-language topics, then
@@ -173,8 +193,10 @@ If no entry function exists, the diagnostic names the entry file and missing
 [CLI §0.6](../repl/spec/00-cli-invocation.md) and
 [type ambiguity](../spec/03-types.md#3111-the-ambiguity-rule-is-scoped-to-codegen-reaching-value-positions).
 
-A runtime panic prints to stderr and ends its process with status `1`, in the
-REPL as well as in batch mode. See [panics and checked arithmetic](getting-started.md#panics-end-the-process).
+Operation failures return typed values in every mode. Exhaustion or a compiler
+or runtime defect can still end the process by signal or non-zero status, with
+no recovery guarantee. See [handling failures](getting-started.md#handle-operation-failures-as-values)
+and [spec §12.7](../spec/12-runtime.md#127-error-model).
 
 **Artifact:** none — the program runs and the process exits with the program's code.
 
@@ -215,8 +237,8 @@ The exact rules are in
 
 #### Exit code
 
-- **`0`** when no test failed or panicked, including when no test was found.
-- **`1`** when any test failed or panicked.
+- **`0`** when no test failed, including when no test was found.
+- **`1`** when any test failed, including an abnormal child-process ending.
 - A compilation error, including a missing entry file, prints to stderr and exits
   non-zero; no test runs and no report is printed.
 
@@ -574,7 +596,7 @@ everyday use.
 Cranelisp manages memory automatically, so everyday programs never need these. When
 you are chasing a suspected use-after-free, double-free, or leak — for example while
 narrowing down a compiler or platform bug — a set of **env-gated allocator modes**
-makes such faults deterministic. They are **all off by default**: with every variable
+helps expose such faults. They are **all off by default**: with every variable
 unset the runtime behaves exactly as normal (byte-for-byte identical output), and
 they apply in **REPL, `--run`, `--test`, and `--link`**, subject to
 [link-time binding](#linking-fixes-runtime-switches). They add cost and
@@ -582,12 +604,20 @@ retain memory, so leave them off for normal use.
 
 | Variable | Effect |
 |---|---|
-| `CRANELISP_QUARANTINE_FREED=1` | **No reuse after free.** Freed blocks are retained instead of returned to the allocator, so a stale pointer can never land on reused memory — any dangling access is caught at the point of use rather than silently succeeding. |
+| `CRANELISP_QUARANTINE_FREED=1` | **No reuse after free.** Freed blocks are retained instead of returned to the allocator, so a stale pointer cannot land on reused memory while the block remains quarantined. |
 | `CRANELISP_QUARANTINE_MAX_BYTES=N` | Caps quarantine retention at `N` bytes (oldest freed blocks released first). Use for long-running sessions where unbounded retention would exhaust memory; unset = unbounded (the strongest signal, best for short repros). |
 | `CRANELISP_SCRUB_FREED=1` | **Poison freed memory.** Overwrites each freed block with a sentinel pattern, so a use-after-free reads obvious garbage (or faults immediately) instead of stale-but-plausible data. Strongest combined with quarantine. |
-| `CRANELISP_ALLOC_PARITY=1` | **Balance check.** At process exit, asserts the number of allocations equals the number of frees, reporting any imbalance — a double-free (more frees) or a leak (more allocations) that produces otherwise-correct output. |
+| `CRANELISP_ALLOC_PARITY=1` | **Balance check.** At process exit, asserts the number of allocations equals the number of frees, reporting an imbalance to investigate. Defect 1018 can produce false parity failures (see below). |
 | `CRANELISP_ALLOC_PARITY_DUMP=1` | Prints the current allocation/free ledger mid-run (print-and-continue) rather than only at exit. |
 | `CRANELISP_RC_DEC_CHECK=1` | **Check at the seam.** Arms the reference-count/allocator seam checks — a decrement of an already-freed pointer, an underflowing release, an implausible block header — so the run stops at the offending operation with a located message instead of continuing on corrupt state. Some of these checks are always active in a debug build; this variable arms the full set, including in release and `--link` builds. |
+
+**Current limitation — defect 1018 (scheduled for S127).** Frees performed
+through the platform heap bypass the allocator ledger, quarantine and scrub.
+An allocation that was freed can therefore still look live to the ledger,
+producing a false parity failure. Quarantine and scrub also do not protect
+those platform frees. Treat a parity failure as a lead to investigate, rather
+than proof that your program leaks. See the
+[S126 attribution](../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform).
 
 The modes compose freely; quarantine + scrub + parity together is the strongest
 configuration, and `CRANELISP_RC_DEC_CHECK=1` adds the point-of-fault report. These are debugging aids, not a language feature — their design home is
