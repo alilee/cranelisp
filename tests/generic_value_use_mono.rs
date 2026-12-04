@@ -59,7 +59,7 @@
 //!       composed turn the inner call's result type is then a free var, the
 //!       OUTER site fails pass-4's all-args-concrete guard, no SigDispatch
 //!       rewrite → codegen `undefined function: <outer>`. Pinning the free var
-//!       (`(vcount :(Vec Int) (vconcat …))`) cures the whole composition —
+//!       (`(vcount :(Option (Vec Int)) (vconcat …))`) cures the whole composition —
 //!       the annotation-cure control below pins that causal chain.
 //!       Residue: WHERE gen3's own check loses the va/result↔vreduce
 //!       unifications (0344 over-unification-guard interplay suspected) is
@@ -93,10 +93,10 @@ const FOLD_MODULE: &str = "(import [primitives [*]])\n\
                            (defn vreduce [f init v]\n\
                            \x20 (vreduce-loop f init v (vec-len v) 0))\n\
                            (defn- vreduce-loop [f acc v :Int len :Int i]\n\
-                           \x20 (if (ge-i64 i len) acc\n\
-                           \x20   (vreduce-loop f (f acc (vec-get v i)) v len (add-i64 i 1))))\n\
+                           \x20 (if (ge-i64 i len) (Some acc)\n\
+                           \x20   (match (vec-get v i) [None None (Some x) (vreduce-loop f (f acc x) v len (add-i64 i 1))])))\n\
                            (defn vconcat [va vb] (vreduce vec-push va vb))\n\
-                           (defn vcount [v] :Int (vec-len v))\n";
+                           (defn vcount [option] :Int (match option [None -91 (Some v) (vec-len v)]))\n";
 
 // =============================================================================
 // Signature (a) — FQ call position
@@ -208,7 +208,7 @@ fn composition_over_fold_bodied_imported_generic_monomorphises() {
         .stdin(
             "(import [gen3 [vconcat vcount]])\n\
              (vconcat [1 2] [30 40 50])\n\
-             (vcount [7 8 9])\n\
+             (vcount (Some [7 8 9]))\n\
              (vcount (vconcat [1 2] [3 4 5]))\n",
         )
         .output()
@@ -292,7 +292,7 @@ fn fold_bodied_generic_template_scheme_ties_params_and_result() {
         .output()
         .assert_ok()
         .assert_stdout_contains(
-            ":(Fn [(primitives/Vec a) (primitives/Vec a)] (primitives/Vec a)) gen3/vconcat",
+            ":(Fn [(primitives/Vec a) (primitives/Vec a)] (primitives/Option (primitives/Vec a))) gen3/vconcat",
         );
 }
 
@@ -312,7 +312,7 @@ fn fold_bodied_composition_with_pinning_annotation_control() {
         .file("gen3.cl", FOLD_MODULE)
         .stdin(
             "(import [gen3 [vconcat vcount]])\n\
-             (vcount :(Vec Int) (vconcat [1 2] [3 4 5]))\n",
+             (vcount :(Option (Vec Int)) (vconcat [1 2] [3 4 5]))\n",
         )
         .output()
         .assert_ok()
@@ -468,15 +468,17 @@ fn generic_value_in_match_arm_indeterminate_neg() {
 
 // spec: spec/03-types.md §3.11 + spec/04-expressions.md §4.6.2 — a generic fn
 // held as a vector element, extracted and concretely used, MINTS and RUNS.
-// `((vec-get [gcount] 0) [1 2])` → `:primitives/Int 2`. Pins 0571.2's
+// `(match (vec-get [gcount] 0) [None -91 (Some f) (f [1 2])])` → `:primitives/Int 2`. Pins 0571.2's
 // vec-element collect; MUST NOT leak.
 #[test]
 fn generic_value_as_vec_element_mints_and_runs() {
-    repl_prims(&format!("{GEN_VALUE_MODULE}((vec-get [gcount] 0) [1 2])\n"))
-        .assert_ok()
-        .assert_stdout_contains(":primitives/Int 2")
-        .assert_stdout_does_not_contain("undefined")
-        .assert_stdout_does_not_contain("codegen");
+    repl_prims(&format!(
+        "{GEN_VALUE_MODULE}(match (vec-get [gcount] 0) [None -91 (Some f) (f [1 2])])\n"
+    ))
+    .assert_ok()
+    .assert_stdout_contains(":primitives/Int 2")
+    .assert_stdout_does_not_contain("undefined")
+    .assert_stdout_does_not_contain("codegen");
 }
 
 // spec: spec/03-types.md §3.11 — DIE leg: a generic value held as a vector

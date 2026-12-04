@@ -36,8 +36,8 @@ use e2e::{CrOutput, Cranelisp};
 /// for Int. Shared across watch tests that use operators (`+`).
 const WATCH_PRELUDE_NUM: &str = "\
 (export [primitives [*]])
-(deftrait Num (+ [a b] self) (- [a b] self) (* [a b] self) (/ [a b] self))
-(impl Num Int (defn + [a b] (add-i64 a b)) (defn - [a b] (sub-i64 a b)) (defn * [a b] (mul-i64 a b)) (defn / [a b] (div-i64 a b)))
+(deftrait Num (+ [a b] self) (- [a b] self) (* [a b] self))
+(impl Num Int (defn + [a b] (add-i64 a b)) (defn - [a b] (sub-i64 a b)) (defn * [a b] (mul-i64 a b)))
 ";
 
 /// Minimal primitives-only prelude used by tests that only need bare

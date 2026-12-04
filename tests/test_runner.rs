@@ -15,6 +15,50 @@ use std::collections::BTreeSet;
 
 use helpers::e2e::{CrOutput, Cranelisp, repl_output_lines};
 
+// spec: repl/spec/16-test-discovery.md §16.2; design/int/test-runner.md
+// §6.2 — condition 31: compiled sparks compose with the real --test child.
+#[test]
+fn s126_test_mode_sparking_pass_and_failure_then_plain_pass() {
+    let out = Cranelisp::new()
+        .user(
+            r#"
+(import [primitives [*]])
+(defn work [n acc]
+  (if (le-i64 n 0) (loop-work 10000 acc) (work-next (sub-i64 n 1) acc)))
+(defn work-next [n acc]
+  (if (le-i64 n 0) (loop-work 10000 acc) (work (sub-i64 n 1) acc)))
+(defn loop-work [n acc]
+  (if (le-i64 n 0) acc (loop-work (sub-i64 n 1) (add-i64 acc 1))))
+(defn compute []
+  (let [a (work 3 0) b (work 3 0)] (add-i64 a b)))
+(defn test-a-spark-pass []
+  (if (eq-i64 (compute) 20000) None (Some "wrong spark value")))
+(defn test-b-spark-fail []
+  (if (eq-i64 (compute) 20000) (Some "sparked failure") (Some "wrong spark value")))
+(defn test-c-plain-pass [] (if true None (Some "unreached")))
+"#,
+        )
+        .test("user.cl")
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .assert_exit(1)
+        .assert_stderr_empty();
+    let lines = stdout_lines(&out);
+    let results: Vec<_> = result_lines(&lines).into_iter().map(|r| r.line).collect();
+    assert_eq!(
+        results,
+        [
+            "user/test-a-spark-pass .................. ok",
+            "user/test-b-spark-fail .................. FAILED: sparked failure",
+            "user/test-c-plain-pass .................. ok",
+        ],
+        "{}",
+        out.stdout
+    );
+    assert_eq!(summaries(&lines), ["2 passed, 1 failed"], "{}", out.stdout);
+    eprintln!("exit={:?}\n{}", out.status.code(), out.stdout);
+}
+
 // =============================================================================
 // Report reading
 // =============================================================================
@@ -28,7 +72,7 @@ struct ResultLine {
 
 /// Per-test result lines in output order. A result line's first token is an
 /// FQ `module/test-…` name and its remainder, after the dot padding, is `ok`,
-/// `FAILED: …` or `PANIC: …` (§16.2 Report).
+/// or `FAILED: …` (§16.2 Report).
 fn result_lines(lines: &[String]) -> Vec<ResultLine> {
     lines
         .iter()
@@ -39,11 +83,10 @@ fn result_lines(lines: &[String]) -> Vec<ResultLine> {
                 return None;
             }
             let outcome = rest.trim_start().trim_start_matches('.').trim_start();
-            (outcome == "ok" || outcome.starts_with("FAILED:") || outcome.starts_with("PANIC:"))
-                .then(|| ResultLine {
-                    name: name.to_string(),
-                    line: line.to_string(),
-                })
+            (outcome == "ok" || outcome.starts_with("FAILED:")).then(|| ResultLine {
+                name: name.to_string(),
+                line: line.to_string(),
+            })
         })
         .collect()
 }
@@ -124,9 +167,10 @@ fn no_report(lines: &[String]) -> bool {
 /// `(Fn [] (Option String))` (design/typecheck/monomorphisation.md §3.2), so it
 /// runs and passes; and `test-f`, mistyped `(Fn [] (Option Int))`.
 const TR1_USER: &str = "(import [primitives [*]])\n\
+    (defn deep [n] (if (eq-i64 n 0) 0 (add-i64 1 (deep (sub-i64 n 1)))))\n\
     (defn test-a [] (if true None (Some \"never\")))\n\
     (defn test-b [] (Some \"boom\"))\n\
-    (defn test-c [] (if (eq-i64 (div-i64 1 0) 0) None (Some \"unreached\")))\n\
+    (defn test-c [] (if (eq-i64 (deep 100000000) 0) None (Some \"unreached\")))\n\
     (defn test-d [] (if true None (Some \"never\")))\n\
     (defn test-e [] None)\n\
     (defn test-f [] (Some 1))\n";
@@ -161,8 +205,10 @@ fn tr1_outcomes_hold(checks: &mut Checks, leg: &str, results: &[ResultLine]) {
         format!("{leg}: test-b ends in `FAILED: boom`"),
     );
     checks.check(
-        line("user/test-c").contains("PANIC:") && line("user/test-c").contains("division by zero"),
-        format!("{leg}: test-c reports `PANIC:` with the division-by-zero message"),
+        regex::Regex::new(r"FAILED: test process was killed by signal [0-9]+$")
+            .unwrap()
+            .is_match(line("user/test-c")),
+        format!("{leg}: test-c reports the interrupted child signal"),
     );
     checks.check(
         line("user/test-d").ends_with(" ok"),
@@ -679,107 +725,6 @@ fn test_mode_empty_run_reports_no_tests_found_and_exits_zero() {
     checks.finish(&[&out]);
 }
 
-fn s123_runner_case(two_panics: bool, warning: bool) {
-    let mut program = String::from(
-        "(import [primitives [*]])\n(defn test-a [] None)\n(defn test-b [] (if (eq-i64 (div-i64 1 0) 0) None (Some \"never\")))\n(defn test-c [] None)\n",
-    );
-    if two_panics {
-        program.push_str("(defn test-d [] (if (eq-i64 (vec-get [1] 9) 0) None (Some \"never\")))\n(defn test-e [] None)\n");
-    }
-    if warning {
-        program.push_str("(defn test-wrong [] (Some 7))\n");
-    }
-    let cli = Cranelisp::new().user(&program).test("user.cl").output();
-    let repl = Cranelisp::new()
-        .user(&program)
-        .stdin("/run-tests\n(primitives/add-i64 800 13)\n")
-        .output();
-    let mut checks = Checks::default();
-    for (host, out) in [("--test", &cli), ("/run-tests", &repl)] {
-        let lines = if host == "--test" {
-            stdout_lines(out)
-        } else {
-            repl_output_lines(&out.stdout)
-        };
-        let results = result_lines(&lines);
-        let wanted = if two_panics {
-            vec!["a", "b", "c", "d", "e"]
-        } else {
-            vec!["a", "b", "c"]
-        };
-        let expected: Vec<_> = wanted.iter().map(|n| format!("user/test-{n}")).collect();
-        checks.check(
-            results.iter().map(|r| &r.name).eq(expected.iter()),
-            format!("{host}: each FQ name once in order {expected:?}; got {results:?}"),
-        );
-        for (i, result) in results.iter().enumerate() {
-            let message = match i {
-                1 => Some("division by zero"),
-                3 if two_panics => Some("vec-get: index out of bounds"),
-                _ => None,
-            };
-            checks.check(
-                match message {
-                    Some(m) => result.line.ends_with(&format!("PANIC: {m}")),
-                    None => result.line.ends_with(" ok"),
-                },
-                format!("{host}: wrong outcome: {}", result.line),
-            );
-            if let Some(m) = message {
-                checks.check(
-                    out.stderr.matches(m).count() == 1,
-                    format!("{host}: panic {m:?} forwarded once to stderr"),
-                );
-            }
-        }
-        let summary = if two_panics {
-            "3 passed, 2 failed"
-        } else {
-            "2 passed, 1 failed"
-        };
-        checks.check(
-            summaries(&lines) == [summary],
-            format!("{host}: panics count as failed: {summary}"),
-        );
-        if warning {
-            let warnings = out
-                .stdout
-                .lines()
-                .chain(out.stderr.lines())
-                .filter(|l| l.to_lowercase().contains("warning") && l.contains("user/test-wrong"))
-                .count();
-            checks.check(
-                warnings == 1,
-                format!("{host}: mistyped test warns once, got {warnings}"),
-            );
-        }
-    }
-    checks.check(cli.status.code() == Some(1), "--test exits 1");
-    checks.check(
-        repl.status.success() && repl.stdout.contains(":primitives/Int 813"),
-        "/run-tests: parent evaluates the later marker",
-    );
-    checks.finish(&[&cli, &repl]);
-}
-
-// spec: repl/spec/16-test-discovery.md §16.2 — T-1: pass, panic, pass; parent survives.
-#[test]
-fn panicking_test_does_not_end_run_or_repl() {
-    s123_runner_case(false, false);
-}
-
-// spec: repl/spec/16-test-discovery.md §16.2 — T-2: two panics, completed tests run once.
-#[test]
-fn two_panicking_tests_run_each_remaining_test_once() {
-    s123_runner_case(true, false);
-}
-
-// spec: repl/spec/16-test-discovery.md §16.1 — T-3: warnings do not repeat on restart.
-#[test]
-fn mistyped_test_warns_once_beside_panicking_test() {
-    s123_runner_case(false, true);
-}
-
 // spec: repl/spec/16-test-discovery.md §16.6 — T-4: a REPL test child refuses references.
 #[test]
 fn repl_test_child_refuses_discover_tests_before_any_test_runs() {
@@ -896,4 +841,124 @@ fn s124_discover_batch_location_link() {
         "{}",
         out.stderr
     );
+}
+
+fn abnormal_child_run(host: &str, two: bool, warning: bool) {
+    let mut source = String::from(
+        "(import [primitives [*]])\n(defn deep [n] (if (eq-i64 n 0) 0 (add-i64 1 (deep (sub-i64 n 1)))))\n(defn test-a [] None)\n(defn test-b [] (let [n (deep 100000000)] (if (eq-i64 n 0) None (Some \"unreachable\"))))\n(defn test-c [] None)\n",
+    );
+    if two {
+        source.push_str("(defn test-d [] (let [n (deep 100000000)] (if (eq-i64 n 0) None (Some \"unreachable\"))))\n");
+    }
+    if warning {
+        source.push_str("(defn test-wrong [] (Some 7))\n");
+    }
+    let cr = Cranelisp::new().user(&source);
+    let out = if host == "--test" {
+        cr.test("user.cl").output()
+    } else {
+        cr.stdin(&format!("{host}\n(primitives/add-i64 800 13)\n"))
+            .output()
+    };
+    let lines = if host == "--test" {
+        stdout_lines(&out)
+    } else {
+        repl_output_lines(&out.stdout)
+    };
+    let results = result_lines(&lines);
+    let expected = if two {
+        vec!["user/test-a", "user/test-b", "user/test-c", "user/test-d"]
+    } else {
+        vec!["user/test-a", "user/test-b", "user/test-c"]
+    };
+    let signal = regex::Regex::new(r"FAILED: test process was killed by signal [0-9]+$").unwrap();
+    let mut checks = Checks::default();
+    checks.check(
+        results.iter().map(|r| r.name.as_str()).eq(expected),
+        format!("{host}: each callable once, got {results:?}"),
+    );
+    for result in &results {
+        let interrupted = result.name == "user/test-b" || result.name == "user/test-d";
+        checks.check(
+            if interrupted {
+                signal.is_match(&result.line)
+            } else {
+                result.line.ends_with(" ok")
+            },
+            format!("{host}: wrong result: {}", result.line),
+        );
+    }
+    checks.check(
+        summaries(&lines)
+            == [if two {
+                "2 passed, 2 failed"
+            } else {
+                "2 passed, 1 failed"
+            }],
+        format!("{host}: wrong counts: {lines:?}"),
+    );
+    checks.check(
+        !out.stdout.contains("PANIC:"),
+        "removed PANIC category absent",
+    );
+    if host == "--test" {
+        checks.check(out.status.code() == Some(1), "--test exits 1");
+    } else {
+        checks.check(
+            out.status.success() && out.stdout.contains(":primitives/Int 813"),
+            "parent evaluates later expression",
+        );
+    }
+    if warning {
+        let count = out
+            .stdout
+            .lines()
+            .chain(out.stderr.lines())
+            .filter(|l| l.to_lowercase().contains("warning") && l.contains("user/test-wrong"))
+            .count();
+        checks.check(count == 1, format!("mistyped test warns once, got {count}"));
+    }
+    checks.finish(&[&out]);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 — C-CHILD abnormal child, continued run.
+#[test]
+fn s126_abnormal_child_one_cli() {
+    abnormal_child_run("--test", false, false);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 — C-CHILD abnormal child, continued run.
+#[test]
+fn s126_abnormal_child_two_cli() {
+    abnormal_child_run("--test", true, false);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 — C-CHILD abnormal child, continued run.
+#[test]
+fn s126_abnormal_child_one_local() {
+    abnormal_child_run("/run-tests", false, false);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 — C-CHILD abnormal child, continued run.
+#[test]
+fn s126_abnormal_child_two_local() {
+    abnormal_child_run("/run-tests", true, false);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 — C-CHILD abnormal child, continued run.
+#[test]
+fn s126_abnormal_child_one_all() {
+    abnormal_child_run("/run-all-tests", false, false);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 — C-CHILD abnormal child, continued run.
+#[test]
+fn s126_abnormal_child_two_all() {
+    abnormal_child_run("/run-all-tests", true, false);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.1; §16.2 — warnings survive child restart once.
+#[test]
+fn s126_abnormal_child_warning_once() {
+    abnormal_child_run("/run-tests", false, true);
 }

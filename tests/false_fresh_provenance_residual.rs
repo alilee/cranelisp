@@ -84,7 +84,7 @@ fn last_int_value(stdout: &str) -> i64 {
 // container `[v]` projected at index 0. No COW op is needed: the walk builds
 // `VecLit [v]` origin `Fresh`, loses that element 0 reaches param `v`, so the
 // `ProjectionOf(0)` roots at the fresh container → false `result=Fresh` → the
-// returned alias (`v`) is freed at f's scope exit. `(vec-get (f [1 2 3]) 1)` is
+// returned alias (`v`) is freed at f's scope exit. `(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])` is
 // element 1 of `[1 2 3]` = 2. Toggle-off CURES it (clean 2): pure false-`Fresh`.
 // =============================================================================
 
@@ -92,7 +92,7 @@ const B1_F: &str = "(defn f [v] (vec-get [v] 0))\n";
 
 // spec: spec/12-runtime.md §12.1 — value representation & reference counting: a
 // param returned via a fresh-container projection MUST remain live for the
-// caller. `(vec-get (f [1 2 3]) 1)` MUST yield 2; today the false-`Fresh`
+// caller. `(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])` MUST yield 2; today the false-`Fresh`
 // summary frees the returned alias and `vec-get` reads freed heap → a
 // pointer-shaped garbage word (RED).
 // defect: class=uaf locus=crates/cranelisp-typecheck/src/ownership/transfer.rs::VecLit-element-store-ProjectionOf-composition found=S111 owner=/dev
@@ -101,13 +101,13 @@ fn container_element_provenance_returned_param_repl_yields_correct_value() {
     let out = Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin(&format!("{B1_F}(vec-get (f [1 2 3]) 1)\n"))
+        .stdin(&format!("{B1_F}(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])\n"))
         .output();
     let n = last_int_value(&out.stdout);
     assert_eq!(
         n, 2,
         "a param returned via a fresh-container projection `(vec-get [v] 0)` MUST \
-         stay live: `(vec-get (f [1 2 3]) 1)` MUST yield 2; got a pointer-shaped \
+         stay live: `(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])` MUST yield 2; got a pointer-shaped \
          garbage word {n} — the ownership walk drops the element's provenance at \
          `VecLit` construction, publishes a false `result=Fresh`, and the return \
          protect is elided so the alias is freed before the caller reads it \
@@ -127,7 +127,8 @@ fn container_element_provenance_returned_param_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{B1_F}(defn main [] (primitives/pure (vec-get (f [1 2 3]) 1)))\n"
+            r##"{B1_F}(defn main [] (primitives/pure (match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])))
+"##
         ))
         .output()
         .assert_exit(2);
@@ -140,7 +141,7 @@ fn container_element_provenance_returned_param_link_does_not_corrupt_heap() {
 // `(defn f [v] (match (vec-set v 1 99) [r r]))`: a var-pattern binds the whole
 // COW scrutinee, yet the walk publishes UNCONDITIONAL `ProjectionOf(0)` (§3.7
 // reservation clause violated one level up from `origin_to_result_mode`).
-// `(vec-set [1 2 3] 1 99)` = `[1 99 3]`; `(vec-get (f [1 2 3]) 1)` = 99.
+// `(vec-set [1 2 3] 1 99)` = `[1 99 3]`; `(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])` = 99.
 //
 // NOTE: a SECOND, ownership-INDEPENDENT crash is stacked under this scrutinee/COW
 // shape — it fails toggle-off too (`--link` keeps the SIGABRT; `--run` stays
@@ -151,7 +152,7 @@ fn container_element_provenance_returned_param_link_does_not_corrupt_heap() {
 const B2_F: &str = "(defn f [v] (match (vec-set v 1 99) [r r]))\n";
 
 // spec: spec/12-runtime.md §12.1 — a match-var-bound COW result MUST stay live
-// for the caller. `(vec-get (f [1 2 3]) 1)` MUST yield 99; today the
+// for the caller. `(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])` MUST yield 99; today the
 // unconditional `ProjectionOf(0)` claim (+ the stacked backend crash) yields a
 // pointer-shaped garbage word (RED).
 // defect: class=uaf locus=crates/cranelisp-typecheck/src/ownership/transfer.rs::match-var-pattern-unconditional-ProjectionOf found=S111 owner=/dev
@@ -160,12 +161,12 @@ fn match_scrutinee_cow_var_pattern_repl_yields_correct_value() {
     let out = Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin(&format!("{B2_F}(vec-get (f [1 2 3]) 1)\n"))
+        .stdin(&format!("{B2_F}(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])\n"))
         .output();
     let n = last_int_value(&out.stdout);
     assert_eq!(
         n, 99,
-        "a match-var-bound COW result MUST stay live: `(vec-get (f [1 2 3]) 1)` \
+        "a match-var-bound COW result MUST stay live: `(match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])` \
          MUST yield 99; got garbage {n} — the walk publishes an UNCONDITIONAL \
          `ProjectionOf(0)` from a conditional COW origin, and a stacked \
          ownership-independent backend crash rides alongside (FIXME 0641 B-2). \
@@ -185,7 +186,8 @@ fn match_scrutinee_cow_var_pattern_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{B2_F}(defn main [] (primitives/pure (vec-get (f [1 2 3]) 1)))\n"
+            r##"{B2_F}(defn main [] (primitives/pure (match (f [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])))
+"##
         ))
         .output()
         .assert_exit(99);
@@ -198,7 +200,7 @@ fn match_scrutinee_cow_var_pattern_link_does_not_corrupt_heap() {
 // captures `r`, a let-bound alias of param `v`. Capturing the param DIRECTLY is
 // correct; the let-bound alias launders capture-accounting so the backing is
 // freed once `mk` returns, and the later closure call reads freed heap.
-// `((mk [1 2 3]))` reads `(vec-get [1 2 3] 1)` = 2. Fails toggle-off too
+// `(match ((mk [1 2 3])) [primitives/None -91 (primitives/Some x) x])` reads `(vec-get [1 2 3] 1)` = 2. Fails toggle-off too
 // (independent capture-accounting factor); deterministic face: `--link`.
 //
 // RE-ATTRIBUTION (FIXME 0669 verdict, /qa 2026-07-20; design/backend/binding-indirection-consume.md §4): this
@@ -220,7 +222,7 @@ fn match_scrutinee_cow_var_pattern_link_does_not_corrupt_heap() {
 const I1_MK: &str = "(defn mk [v] (let [r v] (fn [] (vec-get r 1))))\n";
 
 // spec: spec/12-runtime.md §12.1 — a closure capturing a let-bound param alias
-// MUST keep the backing live past the defining fn's return. `((mk [1 2 3]))`
+// MUST keep the backing live past the defining fn's return. `(match ((mk [1 2 3])) [primitives/None -91 (primitives/Some x) x])`
 // MUST yield 2; today the capture-accounting laundering frees the backing and
 // the closure call reads freed heap → a pointer-shaped garbage word (RED).
 // defect: class=uaf locus=crates/cranelisp-backend let-bind-alias / closure-capture consume seam (FIXME 0668; 0669 re-attribution) found=S111 owner=/dev
@@ -229,13 +231,15 @@ fn capture_let_bound_param_alias_repl_yields_correct_value() {
     let out = Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin(&format!("{I1_MK}((mk [1 2 3]))\n"))
+        .stdin(&format!(
+            "{I1_MK}(match ((mk [1 2 3])) [primitives/None -91 (primitives/Some x) x])\n"
+        ))
         .output();
     let n = last_int_value(&out.stdout);
     assert_eq!(
         n, 2,
         "a closure capturing a let-bound param alias MUST keep the backing live: \
-         `((mk [1 2 3]))` MUST yield 2; got garbage {n} — the let-bound alias \
+         `(match ((mk [1 2 3])) [primitives/None -91 (primitives/Some x) x])` MUST yield 2; got garbage {n} — the let-bound alias \
          launders capture-accounting so the backing is freed once `mk` returns \
          (FIXME 0641 I-1). stdout=\n{}",
         out.stdout
@@ -252,7 +256,7 @@ fn capture_let_bound_param_alias_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{I1_MK}(defn main [] (primitives/pure ((mk [1 2 3]))))\n"
+            "{I1_MK}(defn main [] (primitives/pure (match ((mk [1 2 3])) [primitives/None -91 (primitives/Some x) x])))\n"
         ))
         .output()
         .assert_exit(2);
@@ -282,15 +286,14 @@ fn fresh_container_holding_cow_aliased_element_repl_yields_correct_value() {
     let out = Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin(&format!("{I2_F}(vec-get (vec-get (f [1 2 3]) 0) 0)\n"))
+        .stdin(&format!(r##"{I2_F}(match (vec-get (f [1 2 3]) 0) [primitives/None -90 (primitives/Some updated) (match updated [primitives/None -91 (primitives/Some v) (match (vec-get v 0) [primitives/None -92 (primitives/Some x) x])])])
+"##))
         .output();
     let n = last_int_value(&out.stdout);
     assert_eq!(
         n, 9,
-        "a fresh container holding a COW-aliased element MUST keep it live: \
-         `(vec-get (vec-get (f [1 2 3]) 0) 0)` MUST yield 9; got garbage {n} — \
-         element-store accounting drops the alias so the returned container's \
-         element is freed (FIXME 0641 I-2). stdout=\n{}",
+        r##"a fresh container holding a COW-aliased element MUST keep it live: `(match (vec-get (f [1 2 3]) 0) [primitives/None primitives/None (primitives/Some updated) (match updated [primitives/None primitives/None (primitives/Some v) (vec-get v 0)])])` MUST yield 9; got garbage {n} — element-store accounting drops the alias so the returned container's element is freed (FIXME 0641 I-2). stdout=
+{}"##,
         out.stdout
     );
 }
@@ -305,7 +308,8 @@ fn fresh_container_holding_cow_aliased_element_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{I2_F}(defn main [] (primitives/pure (vec-get (vec-get (f [1 2 3]) 0) 0)))\n"
+            r##"{I2_F}(defn main [] (primitives/pure (match (match (vec-get (f [1 2 3]) 0) [primitives/None primitives/None (primitives/Some updated) (match updated [primitives/None primitives/None (primitives/Some v) (vec-get v 0)])]) [primitives/None -91 (primitives/Some observed) observed])))
+"##
         ))
         .output()
         .assert_exit(9);

@@ -40,8 +40,8 @@
 (defn leaves [] 4096)   ;;S99-KNOB-LEAVES  serial-arm iteration count / parallel-arm range
 (defn copies [] 4)      ;;S99-KNOB-COPIES  (unused here; present so scale_synth is a no-op-safe)
 
-(defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rmod [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [None -91 (Some q) (add-i64 lo q)]))
 
 ;; A two-constructor, all-Int-payload ADT. The two constructors force a runtime
 ;; phi at the construction site (the tag is not statically known), so the aggregate

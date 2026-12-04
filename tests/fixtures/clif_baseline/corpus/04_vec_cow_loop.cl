@@ -11,9 +11,12 @@
 
 (defn sum [v :Int i :Int n :Int acc]
   (if (eq-i64 i n) acc
-    (sum v (add-i64 i 1) n (add-i64 acc (vec-get v i)))))
+    (sum v (add-i64 i 1) n (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
 
 (defn main []
-  (let [v (build [] 0 16)
-        w (vec-set v 0 100)]
-    (primitives/pure (add-i64 (sum v 0 (vec-len v) 0) (vec-get w 0)))))
+  (let [v (build [] 0 16)]
+    (primitives/pure
+      (match (vec-set v 0 100)
+        [None -90
+         (Some w) (match (vec-get w 0)
+                    [None -91 (Some x) (add-i64 (sum v 0 (vec-len v) 0) x)])]))))

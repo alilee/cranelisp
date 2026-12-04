@@ -38,6 +38,7 @@ fn run_prims(src: &str, env: &[(&str, &str)]) -> helpers::e2e::CrOutput {
 
 // Parse `allocs=N` / `deallocs=N` from the `[RC_STATS]` line.
 fn rc_alloc_dealloc(stderr: &str) -> (i64, i64) {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))
@@ -58,8 +59,8 @@ fn rc_alloc_dealloc(stderr: &str) -> (i64, i64) {
 // freed the carried box. The base case returns `(vec-get a 0)` = 1.
 const CROSS_POSITION_UAF: &str = "(defn go [a v n]\n\
      (if (eq-i64 n 0)\n\
-         (primitives/pure (vec-get a 0))\n\
-         (go (vec-set v 0 n) [1 2 3] (add-i64 n -1))))\n\
+         (primitives/pure (match (vec-get a 0) [None -91 (Some x) x]))\n\
+         (match (vec-set v 0 n) [None (primitives/pure -91) (Some next) (go next [1 2 3] (add-i64 n -1))])))\n\
      (defn main [] (go [9 9] [5 5] 3))\n";
 
 // 0691 pin — analysis-ON MUST return the correct value 1, deterministically.
@@ -93,8 +94,8 @@ fn cross_position_inplace_cow_oracle_toggle_off_green() {
 // from the entry-return teardown (the same shape the balanced conj loop uses).
 const INPLACE_COW_LOOP: &str = "(defn go [v n]\n\
      (if (eq-i64 n 0)\n\
-         (vec-get v 0)\n\
-         (go (vec-set v 0 n) (add-i64 n -1))))\n\
+         (match (vec-get v 0) [None -91 (Some x) x])\n\
+         (match (vec-set v 0 n) [None -91 (Some next) (go next (add-i64 n -1))])))\n\
      (defn main [] (primitives/pure (go [5 5] 3)))\n";
 
 // 0695 pin — under `CRANELISP_NO_OWNERSHIP` the loop MUST balance exactly. Before

@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! (defn assoc [v i x] (vec-set v i x))
-//! (vec-get (assoc [1 2 3] 1 99) 1)          ; expected :primitives/Int 99
+//! (match (assoc [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])          ; expected :primitives/Int 99
 //! ```
 //!
 //! ## Discriminator (what is and is NOT load-bearing)
@@ -87,7 +87,7 @@ fn vec_set_on_param_returned_and_consumed_repl_yields_correct_value() {
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(&format!(
-            "{ASSOC_PARAM_RETURN}(vec-get (assoc [1 2 3] 1 99) 1)\n"
+            "{ASSOC_PARAM_RETURN}(match (assoc [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])\n"
         ))
         .output();
     let n = last_int_value(&out.stdout);
@@ -112,7 +112,8 @@ fn vec_set_on_param_returned_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{ASSOC_PARAM_RETURN}(defn main [] (primitives/pure (vec-get (assoc [1 2 3] 1 99) 1)))\n"
+            r##"{ASSOC_PARAM_RETURN}(defn main [] (primitives/pure (match (assoc [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])))
+"##
         ))
         .output()
         .assert_exit(99);
@@ -166,7 +167,7 @@ const MATCH_ARM_PARAM_RETURN: &str = "(defn m [v i x] (match i [_ (vec-set v i x
 
 // spec: spec/12-runtime.md §12.1 — value representation & reference counting:
 // the let-bound Vec result (after an in-place `vec-set` on the parameter) MUST
-// remain live for the caller's use. `(vec-get (f [1 2 3] 1 99) 1)` MUST yield
+// remain live for the caller's use. `(match (f [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])` MUST yield
 // 99; today the return-protect elision (fed by the false-Fresh summary) frees
 // the returned alias and `vec-get` reads freed heap → garbage (RED).
 // defect: class=rc-miscount locus=crates/cranelisp-typecheck/src/ownership/transfer.rs:590 found=S110 owner=/dev
@@ -176,7 +177,7 @@ fn vec_set_let_wrapped_param_returned_and_consumed_repl_yields_correct_value() {
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(&format!(
-            "{LET_WRAPPED_PARAM_RETURN}(vec-get (f [1 2 3] 1 99) 1)\n"
+            "{LET_WRAPPED_PARAM_RETURN}(match (f [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])\n"
         ))
         .output();
     let n = last_int_value(&out.stdout);
@@ -205,7 +206,8 @@ fn vec_set_let_wrapped_param_returned_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{LET_WRAPPED_PARAM_RETURN}(defn main [] (primitives/pure (vec-get (f [1 2 3] 1 99) 1)))\n"
+            r##"{LET_WRAPPED_PARAM_RETURN}(defn main [] (primitives/pure (match (f [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])))
+"##
         ))
         .output()
         .assert_exit(99);
@@ -213,7 +215,7 @@ fn vec_set_let_wrapped_param_returned_link_does_not_corrupt_heap() {
 
 // spec: spec/12-runtime.md §12.1 — value representation & reference counting:
 // the match-arm Vec result (after an in-place `vec-set` on the parameter) MUST
-// remain live for the caller's use. `(vec-get (m [1 2 3] 1 99) 1)` MUST yield
+// remain live for the caller's use. `(match (m [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])` MUST yield
 // 99; today the return-protect elision frees the returned alias and `vec-get`
 // reads freed heap → garbage (RED).
 // defect: class=rc-miscount locus=crates/cranelisp-typecheck/src/ownership/transfer.rs:590 found=S110 owner=/dev
@@ -223,7 +225,7 @@ fn vec_set_match_arm_param_returned_and_consumed_repl_yields_correct_value() {
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(&format!(
-            "{MATCH_ARM_PARAM_RETURN}(vec-get (m [1 2 3] 1 99) 1)\n"
+            "{MATCH_ARM_PARAM_RETURN}(match (m [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])\n"
         ))
         .output();
     let n = last_int_value(&out.stdout);
@@ -249,7 +251,8 @@ fn vec_set_match_arm_param_returned_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{MATCH_ARM_PARAM_RETURN}(defn main [] (primitives/pure (vec-get (m [1 2 3] 1 99) 1)))\n"
+            r##"{MATCH_ARM_PARAM_RETURN}(defn main [] (primitives/pure (match (m [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])))
+"##
         ))
         .output()
         .assert_exit(99);
@@ -279,8 +282,9 @@ fn vec_set_match_arm_param_returned_link_does_not_corrupt_heap() {
 #[test]
 fn vec_set_if_branch_param_returned_yields_correct_value() {
     run_through_all_modes(
-        "(defn f [v i x] (if (lt-i64 i 0) v (vec-set v i x)))\n\
-         (defn main [] (primitives/pure (vec-get (f [1 2 3] 1 99) 1)))\n",
+        r##"(defn f [v i x] (if (lt-i64 i 0) (Some v) (vec-set v i x)))
+(defn main [] (primitives/pure (match (f [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])))
+"##,
         PreludeVariant::PrimitivesOnly,
     )
     .assert_all_equal(99);
@@ -300,8 +304,9 @@ fn vec_set_if_branch_param_returned_yields_correct_value() {
 #[test]
 fn vec_push_chained_cow_returns_correct_vec() {
     run_through_all_modes(
-        "(defn g [v] (vec-push (vec-push v 4) 5))\n\
-         (defn main [] (primitives/pure (vec-get (g [1 2 3]) 4)))\n",
+        r##"(defn g [v] (vec-push (vec-push v 4) 5))
+(defn main [] (primitives/pure (match (vec-get (g [1 2 3]) 4) [primitives/None -91 (primitives/Some observed) observed])))
+"##,
         PreludeVariant::PrimitivesOnly,
     )
     .assert_all_equal(5);
@@ -331,7 +336,8 @@ fn vec_push_let_wrapped_param_returned_link_does_not_corrupt_heap() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .link_then_run("user.cl")
         .user(&format!(
-            "{LET_WRAPPED_PUSH_RETURN}(defn main [] (primitives/pure (vec-get (fp [1 2 3] 99) 3)))\n"
+            r##"{LET_WRAPPED_PUSH_RETURN}(defn main [] (primitives/pure (match (vec-get (fp [1 2 3] 99) 3) [primitives/None -91 (primitives/Some observed) observed])))
+"##
         ))
         .output()
         .assert_exit(99);
@@ -351,8 +357,9 @@ fn vec_set_let_wrapped_shared_source_copies_neg() {
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(
-            "(defn use1 [v] (let [r (vec-set v 0 9)] (add-i64 (vec-get r 0) (vec-get v 0))))\n\
-             (use1 [1 2 3])\n",
+            r##"(defn use1 [v] (let [r (vec-set v 0 9)] (match (match r [primitives/None primitives/None (primitives/Some result_vec) (vec-get result_vec 0)]) [primitives/None -91 (primitives/Some left_value) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])])))
+(use1 [1 2 3])
+"##,
         )
         .output();
     let n = last_int_value(&out.stdout);
@@ -374,8 +381,9 @@ fn vec_set_match_arm_shared_source_copies_neg() {
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(
-            "(defn use1m [v] (add-i64 (vec-get (match 0 [_ (vec-set v 0 9)]) 0) (vec-get v 0)))\n\
-             (use1m [1 2 3])\n",
+            r##"(defn use1m [v] (match (match (match 0 [_ (vec-set v 0 9)]) [primitives/None primitives/None (primitives/Some result_vec) (vec-get result_vec 0)]) [primitives/None -91 (primitives/Some left_value) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])]))
+(use1m [1 2 3])
+"##,
         )
         .output();
     let n = last_int_value(&out.stdout);
@@ -397,8 +405,9 @@ fn vec_set_match_arm_shared_source_copies_neg() {
 #[test]
 fn vec_set_let_wrapped_param_returned_all_modes_yield_correct_value() {
     run_through_all_modes(
-        "(defn f [v i x] (let [r (vec-set v i x)] r))\n\
-         (defn main [] (primitives/pure (vec-get (f [1 2 3] 1 99) 1)))\n",
+        r##"(defn f [v i x] (let [r (vec-set v i x)] r))
+(defn main [] (primitives/pure (match (f [1 2 3] 1 99) [primitives/None -90 (primitives/Some result_vec) (match (vec-get result_vec 1) [primitives/None -91 (primitives/Some x) x])])))
+"##,
         PreludeVariant::PrimitivesOnly,
     )
     .assert_all_equal(99);
@@ -418,7 +427,7 @@ fn vec_set_lambda_captured_source_safe() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(
             "(defn mk [v] (fn [i x] (vec-set v i x)))\n\
-             (vec-get ((mk [1 2 3]) 1 99) 1)\n",
+             (match ((mk [1 2 3]) 1 99) [None -90 (Some result_vec) (match (vec-get result_vec 1) [None -91 (Some x) x])])\n",
         )
         .output();
     let n = last_int_value(&out.stdout);

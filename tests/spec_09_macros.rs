@@ -665,29 +665,6 @@ fn repl_error_recovery_bad_macro() {
 // Wave 5.6 file 6 e2e.rs chunk-2 GAP-COVER carry-forward.
 // =============================================================================
 
-// spec: spec/12-runtime.md §12.7.2 — P-6: macro-expansion panic ends the process.
-#[test]
-fn runtime_error_during_expansion_clean_report() {
-    let repl =
-        repl_prims("(defmacro boom [x] (let [_ (div-i64 1 0)] x))\n(boom 42)\n(add-i64 800 13)\n");
-    let run = Cranelisp::new()
-        .with_prelude(helpers::e2e::PreludeVariant::PrimitivesOnly)
-        .user("(defmacro boom [x] (let [_ (div-i64 1 0)] x))\n(defn main [] (primitives/pure (boom 42)))\n")
-        .run("user.cl")
-        .output();
-    let mut failures = Vec::new();
-    for (host, out, prompts) in [("repl", &repl, Some(2)), ("run", &run, None)] {
-        let problems = helpers::e2e::panic_exit_problems(out, "division by zero", prompts, false);
-        if !problems.is_empty() {
-            failures.push(format!(
-                "{host}: {problems:?}\nstdout:{}\nstderr:{}",
-                out.stdout, out.stderr
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
 // =============================================================================
 // §9.2.5 Macro body capabilities — single-file batch witnesses
 // (carry-forward: legacy/v4_pipeline.rs §D — Wave 6 batch 6)
@@ -2494,6 +2471,108 @@ fn s125_1036_cached_written_location() {
             "no synthetic offset: {diag}"
         );
     }
+}
+
+// spec: repl/spec.md §5.5; design/int/int.md §7.6.5 — regenerated and restored diagnostics locate the triggering written form
+// defect: class=partial-record-update locus=src/session_v4/lifecycle.rs::write_backing_file found=S126 owner=/dev
+#[test]
+fn s126_meta_span_after_repl_backing_file_rewrite() {
+    let original =
+        "(defmacro make [] `(defn bad [] (primitives/discover-tests [])))\n\n\n\n\n\n\n\n(make)\n";
+    let first = Cranelisp::new()
+        .file("m.cl", original)
+        .file(
+            "p.cl",
+            "(import [m [bad]])\n(defn main [] (primitives/pure 0))\n",
+        )
+        .stdin("(import [m [bad]])\n/mod m\n(defn extra [] 1)\n/quit\n")
+        .output()
+        .assert_ok();
+    let rewritten = first.read_tmp("m.cl");
+    assert_ne!(rewritten, original, "REPL definition must rewrite m.cl");
+    assert!(
+        first.tmp_exists(".cranelisp-cache/m.o"),
+        "rewritten module must be cached: {}{}",
+        first.stdout,
+        first.stderr
+    );
+    let start = rewritten.find("(make)").expect("macro call retained");
+    let line = rewritten[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+    let column = rewritten[..start]
+        .rfind('\n')
+        .map_or(start + 1, |newline| start - newline);
+    let location = format!("m.cl:{line}:{column}: error:");
+    let span = format!("at {start}..{}:", start + "(make)".len());
+
+    let hot = first
+        .run_again()
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .run("p.cl")
+        .output()
+        .assert_exit(1);
+    let hot_diag = format!("{}{}", hot.stdout, hot.stderr);
+    assert!(
+        hot_diag.contains("references `discover-tests`"),
+        "{hot_diag}"
+    );
+    assert!(
+        hot_diag.contains(&location) && hot_diag.contains(&span),
+        "R-META-SPAN: cached refusal must locate the rewritten call at {location} {span}\n{hot_diag}"
+    );
+    assert!(
+        !hot_diag.contains("module-trace: cache hit (.meta valid) for m"),
+        "regenerated module must not restore m: {hot_diag}"
+    );
+
+    let settled = hot
+        .run_again()
+        .repl()
+        .stdin("(import [m [bad]])\n/quit\n")
+        .output()
+        .assert_ok();
+    let warm = settled
+        .run_again()
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .run("p.cl")
+        .output()
+        .assert_exit(1);
+    let warm_diag = format!("{}{}", warm.stdout, warm.stderr);
+    assert_eq!(warm.read_tmp("m.cl"), rewritten);
+    assert!(
+        warm_diag.contains("module-trace: cache hit (.meta valid) for m"),
+        "unchanged warm run must restore m: {warm_diag}"
+    );
+    assert!(
+        warm_diag.contains("references `discover-tests`"),
+        "{warm_diag}"
+    );
+    assert!(
+        warm_diag.contains(&location) && warm_diag.contains(&span),
+        "warm restore must locate {location} {span}\n{warm_diag}"
+    );
+
+    // Only this case owns this regenerable cache; keep the rewritten source identical.
+    std::fs::remove_dir_all(warm.tmpdir.join(".cranelisp-cache")).unwrap();
+    let cold = warm
+        .run_again()
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .run("p.cl")
+        .output()
+        .assert_exit(1);
+    let cold_diag = format!("{}{}", cold.stdout, cold.stderr);
+    assert_eq!(cold.read_tmp("m.cl"), rewritten);
+    assert!(
+        !cold_diag.contains("module-trace: cache hit (.meta valid) for m"),
+        "cold control must compile m: {cold_diag}"
+    );
+    assert!(
+        cold_diag.contains("references `discover-tests`"),
+        "{cold_diag}"
+    );
+    assert!(
+        cold_diag.contains(&location) && cold_diag.contains(&span),
+        "cold control must locate {location} {span}\n{cold_diag}"
+    );
 }
 
 // spec: spec/09-macros.md §9.3.4

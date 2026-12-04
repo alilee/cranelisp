@@ -14,7 +14,7 @@
 
 (defn total [g :Int i :Int n :Int acc]
   (if (eq-i64 i n) acc
-    (total g (add-i64 i 1) n (add-i64 acc (cell-value (vec-get g i))))))
+    (total g (add-i64 i 1) n (add-i64 acc (match (vec-get g i) [primitives/None -91 (primitives/Some observed) (cell-value observed)])))))
 
 (defn main []
   (let [g (build [] 0 9)]

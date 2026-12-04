@@ -17,11 +17,8 @@ block1(v1: i64):
 ; === end CLIF user::Box.MkBox ===
 ; === CLIF user::Sizeable.size$user/Box ===
 function %Sizeable.size$user/Box(i64) -> i64 system_v {
-    gv0 = symbol colocated userextname1
     sig0 = (i64) system_v
-    sig1 = (i64, i64) system_v
-    fn0 = colocated u0:39 sig0
-    fn1 = u0:2 sig1
+    fn0 = colocated u0:51 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -44,9 +41,6 @@ block6:
     jump block2(v6)
 
 block3:
-    v7 = global_value.i64 gv0
-    v8 = iconst.i64 12
-    call fn1(v7, v8)  ; v8 = 12
     trap user1
 
 block2(v2: i64):
@@ -56,12 +50,9 @@ block2(v2: i64):
 ; === CLIF user::Sizeable.size$user/Tag ===
 function %Sizeable.size$user/Tag(i64) -> i64 system_v {
     gv0 = symbol userextname1
-    gv1 = symbol colocated userextname2
     sig0 = (i64) system_v
     sig1 = (i64) -> i64 system_v
-    sig2 = (i64, i64) system_v
-    fn0 = colocated u0:40 sig0
-    fn1 = u0:2 sig2
+    fn0 = colocated u0:52 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -91,9 +82,6 @@ block6:
     jump block2(v13)
 
 block3:
-    v14 = global_value.i64 gv1
-    v15 = iconst.i64 12
-    call fn1(v14, v15)  ; v15 = 12
     trap user1
 
 block2(v2: i64):
@@ -129,7 +117,7 @@ function %main() -> i64 system_v {
     sig4 = (i64) -> i64 system_v
     sig5 = (i64) -> i64 system_v
     fn0 = u0:0 sig0
-    fn1 = u0:9 sig2
+    fn1 = u0:8 sig2
     fn2 = u0:0 sig3
     fn3 = u0:0 sig5
 

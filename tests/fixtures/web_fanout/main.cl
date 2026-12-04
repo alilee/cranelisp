@@ -2,18 +2,12 @@
 ;; connection token, so it launches independently of the next accept.
 (import [prelude []])
 (platform web)
-(import [primitives [bind sleep str-eq div-i64 int-to-string]])
+(import [primitives [bind sleep str-eq]])
 (import [serve [listen accept]])
 (import [platform.web [read-conn send-conn]])
 (import [web [Request Response]])
 
-(defn faulty-body [] (int-to-string (div-i64 1 0)))
-(defn handle [req]
-  (match req
-    [(Request method path body)
-       (if (str-eq path "/fault")
-         (Response 200 "text/html" (faulty-body))
-         (Response 200 "text/html" "<html>OK</html>"))]))
+(defn handle [req] (Response 200 "text/html" "<html>OK</html>"))
 (defn slow-ms [req]
   (match req [(Request method path body) (if (str-eq path "/slow") 100 0)]))
 

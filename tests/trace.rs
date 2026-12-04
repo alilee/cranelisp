@@ -6,12 +6,12 @@
 //
 // Covers, per FIXME 0258 (+ gate addenda NOTE-1/NOTE-2/NOTE-4) and
 // FIXME 0276:
-//   - §4.12.5 Nested trace runtime error (lexical + dynamic).
+// Nested forms are covered by trace_unrecorded_forms.rs.
 //   - §4.12.9 Build-mode availability — linked-binary trace runs.
 //   - §4.12.3 What-is-traced — swap-all visibility (+Neg: inline
 //     arithmetic + anonymous lambdas absent).
 //   - NOTE-1 — polymorphic-ADT param/result rendering round-trip.
-//   - NOTE-2 — panic-unwind stuck-guard (FAILING; resolver S77 / FIXME 0270).
+
 //   - FIXME 0276 — `--link` accessor unresolved + session park.
 //
 // Several tests here land FAILING against current behaviour and serve as
@@ -60,63 +60,6 @@ fn repl_bare(lines: &str) -> helpers::e2e::CrOutput {
 /// `trace_neg_trait_heavy_prelude_overflows_DEFECT`).
 const PRELUDE_ONE_HELPER: &str = "(export [primitives [*]])\n\
      (defn helper [x] (add-i64 x 100))\n";
-
-// =============================================================================
-// §4.12.5 — Nested trace is a runtime error
-// =============================================================================
-
-// spec: spec/04-expressions.md §4.12.5 — dynamic nested trace raises a runtime
-// error. `(trace (g ...))` where g's body reaches an inner `(trace ...)` after
-// an instrumented call has fired must raise "nested trace is not supported".
-// This is the case the Wave-1.5 guard handles: the outer trace's first wrapper
-// raises TRACE_BODY_RUNNING before the inner form's swap_got runs. PASSES.
-#[test]
-fn trace_nested_dynamic_raises_runtime_error() {
-    let out = repl_prims(
-        "(defn id [x] x)\n\
-         (defn h [x] (id x))\n\
-         (defn g [x] (let [a (h x)] (trace (id a))))\n\
-         (trace (g 5))\n\
-         (add-i64 800 13)\n",
-    );
-    let out = out.assert_exit(1);
-    helpers::e2e::assert_panic_exit(
-        &out,
-        "nested trace is not supported: (trace ...) may not appear inside an actively-tracing (trace ...)",
-        Some(4),
-        false,
-    );
-}
-
-// spec: spec/04-expressions.md §4.12.5 — lexical `(trace (trace expr))` MUST
-// raise a runtime error. The spec is explicit: the inner `(trace ...)` raises
-// "rather than producing a nested or merged trace tree", whether lexical OR
-// dynamic. The nested-trace guard now catches the pure-lexical case (resolved
-// S81; the prior lexical re-entrancy escape was fixed).
-#[test]
-fn trace_nested_lexical_raises_runtime_error() {
-    let out = repl_prims(
-        "(defn id [x] x)\n\
-         (trace (trace (id 7)))\n\
-         (add-i64 800 13)\n",
-    );
-    let out = out.assert_exit(1);
-    helpers::e2e::assert_panic_exit(
-        &out,
-        "nested trace is not supported: (trace ...) may not appear inside an actively-tracing (trace ...)",
-        Some(2),
-        false,
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.4.1 — C-1: panic during tracing ends the process.
-#[test]
-fn trace_panic_unwind_does_not_stick_guard() {
-    let out = repl_prims(
-        "(defn inner [x] (add-i64 x 1))\n(defn g [x] (let [a (inner x)] (div-i64 a 0)))\n(trace (g 1))\n(add-i64 800 13)\n",
-    );
-    helpers::e2e::assert_panic_exit(&out, "division by zero", Some(3), false);
-}
 
 // =============================================================================
 // §4.12.9 — Build-mode availability: linked-binary trace runs
@@ -1203,21 +1146,21 @@ fn s124_library_trace_scope(mode: &str) {
     );
 }
 
-// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9 — T-1039-lib: library calls recorded, caller's function excluded, cold/warm
+// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9 — T-1039-lib: library's unimported caller is outside ordinary coverage, cold/warm
 // defect: class=mode-divergence locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs found=S124 owner=/dev fixed=S124/f8c55626
 #[test]
 fn s124_1039_lib_neg_caller_frames_run() {
     s124_library_trace_scope("run");
 }
 
-// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9 — T-1039-lib: library calls recorded, caller's function excluded, cold/warm
+// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9 — T-1039-lib: library's unimported caller is outside ordinary coverage, cold/warm
 // defect: class=mode-divergence locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs found=S124 owner=/dev fixed=S124/f8c55626
 #[test]
 fn s124_1039_lib_neg_caller_frames_link() {
     s124_library_trace_scope("link");
 }
 
-// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9 — T-1039-lib: library calls recorded, caller's function excluded, cold/warm
+// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9 — T-1039-lib: library's unimported caller is outside ordinary coverage, cold/warm
 // defect: class=mode-divergence locus=crates/cranelisp-backend/src/compiler/trace_codegen.rs found=S124 owner=/dev fixed=S124/f8c55626
 #[test]
 fn s124_1039_lib_neg_caller_frames_repl() {
@@ -1449,6 +1392,7 @@ fn s124_prelude_child_trace(mode: &str, prelude_function: bool) {
     }
 }
 
+// A first launch formerly omitted p/f; restored launches already recorded it.
 // spec: spec/04-expressions.md §4.12.3; spec/08-modules.md §8.8.1 — REPRO-1087 subject
 // defect: class=enumeration-miss locus=src/cache/dependency_record.rs::covered_set found=S124 owner=/dev
 #[test]
@@ -1691,6 +1635,7 @@ fn s124_template_frame_name_repl() {
 
 fn s124_mixed_restore_trace(remove_dependency_object: bool, launches: usize) {
     let mut app = S124_COUNT_NAMED.to_owned();
+    app.push_str("(import [p [pf]])\n");
     let mut cr = Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .file(
@@ -1771,6 +1716,17 @@ fn s124_mixed_restore_trace(remove_dependency_object: bool, launches: usize) {
             out.stdout,
             out.stderr
         );
+        if remove_dependency_object {
+            assert!(
+                !out.stderr
+                    .lines()
+                    .any(|line| line == "module-trace: cache hit (.meta valid) for p"),
+                "launch {} must rebuild p: {}{}",
+                scores.len() + 1,
+                out.stdout,
+                out.stderr
+            );
+        }
         scores.push(value);
         cr = out.run_again();
     }
@@ -1782,11 +1738,15 @@ fn s124_mixed_restore_trace(remove_dependency_object: bool, launches: usize) {
     );
 }
 
+// Importing p makes its table live before m restores under rule 1
+// (design/int/int.md §7.6.5), confirming the mixed state and its trace frames.
+// The publication race is guarded by src/worker/tests.rs::covered_set_at_planning's
+// a_member_publishing_after_the_table_copy_is_a_gap and its control.
 // spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9
 // defect: class=shared-state-write-race locus=src/worker.rs::plan_staging_commit_inner found=S124 owner=/dev
 #[test]
 fn s124_1090_mixed_restore_subject() {
-    s124_mixed_restore_trace(true, 30);
+    s124_mixed_restore_trace(true, 10);
 }
 
 // spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.9
@@ -1836,7 +1796,17 @@ fn s124_root_mode(body: &str, child: bool, mode: &str) {
                 .run_again()
                 .run("user.cl")
                 .env("CRANELISP_MODULE_TRACE", "1")
+                .env("CRANELISP_GOT_TRACE", "1")
                 .output();
+            assert_eq!(
+                restored.status.code(),
+                Some(41),
+                "restored root ending: {:?}\n{}{}",
+                restored.status,
+                restored.stdout,
+                restored.stderr
+            );
+            s126_assert_linker_write(&restored, "subject", true);
             assert!(
                 restored
                     .stderr
@@ -1846,7 +1816,6 @@ fn s124_root_mode(body: &str, child: bool, mode: &str) {
                 restored.stdout,
                 restored.stderr
             );
-            restored.assert_exit(41);
         }
         "link" => {
             b.link_then_run("user.cl").output().assert_exit(41);
@@ -1859,6 +1828,111 @@ fn s124_root_mode(body: &str, child: bool, mode: &str) {
         }
         _ => unreachable!(),
     }
+}
+
+fn s126_assert_linker_write(out: &helpers::e2e::CrOutput, module: &str, expected: bool) {
+    let lines: Vec<_> = out
+        .stderr
+        .lines()
+        .filter(|line| {
+            line.starts_with("[GOT] ")
+                && line.contains(" LinkerWrite\t")
+                && line
+                    .split_whitespace()
+                    .any(|field| field == format!("module={module}"))
+        })
+        .collect();
+    for line in &lines {
+        eprintln!("{line}");
+    }
+    assert_eq!(
+        !lines.is_empty(),
+        expected,
+        "LinkerWrite for {module}, expected={expected}: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+fn s126_trace_restore_fixture() -> Cranelisp {
+    // Identical declarations and call order keep object-local wrapper names aligned.
+    let module = |first, second| {
+        format!(
+            r#"(import [primitives [Int add-i64]])
+(import [p [value]])
+(defn first [:Int x] (add-i64 x {first}))
+(defn second [:Int x] (add-i64 x {second}))
+(defn record [] (trace (add-i64 (add-i64 (first 0) (second 0)) (value 0))))
+"#
+        )
+    };
+    let entry = format!(
+        r#"{S124_COUNT_NAMED}
+(import [primitives [eq-i64]])
+(import [a []])
+(import [b []])
+(defn score [tree expected own1 own2 other1 other2]
+  (match tree [(TraceCall n params result children ns)
+    (if (str-eq result expected)
+      (if (eq-i64 (count-named own1 children) 1)
+        (if (eq-i64 (count-named own2 children) 1)
+          (if (eq-i64 (count-named "p/value" children) 1)
+            (if (eq-i64 (count-named other1 children) 0)
+              (if (eq-i64 (count-named other2 children) 0) 1 0) 0) 0) 0) 0) 0)]))
+(defn main []
+  (let [a-score (score (a/record) "41" "a/first" "a/second" "b/first" "b/second")
+        b-score (score (b/record) "69" "b/first" "b/second" "a/first" "a/second")]
+    (pure (if (eq-i64 a-score 1) (if (eq-i64 b-score 1) 73 62) 61))))
+"#
+    );
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file(
+            "p.cl",
+            "(import [primitives [Int add-i64]])\n(defn value [:Int x] (add-i64 x 17))\n",
+        )
+        .file("a.cl", &module(11, 13))
+        .file("b.cl", &module(23, 29))
+        .file("app.cl", &entry)
+}
+
+fn s126_trace_restore_launch(cr: Cranelisp, restored: bool) -> helpers::e2e::CrOutput {
+    let out = cr.run("app.cl").env("CRANELISP_GOT_TRACE", "1").output();
+    eprintln!(
+        "C-TRACE-RESTORE restored={restored} ending={:?}",
+        out.status
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(73),
+        "C-TRACE-RESTORE restored={restored} ending={:?}\n{}{}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    for module in ["a", "b"] {
+        s126_assert_linker_write(&out, module, restored);
+    }
+    out
+}
+
+// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.2 — C-TRACE-RESTORE cold twin
+#[test]
+fn s126_trace_restore_two_objects_cold_twin() {
+    s126_trace_restore_launch(s126_trace_restore_fixture(), false);
+}
+
+// spec: spec/04-expressions.md §4.12.3; spec/04-expressions.md §4.12.2 — C-TRACE-RESTORE restored subject
+#[test]
+fn s126_trace_restore_two_objects_cached() {
+    let cold = s126_trace_restore_launch(s126_trace_restore_fixture(), false);
+    let cold_value = cold.status.code();
+    let restored = s126_trace_restore_launch(cold.run_again(), true);
+    assert_eq!(
+        restored.status.code(),
+        cold_value,
+        "restored equals cold twin"
+    );
 }
 
 // spec: spec/04-expressions.md §4.12.2 — T-TRACE-ROOT call cold
@@ -2147,4 +2221,320 @@ fn s124_trace_owning_constructed_vector_cached() {
 #[test]
 fn s124_trace_owning_constructed_vector_link() {
     s124_trace_owning("vector", "link", true);
+}
+
+fn s126_library_own_function_in_coverage(mode: &str) {
+    let library = r#"(import [primitives [Int add-i64]])
+(defn own [] 12)
+(defn profile [f] (trace (add-i64 (own) (f))))"#;
+    let app = format!(
+        r#"{FIB_AND_FRAMES}{S124_COUNT_NAMED}
+(import [u [profile own]])
+(defn main [] (primitives/pure
+ (match (profile own) [(TraceCall n p r c ns) (count-named "u/own" c)])))"#
+    );
+    let scores = s124_trace_cold_warm(
+        Cranelisp::new().file("u.cl", library).file("app.cl", &app),
+        mode,
+        "u",
+    );
+    assert_eq!(
+        scores,
+        [2, 2],
+        "ordinary coverage includes the library's own function as an argument"
+    );
+}
+
+// spec: spec/04-expressions.md §4.12.3 — C-LIB-COV own-function twin, cold and warm.
+#[test]
+fn s126_library_own_function_run() {
+    s126_library_own_function_in_coverage("run");
+}
+
+// spec: spec/04-expressions.md §4.12.3 — C-LIB-COV own-function twin, cold and warm.
+#[test]
+fn s126_library_own_function_link() {
+    s126_library_own_function_in_coverage("link");
+}
+
+// spec: spec/04-expressions.md §4.12.3 — C-LIB-COV own-function twin, cold and warm.
+#[test]
+fn s126_library_own_function_repl() {
+    s126_library_own_function_in_coverage("repl");
+}
+
+fn s126_trace_mark(mode: &str, expected: [&str; 3]) -> helpers::e2e::CrOutput {
+    let source = r#"
+(import [primitives [*]])
+(import [macros [SNil SCons]])
+(deftype Box (Wrap [:(IO Int) action]))
+(defn bump [:Int n] (add-i64 n 1))
+(defn call-fn [:(Fn [Int] Int) f :Int n] (f n))
+(defn call-box [:Box b] (match b [(Wrap action) 23]))
+(defn make-fn [:Int n] (fn [:Int x] (add-i64 n x)))
+(defn frame-text [wanted result xs]
+ (match xs [SNil "missing frame" (SCons h t)
+  (match h [(TraceCall name params value children ns)
+   (if (str-eq name wanted)
+    (if result value (match params [SNil "missing parameter" (SCons p ps) p]))
+    (frame-text wanted result t))])]))
+(defn main [] (pure
+ (let [a (trace (call-fn bump 40))
+       b (trace (call-box (Wrap (sleep 60000))))
+       c (trace (let [f (make-fn 5)] (f 7)))]
+  (match a [(TraceCall an ap ar ac at)
+   (match b [(TraceCall bn bp br bc bt)
+    (match c [(TraceCall cn cp cr cc ct)
+     (if (str-eq ar "41")
+      (if (str-eq br "23")
+       (if (str-eq cr "12")
+        (if (str-eq (frame-text "user/call-fn" false ac) "EXPECTED_FN")
+         (if (str-eq (frame-text "user/call-box" false bc) "EXPECTED_IO")
+          (if (str-eq (frame-text "user/make-fn" true cc) "EXPECTED_RESULT") 7 96)
+          95) 94) 93) 92) 91)])])]))))
+"#;
+    let source = source
+        .replace("EXPECTED_FN", expected[0])
+        .replace("EXPECTED_IO", expected[1])
+        .replace("EXPECTED_RESULT", expected[2])
+        .replace("user/", "p/")
+        .replace("(defn main []", "(defn probe []");
+    let cr = Cranelisp::new()
+        .file("p.cl", &source)
+        .user("(import [p [probe]])\n(defn main [] (probe))\n");
+    match mode {
+        "run" => cr.run("user.cl").output(),
+        "link" => cr.link_then_run("user.cl").output(),
+        "repl" => cr.stdin("(main)\n").output(),
+        _ => unreachable!(),
+    }
+}
+
+fn s126_trace_mark_checks(mode: &str) {
+    let markers = ["#closure", "(Box.Wrap #io)", "#closure"];
+    let assert_score = |out: helpers::e2e::CrOutput, score| {
+        if mode == "repl" {
+            out.assert_ok()
+                .assert_stdout_contains(&format!(":primitives/Int {score}\n"))
+        } else {
+            if mode == "link" {
+                assert!(out.linked_execution_elapsed.is_some());
+            }
+            out.assert_exit(score)
+        }
+    };
+    let cold = assert_score(s126_trace_mark(mode, markers), 7);
+    if mode == "run" {
+        let restored = cold
+            .run_again()
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .run("user.cl")
+            .output()
+            .assert_stderr_contains("cache hit (.meta valid) for p");
+        assert_score(restored, 7);
+    }
+    // Wrong marker controls reach each field assertion after all three live
+    // calls have produced their values. They cannot pass on setup failure.
+    for (field, score) in [(0, 94), (1, 95), (2, 96)] {
+        let mut wrong = markers;
+        wrong[field] = "wrong marker";
+        assert_score(s126_trace_mark(mode, wrong), score);
+    }
+}
+
+// spec: spec/12-runtime.md §12.9.1 — C-TRACE-MARK, condition 26.
+#[test]
+fn s126_trace_mark_run() {
+    s126_trace_mark_checks("run");
+}
+
+// spec: spec/12-runtime.md §12.9.1 — C-TRACE-MARK, condition 26.
+#[test]
+fn s126_trace_mark_link() {
+    s126_trace_mark_checks("link");
+}
+
+// spec: spec/12-runtime.md §12.9.1 — C-TRACE-MARK, condition 26.
+#[test]
+fn s126_trace_mark_repl() {
+    s126_trace_mark_checks("repl");
+}
+
+// A first REPL launch formerly omitted p/f before the owed recompile ran.
+// spec: spec/04-expressions.md §4.12.3 — C-1087-REPL, condition 28.
+// defect: class=enumeration-miss locus=src/cache/dependency_record.rs::covered_set found=S124 owner=/dev
+#[test]
+fn s126_1087_subject_repl_first_launch() {
+    let out = s124_trace_invoke(s124_prelude_child_fixture(false), "repl");
+    assert_eq!(
+        s124_trace_score(&out, "repl"),
+        41,
+        "first launch: one p/f frame"
+    );
+}
+
+// spec: spec/04-expressions.md §4.12.3 — C-1087-REPL, condition 28 control.
+#[test]
+fn s126_1087_prelude_control_repl() {
+    s124_prelude_child_trace("repl", true);
+}
+
+fn s126_clif_current(prelude_function: bool) {
+    let out = s124_prelude_child_fixture(prelude_function)
+        .cli_flag("app.cl")
+        .cli_flag("--no-cache")
+        .env("CRANELISP_NO_LENIENT", "1")
+        .env("CRANELISP_CODEGEN_DUMP", "m.c::run")
+        .stdin("(main)\n/clif m.c/run\n")
+        .output()
+        .assert_ok();
+    assert_eq!(s124_trace_score(&out, "repl"), 41, "one traced f frame");
+    let displayed = out
+        .stdout
+        .split_once("; clif ir for m.c/run\n")
+        .expect("/clif must expose m.c/run")
+        .1;
+    let (displayed_body, _) = displayed
+        .split_once("\n}")
+        .expect("/clif must show a complete function body");
+    let displayed_body = format!("{displayed_body}\n}}");
+    let last_dump = out
+        .stderr
+        .rsplit_once("; === CLIF m.c::run ===\n")
+        .expect("codegen must dump m.c::run")
+        .1
+        .split_once("; === end CLIF m.c::run ===")
+        .expect("last codegen dump must be complete")
+        .0;
+    assert_eq!(
+        displayed_body.trim(),
+        last_dump.trim(),
+        "C-CLIF-CURRENT: /clif must show the last compiled body after score 41"
+    );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1 — C-CLIF-CURRENT, condition 43: /clif shows the code currently running after a recompile.
+// defect: class=partial-record-update locus=src/trace_recompile.rs::compile_from_view found=S126 owner=/dev
+#[test]
+fn s126_clif_current_neg_no_superseded_recompile() {
+    s126_clif_current(false);
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1 — C-CLIF-CURRENT, condition 43 control: no owed recompile.
+#[test]
+fn s126_clif_current_prelude_control() {
+    s126_clif_current(true);
+}
+
+// The trace-bearing control fixture emits an inline literal on aarch64.
+// spec: repl/spec/03-slash-commands.md §3.1 — C-DISASM-WHOLE, condition 44: /disasm shows the whole function through ret.
+// defect: class=decode-stops-on-data locus=crates/cranelisp-backend/src/lib.rs::disasm_host found=S126 owner=/dev
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn s126_disasm_whole_neg_not_truncated_at_inline_literal() {
+    let out = s124_prelude_child_fixture(true)
+        .cli_flag("app.cl")
+        .cli_flag("--no-cache")
+        .stdin("(main)\n/mod m.c\n/disasm run\n")
+        .output()
+        .assert_ok();
+    assert_eq!(s124_trace_score(&out, "repl"), 41, "one traced f frame");
+    let disasm = out
+        .stdout
+        .split_once("; disasm for run\n")
+        .unwrap_or_else(|| panic!("/disasm must expose m.c/run: {}{}", out.stdout, out.stderr))
+        .1;
+    assert!(
+        disasm
+            .lines()
+            .any(|line| line.split_whitespace().any(|word| word == "ret")),
+        "C-DISASM-WHOLE: /disasm must reach ret after inline data; got:\n{disasm}"
+    );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1 — C-DISASM-WHOLE, condition 44 control: scalar arithmetic disassembles through ret.
+#[test]
+fn s126_disasm_whole_scalar_control() {
+    let out = repl_prims("(defn g [:Int x] (add-i64 x 1))\n(g 1)\n/disasm g\n")
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 2");
+    let disasm = out
+        .stdout
+        .split_once("; disasm for g\n")
+        .expect("/disasm must expose g")
+        .1;
+    assert!(
+        disasm
+            .lines()
+            .any(|line| line.split_whitespace().any(|word| word == "ret")),
+        "C-DISASM-WHOLE control: /disasm must reach ret; got:\n{disasm}"
+    );
+}
+
+fn s126_test_drain_fixture(owed: bool) -> Cranelisp {
+    let cr = s124_prelude_child_fixture(false);
+    let app = format!(
+        r#"{S124_COUNT_NAMED}
+(import [primitives [eq-i64 Option None Some]])
+(defn frames [] (match (m.c/run f) [(TraceCall n p r c ns) (count-named "p/f" c)]))
+(defn test-one-pf-frame [] (if (eq-i64 (frames) 1) None (Some "p/f frame missing")))
+"#
+    );
+    let cr = cr.file("app.cl", &app);
+    if owed {
+        cr
+    } else {
+        cr.prelude("(export [primitives [*]])\n(export [p [f]])\n")
+    }
+}
+
+fn s126_test_drain(owed: bool) {
+    let out = s126_test_drain_fixture(owed)
+        .test("app.cl")
+        .cli_flag("--no-cache")
+        .env("CRANELISP_GOT_TRACE", "1")
+        .output()
+        .assert_ok();
+    assert!(
+        out.stdout.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.len() == 3
+                && fields[0] == "app/test-one-pf-frame"
+                && fields[1].chars().all(|c| c == '.')
+                && fields[2] == "ok"
+        }),
+        "test report must name the passing frame test: {}",
+        out.stdout
+    );
+    // --test's supervisor does not compile: stderr is relayed from the child
+    // that executes test-one-pf-frame. --no-cache is forwarded to that child.
+    let writes = out
+        .stderr
+        .lines()
+        .filter(|line| {
+            line.starts_with("[GOT] ") && line.contains(" JitWrite\tmodule=m.c symbol=run ")
+        })
+        .count();
+    eprintln!("C-TEST-DRAIN: owed={owed}, executing-child m.c/run JitWrites={writes}");
+    assert_eq!(
+        writes,
+        if owed { 2 } else { 1 },
+        "C-TEST-DRAIN: executing child's m.c/run writes (compile, then drain if owed):\n{}",
+        out.stderr
+    );
+}
+
+// spec: spec/04-expressions.md §4.12.3; design/int/s125-binary-clean.md §6.2 item 4 — C-TEST-DRAIN (condition 35)
+// Reject no runner drain or drains only in eval/trampoline. Two writes prevent
+// passing from a first compile that never incurred the owed state.
+#[test]
+fn s126_test_runner_drain_records_dependency_frame() {
+    s126_test_drain(true);
+}
+
+// spec: spec/04-expressions.md §4.12.3; design/int/s125-binary-clean.md §6.2 item 4 — C-TEST-DRAIN control
+// Without m in prelude exports, m.c is never owed: exactly one compile write.
+#[test]
+fn s126_test_runner_drain_unowed_control() {
+    s126_test_drain(false);
 }

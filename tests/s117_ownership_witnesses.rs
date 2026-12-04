@@ -82,88 +82,31 @@ fn r2_projection_of_heap_element_has_production_clif_materialization() {
 // its source Vec remain usable in both relative-use orders across all modes.
 #[test]
 fn r2_projection_of_heap_element_and_root_all_modes() {
-    let src = "(import [primitives [*]])\n\
-               (defn main []\n\
-                 (let [v [\"abc\"] x (vec-get v 0)]\n\
-                   (primitives/pure (add-i64 (str-len x) (str-len (vec-get v 0))))))\n";
+    let src = r##"(import [primitives [*]])
+(defn main []
+(let [v ["abc"] x (vec-get v 0)]
+(primitives/pure (add-i64 (match x [primitives/None -91 (primitives/Some text) (str-len text)]) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))))
+"##;
     run_through_all_modes(src, PreludeVariant::None).assert_all_equal(6);
 }
 
-// spec: design/typecheck/ownership-inference.md §9.3 — MayAliasOf(0) COW
-// lowering contains both the unique in-place and shared copy/release branches.
-#[test]
-fn r2_may_alias_vec_set_has_both_production_clif_cow_branches() {
-    let ir = clif("(defn cow [:(Vec Int) v] (vec-set v 0 9))", "cow", false);
-
-    // The protect/escape gate reads the source Vec's strong count and admits
-    // the in-place arm only for the unique owner.
-    assert!(
-        ir.contains(
-            "v13 = load.i64 notrap aligned v1+8\n\
-             \x20   v14 = iconst.i64 1\n\
-             \x20   v15 = icmp eq v13, v14  ; v14 = 1\n\
-             \x20   brif v15, block4, block5"
-        ),
-        "MayAliasOf(0) vec-set MUST retain its source-count protect/escape \
-         gate and dispatch unique versus shared sources:\n{ir}"
-    );
-
-    // The unique branch mutates the source allocation and returns that exact
-    // allocation without releasing it.
-    assert!(
-        ir.contains(
-            "block4:\n\
-             \x20   v17 = load.i64 notrap aligned v1+32\n"
-        ) && ir.contains(
-            "store.i64 notrap aligned v3, v20  ; v3 = 9\n\
-             \x20   jump block6(v1)"
-        ),
-        "the unique COW branch MUST mutate and return the original Vec without \
-         a source release:\n{ir}"
-    );
-
-    // The shared branch calls the copying helper, releases the owned source at
-    // its strong-count slot, conditionally destroys it, and returns the copy.
-    assert!(
-        ir.contains(
-            "block5:\n\
-             \x20   v22 = call fn1(v1, v2, v3, v4)"
-        ) && ir.contains(
-            "v23 = iadd_imm.i64 v1, 8\n\
-             \x20   v24 = iconst.i64 1\n\
-             \x20   v25 = atomic_rmw.i64 sub v23, v24"
-        ) && ir.contains(
-            "brif v26, block8, block7\n\n\
-             block8:\n\
-             \x20   fence \n\
-             \x20   call fn2(v1, v5)"
-        ) && ir.contains("jump block6(v22)"),
-        "the shared COW branch MUST return its copied Vec after the exact \
-         owned-source release/destruction gate:\n{ir}"
-    );
-
-    assert!(
-        ir.contains(
-            "block6(v16: i64):\n\
-             \x20   return v16"
-        ) && ir.matches("atomic_rmw.i64 sub").count() == 1,
-        "the original and copied Vec branches MUST converge at one result, \
-         with the source release confined to the shared branch:\n{ir}"
-    );
-}
+// The COW arms are observed behaviourally by
+// robust_primitive_results::s126_vset_linear_reuse_and_copy_control and
+// s126_vset_some_pure_*; golden CLIF covers emission drift.
 
 // spec: design/typecheck/ownership-inference.md §9.3 — unique and shared
 // MayAliasOf(0) branches return correct values while the shared old Vec
 // remains unchanged, uniformly through Run/Link/REPL.
 #[test]
 fn r2_may_alias_vec_set_unique_and_shared_all_modes() {
-    let src = "(import [primitives [*]])\n\
-               (defn main []\n\
-                 (let [u (vec-set [1 2] 0 9)\n\
-                       old [1 2]\n\
-                       alias old\n\
-                       changed (vec-set alias 0 9)]\n\
-                   (primitives/pure (add-i64 (vec-get u 0)\n\
-                           (add-i64 (vec-get old 0) (vec-get changed 0))))))\n";
+    let src = r##"(import [primitives [*]])
+(defn main []
+(let [u (vec-set [1 2] 0 9)
+old [1 2]
+alias old
+changed (vec-set alias 0 9)]
+(primitives/pure (match (match u [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 observed
+(match (vec-get old 0) [primitives/None -91 (primitives/Some left_value) (match (match changed [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])]))]))))
+"##;
     run_through_all_modes(src, PreludeVariant::None).assert_all_equal(19);
 }

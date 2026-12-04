@@ -30,7 +30,9 @@ fn run_program_ownership_off(src: &str) -> helpers::e2e::CrOutput {
 
 fn assert_output_matches_ownership_off(src: &str, context: &str) -> helpers::e2e::CrOutput {
     let on = run_program(src);
+    helpers::e2e::assert_no_compiler_refusal(&on.stderr);
     let off = run_program_ownership_off(src);
+    helpers::e2e::assert_no_compiler_refusal(&off.stderr);
     assert_eq!(
         on.status.code(),
         off.status.code(),
@@ -62,6 +64,7 @@ fn assert_exit_value(out: helpers::e2e::CrOutput, value: i64) -> helpers::e2e::C
 }
 
 fn rc_imbalance(stderr: &str) -> i64 {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))
@@ -76,24 +79,18 @@ fn rc_imbalance(stderr: &str) -> i64 {
 }
 
 fn assert_iteration_independent_imbalance(template: &str, context: &str) {
-    let small = rc_imbalance(
-        &Cranelisp::new()
+    let measure = |n: i64| {
+        let out = Cranelisp::new()
             .run("user.cl")
-            .user(&template.replace("{N}", "50"))
+            .user(&template.replace("{N}", &n.to_string()))
             .env("CRANELISP_RC_STATS", "1")
             .env_remove("CRANELISP_NO_OWNERSHIP")
-            .output()
-            .stderr,
-    );
-    let large = rc_imbalance(
-        &Cranelisp::new()
-            .run("user.cl")
-            .user(&template.replace("{N}", "1000"))
-            .env("CRANELISP_RC_STATS", "1")
-            .env_remove("CRANELISP_NO_OWNERSHIP")
-            .output()
-            .stderr,
-    );
+            .output();
+        let out = assert_exit_value(out, n * 5);
+        rc_imbalance(&out.stderr)
+    };
+    let small = measure(50);
+    let large = measure(1000);
     let delta = (large - small).abs();
     assert!(
         delta <= 2,
@@ -103,91 +100,20 @@ fn assert_iteration_independent_imbalance(template: &str, context: &str) {
     );
 }
 
-const ELIDE_TEMPLATE: &str = "(import [primitives [*]])\n\
-    (defn read-str [:String s] (str-len s))\n\
-    (defn probe [v] (read-str (vec-get v 0)))\n\
-    (defn spin [:Int n :Int acc v]\n\
-    \x20 (if (eq-i64 n 0) acc\n\
-    \x20   (spin (sub-i64 n 1) (add-i64 acc (probe v)) v)))\n\
-    (defn main [] (primitives/pure (spin {N} 0 [\"hello\" \"bb\"])))\n";
-
-// spec: design/backend/uniform-counting.md §2.1 — Direct projection into a read-only callee agrees with moves off.
-#[test]
-fn elide_direct_vecget_into_borrowed_param_headline() {
-    let src = ELIDE_TEMPLATE.replace("{N}", "1000");
-    let out = assert_output_matches_ownership_off(&src, "headline elide");
-    assert_exit_value(out, 1000 * 5);
-}
-
-// spec: design/backend/uniform-counting.md §1 — Repeated projection consumption has no per-crossing imbalance.
-#[test]
-fn elide_headline_balance_iteration_independent() {
-    assert_iteration_independent_imbalance(ELIDE_TEMPLATE, "headline elide");
-}
-
-// spec: design/backend/uniform-counting.md §1 — A returned projection retains its owned reference through the caller.
-#[test]
-fn decline_owned_position_callee_returns_arg() {
-    let src = "(import [primitives [*]])\n\
-        (defn keep [x] x)\n\
-        (defn main [] (primitives/pure (str-len (keep (vec-get [\"hello\" \"bb\"] 0)))))\n";
-    let out = assert_output_matches_ownership_off(src, "decline owned-position");
-    assert_exit_value(out, 5);
-}
-
-// spec: design/backend/uniform-counting.md §2.1 — Scalar projection output agrees with moves off.
-#[test]
-fn decline_neverheap_int_element() {
-    let src = "(import [primitives [*]])\n\
-        (defn add1 [:Int x] (add-i64 x 1))\n\
-        (defn probe [v] (add1 (vec-get v 0)))\n\
-        (defn main [] (primitives/pure (probe [10 20 30])))\n";
-    let out = assert_output_matches_ownership_off(src, "decline NeverHeap");
-    assert_exit_value(out, 11);
-}
-
-// spec: design/backend/uniform-counting.md §1 — A projected element survives consumption of its temporary Vec root.
-#[test]
-fn decline_fresh_rooted_vecget() {
-    let src = "(import [primitives [*]])\n\
-        (defn read-str [:String s] (str-len s))\n\
-        (defn main [] (primitives/pure (read-str (vec-get [\"hello\" \"bb\"] 0))))\n";
-    let out = assert_output_matches_ownership_off(src, "decline Fresh-rooted");
-    assert_exit_value(out, 5);
-}
-
-// spec: design/backend/uniform-counting.md §2.1 — A branch-selected projection agrees with moves off.
-#[test]
-fn decline_control_flow_wrapped_arg() {
-    let src = "(import [primitives [*]])\n\
-        (defn read-str [:String s] (str-len s))\n\
-        (defn probe [v flag] (read-str (if flag (vec-get v 0) \"zzz\")))\n\
-        (defn main [] (primitives/pure (probe [\"hello\" \"bb\"] true)))\n";
-    let out = assert_output_matches_ownership_off(src, "decline if-wrapped");
-    assert_exit_value(out, 5);
-}
-
-// spec: design/backend/uniform-counting.md §1 — A let-bound projection owns its reference until consumed.
-#[test]
-fn decline_let_bound_projection() {
-    let src = "(import [primitives [*]])\n\
-        (defn read-str [:String s] (str-len s))\n\
-        (defn probe [v] (let [x (vec-get v 0)] (read-str x)))\n\
-        (defn main [] (primitives/pure (probe [\"hello\" \"bb\"])))\n";
-    let out = assert_output_matches_ownership_off(src, "decline let-bound");
-    assert_exit_value(out, 5);
-}
+// Direct access and scalar/temporary/let ownership are covered by
+// robust_primitive_results::s126_vget_{string,int}_direct_* and
+// s126_vget_string_some_balance; fresh Option nodes have no elision decision.
 
 const ESCAPE_RETURN_TEMPLATE: &str = "(import [primitives [*]])\n\
-    (defn get0 [v] (vec-get v 0))\n\
+    (defn get0 [v] (match (vec-get v 0) [None \"FAILURE\" (Some text) text]))\n\
     (defn spin [:Int n :Int acc v]\n\
     \x20 (if (eq-i64 n 0) acc\n\
-    \x20   (spin (sub-i64 n 1) (add-i64 acc (str-len (get0 v))) v)))\n\
+    \x20   (let [text (get0 v)] (if (str-eq text \"FAILURE\") -91 (spin (sub-i64 n 1) (add-i64 acc (str-len text)) v)))))\n\
     (defn main [] (primitives/pure (spin {N} 0 [\"hello\" \"bb\"])))\n";
 
 // spec: design/backend/uniform-counting.md §1 — Returned elements survive repeated function crossings.
 #[test]
-fn escaping_projection_returned_survives_sustained() {
+fn owned_element_returned_survives_sustained() {
     let src = ESCAPE_RETURN_TEMPLATE.replace("{N}", "1000");
     let out = assert_output_matches_ownership_off(&src, "escape-return");
     assert_exit_value(out, 1000 * 5);
@@ -195,44 +121,48 @@ fn escaping_projection_returned_survives_sustained() {
 
 // spec: design/backend/uniform-counting.md §1 — Returned elements are consumed exactly once at each crossing.
 #[test]
-fn escaping_projection_returned_balance_iteration_independent() {
+fn owned_element_returned_balance_iteration_independent() {
     assert_iteration_independent_imbalance(ESCAPE_RETURN_TEMPLATE, "escape-return");
 }
 
-const ESCAPE_STORE_TEMPLATE: &str = "(import [primitives [*]])\n\
-    (defn spin [:Int n :Int acc v]\n\
-    \x20 (if (eq-i64 n 0) acc\n\
-    \x20   (spin (sub-i64 n 1)\n\
-    \x20     (add-i64 acc (str-len (vec-get (vec-push [] (vec-get v 0)) 0))) v)))\n\
-    (defn main [] (primitives/pure (spin {N} 0 [\"hello\" \"bb\"])))\n";
+const ESCAPE_STORE_TEMPLATE: &str = r##"(import [primitives [*]])
+(defn spin [:Int n :Int acc v]
+  (if (eq-i64 n 0) acc
+    (match (vec-get v 0) [None -92 (Some text)
+      (match (vec-get (vec-push [] text) 0) [None -91 (Some observed)
+        (spin (sub-i64 n 1) (add-i64 acc (str-len observed)) v)])])))
+(defn main [] (primitives/pure (spin {N} 0 ["hello" "bb"])))
+"##;
 
 // spec: design/backend/uniform-counting.md §1 — Stored elements stay live and balance independently of iteration count.
 #[test]
-fn escaping_projection_stored_into_vec_survives_sustained() {
+fn owned_element_stored_into_vec_survives_sustained() {
     let src = ESCAPE_STORE_TEMPLATE.replace("{N}", "500");
     let out = assert_output_matches_ownership_off(&src, "escape-store");
     assert_exit_value(out, 500 * 5);
     assert_iteration_independent_imbalance(ESCAPE_STORE_TEMPLATE, "escape-store");
 }
 
-const SPRINT61_SRC: &str = "(import [primitives [*]])\n\
-    (defn probe []\n\
-    \x20 (let [v [\"aa\" \"bbb\"]\n\
-    \x20       e (vec-get v 0)\n\
-    \x20       w (vec-set v 0 \"cccc\")]\n\
-    \x20   (add-i64 (str-len e) (str-len (vec-get w 0)))))\n\
-    (defn main [] (primitives/pure (probe)))\n";
+const SPRINT61_SRC: &str = r##"(import [primitives [*]])
+(defn probe []
+  (let [v ["aa" "bbb"]]
+    (match (vec-get v 0) [None -91 (Some e)
+      (match (vec-set v 0 "cccc") [None -92 (Some w)
+        (match (vec-get w 0) [None -93 (Some observed)
+          (add-i64 (str-len e) (str-len observed))])])])))
+(defn main [] (primitives/pure (probe)))
+"##;
 
 // spec: spec/12-runtime.md §12.3.1 — An independently owned projection keeps its old value across root COW.
 #[test]
-fn sprint61_read_projection_cow_release_root_then_use() {
+fn owned_element_cow_release_root_then_use() {
     let out = assert_output_matches_ownership_off(SPRINT61_SRC, "sprint61 cow-release");
     assert_exit_value(out, 2 + 4);
 }
 
 // spec: spec/12-runtime.md §12.3.1 — The pre-COW element survives even when freed memory is poisoned.
 #[test]
-fn sprint61_read_projection_cow_release_under_malloc_perturb() {
+fn owned_element_cow_release_under_malloc_perturb() {
     Cranelisp::new()
         .run("user.cl")
         .user(SPRINT61_SRC)
@@ -243,16 +173,16 @@ fn sprint61_read_projection_cow_release_under_malloc_perturb() {
 }
 
 const FN_AS_VALUE_TEMPLATE: &str = "(import [primitives [*]])\n\
-    (defn get0 [v] (vec-get v 0))\n\
+    (defn get0 [v] (match (vec-get v 0) [None \"FAILURE\" (Some text) text]))\n\
     (defn apply-it [f v] (f v))\n\
     (defn spin [:Int n :Int acc v]\n\
     \x20 (if (eq-i64 n 0) acc\n\
-    \x20   (spin (sub-i64 n 1) (add-i64 acc (str-len (apply-it get0 v))) v)))\n\
+    \x20   (let [text (apply-it get0 v)] (if (str-eq text \"FAILURE\") -91 (spin (sub-i64 n 1) (add-i64 acc (str-len text)) v)))))\n\
     (defn main [] (primitives/pure (spin {N} 0 [\"hello\" \"bb\"])))\n";
 
 // spec: design/backend/uniform-counting.md §3.3 — A function-value wrapper forwards owned arguments and returns a live element.
 #[test]
-fn fn_as_value_projectionof_wrapper_returns_element() {
+fn function_value_returned_element_returns_element() {
     let src = FN_AS_VALUE_TEMPLATE.replace("{N}", "1000");
     let out = assert_output_matches_ownership_off(&src, "fn-as-value ProjectionOf wrapper");
     assert_exit_value(out, 1000 * 5);
@@ -260,9 +190,56 @@ fn fn_as_value_projectionof_wrapper_returns_element() {
 
 // spec: design/backend/uniform-counting.md §3.3 — The function-value wrapper does not add per-crossing imbalance.
 #[test]
-fn fn_as_value_projectionof_wrapper_balance_iteration_independent() {
+fn function_value_returned_element_balance_iteration_independent() {
     assert_iteration_independent_imbalance(
         FN_AS_VALUE_TEMPLATE,
         "fn-as-value ProjectionOf wrapper",
+    );
+}
+
+fn assert_projection_failure_distinct(template: &str, iterations: i64, from: &str, to: &str) {
+    let valid = template.replace("{N}", &iterations.to_string());
+    let src = valid.replace(from, to);
+    assert_ne!(src, valid);
+    let out = run_program(&src);
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
+    let failure = std::panic::catch_unwind(|| assert_exit_value(out, iterations * 5));
+    assert!(
+        failure.is_err(),
+        "a projection failure cancelled into the success exit byte: {from}"
+    );
+    assert_exit_value(run_program(&valid), iterations * 5);
+}
+
+// spec: AGENTS.md §Assurance — a failed returned projection remains visible.
+#[test]
+fn returned_projection_failure_stays_distinguishable() {
+    assert_projection_failure_distinct(
+        ESCAPE_RETURN_TEMPLATE,
+        1000,
+        "(get0 v)",
+        "(get0 (if (le-i64 n 128) [] v))",
+    );
+}
+
+// spec: AGENTS.md §Assurance — a failed function-value projection remains visible.
+#[test]
+fn function_value_projection_failure_stays_distinguishable() {
+    assert_projection_failure_distinct(
+        FN_AS_VALUE_TEMPLATE,
+        1000,
+        "(apply-it get0 v)",
+        "(apply-it get0 (if (le-i64 n 128) [] v))",
+    );
+}
+
+// spec: AGENTS.md §Assurance — a failed stored projection remains visible.
+#[test]
+fn stored_projection_failure_stays_distinguishable() {
+    assert_projection_failure_distinct(
+        ESCAPE_STORE_TEMPLATE,
+        500,
+        "(vec-get v 0)",
+        "(if (eq-i64 n 161) None (vec-get v 0))",
     );
 }

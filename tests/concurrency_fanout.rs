@@ -36,20 +36,6 @@
 //! /dev crate waves — writing them now would reference types/programs absent on
 //! HEAD and break the workspace build (retired S96 QA plan §B9).
 //!
-//! ## The extended `poll-pool` fixture (Gap G6 — Chunk-B /dev deliverable)
-//!
-//! Chunk A landed `platforms/poll-pool/` (`poll-read` / `poll-write` / `poll-log`,
-//! poll-shape capacity leaves). Chunk B's §B2-syn needs ONE more leaf — a
-//! `poll-fault` poll-shape leaf that deliberately FAULTS (panics / returns a
-//! runtime error) so the supervisor's "catch + drop, loop lives" policy is
-//! witnessable without any web/HTTP machinery. It does NOT exist on HEAD, so the
-//! §B2-syn row references it via the const below; an absent effect is a clean
-//! runtime-RED (the binary errors at load), NOT a compile break (e2e shell out to
-//! the `cranelisp` binary). It is authored WITH the /dev supervisor wave + added
-//! to `tests/scripts/build-link-prereqs.sh`. §B3-syn / §B4 reuse the EXISTING
-//! `poll-read` / `poll-log` leaves — their RED-now is the missing *capability*
-//! (admission degree / launch-and-continue lowering), not a missing leaf.
-
 #[path = "helpers/mod.rs"]
 mod helpers;
 
@@ -73,10 +59,6 @@ const BEST_OF_N: usize = 3;
 
 const POLL_PLATFORM: &str = "poll-pool";
 const POLL_READ: &str = "poll-read"; // EXISTS (Chunk A) — armed-timer poll leaf.
-/// `poll-fault` — the Gap-G6 extended `poll-pool` leaf (Chunk-B /dev deliverable):
-/// a poll-shape effect that deliberately FAULTS. Absent on HEAD ⇒ clean runtime-RED.
-const POLL_FAULT: &str = "poll-fault";
-
 /// The provisional **admission-degree** configuration surface (Gap G6). Per
 /// `spec/10-io.md` §10.12.4.2 the degree is **implementation-defined config, not a
 /// language form** ("The means by which a program selects a degree … is
@@ -151,21 +133,6 @@ fn web_server_no_user_spawn_primitive_neg() {
             out.stdout
         );
     }
-}
-
-// spec: spec/12-runtime.md §12.7.9 — P-11/P-4: a detached poll fault ends the process.
-#[test]
-fn detached_faulting_effect_exits_the_process() {
-    let prog = format!(
-        "(platform {POLL_PLATFORM})\n(import [platform.{POLL_PLATFORM} [{POLL_FAULT}]])\n(import [primitives [bind pure sub-i64 eq-i64]])\n(defn fault-loop [n] (if (eq-i64 n 0) (primitives/pure 42) (let [m (sub-i64 n 1)] (bind ({POLL_FAULT} n 1 {D_MS}) (fn [r] (fault-loop m))))))\n(defn main [] (fault-loop 3))\n"
-    );
-    let out = run_prog(&prog);
-    helpers::e2e::assert_panic_exit(
-        &out,
-        "poll-fault: deliberate fault for the supervisor panic-survival e2e (FIXME 0468)",
-        None,
-        false,
-    );
 }
 
 // =============================================================================

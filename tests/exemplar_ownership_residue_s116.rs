@@ -94,7 +94,7 @@ fn warm_residue_of(dir: &Path, entry: &str) -> (i64, String) {
 // residual is intake for `qa`, never a new threshold.
 // spec: spec/12-runtime.md §12.3.1 — unreachable heap ownership is released;
 // application-scale quantitative acceptance for the transitive-discharge class.
-// defect: class=rc-miscount locus=crates/cranelisp-backend/src/compiler/rc_emission.rs::protect_return_value found=S115 owner=/dev fixed=S120/cbb3be9e
+// defect: class=rc-miscount locus=crates/cranelisp-backend/src/compiler/rc_emission.rs::protect_return_value found=S115 owner=/dev
 //   — the filing cited `fn_compiler.rs`, where this method was never defined;
 //   the token corrects that citation and does not move the seam.
 //   — FIXME 0917: an unbalanced `NULLARY_TAG_THRESHOLD`-guarded protect inc at

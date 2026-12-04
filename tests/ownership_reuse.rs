@@ -19,7 +19,7 @@
 //!     l_c3_reuse_on_shared_value_sustained                  (leg i sustained)
 //!     l_c3_reuse_on_off_differential_identical_values       (leg iii)
 //!     l_c3_reuse_heap_balance_iteration_independent          (leg iv)
-//!     l_c3_sustained_epoch_allocs_independent_of_mutation_count (leg v)
+//!     robust_primitive_results::s126_vset_linear_reuse_and_copy_control (leg v)
 //!     reuse_counter_family_present_reads_zero_pre_mechanism
 //!     r5_soundness_couple_unflattened_two_ctor_not_copy_moded
 //!     chaining_map_inc_map_dec_values_correct
@@ -79,6 +79,7 @@ fn run_with_rc_stats(src: &str) -> helpers::e2e::CrOutput {
 /// `[RC_STATS] rc_inc=N rc_dec=N allocs=N deallocs=N reuse_hit=N
 /// reuse_miss=N rc_nonatomic=N rc_atomic=N`.
 fn rc_field(stderr: &str, k: &str) -> i64 {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))
@@ -108,14 +109,20 @@ fn assert_exit_value(out: helpers::e2e::CrOutput, value: i64) -> helpers::e2e::C
 /// `ownership_fences.rs::assert_iteration_independent_imbalance` (the at-exit
 /// stats-print race is N-independent and bounded ±1; a real leak fails every
 /// pair). Best-of-3, re-measuring only the ambiguous case.
-fn assert_iteration_independent_imbalance(template: &str, context: &str) {
+fn assert_iteration_independent_imbalance(template: &str, context: &str, per_iteration: i64) {
     let measure = || {
         let small = {
-            let o = run_with_rc_stats(&template.replace("{N}", "50"));
+            let o = assert_exit_value(
+                run_with_rc_stats(&template.replace("{N}", "50")),
+                50 * per_iteration,
+            );
             rc_field(&o.stderr, "allocs") - rc_field(&o.stderr, "deallocs")
         };
         let large = {
-            let o = run_with_rc_stats(&template.replace("{N}", "1000"));
+            let o = assert_exit_value(
+                run_with_rc_stats(&template.replace("{N}", "1000")),
+                1000 * per_iteration,
+            );
             rc_field(&o.stderr, "allocs") - rc_field(&o.stderr, "deallocs")
         };
         (small, large, (large - small).abs())
@@ -159,14 +166,15 @@ fn l_c3_reuse_on_shared_value_other_ref_unchanged() {
     // `w` retains `v` (rc>1); the vec-set of `v` must NOT reuse the shared
     // buffer. w[0] stays 10; v2[0] is 99 ⇒ 109. A wrong reuse gives 198.
     let out = run_program(
-        "(import [primitives [*]])\n\
-         (defn id [x] x)\n\
-         (defn probe []\n\
-         \x20 (let [v [10 20 30]\n\
-         \x20       w (id v)\n\
-         \x20       v2 (vec-set v 0 99)]\n\
-         \x20   (add-i64 (vec-get w 0) (vec-get v2 0))))\n\
-         (defn main [] (primitives/pure (probe)))\n",
+        r##"(import [primitives [*]])
+(defn id [x] x)
+(defn probe []
+  (let [v [10 20 30]
+        w (id v)
+        v2 (vec-set v 0 99)]
+    (match (vec-get w 0) [primitives/None -91 (primitives/Some left_value) (match (match v2 [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])])))
+(defn main [] (primitives/pure (probe)))
+"##,
     );
     assert_exit_value(out, 10 + 99);
 }
@@ -178,15 +186,16 @@ fn l_c3_reuse_on_shared_value_other_ref_unchanged() {
 #[test]
 fn l_c3_reuse_on_shared_value_sustained() {
     let out = run_program(
-        "(import [primitives [*]])\n\
-         (defn id [x] x)\n\
-         (defn spin [:Int n :Int acc]\n\
-         \x20 (if (eq-i64 n 0) acc\n\
-         \x20   (let [v [10 20 30]\n\
-         \x20         w (id v)\n\
-         \x20         v2 (vec-set v 0 99)]\n\
-         \x20     (spin (sub-i64 n 1) (add-i64 acc (sub-i64 (vec-get v2 0) (vec-get w 0)))))))\n\
-         (defn main [] (primitives/pure (spin 1000 0)))\n",
+        r##"(import [primitives [*]])
+(defn id [x] x)
+(defn spin [:Int n :Int acc]
+  (if (eq-i64 n 0) acc
+    (let [v [10 20 30]
+          w (id v)
+          v2 (vec-set v 0 99)]
+      (match (match v2 [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some left_value) (match (vec-get w 0) [primitives/None -91 (primitives/Some observed) (spin (sub-i64 n 1) (add-i64 acc (sub-i64 left_value observed)))])]))))
+(defn main [] (primitives/pure (spin 1000 0)))
+"##,
     );
     // Each iteration contributes 99 - 10 = 89; 1000 * 89 = 89000; mod 256 = 168.
     assert_exit_value(out, 1000 * 89);
@@ -207,13 +216,14 @@ fn l_c3_reuse_on_shared_value_sustained() {
 #[test]
 fn l_c3_pure_ssa_alias_vec_set_preserves_value_semantics() {
     let out = run_program(
-        "(import [primitives [*]])\n\
-         (defn probe []\n\
-         \x20 (let [v [10 20 30]\n\
-         \x20       w v\n\
-         \x20       v2 (vec-set v 0 99)]\n\
-         \x20   (add-i64 (vec-get w 0) (vec-get v2 0))))\n\
-         (defn main [] (primitives/pure (probe)))\n",
+        r##"(import [primitives [*]])
+(defn probe []
+  (let [v [10 20 30]
+        w v
+        v2 (vec-set v 0 99)]
+    (match (vec-get w 0) [primitives/None -91 (primitives/Some left_value) (match (match v2 [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])])))
+(defn main [] (primitives/pure (probe)))
+"##,
     );
     // Value semantics: w[0] MUST stay 10 (109). Today: 198 (in-place corruption).
     assert_exit_value(out, 10 + 99);
@@ -229,15 +239,18 @@ fn l_c3_pure_ssa_alias_vec_set_preserves_value_semantics() {
 #[test]
 fn l_c3_reuse_on_unique_value_reuse_hit_fires() {
     let out = run_with_rc_stats(
-        "(import [primitives [*]])\n\
-         (defn build [v i n]\n\
-         \x20 (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))\n\
-         (defn churn [v i n]\n\
-         \x20 (if (eq-i64 i n) v (churn (vec-set v i (add-i64 (vec-get v i) 1)) (add-i64 i 1) n)))\n\
-         (defn main []\n\
-         \x20 (let [v (build [] 0 64)\n\
-         \x20       w (churn v 0 64)]\n\
-         \x20   (primitives/pure (vec-get w 0))))\n",
+        r##"(import [primitives [*]])
+(defn build [v i n]
+  (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))
+(defn churn [v i n]
+  (if (eq-i64 i n) (Some v) (match (vec-get v i) [None None (Some previous)
+     (match (vec-set v i (add-i64 previous 1)) [None None (Some next)
+       (churn next (add-i64 i 1) n)])])))
+(defn main []
+  (let [v (build [] 0 64)
+        w (churn v 0 64)]
+    (primitives/pure (match (match w [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some observed) observed]))))
+"##,
     );
     // Value leg (green today): w[0] = 0 + 1 = 1.
     let out = assert_exit_value(out, 1);
@@ -260,14 +273,17 @@ fn l_c3_reuse_on_unique_value_reuse_hit_fires() {
 // GREEN at draft; load-bearing when reuse fires.
 #[test]
 fn l_c3_reuse_on_off_differential_identical_values() {
-    let src = "(import [primitives [*]])\n\
-        (defn build [v i n]\n\
-        \x20 (if (eq-i64 i n) v (build (vec-push v (mul-i64 i 3)) (add-i64 i 1) n)))\n\
-        (defn churn [v i n]\n\
-        \x20 (if (eq-i64 i n) v (churn (vec-set v i (add-i64 (vec-get v i) 7)) (add-i64 i 1) n)))\n\
-        (defn main []\n\
-        \x20 (let [v (build [] 0 32) w (churn v 0 32)]\n\
-        \x20   (primitives/pure (add-i64 (vec-get w 5) (vec-get w 31)))))\n";
+    let src = r##"(import [primitives [*]])
+(defn build [v i n]
+  (if (eq-i64 i n) v (build (vec-push v (mul-i64 i 3)) (add-i64 i 1) n)))
+(defn churn [v i n]
+  (if (eq-i64 i n) (Some v) (match (vec-get v i) [None None (Some previous)
+     (match (vec-set v i (add-i64 previous 7)) [None None (Some next)
+       (churn next (add-i64 i 1) n)])])))
+(defn main []
+  (let [v (build [] 0 32) w (churn v 0 32)]
+    (primitives/pure (match (match w [None None (Some owned_vec_2) (vec-get owned_vec_2 5)]) [primitives/None -91 (primitives/Some left_value) (match (match w [None None (Some owned_vec_1) (vec-get owned_vec_1 31)]) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])]))))
+"##;
     let on = run_with_ownership(src, false);
     let off = run_with_ownership(src, true);
     assert_eq!(
@@ -297,54 +313,24 @@ fn l_c3_reuse_on_off_differential_identical_values() {
 // reuse tokens optimize.) ASan leg: tests/scripts/asan/, at B3 wave gates.
 #[test]
 fn l_c3_reuse_heap_balance_iteration_independent() {
-    let template = "(import [primitives [*]])\n\
-        (defn build [v i n]\n\
-        \x20 (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))\n\
-        (defn churn [v i n]\n\
-        \x20 (if (eq-i64 i n) v (churn (vec-set v i 0) (add-i64 i 1) n)))\n\
-        (defn spin [:Int k :Int acc]\n\
-        \x20 (if (eq-i64 k 0) acc\n\
-        \x20   (let [w (churn (build [] 0 16) 0 16)]\n\
-        \x20     (spin (sub-i64 k 1) (add-i64 acc (vec-get w 0))))))\n\
-        (defn main [] (primitives/pure (spin {N} 0)))\n";
-    assert_iteration_independent_imbalance(template, "L-C3 reuse");
+    let template = r##"(import [primitives [*]])
+(defn build [v i n]
+  (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))
+(defn churn [v i n]
+  (if (eq-i64 i n) (Some v) (match (vec-set v i 0) [None None (Some next)
+     (churn next (add-i64 i 1) n)])))
+(defn spin [:Int k :Int acc]
+  (if (eq-i64 k 0) acc
+    (let [w (churn (build [] 0 16) 0 16)]
+      (match (match w [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some observed) (spin (sub-i64 k 1) (add-i64 acc observed))]))))
+(defn main [] (primitives/pure (spin {N} 0)))
+"##;
+    assert_iteration_independent_imbalance(template, "L-C3 reuse", 0);
 }
 
-// spec: design/backend/ownership-codegen.md §6.1 — L-C3 leg (v): the sustained
-// epoch — a uniquely-threaded vec mutated K times in place performs at most ONE
-// allocation (the initial build; each in-place `vec-set` reuses the owned
-// buffer), so allocs do NOT scale with the per-epoch mutation count. GREEN at
-// draft (probed 2026-07-05: the unique mutate branch is already in-place).
-// LOAD-BEARING when reuse tokens land — they must PRESERVE this in-place
-// property (a reuse regression that re-copies each mutation makes allocs scale
-// with K and fails here).
-#[test]
-fn l_c3_sustained_epoch_allocs_independent_of_mutation_count() {
-    // One epoch, K in-place mutations of a freshly-built unique 8-elem vec.
-    // `{K}` is the mutation count; the alloc delta between K=4 and K=64 must be
-    // BOUNDED (in-place ⇒ constant) rather than scaling with K.
-    let template = "(import [primitives [*]])\n\
-        (defn build [v i n]\n\
-        \x20 (if (eq-i64 i n) v (build (vec-push v 0) (add-i64 i 1) n)))\n\
-        (defn churn [v i n]\n\
-        \x20 (if (eq-i64 i n) v (churn (vec-set v 0 i) (add-i64 i 1) n)))\n\
-        (defn main []\n\
-        \x20 (let [w (churn (build [] 0 8) 0 {K})]\n\
-        \x20   (primitives/pure (vec-get w 0))))\n";
-    let allocs = |k: &str| -> i64 {
-        let o = run_with_rc_stats(&template.replace("{K}", k));
-        rc_field(&o.stderr, "allocs")
-    };
-    let a_small = allocs("4");
-    let a_large = allocs("64");
-    let delta = a_large - a_small;
-    assert!(
-        delta <= 4,
-        "an in-place churn of a uniquely-threaded vec must not scale allocs with \
-         the mutation count: allocs at K=4 → {a_small}, K=64 → {a_large}, delta \
-         {delta}. Reuse tokens must preserve this in-place property (backend §6)."
-    );
-}
+// No-copy mutation is observed by
+// robust_primitive_results::s126_vset_linear_reuse_and_copy_control.
+// Allocation count includes one fresh Some node per successful update.
 
 // =============================================================================
 // Reuse hit/miss counter smoke (qa plan §1.1 — against the LANDED S102 H2
@@ -357,8 +343,9 @@ fn l_c3_sustained_epoch_allocs_independent_of_mutation_count() {
 #[test]
 fn reuse_counter_family_present_reads_zero_pre_mechanism() {
     let out = run_with_rc_stats(
-        "(import [primitives [*]])\n\
-         (defn main [] (primitives/pure (vec-get [1 2 3] 0)))\n",
+        r##"(import [primitives [*]])
+(defn main [] (primitives/pure (match (vec-get [1 2 3] 0) [primitives/None -91 (primitives/Some observed) observed])))
+"##,
     );
     let line = out
         .stderr
@@ -387,12 +374,14 @@ fn reuse_counter_family_present_reads_zero_pre_mechanism() {
 #[test]
 fn reuse_hit_nonzero_when_unique_vec_mutated_in_place() {
     let out = run_with_rc_stats(
-        "(import [primitives [*]])\n\
-         (defn build [v i n]\n\
-         \x20 (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))\n\
-         (defn churn [v i n]\n\
-         \x20 (if (eq-i64 i n) v (churn (vec-set v i 0) (add-i64 i 1) n)))\n\
-         (defn main [] (primitives/pure (vec-len (churn (build [] 0 128) 0 128))))\n",
+        r##"(import [primitives [*]])
+(defn build [v i n]
+  (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))
+(defn churn [v i n]
+  (if (eq-i64 i n) (Some v) (match (vec-set v i 0) [None None (Some next)
+     (churn next (add-i64 i 1) n)])))
+(defn main [] (primitives/pure (match (churn (build [] 0 128) 0 128) [None -91 (Some owned_vec_1) (vec-len owned_vec_1)])))
+"##,
     );
     let hits = rc_field(&out.stderr, "reuse_hit");
     assert!(
@@ -415,20 +404,22 @@ fn reuse_hit_nonzero_when_unique_vec_mutated_in_place() {
 fn r5_soundness_couple_unflattened_two_ctor_not_copy_moded() {
     // Two-ctor Cell in a vec, projected + re-read after the root is copied —
     // the missing-inc UAF would surface as a wrong cell value or a crash.
-    let template = "(import [primitives [*]])\n\
-        (deftype Cell (Given [:Int value]) (Solved [:Int solved-value]))\n\
-        (defn cval [c] (match c [(Given v) v  (Solved v) v]))\n\
-        (defn spin [:Int n :Int acc v]\n\
-        \x20 (if (eq-i64 n 0) acc\n\
-        \x20   (let [w (vec-set v 0 (Solved 7))]\n\
-        \x20     (spin (sub-i64 n 1)\n\
-        \x20       (add-i64 acc (add-i64 (cval (vec-get w 0)) (cval (vec-get v 1)))) v))))\n\
-        (defn main [] (primitives/pure (spin {N} 0 [(Given 3) (Given 4)])))\n";
+    let template = r##"(import [primitives [*]])
+(deftype Cell (Given [:Int value]) (Solved [:Int solved-value]))
+(defn cval [c] (match c [(Given v) v  (Solved v) v]))
+(defn spin [:Int n :Int acc v]
+  (if (eq-i64 n 0) acc
+    (let [w (vec-set v 0 (Solved 7))]
+      (match (match w [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some left)
+        (match (vec-get v 1) [primitives/None -92 (primitives/Some right)
+          (spin (sub-i64 n 1) (add-i64 acc (add-i64 (cval left) (cval right))) v)])]))))
+(defn main [] (primitives/pure (spin {N} 0 [(Given 3) (Given 4)])))
+"##;
     let out = run_program(&template.replace("{N}", "1000"));
     // w[0] = Solved 7 (7); v[1] stays Given 4 (4) — the aliased original is
     // never mutated. 1000 * (7 + 4) = 11000; mod 256 = 248.
     assert_exit_value(out, 1000 * (7 + 4));
-    assert_iteration_independent_imbalance(template, "R5 negative fence (two-ctor)");
+    assert_iteration_independent_imbalance(template, "R5 negative fence (two-ctor)", 11);
 }
 
 // =============================================================================
@@ -442,17 +433,21 @@ fn r5_soundness_couple_unflattened_two_ctor_not_copy_moded() {
 /// UNIQUE input can be mutated without reallocating); `(mapf inc (mapf dec v))`
 /// is the fused pipeline whose inner result is a fresh unique vec the outer pass
 /// can reuse. `{N}` sizes the vec.
-const CHAIN_SRC: &str = "(import [primitives [*]])\n\
-    (defn inc [x] (add-i64 x 1))\n\
-    (defn dec [x] (sub-i64 x 1))\n\
-    (defn map-go [f v i n]\n\
-    \x20 (if (eq-i64 i n) v (map-go f (vec-set v i (f (vec-get v i))) (add-i64 i 1) n)))\n\
-    (defn mapf [f v] (map-go f v 0 (vec-len v)))\n\
-    (defn build [v i n]\n\
-    \x20 (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))\n\
-    (defn main []\n\
-    \x20 (let [v (build [] 0 {N})]\n\
-    \x20   (primitives/pure (vec-get (mapf inc (mapf dec v)) 3))))\n";
+const CHAIN_SRC: &str = r##"(import [primitives [*]])
+(defn inc [x] (add-i64 x 1))
+(defn dec [x] (sub-i64 x 1))
+(defn map-go [f v i n]
+  (if (eq-i64 i n) (Some v)
+    (match (vec-get v i) [None None (Some x)
+      (match (vec-set v i (f x)) [None None (Some next)
+        (map-go f next (add-i64 i 1) n)])])))
+(defn mapf [f v] (map-go f v 0 (vec-len v)))
+(defn build [v i n]
+  (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))
+(defn main []
+  (let [v (build [] 0 {N})]
+    (primitives/pure (match (match (match (mapf dec v) [None None (Some inner) (mapf inc inner)]) [None None (Some owned_vec_1) (vec-get owned_vec_1 3)]) [primitives/None -91 (primitives/Some observed) observed]))))
+"##;
 
 // spec: design/typecheck/ownership-inference.md §7.2 — the chaining pipeline's
 // VALUE correctness (GREEN at draft): `(mapf inc (mapf dec v))` leaves each
@@ -569,8 +564,9 @@ fn chaining_toggle_off_allocates_intermediate() {
 #[test]
 fn elided_proof_fresh_vec_set_value_correct() {
     let out = run_with_rc_stats(
-        "(import [primitives [*]])\n\
-         (defn main [] (primitives/pure (vec-get (vec-set [10 20 30] 0 99) 0)))\n",
+        r##"(import [primitives [*]])
+(defn main [] (primitives/pure (match (match (vec-set [10 20 30] 0 99) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]) [primitives/None -91 (primitives/Some observed) observed])))
+"##,
     );
     let hits = rc_field(&out.stderr, "reuse_hit");
     let misses = rc_field(&out.stderr, "reuse_miss");
@@ -598,8 +594,9 @@ fn elided_proof_fresh_vec_set_value_correct() {
 #[test]
 fn elided_proof_fresh_vec_push_value_correct() {
     let out = run_with_rc_stats(
-        "(import [primitives [*]])\n\
-         (defn main [] (primitives/pure (vec-get (vec-push [10 20 30] 99) 3)))\n",
+        r##"(import [primitives [*]])
+(defn main [] (primitives/pure (match (vec-get (vec-push [10 20 30] 99) 3) [primitives/None -91 (primitives/Some observed) observed])))
+"##,
     );
     let hits = rc_field(&out.stderr, "reuse_hit");
     let misses = rc_field(&out.stderr, "reuse_miss");
@@ -618,6 +615,15 @@ fn elided_proof_fresh_vec_push_value_correct() {
     assert_exit_value(out, 99);
 }
 
+const FRESH_UPDATE_TEMPLATE: &str = r##"(import [primitives [*]])
+(defn spin [:Int n :Int acc]
+  (if (eq-i64 n 0) acc
+    (match (vec-set [10 20 30] 0 99) [None -91 (Some updated)
+      (match (vec-get updated 0) [None -92 (Some x)
+        (spin (sub-i64 n 1) (add-i64 acc x))])])) )
+(defn main [] (primitives/pure (spin {N} 0)))
+"##;
+
 // spec: design/backend/ownership-codegen.md §6.4 — proof-elided HEAP-BALANCE leg:
 // the elided in-place path must not leak. Each iteration produces a fresh literal
 // `[10 20 30]` and proof-elides the `(vec-set … 0 99)` (allocate → mutate in
@@ -626,13 +632,9 @@ fn elided_proof_fresh_vec_push_value_correct() {
 // N=1000 → 1001/1001, reuse_hit scales with N (the elided arm fires each pass).
 #[test]
 fn elided_proof_fresh_heap_balance_iteration_independent() {
-    let template = "(import [primitives [*]])\n\
-        (defn spin [:Int n :Int acc]\n\
-        \x20 (if (eq-i64 n 0) acc\n\
-        \x20   (spin (sub-i64 n 1)\n\
-        \x20     (add-i64 acc (vec-get (vec-set [10 20 30] 0 99) 0)))))\n\
-        (defn main [] (primitives/pure (spin {N} 0)))\n";
-    assert_iteration_independent_imbalance(template, "proof-elided fresh vec-set");
+    let template = FRESH_UPDATE_TEMPLATE;
+    assert_exit_value(run_program(&template.replace("{N}", "1000")), 99000);
+    assert_iteration_independent_imbalance(template, "proof-elided fresh vec-set", 99);
 }
 
 // spec: design/backend/ownership-codegen.md §6.4 — proof-elided ALIASING NEGATIVE:
@@ -650,14 +652,15 @@ fn elided_proof_fresh_heap_balance_iteration_independent() {
 #[test]
 fn elided_proof_not_taken_on_aliased_value_neg() {
     let out = run_with_rc_stats(
-        "(import [primitives [*]])\n\
-         (defn id [x] x)\n\
-         (defn probe []\n\
-         \x20 (let [v [10 20 30]\n\
-         \x20       w (id v)\n\
-         \x20       v2 (vec-set v 0 99)]\n\
-         \x20   (add-i64 (vec-get w 0) (vec-get v2 0))))\n\
-         (defn main [] (primitives/pure (probe)))\n",
+        r##"(import [primitives [*]])
+(defn id [x] x)
+(defn probe []
+  (let [v [10 20 30]
+        w (id v)
+        v2 (vec-set v 0 99)]
+    (match (vec-get w 0) [primitives/None -91 (primitives/Some left_value) (match (match v2 [None None (Some owned_vec_1) (vec-get owned_vec_1 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])])))
+(defn main [] (primitives/pure (probe)))
+"##,
     );
     let hits = rc_field(&out.stderr, "reuse_hit");
     let misses = rc_field(&out.stderr, "reuse_miss");
@@ -703,6 +706,8 @@ fn s124_d4(position: &str, mode: &str) {
     };
     let body = if position == "result" {
         expr.to_owned()
+    } else if position == "vec" {
+        format!("(match {expr} [None -91 (Some box) (unbox box)])")
     } else {
         format!("(unbox {expr})")
     };
@@ -734,9 +739,15 @@ fn s124_d4(position: &str, mode: &str) {
     let out = match mode {
         "run" => cr.file("p.cl", &program).run("p.cl").output(),
         "link" => cr.file("p.cl", &program).link_then_run("p.cl").output(),
-        "repl" => cr
-            .stdin(&format!("{program}(main)\n{expr}\n(unbox {expr})\n"))
-            .output(),
+        "repl" => {
+            let observation = if position == "vec" {
+                body.clone()
+            } else {
+                format!("(unbox {expr})")
+            };
+            cr.stdin(&format!("{program}(main)\n{expr}\n{observation}\n"))
+                .output()
+        }
         _ => unreachable!(),
     };
     let diag = format!("status={:?}\n{}{}", out.status, out.stdout, out.stderr);
@@ -747,8 +758,12 @@ fn s124_d4(position: &str, mode: &str) {
     if mode == "repl" {
         assert!(out.status.success(), "{diag}");
         assert!(
-            out.stdout.contains(":shapes/Box (Box 2000)")
-                && out.stdout.contains(":primitives/Int 2000"),
+            (if position == "vec" {
+                out.stdout.contains("primitives/Option shapes/Box")
+                    && out.stdout.contains("(Box 2000)")
+            } else {
+                out.stdout.contains(":shapes/Box (Box 2000)")
+            }) && out.stdout.contains(":primitives/Int 2000"),
             "{diag}"
         );
     } else {
@@ -919,4 +934,24 @@ fn s124_d4_trace_two_control_link() {
 #[test]
 fn s124_d4_trace_two_control_repl() {
     s124_d4("trace_two_control", "repl");
+}
+
+// spec: AGENTS.md §Assurance — a failed update cannot cancel into the success exit byte.
+#[test]
+fn fresh_update_failure_stays_distinguishable() {
+    let src = FRESH_UPDATE_TEMPLATE.replace("{N}", "1000").replace(
+        "(vec-set [10 20 30] 0 99)",
+        "(if (eq-i64 n 146) None (vec-set [10 20 30] 0 99))",
+    );
+    let out = run_program(&src);
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
+    let failure = std::panic::catch_unwind(|| assert_exit_value(out, 99000));
+    assert!(
+        failure.is_err(),
+        "a failed update was indistinguishable from 99000"
+    );
+    assert_exit_value(
+        run_program(&FRESH_UPDATE_TEMPLATE.replace("{N}", "1000")),
+        99000,
+    );
 }

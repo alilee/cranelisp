@@ -45,6 +45,7 @@ only: `./repl/showcase tour` (bare name) resolves to `01-tour.demo` just as
 | `10-redefinition.demo` | Live-editing with guarded publication: body edits late-bind; a blocked type change is rejected atomically with the prior callable intact; an unblocked change publishes as one replacement. |
 | `11-live-reload.demo` | File saves update a running module; an invalid save locks expressions and definitions while help and source remain accessible; repair releases the lock and survives restart. |
 | `12-tracing-values.demo` | Trace result text; generic calls; nested Option equality, ordering and display; Display across library containers. |
+| `13-failures-and-inspection.demo` | Typed failures keep the prompt usable; Unicode scalar string operations; trace data and `#closure`; concrete-body selection, macro refusal and cache recompilation for `/clif` and `/disasm`. |
 
 The language arc deliberately ends at `08-sudoku.demo`, which reuses every concept
 the prior demos introduced. The demos after it showcase the development *workflow*

@@ -57,7 +57,6 @@ const FANOUT_FIXTURE: &str = "tests/fixtures/web_fanout/main.cl";
 /// the fan-out overlap witness. Co-landed in the fixture by /port.
 const SLOW_ROUTE: &str = "/slow";
 /// A fault-injecting route whose handler panic ends the process (§12.7.9).
-const FAULT_ROUTE: &str = "/fault";
 /// A normal fast route (the form page / health check) — proves the server lives.
 const OK_ROUTE: &str = "/";
 
@@ -232,59 +231,6 @@ fn web_server_fans_out_concurrent_requests_overlap() {
 // =============================================================================
 // §C-fanout 2 — a faulting detached handler ends the server process.
 // =============================================================================
-
-// spec: spec/12-runtime.md §12.7.9 — a detached handler panic ends the server process.
-#[test]
-fn web_handler_fault_ends_server_process() {
-    let port = free_port();
-    let mut server = spawn_server(FANOUT_FIXTURE, port);
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    stream
-        .write_all(format!("GET {FAULT_ROUTE} HTTP/1.0\r\n\r\n").as_bytes())
-        .unwrap();
-    // Process exit can close or reset the socket before a response exists.
-    let _ = stream.read_to_string(&mut String::new());
-    drop(stream);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let status = loop {
-        if let Some(status) = server.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "detached handler panic must end the server within 3s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let mut stderr = String::new();
-    let mut stdout = String::new();
-    server
-        .child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    server
-        .child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
-    let report =
-        regex::Regex::new(r"^error: runtime panic: (?:.+:[0-9]+: )?division by zero$").unwrap();
-    assert!(
-        matches!(status.code(), Some(c) if c != 0)
-            && stderr.lines().count() == 1
-            && report.is_match(stderr.trim_end())
-            && !stdout.contains("division by zero"),
-        "detached panic must exit without a signal and report once on stderr\nstatus: {status:?}\nstdout:{stdout}\nstderr:{stderr}"
-    );
-}
 
 // =============================================================================
 // Server survives an abandoned connection (liveness fence).
@@ -464,15 +410,8 @@ fn spawn_server_env(fixture_rel: &str, port: u16, env: &[(&str, &str)]) -> Serve
     guard
 }
 
-// spec: design/intrinsics/reactor.md §8 — a `Server`-mode fan-out server idles with NO traffic
-// for T > the scaled `OneShot` backstop, is THEN served one request → MUST succeed (the
-// armed `accept` was NOT killed; production-shaped). The RED-now discriminator is the
-// CONTRAST (case B): the SAME idle under `OneShot` + the scaled backstop MUST abort the
-// server at ≈backstop — proving the knob actually controls drive. On HEAD both knobs are
-// ignored (the 30s cap is always on), so case B's "the OneShot backstop killed the idle
-// server" assertion fails (the server is still alive at 3s ≪ 30s) ⇒ RED. Flips GREEN when
-// 0479 + the `drive_mode`/backstop knob land (Wave 3). Time-boxed (G-D): backstop ≈1s,
-// idle ≈3s — NO real 30s wait (S98 band-C widened the margin from 2s→1s backstop).
+// spec: design/intrinsics/reactor.md §8 — Server mode survives an idle accept;
+// OneShot mode terminates cleanly on backstop expiry (C-BACKSTOP-END).
 #[test]
 fn idle_armed_server_survives_then_serves() {
     // S98 band-C (FIXME 0489 timing-margin): backstop 1000ms with a 3000ms idle gives a
@@ -500,8 +439,7 @@ fn idle_armed_server_survives_then_serves() {
     );
     drop(server_a);
 
-    // Case B — RED-now discriminator: OneShot mode + the scaled backstop MUST abort the
-    // idle server at ≈backstop. On HEAD the knob is ignored (30s cap) ⇒ still alive ⇒ RED.
+    // Case B — OneShot mode ends the idle drive through the terminator.
     let port_b = free_port();
     let mut server_b = spawn_server_env(
         FANOUT_FIXTURE,
@@ -509,15 +447,34 @@ fn idle_armed_server_survives_then_serves() {
         &[(DRIVE_MODE_ENV, "oneshot"), (BACKSTOP_ENV, BACKSTOP_MS)],
     );
     std::thread::sleep(idle);
-    let exited = matches!(server_b.child.try_wait(), Ok(Some(_)));
-    // ServerGuard::drop reaps it regardless.
+    let status = server_b
+        .child
+        .try_wait()
+        .expect("read OneShot server status")
+        .expect("OneShot server must exit after the scaled backstop");
+    let mut stderr = String::new();
+    server_b
+        .child
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .read_to_string(&mut stderr)
+        .expect("read backstop report");
+    assert_eq!(
+        status.code(),
+        Some(70),
+        "backstop must exit 70 without a signal: {status:?}\n{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("OneShot backstop exceeded"))
+            .count(),
+        1,
+        "missing or duplicate backstop report: {stderr}"
+    );
     assert!(
-        exited,
-        "RED-until-0479+knob (G-D): a OneShot-mode server with a {BACKSTOP_MS}ms backstop \
-         MUST abort the idle drive by ≈{BACKSTOP_MS}ms — but it is still running after \
-         {idle:?}. On HEAD the `{DRIVE_MODE_ENV}`/`{BACKSTOP_ENV}` knobs are ignored (the \
-         30s `MAX_TOTAL_BLOCK` cap is always on, 3s ≪ 30s). This is the contrast that proves \
-         the backstop knob controls drive; it flips GREEN with the §8.2 knob + §8 detector \
-         (Wave 3)."
+        !stderr.contains("runtime defect"),
+        "backstop misclassified: {stderr}"
     );
 }

@@ -207,21 +207,21 @@ const DEP_WORK_DEF: &str = "(defn work [:Int n :Int acc]\n\
 /// (limit #2). `a=b=5000`, `c=10000`, sum `20000`, `/5000 = 4`.
 fn dep_clean_program() -> String {
     format!(
-        "(import [primitives [div-i64 add-i64 sub-i64 le-i64 Int pure]])\n\
-         {DEP_WORK_DEF}\
-         (defn compute []\n\
-           (let [a (work 5000 0)\n\
-                 b (work 5000 0)\n\
-                 c (add-i64 a (work 5000 0))]\n\
-             (add-i64 (add-i64 a b) c)))\n\
-         (defn main [] (primitives/pure (div-i64 (compute) 5000)))\n"
+        r##"(import [primitives [div-i64 add-i64 sub-i64 le-i64 Int pure]])
+{DEP_WORK_DEF}(defn compute []
+(let [a (work 5000 0)
+b (work 5000 0)
+c (add-i64 a (work 5000 0))]
+(add-i64 (add-i64 a b) c)))
+(defn main [] (primitives/pure (match (div-i64 (compute) 5000) [primitives/None -91 (primitives/Some observed) observed])))
+"##
     )
 }
 
 // Mutual recursion admits the panicking call to the same spark path as its twin.
 const DEP_PANIC_UNCAUGHT_PROGRAM: &str = "(import [primitives [*]])
-(defn ping [n d] (if (le-i64 n 0) (div-i64 10 d) (pong (sub-i64 n 1) d)))
-(defn pong [n d] (if (le-i64 n 0) (div-i64 10 d) (ping (sub-i64 n 1) d)))
+(defn ping [n d] (if (le-i64 n 0) (match (div-i64 10 d) [primitives/None -91 (primitives/Some q) q]) (pong (sub-i64 n 1) d)))
+(defn pong [n d] (if (le-i64 n 0) (match (div-i64 10 d) [primitives/None -91 (primitives/Some q) q]) (ping (sub-i64 n 1) d)))
 (defn compute [d] (let [a (ping 3 d) c (ping a 1)] c))
 (defn main [] (primitives/pure (compute 0)))
 ";
@@ -269,26 +269,6 @@ fn dependent_spark_three_regime_result_equivalence() {
 // =============================================================================
 // Dependent spark panic exit and its runtime-spawn control.
 // =============================================================================
-
-// spec: spec/12-runtime.md §12.4.3 — a dependent spark's panic ends the process.
-#[test]
-fn dependent_spark_dependency_panic_exits_run() {
-    let out = Cranelisp::new()
-        .user(DEP_PANIC_UNCAUGHT_PROGRAM)
-        .run("user.cl")
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", None, false);
-}
-
-// spec: spec/12-runtime.md §12.4.3 — a dependent spark's panic ends the process.
-#[test]
-fn dependent_spark_dependency_panic_exits_link() {
-    let out = Cranelisp::new()
-        .user(DEP_PANIC_UNCAUGHT_PROGRAM)
-        .link_then_run("user.cl")
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", None, true);
-}
 
 // spec: spec/12-runtime.md §12.4.3 — P-4: the non-panicking twin actually sparks.
 #[test]
@@ -387,15 +367,15 @@ fn run_prog_ms(prog: &str, expect_exit: i32, envs: &[(&str, &str)]) -> u128 {
 /// parallelism is the top-level `let`. `compute = a+b+d+c = 4·N`; `/N = 4`.
 fn win_program(n: i64) -> String {
     format!(
-        "(import [primitives [div-i64 add-i64 sub-i64 le-i64 Int pure]])\n\
-         {DEP_WORK_DEF}\
-         (defn compute []\n\
-           (let [a (work {n} 0)\n\
-                 b (work {n} 0)\n\
-                 d (work {n} 0)\n\
-                 c (add-i64 (work {n} 0) (sub-i64 a a))]\n\
-             (add-i64 (add-i64 a b) (add-i64 d c))))\n\
-         (defn main [] (primitives/pure (div-i64 (compute) {n})))\n"
+        r##"(import [primitives [div-i64 add-i64 sub-i64 le-i64 Int pure]])
+{DEP_WORK_DEF}(defn compute []
+(let [a (work {n} 0)
+b (work {n} 0)
+d (work {n} 0)
+c (add-i64 (work {n} 0) (sub-i64 a a))]
+(add-i64 (add-i64 a b) (add-i64 d c))))
+(defn main [] (primitives/pure (match (div-i64 (compute) {n}) [primitives/None -91 (primitives/Some observed) observed])))
+"##
     )
 }
 
@@ -536,23 +516,24 @@ fn churn_dac_program(vec_len: usize, leaves: i64, iters: i64) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "(import [primitives [Int add-i64 sub-i64 div-i64 le-i64 vec-get vec-set pure]])\n\
-         (deftype Box [:Int v])\n\
-         (defn unbox [b] (match b [(Box x) x]))\n\
-         (defn churn [v :Int iters :Int acc]\n\
-           (if (le-i64 iters 0)\n\
-               acc\n\
-               (let [v2 (vec-set v 0 (Box iters))]\n\
-                 (churn v (sub-i64 iters 1) (add-i64 acc (unbox (vec-get v2 0)))))))\n\
-         (defn dac [v :Int lo :Int hi :Int iters]\n\
-           (if (le-i64 (sub-i64 hi lo) 1)\n\
-               (churn v iters 0)\n\
-               (let [left  (dac v lo (add-i64 lo (div-i64 (sub-i64 hi lo) 2)) iters)\n\
-                     right (dac v (add-i64 lo (div-i64 (sub-i64 hi lo) 2)) hi iters)]\n\
-                 (add-i64 left right))))\n\
-         (defn main []\n\
-           (let [v [{boxes}]]\n\
-             (primitives/pure (dac v 0 {leaves} {iters}))))\n"
+        r##"(import [primitives [Int add-i64 sub-i64 div-i64 le-i64 vec-get vec-set pure]])
+(deftype Box [:Int v])
+(defn unbox [b] (match b [(Box x) x]))
+(defn churn [v :Int iters :Int acc]
+(if (le-i64 iters 0)
+acc
+(match (vec-set v 0 (Box iters)) [primitives/None -90 (primitives/Some v2)
+(churn v (sub-i64 iters 1) (add-i64 acc (match (vec-get v2 0) [primitives/None -91 (primitives/Some observed) (unbox observed)])))])))
+(defn dac [v :Int lo :Int hi :Int iters]
+(if (le-i64 (sub-i64 hi lo) 1)
+(churn v iters 0)
+(let [left  (dac v lo (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]) iters)
+right (dac v (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]) hi iters)]
+(add-i64 left right))))
+(defn main []
+(let [v [{boxes}]]
+(primitives/pure (dac v 0 {leaves} {iters}))))
+"##
     )
 }
 

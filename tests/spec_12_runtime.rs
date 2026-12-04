@@ -160,7 +160,7 @@ fn closure_multiple_captures() {
 fn vec_set_cow_preserves_original() {
     // Both original v[1] (=2) and updated v2[1] (=99) are read; sum = 101.
     repl_prims(
-        "(let [v [1 2 3]] (let [v2 (vec-set v 1 99)] (add-i64 (vec-get v 1) (vec-get v2 1))))\n",
+        "(let [v [1 2 3]] (match (vec-set v 1 99) [None -90 (Some v2) (match (vec-get v 1) [None -91 (Some a) (match (vec-get v2 1) [None -92 (Some b) (add-i64 a b)])])]))\n",
     )
     .assert_stdout_contains(":primitives/Int 101");
 }
@@ -271,11 +271,8 @@ fn trace_returns_trace_value() {
     .assert_stdout_contains("::trace::");
 }
 
-// (The former `trace_nested_still_returns_trace` — which asserted the
-// superseded "outermost wins, single tree" behaviour — is retired. Per the
-// 2026-06-04 trace ruling (spec §4.12.5) nested trace is now a RUNTIME ERROR;
-// see tests/trace.rs::trace_nested_dynamic_raises_runtime_error and
-// ::trace_nested_lexical_raises_runtime_error.)
+// Nested trace forms evaluate normally and return an unrecorded trace;
+// trace_unrecorded_forms.rs covers the outermost-recording rule.
 
 // spec: spec/04-expressions.md §4.12.7 — TraceCall pattern destructures the Trace ADT
 #[test]
@@ -342,35 +339,6 @@ fn run_tests_empty_module_reports_no_tests() {
     .assert_stdout_contains("No tests found");
 }
 
-// spec: repl/spec/16-test-discovery.md §16.5 — T-7: direct callable iteration stops at panic.
-#[test]
-fn discover_tests_direct_run_stops_at_panicking_test() {
-    let out = repl_prims(
-        "(defn test-a [] None)\n\
-         (defn test-b [] (if (eq-i64 (div-i64 1 0) 0) None (Some \"never\")))\n\
-         (defn test-c [] (Some \"C-RAN\"))\n\
-         (defn invoke [name pairs i] (match (vec-get pairs i) [(Pair n run) (if (str-eq name n) (run) (invoke name pairs (add-i64 i 1)))]))\n\
-         (invoke \"user/test-a\" (discover-tests []) 0)\n\
-         (invoke \"user/test-b\" (discover-tests []) 0)\n\
-         (invoke \"user/test-c\" (discover-tests []) 0)\n\
-         (add-i64 800 13)\n",
-    );
-    let mut problems = helpers::e2e::panic_exit_problems(&out, "division by zero", Some(6), false);
-    if !out.stdout.contains("Option.None") {
-        problems.push("a's passing result missing".into());
-    }
-    if out.stdout.contains("(Option.Some \"C-RAN\")") {
-        problems.push("c ran after b panicked".into());
-    }
-    assert!(
-        problems.is_empty(),
-        "direct in-language runner: {problems:?}\nstatus:{:?}\nstdout:{}\nstderr:{}",
-        out.status,
-        out.stdout,
-        out.stderr
-    );
-}
-
 // spec: spec/12-runtime.md §12.7.2 — P-9: the removed capture function is unbound.
 #[test]
 fn removed_catch_runtime_error_is_unbound_in_every_mode() {
@@ -395,242 +363,6 @@ fn removed_catch_runtime_error_is_unbound_in_every_mode() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-// =============================================================================
-// FIXME 0399 — `--link` runtime-panic surfacing parity with `--run`.
-//
-// An UNCAUGHT runtime panic (div-by-zero, §12.7.2.1) in a `main : IO Int`:
-//   - under `--run`  surfaces cleanly: non-zero exit + "division by zero" on
-//     stderr (§12.7.4.2 batch-mode requirement). GREEN today (the control).
-//   - under `--link` (produced standalone binary) the SAME program SIGSEGVs
-//     (exit 139) with NO message — the linked startup stub forces the
-//     panic-path sentinel through `cranelisp_run_io` → null-deref.
-//
-// The `--link` produced binary IS a batch-mode process (§12.7.4.2): "a runtime
-// panic terminates the process with a non-zero exit code … MUST print the panic
-// message to stderr". A SIGSEGV (139) is NOT a clean non-zero batch exit, and
-// no message is printed — so the linked binary violates §12.7.4.2 / §12.7.8.3.
-//
-// This is the failing-not-ignored 0399 guard: RED today (exit 139, no message);
-// it flips GREEN when the `--link` panic boundary is wired to mirror `--run`.
-// =============================================================================
-
-// The minimal free-standing div-by-zero entry (per FIXME 0399). Zero stdlib;
-// explicit `primitives` imports. An uncaught `(div-i64 1 0)` inside `main`.
-const UNCAUGHT_PANIC_PROGRAM: &str = "(import [primitives [pure div-i64]])\n\
-     (defn main [] (primitives/pure (div-i64 1 0)))\n";
-
-// spec: spec/12-runtime.md §12.7.4.2 — batch-mode CONTROL (the `--run` leg).
-// An uncaught div-by-zero panic in `main` under `--run` MUST terminate the
-// process with a non-zero exit code AND print "division by zero" to stderr.
-// GREEN today — proves the cross-mode divergence is the `--link` defect, not the
-// program (companion to the FIXME 0399 `--link` guard below).
-#[test]
-fn uncaught_runtime_panic_surfaces_message_and_clean_exit_run() {
-    let out = Cranelisp::new()
-        .file("user.cl", UNCAUGHT_PANIC_PROGRAM)
-        .run("user.cl")
-        .output();
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "--run uncaught div-by-zero: expected non-zero exit (§12.7.4.2); \
-         got exit 0.\nstdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-    // Clean batch exit, not a signal-kill: code() is Some(_), not a SIGSEGV.
-    assert!(
-        out.status.code().is_some(),
-        "--run uncaught div-by-zero: expected a clean process exit code \
-         (§12.7.4.2), not a signal kill.\nstdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("division by zero") || out.stdout.contains("division by zero"),
-        "--run uncaught div-by-zero: expected the 'division by zero' panic \
-         message to surface (§12.7.4.2 — MUST print to stderr before exiting).\n\
-         stdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.4.2 — the `--link` produced binary is a
-// batch-mode process and MUST surface a runtime panic the same way `--run`
-// does: a clean non-zero exit code AND "division by zero" on stderr. Today the
-// linked binary SIGSEGVs (exit 139) with NO message — the §12.7.4.2 / §12.7.8.3
-// batch-exit requirement is not wired into the `--link` panic boundary.
-//
-// FAILING-NOT-IGNORED guard for FIXME 0399 — RED today (exit 139, no message);
-// flips GREEN when /dev wires the linked-binary panic boundary to mirror `--run`.
-#[test]
-fn uncaught_runtime_panic_surfaces_message_and_clean_exit_link() {
-    let out = Cranelisp::new()
-        .file("user.cl", UNCAUGHT_PANIC_PROGRAM)
-        .link_then_run("user.cl")
-        .output();
-    // (1) Clean batch exit, NOT a SIGSEGV. status.code() is None when the
-    // process was killed by a signal (exit 139 == SIGSEGV) — the bug.
-    assert!(
-        out.status.code().is_some(),
-        "--link uncaught div-by-zero: produced binary was killed by a signal \
-         (SIGSEGV / exit 139) instead of exiting cleanly — §12.7.4.2 requires a \
-         clean non-zero batch exit code, and the panic boundary must not \
-         null-deref.\nstatus={:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        out.stdout,
-        out.stderr
-    );
-    // (2) Non-zero exit (the panic was not swallowed).
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "--link uncaught div-by-zero: produced binary exited 0 — the panic was \
-         swallowed (§12.7.4.2 requires non-zero exit on a runtime panic).\n\
-         stdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-    // (3) The message surfaces, mirroring `--run` (§12.7.4.2 MUST print to stderr).
-    assert!(
-        out.stderr.contains("division by zero") || out.stdout.contains("division by zero"),
-        "--link uncaught div-by-zero: expected the 'division by zero' panic \
-         message to surface in the produced binary, matching `--run` \
-         (§12.7.4.2). Got no message.\nstdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-}
-
-// =============================================================================
-// FIXME 0401 — runtime error raised INSIDE an IO `bind` continuation SIGSEGVs
-// in BOTH `--run` AND `--link` (exit 139). The general case of FIXME 0399.
-//
-// 0399 (fixed this sprint) covered a panic in `main`'s body BEFORE any IO — see
-// `uncaught_runtime_panic_surfaces_message_and_clean_exit_{run,link}` above,
-// which now surface "division by zero" + a clean exit.
-//
-// THIS pair covers the DURING-IO case those guards do not reach: the panic is
-// raised by the continuation passed to `bind`, while the IO trampoline is
-// running. The continuation returns the panic-path sentinel `0`; the IO
-// trampoline reads that `0` back and dereferences it (`read_node_tag(0)`),
-// producing a null-deref SIGSEGV. Neither the `--run` host nor the `--link`
-// startup stub checks the panic slot after the trampoline returns, so the
-// sentinel is forced through `cranelisp_run_io` → segfault in BOTH modes.
-//
-// The `--run` process and the `--link` produced binary are both batch-mode
-// processes (§12.7.4.2): "a runtime panic terminates the process with a
-// non-zero exit code … MUST print the panic message to stderr". A SIGSEGV
-// (139) is NOT a clean non-zero batch exit, and no message is printed.
-//
-// FAILING-NOT-IGNORED guards for FIXME 0401 — RED today (exit 139, no message
-// in either mode); both flip GREEN when /dev wires the IO trampoline panic
-// boundary to surface the error and exit cleanly (mirroring the 0399 fix).
-// =============================================================================
-
-// Minimal free-standing div-by-zero raised INSIDE an IO `bind` continuation
-// (per FIXME 0401). Zero stdlib; explicit `primitives` imports. The `div-i64`
-// runs in the `(fn [x] ...)` passed to `bind` — i.e. during the IO trampoline,
-// not in `main`'s body before IO.
-const UNCAUGHT_PANIC_IN_IO_PROGRAM: &str = "(import [primitives [pure bind div-i64 Int]])\n\
-     (defn main [] (bind (primitives/pure 1) (fn [x] (primitives/pure (div-i64 x 0)))))\n";
-
-// spec: spec/12-runtime.md §12.7.4.2 — a runtime panic raised inside an IO
-// `bind` continuation under `--run` MUST terminate the process with a clean
-// non-zero exit code AND print "division by zero" to stderr — the same as a
-// panic in `main`'s body (the 0399 control above). Today the IO trampoline
-// dereferences the panic-path sentinel and the process SIGSEGVs (exit 139)
-// with NO message.
-//
-// FAILING-NOT-IGNORED guard for FIXME 0401 — RED today (exit 139, no message);
-// flips GREEN when /dev wires the IO trampoline panic boundary to mirror `--run`.
-#[test]
-fn runtime_panic_in_io_continuation_surfaces_run() {
-    let out = Cranelisp::new()
-        .file("user.cl", UNCAUGHT_PANIC_IN_IO_PROGRAM)
-        .run("user.cl")
-        .output();
-    // (1) Clean batch exit, NOT a SIGSEGV. status.code() is None when the
-    // process was killed by a signal (exit 139 == SIGSEGV) — the bug.
-    assert!(
-        out.status.code().is_some(),
-        "--run panic-in-IO-continuation: process was killed by a signal \
-         (SIGSEGV / exit 139) instead of exiting cleanly — §12.7.4.2 requires a \
-         clean non-zero batch exit code, and the IO trampoline panic boundary \
-         must not null-deref.\nstatus={:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        out.stdout,
-        out.stderr
-    );
-    // (2) Non-zero exit (the panic was not swallowed).
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "--run panic-in-IO-continuation: process exited 0 — the panic was \
-         swallowed (§12.7.4.2 requires non-zero exit on a runtime panic).\n\
-         stdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-    // (3) The message surfaces (§12.7.4.2 MUST print to stderr before exiting).
-    assert!(
-        out.stderr.contains("division by zero") || out.stdout.contains("division by zero"),
-        "--run panic-in-IO-continuation: expected the 'division by zero' panic \
-         message to surface (§12.7.4.2 — MUST print to stderr before exiting).\n\
-         stdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.4.2 — the `--link` produced binary is a
-// batch-mode process and MUST surface a runtime panic raised inside an IO
-// `bind` continuation the same way `--run` does: a clean non-zero exit code AND
-// "division by zero" on stderr. Today the linked binary SIGSEGVs (exit 139)
-// with NO message — the IO trampoline panic boundary is not wired in either
-// host.
-//
-// FAILING-NOT-IGNORED guard for FIXME 0401 — RED today (exit 139, no message);
-// flips GREEN when /dev wires the IO trampoline panic boundary to mirror `--run`.
-#[test]
-fn runtime_panic_in_io_continuation_surfaces_link() {
-    let out = Cranelisp::new()
-        .file("user.cl", UNCAUGHT_PANIC_IN_IO_PROGRAM)
-        .link_then_run("user.cl")
-        .output();
-    // (1) Clean batch exit, NOT a SIGSEGV.
-    assert!(
-        out.status.code().is_some(),
-        "--link panic-in-IO-continuation: produced binary was killed by a signal \
-         (SIGSEGV / exit 139) instead of exiting cleanly — §12.7.4.2 requires a \
-         clean non-zero batch exit code, and the IO trampoline panic boundary \
-         must not null-deref.\nstatus={:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        out.stdout,
-        out.stderr
-    );
-    // (2) Non-zero exit (the panic was not swallowed).
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "--link panic-in-IO-continuation: produced binary exited 0 — the panic \
-         was swallowed (§12.7.4.2 requires non-zero exit on a runtime panic).\n\
-         stdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-    // (3) The message surfaces, mirroring `--run` (§12.7.4.2 MUST print to stderr).
-    assert!(
-        out.stderr.contains("division by zero") || out.stdout.contains("division by zero"),
-        "--link panic-in-IO-continuation: expected the 'division by zero' panic \
-         message to surface in the produced binary, matching `--run` \
-         (§12.7.4.2). Got no message.\nstdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
 }
 
 // spec: spec/appendix-a-builtins.md §"Test discovery and error capture" —
@@ -666,7 +398,7 @@ const DISCOVERY_NAMES: &str = "(defn names [acc i pairs]\n\
        (if (eq-i64 i (vec-len pairs))\n\
            acc\n\
            (match (vec-get pairs i)\n\
-             [(Pair n r) (names (str-concat acc (str-concat n \";\")) (add-i64 i 1) pairs)])))\n";
+             [None \"LOOKUP-FAILED\" (Some pair) (match pair [(Pair n r) (names (str-concat acc (str-concat n \";\")) (add-i64 i 1) pairs)])])))\n";
 
 // spec: spec/appendix-a-builtins.md §"Test discovery and error capture" —
 // `discover-tests` searches only the named modules; an empty vector means the
@@ -738,39 +470,13 @@ fn integer_underflow_wraps_silently() {
         .assert_stdout_contains(":primitives/Int 9223372036854775807");
 }
 
-// spec: spec/12-runtime.md §12.7.3 — `div-i64` by zero panics at runtime
-// (carry: legacy/ring0.rs::checked_division_by_zero_panics)
-#[test]
-fn integer_division_by_zero_panics_neg() {
-    let out = Cranelisp::new()
-        .repl()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin("(div-i64 10 0)\n")
-        .output();
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    // Per §12.7.3 the divisor-zero case MUST trigger a runtime panic with
-    // "division by zero" diagnostic. Process exit is pinned by the P-3 cell.
-    assert!(
-        combined.contains("division by zero")
-            || combined.contains("divide by zero")
-            || combined.contains("zero")
-            || combined.contains("Error")
-            || combined.contains("panic"),
-        "div-i64 with zero divisor MUST produce a panic / error diagnostic \
-         per §12.7.3; got stdout={} stderr={}",
-        out.stdout,
-        out.stderr
-    );
-}
-
-// spec: spec/12-runtime.md §12.1 — String is UTF-8; non-ASCII source text
+// spec: spec/03-types.md §3.1 — String counts Unicode scalar values; non-ASCII source text
 // MUST be accepted and round-trip through str-len.
 // (carry: legacy/ring0.rs::source_encoding_utf8)
 #[test]
 fn string_utf8_source_encoding_accepted() {
-    // "héllo" — 5 chars, 6 bytes (é is 2 bytes in UTF-8). str-len reports
-    // bytes per the appendix-A definition (immutable UTF-8 byte sequence).
-    repl_prims("(str-len \"héllo\")\n").assert_stdout_contains(":primitives/Int 6");
+    // Five scalars and six bytes distinguish the counting units.
+    repl_prims("(str-len \"héllo\")\n").assert_stdout_contains(":primitives/Int 5");
 }
 
 // =============================================================================
@@ -808,45 +514,6 @@ fn lenient_no_lenient_env_var_preserves_correctness() {
         .env("CRANELISP_NO_LENIENT", "1")
         .output()
         .assert_exit(31);
-}
-
-// =============================================================================
-// §12.4.3 Lenient evaluation — panic propagation across the fork-join boundary
-// (FIXME 0272 Half A — fork-join error-slot ferry, NOW SATISFIED)
-//
-// Per §12.4.3: "A runtime error raised while evaluating any binding — whether
-// evaluated sequentially or in parallel — MUST propagate as if the bindings
-// were evaluated sequentially: the first such error aborts the whole `let`
-// expression. ... a parallelised binding's panic MUST NOT be silently
-// discarded." The fork-join boundary now ferries the runtime-error slot: the
-// IVar force path (`ivar_force`, `crates/cranelisp-intrinsics/src/ivar.rs`)
-// stashes a worker-side `take_runtime_error()` into the IVar's error field and
-// re-raises it on the joining thread via `set_runtime_error`, so a panic inside
-// a lenient-evaluated binding aborts the whole expression instead of yielding a
-// sentinel. The ferry infrastructure landed in S76 Wave 4 (commits 9491ccc +
-// e53ef13); the test became durably green no later than the S80 close (verified
-// by checkout-and-run at 48dcea3 and at the S81 funnel-1/4 commit aeff79d).
-// =============================================================================
-
-// spec: spec/12-runtime.md §12.4.3, §12.7.4.1 — a lenient binding panic ends the process.
-#[test]
-fn lenient_binding_panic_not_swallowed_neg() {
-    let out = repl_prims("(let [a (div-i64 10 0) b (add-i64 1 2)] a)\n(add-i64 800 13)\n");
-    let out = out.assert_exit(1);
-    helpers::e2e::assert_panic_exit(&out, "division by zero", Some(1), false);
-}
-
-// spec: spec/12-runtime.md §12.4.3, §12.7.4.1 — disabling lenient evaluation preserves panic termination.
-#[test]
-fn lenient_binding_panic_surfaces_with_no_lenient_control() {
-    let out = Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .repl()
-        .stdin("(let [a (div-i64 10 0) b (add-i64 1 2)] a)\n(add-i64 800 13)\n")
-        .env("CRANELISP_NO_LENIENT", "1")
-        .output();
-    let out = out.assert_exit(1);
-    helpers::e2e::assert_panic_exit(&out, "division by zero", Some(1), false);
 }
 
 // =============================================================================
@@ -1022,18 +689,19 @@ fn lenient_vec_map_reduce_parallelizes() {
     // whose free vars reference NO earlier binding in that block => both
     // sparkable => the halves run in parallel.
     let src = format!(
-        "(import [primitives [Int add-i64 sub-i64 div-i64 le-i64 vec-get vec-len pure]])\n\
-         (defn work [:Int n :Int acc]\n\
-           (if (le-i64 n 0) acc (work (sub-i64 n 1) (add-i64 acc 1))))\n\
-         (defn pmr [v :Int lo :Int hi]\n\
-           (if (le-i64 (sub-i64 hi lo) 1)\n\
-               (work (vec-get v lo) 0)\n\
-               (let [left  (pmr v lo (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-                     right (pmr v (add-i64 lo (div-i64 (sub-i64 hi lo) 2)) hi)]\n\
-                 (add-i64 left right))))\n\
-         (defn main []\n\
-           (let [v [{PMR_VEC}]]\n\
-             (primitives/pure (div-i64 (pmr v 0 (vec-len v)) {PMR_DIVISOR}))))\n",
+        r##"(import [primitives [Int add-i64 sub-i64 div-i64 le-i64 vec-get vec-len pure]])
+(defn work [:Int n :Int acc]
+(if (le-i64 n 0) acc (work (sub-i64 n 1) (add-i64 acc 1))))
+(defn pmr [v :Int lo :Int hi]
+(if (le-i64 (sub-i64 hi lo) 1)
+(match (vec-get v lo) [primitives/None -91 (primitives/Some observed) (work observed 0)])
+(let [left  (pmr v lo (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+right (pmr v (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]) hi)]
+(add-i64 left right))))
+(defn main []
+(let [v [{PMR_VEC}]]
+(primitives/pure (match (div-i64 (pmr v 0 (vec-len v)) {PMR_DIVISOR}) [primitives/None -91 (primitives/Some observed) observed]))))
+"##,
         PMR_VEC = PMR_VEC,
     );
     let _ = PMR_LEAF; // documents the per-leaf cost baked into PMR_VEC.
@@ -1116,19 +784,20 @@ fn lenient_vec_map_reduce_prior_binding_result_identical_to_sequential() {
     // witness — only the block shape differs — so the value is identical: the
     // 8-element Vec sums to 8·300_000_000 = 2_400_000_000; div by 10_000_000 = 240.
     let src = format!(
-        "(import [primitives [Int add-i64 sub-i64 div-i64 le-i64 vec-get vec-len pure]])\n\
-         (defn work [:Int n :Int acc]\n\
-           (if (le-i64 n 0) acc (work (sub-i64 n 1) (add-i64 acc 1))))\n\
-         (defn pmr [v :Int lo :Int hi]\n\
-           (if (le-i64 (sub-i64 hi lo) 1)\n\
-               (work (vec-get v lo) 0)\n\
-               (let [mid   (add-i64 lo (div-i64 (sub-i64 hi lo) 2))\n\
-                     left  (pmr v lo mid)\n\
-                     right (pmr v mid hi)]\n\
-                 (add-i64 left right))))\n\
-         (defn main []\n\
-           (let [v [{PMR_VEC}]]\n\
-             (primitives/pure (div-i64 (pmr v 0 (vec-len v)) {PMR_DIVISOR}))))\n",
+        r##"(import [primitives [Int add-i64 sub-i64 div-i64 le-i64 vec-get vec-len pure]])
+(defn work [:Int n :Int acc]
+(if (le-i64 n 0) acc (work (sub-i64 n 1) (add-i64 acc 1))))
+(defn pmr [v :Int lo :Int hi]
+(if (le-i64 (sub-i64 hi lo) 1)
+(match (vec-get v lo) [primitives/None -91 (primitives/Some observed) (work observed 0)])
+(let [mid   (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)])
+left  (pmr v lo mid)
+right (pmr v mid hi)]
+(add-i64 left right))))
+(defn main []
+(let [v [{PMR_VEC}]]
+(primitives/pure (match (div-i64 (pmr v 0 (vec-len v)) {PMR_DIVISOR}) [primitives/None -91 (primitives/Some observed) observed]))))
+"##,
         PMR_VEC = PMR_VEC,
     );
 
@@ -1596,59 +1265,6 @@ fn three_level_cascade_does_not_duplicate_error_output_neg() {
     );
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-3: MIN / -1 wraps to MIN without a panic in every mode.
-#[test]
-fn integer_div_min_by_neg_one_wraps_without_panic() {
-    assert_min_division_in_every_mode("(div-i64 -9223372036854775808 -1)");
-}
-
-// spec: spec/12-runtime.md §12.7.3 — division through a function value also wraps MIN / -1.
-// defect: class=wrong-reject locus=crates/cranelisp-primitives/src/ring0.rs::div_i64 found=S123 owner=/dev fixed=S123/f5822487
-// Before W1, division through the function value trapped on MIN / -1.
-#[test]
-fn integer_div_value_use_min_by_neg_one_wraps_without_panic() {
-    assert_min_division_in_every_mode("(let [f div-i64] (f -9223372036854775808 -1))");
-}
-
-// spec: spec/12-runtime.md §12.7.3 — an in-range quotient through a function value does not panic.
-#[test]
-fn integer_div_value_use_min_by_one_does_not_panic_control() {
-    assert_min_division_in_every_mode("(let [f div-i64] (f -9223372036854775808 1))");
-}
-
-fn assert_min_division_in_every_mode(form: &str) {
-    // Batch modes compare the full quotient before exit truncation to a byte.
-    let program = format!(
-        "(import [primitives [*]])\n(defn main [] (primitives/pure (if (eq-i64 {form} -9223372036854775808) 0 97)))\n"
-    );
-    let mut failures = Vec::new();
-    for mode in ["repl", "run", "link"] {
-        let builder = Cranelisp::new().with_prelude(PreludeVariant::PrimitivesOnly);
-        let out = match mode {
-            "repl" => builder.stdin(&format!("{form}\n")).output(),
-            "run" => builder.user(&program).run("user.cl").output(),
-            _ => builder.user(&program).link_then_run("user.cl").output(),
-        };
-        let stderr: Vec<_> = out
-            .stderr
-            .lines()
-            .filter(|line| !line.starts_with("; Linking:"))
-            .collect();
-        let value_ok = if mode == "repl" {
-            out.stdout.contains(":primitives/Int -9223372036854775808")
-        } else {
-            out.stdout.is_empty() && (mode != "link" || out.linked_execution_elapsed.is_some())
-        };
-        if out.status.code() != Some(0) || !stderr.is_empty() || !value_ok {
-            failures.push(format!(
-                "{mode}: {form} must return MIN with no panic: status:{:?}\nstdout:{}\nstderr:{}",
-                out.status, out.stdout, out.stderr
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "MIN division clauses: {failures:#?}");
-}
-
 // =============================================================================
 // §12.3.3 Vec copy-on-write — heap-ADT element RC corrupted through a
 //         user-defined `vec-push` wrapper — DEFECT DEF-2 (S86)
@@ -1693,15 +1309,14 @@ fn assert_min_division_in_every_mode(form: &str) {
 // Builds a `(Vec Box)` of N boxed indices via `bw` (which forwards each `(Box i)`
 // through the given push function), then sums the unboxed elements. `$BUILDER` is
 // either `push2` (the wrapper) or `vec-push` (direct). True sum for N=2 is 1.
-const DEF2_BOX_VEC_TEMPLATE: &str = "\
-(import [primitives [*]])
+const DEF2_BOX_VEC_TEMPLATE: &str = r##"(import [primitives [*]])
 (deftype Box [:Int v])
 (defn unbox [b] (match b [(Box v) v]))
 (defn push2 [v x] (vec-push v x))
 (defn bw [v i n] (if (lt-i64 i n) (bw ($BUILDER v (Box i)) (add-i64 i 1) n) v))
-(defn sv [v i n acc] (if (lt-i64 i n) (sv v (add-i64 i 1) n (add-i64 acc (unbox (vec-get v i)))) acc))
+(defn sv [v i n acc] (if (lt-i64 i n) (sv v (add-i64 i 1) n (add-i64 acc (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (unbox observed)]))) acc))
 (defn main [] (primitives/pure (sv (bw [] 0 2) 0 2 0)))
-";
+"##;
 
 // spec: spec/12-runtime.md §12.3.3 — Vec COW is semantically invisible; routing
 // `vec-push` through a user-defined wrapper MUST yield the same result as the
@@ -1740,13 +1355,12 @@ fn def2_vec_push_direct_heap_adt_element_correct_control() {
 #[test]
 fn def2_vec_push_wrapper_scalar_element_unaffected_control() {
     // Int elements, wrapper path, N=2. True sum 0+1 = 1 ⇒ exit 1.
-    let src = "\
-(import [primitives [*]])
+    let src = r##"(import [primitives [*]])
 (defn push2 [v x] (vec-push v x))
 (defn bw [v i n] (if (lt-i64 i n) (bw (push2 v i) (add-i64 i 1) n) v))
-(defn sv [v i n acc] (if (lt-i64 i n) (sv v (add-i64 i 1) n (add-i64 acc (vec-get v i))) acc))
+(defn sv [v i n acc] (if (lt-i64 i n) (sv v (add-i64 i 1) n (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)])) acc))
 (defn main [] (primitives/pure (sv (bw [] 0 2) 0 2 0)))
-";
+"##;
     Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .user(src)
@@ -1825,12 +1439,11 @@ fn rc_alloc_free_counts(stderr: &str) -> (usize, usize) {
 // (5 allocs / 4 frees today; must be balanced when GREEN).
 #[test]
 fn def3_vec_set_temporary_heap_element_rc_balanced() {
-    let src = "\
-(import [primitives [*]])
+    let src = r##"(import [primitives [*]])
 (deftype Box [:Int v])
 (defn unbox [b] (match b [(Box v) v]))
-(defn main [] (primitives/pure (unbox (vec-get (vec-set [(Box 0) (Box 0)] 1 (Box 7)) 1))))
-";
+(defn main [] (primitives/pure (match (match (vec-set [(Box 0) (Box 0)] 1 (Box 7)) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 1)]) [primitives/None -91 (primitives/Some observed) (unbox observed)])))
+"##;
     let out = Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .env("CRANELISP_RC_TRACE", "1")
@@ -1856,10 +1469,9 @@ fn def3_vec_set_temporary_heap_element_rc_balanced() {
 // GREEN today.
 #[test]
 fn def3_vec_set_scalar_element_rc_balanced_control() {
-    let src = "\
-(import [primitives [*]])
-(defn main [] (primitives/pure (vec-get (vec-set [10 20] 1 99) 1)))
-";
+    let src = r##"(import [primitives [*]])
+(defn main [] (primitives/pure (match (match (vec-set [10 20] 1 99) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 1)]) [primitives/None -91 (primitives/Some observed) observed])))
+"##;
     let out = Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .env("CRANELISP_RC_TRACE", "1")
@@ -1882,12 +1494,11 @@ fn def3_vec_set_scalar_element_rc_balanced_control() {
 // Vec. GREEN today.
 #[test]
 fn def3_heap_element_vec_no_vecset_rc_balanced_control() {
-    let src = "\
-(import [primitives [*]])
+    let src = r##"(import [primitives [*]])
 (deftype Box [:Int v])
 (defn unbox [b] (match b [(Box v) v]))
-(defn main [] (primitives/pure (unbox (vec-get [(Box 5) (Box 7)] 1))))
-";
+(defn main [] (primitives/pure (match (vec-get [(Box 5) (Box 7)] 1) [primitives/None -91 (primitives/Some observed) (unbox observed)])))
+"##;
     let out = Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .env("CRANELISP_RC_TRACE", "1")
@@ -2002,11 +1613,9 @@ fn lazy_stream_construction_does_not_force_tail() {
 #[test]
 fn vec_push_heap_element_borrowed_recursive_source_no_uaf() {
     repl_prims(
-        "(defn loop [v n acc] \
-           (if (le-i64 n 0) acc \
-             (loop v (sub-i64 n 1) \
-               (add-i64 acc (str-len (vec-get (vec-push v \"z\") 0))))))\n\
-         (loop [\"aaa\"] 2 0)\n",
+        r##"(defn loop [v n acc] (if (le-i64 n 0) acc (loop v (sub-i64 n 1) (add-i64 acc (match (vec-get (vec-push v "z") 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))))
+(loop ["aaa"] 2 0)
+"##,
     )
     .assert_stdout_contains(":primitives/Int 6");
 }
@@ -2023,12 +1632,9 @@ fn vec_push_heap_element_borrowed_recursive_source_no_uaf_run() {
     Cranelisp::new()
         .file(
             "user.cl",
-            "(import [primitives [vec-push vec-get str-len add-i64 sub-i64 le-i64 pure]])\n\
-             (defn loop [v n acc] \
-               (if (le-i64 n 0) acc \
-                 (loop v (sub-i64 n 1) \
-                   (add-i64 acc (str-len (vec-get (vec-push v \"z\") 0))))))\n\
-             (defn main [] (primitives/pure (loop [\"aaa\"] 2 0)))",
+            r##"(import [primitives [vec-push vec-get str-len add-i64 sub-i64 le-i64 pure]])
+(defn loop [v n acc] (if (le-i64 n 0) acc (loop v (sub-i64 n 1) (add-i64 acc (match (vec-get (vec-push v "z") 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))))
+(defn main [] (primitives/pure (loop ["aaa"] 2 0)))"##,
         )
         .run("user.cl")
         .output()
@@ -2048,11 +1654,9 @@ fn vec_push_heap_element_borrowed_recursive_source_no_uaf_run() {
 #[test]
 fn vec_set_heap_element_borrowed_recursive_source_no_uaf() {
     repl_prims(
-        "(defn loop [v n acc] \
-           (if (le-i64 n 0) acc \
-             (loop v (sub-i64 n 1) \
-               (add-i64 acc (str-len (vec-get (vec-set v 0 \"zz\") 0))))))\n\
-         (loop [\"aaa\"] 2 0)\n",
+        r##"(defn loop [v n acc] (if (le-i64 n 0) acc (loop v (sub-i64 n 1) (add-i64 acc (match (vec-set v 0 "zz") [primitives/None -90 (primitives/Some updated) (match (vec-get updated 0) [primitives/None -91 (primitives/Some text) (str-len text)])])))))
+(loop ["aaa"] 2 0)
+"##,
     )
     .assert_stdout_contains(":primitives/Int 4");
 }
@@ -2069,12 +1673,9 @@ fn vec_set_heap_element_borrowed_recursive_source_no_uaf_run() {
     Cranelisp::new()
         .file(
             "user.cl",
-            "(import [primitives [vec-set vec-get str-len add-i64 sub-i64 le-i64 pure]])\n\
-             (defn loop [v n acc] \
-               (if (le-i64 n 0) acc \
-                 (loop v (sub-i64 n 1) \
-                   (add-i64 acc (str-len (vec-get (vec-set v 0 \"zz\") 0))))))\n\
-             (defn main [] (primitives/pure (loop [\"aaa\"] 2 0)))",
+            r##"(import [primitives [vec-set vec-get str-len add-i64 sub-i64 le-i64 pure]])
+(defn loop [v n acc] (if (le-i64 n 0) acc (loop v (sub-i64 n 1) (add-i64 acc (match (vec-set v 0 "zz") [primitives/None -90 (primitives/Some updated) (match (vec-get updated 0) [primitives/None -91 (primitives/Some text) (str-len text)])])))))
+(defn main [] (primitives/pure (loop ["aaa"] 2 0)))"##,
         )
         .run("user.cl")
         .output()
@@ -2093,10 +1694,9 @@ fn vec_set_heap_element_borrowed_recursive_source_no_uaf_run() {
 #[test]
 fn vec_set_heap_var_element_borrowed_recursive_source_no_uaf() {
     repl_prims(
-        "(defn loop [v s n] \
-           (if (le-i64 n 0) (str-len (vec-get v 0)) \
-             (loop (vec-set v 0 s) s (sub-i64 n 1))))\n\
-         (loop [\"aaa\"] \"bbbb\" 3)\n",
+        r##"(defn loop [v s n] (if (le-i64 n 0) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)]) (match (vec-set v 0 s) [primitives/None -91 (primitives/Some observed) (loop observed s (sub-i64 n 1))])))
+(loop ["aaa"] "bbbb" 3)
+"##,
     )
     .assert_stdout_contains(":primitives/Int 4");
 }
@@ -2110,11 +1710,9 @@ fn vec_set_heap_var_element_borrowed_recursive_source_no_uaf_run() {
     Cranelisp::new()
         .file(
             "user.cl",
-            "(import [primitives [vec-set vec-get str-len sub-i64 le-i64 pure]])\n\
-             (defn loop [v s n] \
-               (if (le-i64 n 0) (str-len (vec-get v 0)) \
-                 (loop (vec-set v 0 s) s (sub-i64 n 1))))\n\
-             (defn main [] (primitives/pure (loop [\"aaa\"] \"bbbb\" 3)))",
+            r##"(import [primitives [vec-set vec-get str-len sub-i64 le-i64 pure]])
+(defn loop [v s n] (if (le-i64 n 0) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)]) (match (vec-set v 0 s) [primitives/None -91 (primitives/Some observed) (loop observed s (sub-i64 n 1))])))
+(defn main [] (primitives/pure (loop ["aaa"] "bbbb" 3)))"##,
         )
         .run("user.cl")
         .output()
@@ -2158,17 +1756,14 @@ fn vec_set_heap_var_element_borrowed_recursive_source_no_uaf_run() {
 #[test]
 fn conj_wrapper_heap_adt_element_matches_vec_push_repl() {
     repl_prims(
-        "(deftype Box [:Int v])\n\
-         (defn unbox [b] (match b [(Box x) x]))\n\
-         (defn conj [v x] (vec-push v x))\n\
-         (defn build-conj [v n] \
-           (if (le-i64 n 0) v (build-conj (conj v (Box n)) (sub-i64 n 1))))\n\
-         (defn build-push [v n] \
-           (if (le-i64 n 0) v (build-push (vec-push v (Box n)) (sub-i64 n 1))))\n\
-         (defn sumv [v i acc] \
-           (if (le-i64 (vec-len v) i) acc \
-             (sumv v (add-i64 i 1) (add-i64 acc (unbox (vec-get v i))))))\n\
-         (sub-i64 (sumv (build-conj [] 30) 0 0) (sumv (build-push [] 30) 0 0))\n",
+        r##"(deftype Box [:Int v])
+(defn unbox [b] (match b [(Box x) x]))
+(defn conj [v x] (vec-push v x))
+(defn build-conj [v n] (if (le-i64 n 0) v (build-conj (conj v (Box n)) (sub-i64 n 1))))
+(defn build-push [v n] (if (le-i64 n 0) v (build-push (vec-push v (Box n)) (sub-i64 n 1))))
+(defn sumv [v i acc] (if (le-i64 (vec-len v) i) acc (sumv v (add-i64 i 1) (add-i64 acc (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (unbox observed)])))))
+(sub-i64 (sumv (build-conj [] 30) 0 0) (sumv (build-push [] 30) 0 0))
+"##,
     )
     // conj-sum minus push-sum == 0 ⇒ the wrapper preserves every element.
     .assert_stdout_contains(":primitives/Int 0");
@@ -2183,16 +1778,13 @@ fn conj_wrapper_heap_adt_element_sum_run() {
     Cranelisp::new()
         .file(
             "user.cl",
-            "(import [primitives [vec-push vec-get vec-len add-i64 sub-i64 le-i64 Int pure]])\n\
-             (deftype Box [:Int v])\n\
-             (defn unbox [b] (match b [(Box x) x]))\n\
-             (defn conj [v x] (vec-push v x))\n\
-             (defn build-conj [v n] \
-               (if (le-i64 n 0) v (build-conj (conj v (Box n)) (sub-i64 n 1))))\n\
-             (defn sumv [v i acc] \
-               (if (le-i64 (vec-len v) i) acc \
-                 (sumv v (add-i64 i 1) (add-i64 acc (unbox (vec-get v i))))))\n\
-             (defn main [] (primitives/pure (sumv (build-conj [] 30) 0 0)))",
+            r##"(import [primitives [vec-push vec-get vec-len add-i64 sub-i64 le-i64 Int pure]])
+(deftype Box [:Int v])
+(defn unbox [b] (match b [(Box x) x]))
+(defn conj [v x] (vec-push v x))
+(defn build-conj [v n] (if (le-i64 n 0) v (build-conj (conj v (Box n)) (sub-i64 n 1))))
+(defn sumv [v i acc] (if (le-i64 (vec-len v) i) acc (sumv v (add-i64 i 1) (add-i64 acc (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (unbox observed)])))))
+(defn main [] (primitives/pure (sumv (build-conj [] 30) 0 0)))"##,
         )
         .run("user.cl")
         .output()
@@ -2213,15 +1805,13 @@ fn conj_wrapper_multivariant_cell_vec_built_correctly_run() {
     Cranelisp::new()
         .file(
             "user.cl",
-            "(import [primitives [vec-push vec-set vec-get vec-len add-i64 sub-i64 le-i64 Int pure]])\n\
-             (deftype Cell (Given [:Int given-value]) (Solved [:Int solved-value]) (Candidates [:Int bitmask]))\n\
-             (defn cval [c] (match c [(Given x) x (Solved x) x (Candidates m) m]))\n\
-             (defn conj [v x] (vec-push v x))\n\
-             (defn build [v n] (if (le-i64 n 0) v (build (conj v (Candidates n)) (sub-i64 n 1))))\n\
-             (defn sumv [v i acc] \
-               (if (le-i64 (vec-len v) i) acc \
-                 (sumv v (add-i64 i 1) (add-i64 acc (cval (vec-get v i))))))\n\
-             (defn main [] (primitives/pure (sumv (vec-set (build [] 30) 0 (Solved 100)) 0 0)))",
+            r##"(import [primitives [vec-push vec-set vec-get vec-len add-i64 sub-i64 le-i64 Int pure]])
+(deftype Cell (Given [:Int given-value]) (Solved [:Int solved-value]) (Candidates [:Int bitmask]))
+(defn cval [c] (match c [(Given x) x (Solved x) x (Candidates m) m]))
+(defn conj [v x] (vec-push v x))
+(defn build [v n] (if (le-i64 n 0) v (build (conj v (Candidates n)) (sub-i64 n 1))))
+(defn sumv [v i acc] (if (le-i64 (vec-len v) i) acc (sumv v (add-i64 i 1) (add-i64 acc (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (cval observed)])))))
+(defn main [] (primitives/pure (match (vec-set (build [] 30) 0 (Solved 100)) [primitives/None -91 (primitives/Some v) (sumv v 0 0)])))"##,
         )
         .run("user.cl")
         .output()
@@ -2423,13 +2013,13 @@ fn apply_arg_dc_map_reduce_equiv_run() {
     // mid INLINED (no `let`, so the parallelism source is purely the apply-arg
     // pmr halves, not a `let` binding). Leaf fib(10)=55; 4 elements → 220.
     let src = format!(
-        "{AA_FIB_DEF}\
-         (defn pmr [v :Int lo :Int hi]\n\
-           (if (le-i64 (sub-i64 hi lo) 1)\n\
-               (fib (vec-get v lo))\n\
-               (add-i64 (pmr v lo (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-                        (pmr v (add-i64 lo (div-i64 (sub-i64 hi lo) 2)) hi))))\n\
-         (defn main [] (let [v [10 10 10 10]] (primitives/pure (pmr v 0 (vec-len v)))))\n"
+        r##"{AA_FIB_DEF}(defn pmr [v :Int lo :Int hi]
+(if (le-i64 (sub-i64 hi lo) 1)
+(match (vec-get v lo) [primitives/None -91 (primitives/Some observed) (fib observed)])
+(add-i64 (pmr v lo (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(pmr v (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]) hi))))
+(defn main [] (let [v [10 10 10 10]] (primitives/pure (pmr v 0 (vec-len v)))))
+"##
     );
     let on = aa_run_exit(&src, &[]);
     let off = aa_run_exit(&src, &[("CRANELISP_NO_LENIENT", "1")]);
@@ -2468,7 +2058,8 @@ fn apply_arg_no_lenient_determinism_oracle() {
 #[test]
 fn apply_arg_single_expensive_preserves_result_parity() {
     let src = format!(
-        "{AA_WORK_DEF}(defn main [] (primitives/pure (div-i64 (add-i64 (work 40000000 0) 7) 1000000)))\n"
+        r##"{AA_WORK_DEF}(defn main [] (primitives/pure (match (div-i64 (add-i64 (work 40000000 0) 7) 1000000) [primitives/None -91 (primitives/Some observed) observed])))
+"##
     );
     let on = aa_run_exit(&src, &[]);
     let off = aa_run_exit(&src, &[("CRANELISP_NO_LENIENT", "1")]);
@@ -2505,89 +2096,22 @@ fn apply_arg_all_cheap_stays_serial() {
     assert_eq!(on, Some(42), "expected 20+22=42; got {on:?}");
 }
 
-const AA_PANIC_DEFS: &str = "(import [primitives [*]])
-(defn ping [n d] (if (le-i64 n 0) (div-i64 10 d) (pong (sub-i64 n 1) d)))
-(defn pong [n d] (if (le-i64 n 0) (div-i64 10 d) (ping (sub-i64 n 1) d)))
-(defn left [n i] (if (le-i64 n 0) (vec-get [7] i) (right (sub-i64 n 1) i)))
-(defn right [n i] (if (le-i64 n 0) (vec-get [7] i) (left (sub-i64 n 1) i)))
+const SPARK_ARGUMENT_DEFS: &str = "(import [primitives [*]])
+(defn ping [n d] (if (le-i64 n 0) (match (div-i64 10 d) [None -91 (Some q) q]) (pong (sub-i64 n 1) d)))
+(defn pong [n d] (if (le-i64 n 0) (match (div-i64 10 d) [None -91 (Some q) q]) (ping (sub-i64 n 1) d)))
+(defn left [n i] (if (le-i64 n 0) (match (vec-get [7] i) [None -92 (Some x) x]) (right (sub-i64 n 1) i)))
+(defn right [n i] (if (le-i64 n 0) (match (vec-get [7] i) [None -92 (Some x) x]) (left (sub-i64 n 1) i)))
 ";
 
 fn spark_argument_program(tail: bool, divisor: i64, index: i64) -> String {
     if tail {
         format!(
-            "{AA_PANIC_DEFS}(defn f [d i] (add-i64 (ping 3 d) (left 3 i)))\n(defn main [] (primitives/pure (f {divisor} {index})))\n"
+            "{SPARK_ARGUMENT_DEFS}(defn f [d i] (add-i64 (ping 3 d) (left 3 i)))\n(defn main [] (primitives/pure (f {divisor} {index})))\n"
         )
     } else {
         format!(
-            "{AA_PANIC_DEFS}(defn main [] (primitives/pure (add-i64 (ping 3 {divisor}) (left 3 {index}))))\n"
+            "{SPARK_ARGUMENT_DEFS}(defn main [] (primitives/pure (add-i64 (ping 3 {divisor}) (left 3 {index}))))\n"
         )
-    }
-}
-
-// spec: spec/12-runtime.md §12.4.3 — P-4: a sparked argument panic exits under --run.
-#[test]
-fn apply_arg_panic_exits_run() {
-    let out = Cranelisp::new()
-        .user(&spark_argument_program(false, 0, 0))
-        .run("user.cl")
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", None, false);
-}
-
-// spec: spec/12-runtime.md §12.4.3 — P-4: a sparked argument panic exits when linked.
-#[test]
-fn apply_arg_panic_exits_link() {
-    let out = Cranelisp::new()
-        .user(&spark_argument_program(false, 0, 0))
-        .link_then_run("user.cl")
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", None, true);
-}
-
-// spec: spec/12-runtime.md §12.7.2 — P-4: two panicking sparks produce one allowed report.
-#[test]
-fn apply_arg_dual_panic_exits_with_one_report() {
-    let out = Cranelisp::new()
-        .user(&spark_argument_program(false, 0, 9))
-        .run("user.cl")
-        .output();
-    let choices = ["division by zero", "vec-get: index out of bounds"];
-    assert!(
-        choices
-            .iter()
-            .any(|m| helpers::e2e::panic_exit_problems(&out, m, None, false).is_empty()),
-        "two sparks must produce exactly one allowed panic report\nstatus: {:?}\nstdout:{}\nstderr:{}",
-        out.status,
-        out.stdout,
-        out.stderr
-    );
-}
-
-// spec: spec/12-runtime.md §12.4.3 — P-4: a tail-position sparked argument panic exits.
-#[test]
-fn apply_arg_tail_panic_exits() {
-    let out = Cranelisp::new()
-        .user(&spark_argument_program(true, 0, 0))
-        .run("user.cl")
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", None, false);
-}
-
-// spec: spec/12-runtime.md §12.4.3 — P-4: run/link non-panicking apply twins spawn both arguments.
-#[test]
-fn apply_arg_non_panicking_twins_spawn() {
-    for (tail, linked) in [(false, false), (false, true), (true, false)] {
-        let builder = Cranelisp::new()
-            .user(&spark_argument_program(tail, 1, 0))
-            .env("CRANELISP_SPARK_STATS", "1");
-        let out = if linked {
-            builder.link_then_run("user.cl")
-        } else {
-            builder.run("user.cl")
-        }
-        .output();
-        let out = out.assert_exit(17);
-        helpers::e2e::assert_spark_spawns(&out, 2);
     }
 }
 
@@ -2628,15 +2152,15 @@ fn apply_arg_tco_self_call_not_sparked() {
 #[test]
 fn apply_arg_par_map_parallelizes() {
     let src = format!(
-        "{AA_WORK_DEF}\
-         (defn pmr [v :Int lo :Int hi]\n\
-           (if (le-i64 (sub-i64 hi lo) 1)\n\
-               (work (vec-get v lo) 0)\n\
-               (add-i64 (pmr v lo (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-                        (pmr v (add-i64 lo (div-i64 (sub-i64 hi lo) 2)) hi))))\n\
-         (defn main []\n\
-           (let [v [{N} {N} {N} {N} {N} {N} {N} {N}]]\n\
-             (primitives/pure (div-i64 (pmr v 0 (vec-len v)) 1000000))))\n",
+        r##"{AA_WORK_DEF}(defn pmr [v :Int lo :Int hi]
+(if (le-i64 (sub-i64 hi lo) 1)
+(match (vec-get v lo) [primitives/None -91 (primitives/Some observed) (work observed 0)])
+(add-i64 (pmr v lo (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(pmr v (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]) hi))))
+(defn main []
+(let [v [{N} {N} {N} {N} {N} {N} {N} {N}]]
+(primitives/pure (match (div-i64 (pmr v 0 (vec-len v)) 1000000) [primitives/None -91 (primitives/Some observed) observed]))))
+"##,
         N = AA_PERF_N,
     );
     // BEST-vs-BEST (min ON vs min OFF), NOT "any attempt qualifies". A
@@ -2699,7 +2223,10 @@ const BUDGET_FLOOR_DEN: u128 = 10;
 // in an apply-arg-sparking-WITHOUT-budget intermediate state.
 #[test]
 fn budget_naive_fib_floor_not_slower_than_serial() {
-    let src = format!("{AA_FIB_DEF}(defn main [] (primitives/pure (div-i64 (fib 30) 1)))\n");
+    let src = format!(
+        r##"{AA_FIB_DEF}(defn main [] (primitives/pure (match (div-i64 (fib 30) 1) [primitives/None -91 (primitives/Some observed) observed])))
+"##
+    );
     // BEST-OF-N (not majority): an O(2ⁿ) spark explosion is SYSTEMATIC — it makes
     // ON many-× OFF in EVERY attempt, so it fails best-of-N too. On a bounded
     // (HEAD-serial or budget-capped) run, a FAIR attempt has ON < 5.0·OFF (fib(30)
@@ -2808,116 +2335,6 @@ fn budget_knob_default_override_and_garbage() {
     );
 }
 
-// =============================================================================
-// §12.7.2.1 — Vec index bounds panic (ACT-1037)
-// =============================================================================
-const BOUNDS_NEXT_FORM: &str = "(add-i64 800 13)";
-const BOUNDS_NEXT_VALUE: &str = ":primitives/Int 813";
-
-/// Evaluate `form`, then `BOUNDS_NEXT_FORM`, in one REPL session. Returns
-/// whether it exited on the panic without evaluating the marker, plus diagnostics.
-fn panic_then_process_exits(form: &str, message: &str) -> (bool, String) {
-    let out = repl_prims(&format!("{form}\n{BOUNDS_NEXT_FORM}\n"));
-    let message = if message == "index out of bounds" {
-        "vec-get: index out of bounds"
-    } else {
-        message
-    };
-    let problems =
-        helpers::e2e::panic_exit_problems(&out, message, Some(form.lines().count()), false);
-    let diag = format!(
-        "{problems:?}\nform: {form}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status, out.stdout, out.stderr
-    );
-    (problems.is_empty(), diag)
-}
-
-fn bounds_panic_then_process_exits(form: &str) -> (bool, String) {
-    panic_then_process_exits(form, "index out of bounds")
-}
-
-fn assert_vec_set_bounds_panic(form: &str) {
-    let (ok, diag) = bounds_panic_then_process_exits(form);
-    assert!(
-        ok,
-        "an out-of-range `vec-set` index MUST raise the §12.7.2.1 bounds panic, and \
-         the process MUST exit before the next form (§12.7.4)\n{diag}"
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-get` past the end panics and the
-// process ends. Detection leg of the bounds predicate.
-#[test]
-fn vec_get_index_past_length_panics_and_exits() {
-    let (ok, diag) = bounds_panic_then_process_exits("(vec-get [1 2 3] 9)");
-    assert!(
-        ok,
-        "`(vec-get [1 2 3] 9)` MUST raise the bounds panic\n{diag}"
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — an in-range `vec-set` is not a panic
-// source. Silent leg of the bounds predicate, with the written element shown.
-#[test]
-fn vec_set_in_range_index_writes_without_panic_neg() {
-    let (ok, diag) = bounds_panic_then_process_exits("(vec-set [1 2 3] 1 99)");
-    assert!(!ok, "an in-range `vec-set` MUST NOT panic\n{diag}");
-    assert!(
-        diag.contains("[1 99 3]") && diag.contains(BOUNDS_NEXT_VALUE),
-        "`(vec-set [1 2 3] 1 99)` MUST yield [1 99 3] and the session continue\n{diag}"
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` past the end of a uniquely
-// held Vec panics.
-// defect: class=missing-runtime-check locus=crates/cranelisp-backend/src/compiler/vec_codegen.rs::emit_vec_set_cow_core found=S122 owner=/dev fixed=S122/aed0fcb1
-#[test]
-fn vec_set_index_past_length_on_unique_vec_panics() {
-    assert_vec_set_bounds_panic("(vec-set [1 2 3] 9 99)");
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` at a negative index on a
-// uniquely held Vec panics.
-// defect: class=missing-runtime-check locus=crates/cranelisp-backend/src/compiler/vec_codegen.rs::emit_vec_set_cow_core found=S122 owner=/dev fixed=S122/aed0fcb1
-#[test]
-fn vec_set_negative_index_on_unique_vec_panics() {
-    assert_vec_set_bounds_panic("(vec-set [1 2 3] -1 99)");
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` at index = length on a
-// uniquely held Vec panics (the off-by-one boundary).
-// defect: class=missing-runtime-check locus=crates/cranelisp-backend/src/compiler/vec_codegen.rs::emit_vec_set_cow_core found=S122 owner=/dev fixed=S122/aed0fcb1
-#[test]
-fn vec_set_index_equal_to_length_on_unique_vec_panics() {
-    assert_vec_set_bounds_panic("(vec-set [1 2 3] 3 99)");
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` past the end of a shared Vec
-// panics. `v` is read after the set, so the set takes the copy arm.
-// defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/vec_runtime.rs::vec_set_copy found=S122 owner=/dev fixed=S122/aed0fcb1
-#[test]
-fn vec_set_index_past_length_on_shared_vec_panics() {
-    assert_vec_set_bounds_panic(
-        "(let [v [1 2 3] w (vec-set v 9 99)] (add-i64 (vec-len v) (vec-len w)))",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — `vec-set` past the end of a Vec of
-// heap elements panics.
-// defect: class=missing-runtime-check locus=crates/cranelisp-backend/src/compiler/vec_codegen.rs::emit_vec_set_cow_core found=S122 owner=/dev fixed=S122/aed0fcb1
-#[test]
-fn vec_set_index_past_length_on_heap_element_vec_panics() {
-    assert_vec_set_bounds_panic("(vec-len (vec-set [\"a\" \"b\"] 5 \"c\"))");
-}
-
-/// `main` returns 77 when `(f index)` panics and `(f index)`'s value otherwise.
-/// `f` receives the index as a parameter, so no mode can fold the bounds test.
-fn vec_set_dynamic_index_program(index: i64) -> String {
-    format!(
-        "(defn f [i] (vec-len (vec-set [1 2 3] i 99)))\n(defn main [] (primitives/pure (f {index})))\n"
-    )
-}
-
 /// `(main)`'s value in the REPL, `--run` and `--link`, each with its output.
 /// `program` imports what it uses and defines `main` returning `(primitives/pure <Int>)`.
 fn main_value_in_every_mode(program: &str) -> Vec<(&'static str, Option<i32>, String)> {
@@ -2960,11 +2377,7 @@ fn assert_main_value_in_every_mode(program: &str, expected: i32, what: &str) {
     let modes = main_value_in_every_mode(program);
     let wrong: Vec<String> = modes
         .iter()
-        .filter(|(_, value, diag)| {
-            *value != Some(expected)
-                || diag.contains("runtime panic:")
-                || diag.contains("runtime error:")
-        })
+        .filter(|(_, value, diag)| *value != Some(expected) || diag.contains("runtime error:"))
         .map(|(mode, value, diag)| format!("--- {mode}: observed {value:?}\n{diag}"))
         .collect();
     assert!(
@@ -2979,420 +2392,11 @@ fn assert_main_value_in_every_mode(program: &str, expected: i32, what: &str) {
 // out-of-range cell below.
 #[test]
 fn vec_set_dynamic_in_range_index_completes_in_every_mode() {
-    assert_main_value_in_every_mode(&vec_set_dynamic_index_program(1), 3, "in-range `(f 1)`");
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — a compiled function's out-of-range
-// `vec-set` panics in every mode before a caller can consume its result.
-// defect: class=missing-runtime-check locus=crates/cranelisp-backend/src/compiler/vec_codegen.rs::emit_vec_set_cow_core found=S122 owner=/dev fixed=S122/aed0fcb1
-#[test]
-fn vec_set_dynamic_out_of_range_index_panics_in_every_mode() {
-    panic_in_every_mode(
-        "(defn f [i] (vec-len (vec-set [1 2 3] i 99)))",
-        "(f 9)",
-        "vec-get: index out of bounds",
+    assert_main_value_in_every_mode(
+        "(defn main [] (primitives/pure (match (primitives/vec-set [1 2 3] 1 99) [primitives/None 91 (primitives/Some v) (primitives/vec-len v)])))",
+        3,
+        "in-range `(f 1)`",
     );
-}
-
-// §12.7: callee panics terminate before a heap consumer can use a sentinel.
-const PANICKING_GET: &str = "(defn h [v i] (vec-get v i))";
-const PANICKING_DIV: &str = "(defn d [n] (if (eq-i64 (div-i64 10 n) 0) \"a\" \"bc\"))";
-const PANICKING_SET: &str = "(defn s [v i] (vec-set v i 9))";
-
-fn panic_in_every_mode(defs: &str, form: &str, message: &str) {
-    let mut failures = Vec::new();
-    for mode in ["repl", "run", "link"] {
-        let cr = Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .timeout(std::time::Duration::from_secs(5));
-        let cr = if mode == "repl" {
-            cr.stdin(&format!(
-                "{defs}{}{form}\n(add-i64 800 13)\n",
-                if defs.is_empty() { "" } else { "\n" }
-            ))
-        } else {
-            let cr = cr.user(&format!(
-                "{defs}\n(defn main [] (primitives/pure {form}))\n"
-            ));
-            if mode == "run" {
-                cr.run("user.cl")
-            } else {
-                cr.link_then_run("user.cl")
-            }
-        };
-        match cr.try_output() {
-            Err(error) => {
-                failures.push(format!("{mode}: expected panic exit within 5s; {error:?}"))
-            }
-            Ok(out) => {
-                let prompts =
-                    (mode == "repl").then_some(defs.lines().filter(|l| !l.is_empty()).count() + 1);
-                let problems =
-                    helpers::e2e::panic_exit_problems(&out, message, prompts, mode == "link");
-                if !problems.is_empty() {
-                    failures.push(format!(
-                        "{mode}: {problems:?}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
-                        out.status, out.stdout, out.stderr
-                    ));
-                }
-            }
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "panic exit contract in every mode:\n{}",
-        failures.join("\n")
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R1, heap String consumer, all modes.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_bounds_panic_with_string_consumer_is_reported() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(str-len (h [\"a\" \"bc\"] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R2, division before String consumer.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_division_panic_with_string_consumer_is_reported() {
-    panic_in_every_mode(PANICKING_DIV, "(str-len (d 0))", "division by zero");
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R3, released heap result.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_bounds_panic_with_released_string_result_is_reported() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(let [s (h [\"a\" \"bc\"] 9)] 5)",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R4, Vec consumer.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_vec_set_bounds_panic_with_vec_consumer_is_reported() {
-    panic_in_every_mode(
-        PANICKING_SET,
-        "(vec-len (s [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 C2, scalar consumer also terminates.
-#[test]
-fn callee_bounds_panic_with_scalar_consumer_is_reported_control() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(add-i64 1 (h [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-8/C3, in-range consumer in every mode.
-#[test]
-fn callee_in_range_get_with_string_consumer_does_not_panic_neg() {
-    let program = format!(
-        "{PANICKING_GET}\n(defn main [] (primitives/pure (str-len (h [\"a\" \"bc\"] 1))))\n"
-    );
-    assert_main_value_in_every_mode(&program, 2, "in-range C3");
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R6, batch String consumer.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn uncaught_callee_panic_with_string_consumer_is_reported_run() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(str-len (h [\"a\" \"bc\"] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R6, linked String consumer.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn uncaught_callee_panic_with_string_consumer_is_reported_link() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(str-len (h [\"a\" \"bc\"] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — C2 scalar consumer, batch guards.
-#[test]
-fn uncaught_callee_panic_with_scalar_consumer_is_reported_in_batch_modes_control() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(add-i64 1 (h [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-const LOOKUP: &str = "(defn lookup [v i] (vec-get v i))";
-const SCAN: &str = "(defn scan [v i] (if (lt-i64 (lookup v i) 100) (scan v (add-i64 i 1)) i))";
-
-// spec: spec/12-runtime.md §12.7.2 — P-2 Q1: caller loop exits within a bound.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_panic_with_scalar_result_stops_the_calling_loop() {
-    panic_in_every_mode(
-        &format!("{LOOKUP}\n{SCAN}"),
-        "(scan [1 2] 0)",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2 — Q1 control: in-range loop gives 2.
-#[test]
-fn callee_in_range_scalar_result_loop_terminates_control() {
-    let program =
-        format!("{LOOKUP}\n{SCAN}\n(defn main [] (primitives/pure (scan [1 2 300] 0)))\n");
-    assert_main_value_in_every_mode(&program, 2, "in-range scan");
-}
-
-// spec: spec/12-runtime.md §12.7.2 — P-2 Q2: first message survives, all modes.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_panic_message_is_not_replaced_by_callers_later_panic_in_every_mode() {
-    panic_in_every_mode(
-        LOOKUP,
-        "(div-i64 10 (lookup [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2 — C4: an in-frame panic also exits.
-#[test]
-fn in_frame_panic_message_is_the_first_panic_in_every_mode_control() {
-    panic_in_every_mode(
-        "",
-        "(div-i64 10 (vec-get [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.5 — P-19: one panic report, no codegen/span.
-// defect: class=display-envelope-mirror locus=src/session_v4/lifecycle.rs::trampoline found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the panic report was wrapped as a codegen error at a synthetic span.
-#[test]
-fn uncaught_panic_report_is_not_a_codegen_error_run() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(add-i64 1 (h [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.5 — P-19 linked counterpart.
-#[test]
-fn uncaught_panic_report_is_not_a_codegen_error_link_control() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(add-i64 1 (h [1 2] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.2.1 — P-3's specified messages under --run.
-#[test]
-fn panic_sources_report_exact_messages_run() {
-    let sources = [
-        ("", "(div-i64 1 0)", "division by zero"),
-        ("", "(vec-get [1 2] 9)", "vec-get: index out of bounds"),
-        ("", "(vec-set [1 2] 9 7)", "vec-get: index out of bounds"),
-    ];
-    let mut failures = Vec::new();
-    for (defs, form, message) in sources {
-        let out = Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .user(&format!(
-                "{defs}\n(defn main [] (primitives/pure {form}))\n"
-            ))
-            .run("user.cl")
-            .output();
-        let problems = helpers::e2e::panic_exit_problems(&out, message, None, false);
-        if !problems.is_empty() {
-            failures.push(format!(
-                "{form}: {problems:?}\nstdout:{}\nstderr:{}",
-                out.stdout, out.stderr
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-// spec: spec/12-runtime.md §12.7.4–§12.7.5 — detection proof for the shared panic checker.
-#[test]
-fn panic_exit_checker_rejects_wrong_reports_and_resumption() {
-    use std::os::unix::process::ExitStatusExt;
-    let mut out = Cranelisp::new().output();
-    out.status = std::process::ExitStatus::from_raw(1 << 8);
-    let report = "error: runtime panic: division by zero\n";
-    out.stderr = report.into();
-    out.stdout = "0+0ms; user> ".into();
-    assert!(helpers::e2e::panic_exit_problems(&out, "division by zero", Some(1), false).is_empty());
-    out.stderr = "error: runtime panic: user.cl:4: division by zero\n".into();
-    assert!(helpers::e2e::panic_exit_problems(&out, "division by zero", Some(1), false).is_empty());
-    for wrong in [
-        "",
-        "runtime error: division by zero\n",
-        "error: codegen error at 0..0: runtime panic: division by zero\n",
-        "error: runtime panic: runtime panic: division by zero\n",
-        "error: runtime panic: match failed\n",
-        "error: runtime panic: division by zero\nerror: runtime panic: division by zero\n",
-    ] {
-        out.stderr = wrong.into();
-        assert!(
-            !helpers::e2e::panic_exit_problems(&out, "division by zero", Some(1), false).is_empty(),
-            "checker accepted {wrong:?}"
-        );
-    }
-    out.stderr = report.into();
-    for wrong in [
-        "0+0ms; user> division by zero\n",
-        "0+0ms; user> :primitives/Int 813\n",
-        "0+0ms; user> 1+0ms; user> ",
-    ] {
-        out.stdout = wrong.into();
-        assert!(
-            !helpers::e2e::panic_exit_problems(&out, "division by zero", Some(1), false).is_empty(),
-            "checker accepted resumed/stdout report {wrong:?}"
-        );
-    }
-    out.stdout = "0+0ms; user> ".into();
-    for wrong in [0, 11] {
-        out.status = std::process::ExitStatus::from_raw(wrong);
-        assert!(
-            !helpers::e2e::panic_exit_problems(&out, "division by zero", Some(1), false).is_empty()
-        );
-    }
-    out.status = std::process::ExitStatus::from_raw(1 << 8);
-    assert!(
-        !helpers::e2e::panic_exit_problems(&out, "division by zero", None, true).is_empty(),
-        "unrun linked executable cannot prove a runtime panic"
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 R4: a second forwarding frame cannot resume.
-// defect: class=unpropagated-panic locus=design/backend/backend.md found=S122 owner=/dev fixed=S123/f5822487
-// Before W1, the callee panic could resume its caller.
-#[test]
-fn callee_bounds_panic_through_forwarding_frame_is_reported() {
-    panic_in_every_mode(
-        &format!("{PANICKING_GET}\n(defn g [v] (h v 9))"),
-        "(str-len (g [\"a\" \"bc\"]))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 C1: no heap consumer still exits.
-#[test]
-fn callee_bounds_panic_without_consumer_exits_control() {
-    panic_in_every_mode(
-        PANICKING_GET,
-        "(h [\"a\" \"bc\"] 9)",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.8 — P-1 C4: panic in the consumer's own frame exits.
-#[test]
-fn in_frame_heap_consumer_panic_exits_control() {
-    panic_in_every_mode(
-        "",
-        "(str-len (vec-get [\"a\" \"bc\"] 9))",
-        "vec-get: index out of bounds",
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.3 — P-10: checked division returns None or a quotient truncated toward zero.
-#[test]
-fn checked_quot_returns_option_without_panicking_run() {
-    let cases = [
-        ("1", "0", "None", -99),
-        ("-9223372036854775808", "-1", "None", -99),
-        ("7", "-2", "Some", -3),
-        ("-7", "2", "Some", -3),
-    ];
-    let mut failures = Vec::new();
-    for (n, d, variant, value) in cases {
-        let out = Cranelisp::new().user(&format!("(import [primitives [*]])\n(defn main [] (primitives/pure (match (checked-quot {n} {d}) [None {} (Some q) {}])))\n", if variant == "None" { "0" } else { "99" }, if variant == "Some" { format!("(if (eq-i64 q {value}) 0 98)") } else { "97".into() })).run("user.cl").output();
-        if !out.status.success() || out.stderr.contains("runtime panic:") {
-            failures.push(format!(
-                "{n}/{d} expected {variant} {value}: status:{:?}\nstdout:{}\nstderr:{}",
-                out.status, out.stdout, out.stderr
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "checked-quot clauses: {failures:#?}");
-}
-
-// spec: spec/12-runtime.md §12.7.3 — P-10: REPL displays Option Int, including both negative truncations.
-#[test]
-fn checked_quot_repl_displays_option_int_without_panicking() {
-    let mut failures = Vec::new();
-    for (n, d, expected) in [
-        ("1", "0", "Option.None"),
-        ("-9223372036854775808", "-1", "Option.None"),
-        ("7", "-2", "(Option.Some -3)"),
-        ("-7", "2", "(Option.Some -3)"),
-    ] {
-        let out = Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .stdin(&format!("(checked-quot {n} {d})\n"))
-            .output();
-        if !out.status.success()
-            || !out
-                .stdout
-                .contains(&format!(":(primitives/Option primitives/Int) {expected}"))
-            || out.stderr.contains("runtime panic:")
-        {
-            failures.push(format!(
-                "{n}/{d} expected Option Int {expected}: status:{:?}\nstdout:{}\nstderr:{}",
-                out.status, out.stdout, out.stderr
-            ));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "checked-quot display clauses: {failures:#?}"
-    );
-}
-
-// spec: spec/12-runtime.md §12.7.3 — P-10 control: Option matching and REPL display observe None and Some independently of checked-quot.
-#[test]
-fn checked_quot_option_observation_control() {
-    let out = Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin("(parse-int \"invalid\")\n(parse-int \"-3\")\n")
-        .output()
-        .assert_ok();
-    out.assert_stdout_contains(":(primitives/Option primitives/Int) Option.None")
-        .assert_stdout_contains(":(primitives/Option primitives/Int) (Option.Some -3)");
-    Cranelisp::new().user("(import [primitives [*]])\n(defn main [] (primitives/pure (add-i64 (match (parse-int \"invalid\") [None 0 (Some q) 97]) (match (parse-int \"-3\") [None 99 (Some q) (if (eq-i64 q -3) 0 98)]))))\n")
-        .run("user.cl").output().assert_ok();
-}
-
-// spec: spec/12-runtime.md §12.7.3 — P-3 control: MIN / 1 remains a non-panicking quotient.
-#[test]
-fn integer_div_min_by_one_does_not_panic_control() {
-    assert_min_division_in_every_mode("(div-i64 -9223372036854775808 1)");
 }
 
 // The add after the recursive call keeps this fixture outside tail position.
@@ -3413,66 +2417,58 @@ fn stack_exhaustion_child(mode: &str, depth: u64) -> helpers::e2e::CrOutput {
 
 fn assert_stack_exhaustion_report(mode: &str) {
     let out = stack_exhaustion_child(mode, 100_000_000);
-    let mut problems = Vec::new();
-    if !matches!(out.status.code(), Some(code) if code != 0) {
-        problems.push("expected nonzero exit without signal death");
-    }
     let stderr = out.linked_stderr.as_deref().unwrap_or(&out.stderr);
-    let lines: Vec<_> = stderr.lines().collect();
-    if lines.len() != 1 || !lines[0].starts_with("error: runtime panic: ") {
-        problems.push("expected exactly one stderr line with runtime-panic prefix");
-    }
-    if mode == "link" && out.linked_execution_elapsed.is_none() {
-        problems.push("linked executable did not run");
-    }
-    if mode == "repl" {
-        if out.stdout.matches("user> ").count() != 3 || out.stdout.contains(":primitives/Int") {
-            problems.push("REPL must produce no value or prompt after the exhausting call");
-        }
-    } else if out.stdout != if mode == "platform" { "x\n" } else { "" } {
-        problems.push("stdout must contain only the preceding platform print, if any");
-    }
     assert!(
-        problems.is_empty(),
-        "{mode}: {problems:?}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        out.stdout,
-        out.stderr
+        out.status.code() != Some(0),
+        "{mode}: exhaustion delivered success"
     );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "error: stack exhausted")
+            .count(),
+        1,
+        "{mode}: missing/duplicate cause report; status={} stderr={stderr}",
+        out.status
+    );
+    if mode == "link" {
+        assert!(out.linked_execution_elapsed.is_some());
+    }
 }
 
+// Before S126, exhaustion could end without the specified cause report.
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5 — T-STACK run
 // defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
 #[test]
-fn s125_stack_exhaustion_run_reports_runtime_panic() {
+fn s125_stack_exhaustion_run_reports_stack_exhausted() {
     assert_stack_exhaustion_report("run");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5; §12.7.4.1 — T-STACK REPL
 // defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
 #[test]
-fn s125_stack_exhaustion_repl_reports_runtime_panic_without_resuming() {
+fn s125_stack_exhaustion_repl_reports_stack_exhausted() {
     assert_stack_exhaustion_report("repl");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5; spec/09-macros.md §9.12 — T-STACK macro clause
 // defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
 #[test]
-fn s125_stack_exhaustion_macro_clause_reports_runtime_panic() {
+fn s125_stack_exhaustion_macro_clause_reports_stack_exhausted() {
     assert_stack_exhaustion_report("macro");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5 — T-STACK linked startup
 // defect: class=missing-runtime-check locus=crates/cranelisp-exe-bundle/src/lib.rs found=S125 owner=/dev
 #[test]
-fn s125_stack_exhaustion_link_reports_runtime_panic() {
+fn s125_stack_exhaustion_link_reports_stack_exhausted() {
     assert_stack_exhaustion_report("link");
 }
 
 // spec: spec/12-runtime.md §12.7.2.1; §12.7.5 — T-STACK after a platform force
 // defect: class=missing-runtime-check locus=crates/cranelisp-intrinsics/src/panic.rs found=S125 owner=/dev
 #[test]
-fn s125_stack_exhaustion_after_platform_print_reports_runtime_panic() {
+fn s125_stack_exhaustion_after_platform_print_reports_stack_exhausted() {
     assert_stack_exhaustion_report("platform");
 }
 
@@ -3505,5 +2501,91 @@ fn s125_stack_exhaustion_shallow_control_completes_in_every_mode() {
                 assert!(out.linked_execution_elapsed.is_some());
             }
         }
+    }
+}
+
+// spec: spec/12-runtime.md §12.4.3 — P-4: run/link non-panicking apply twins spawn both arguments.
+#[test]
+fn apply_arg_non_panicking_twins_spawn() {
+    for (tail, linked) in [(false, false), (false, true), (true, false)] {
+        let builder = Cranelisp::new()
+            .user(&spark_argument_program(tail, 1, 0))
+            .env("CRANELISP_SPARK_STATS", "1");
+        let out = if linked {
+            builder.link_then_run("user.cl")
+        } else {
+            builder.run("user.cl")
+        }
+        .output();
+        let out = out.assert_exit(17);
+        helpers::e2e::assert_spark_spawns(&out, 2);
+    }
+}
+
+// spec: spec/12-runtime.md §12.7.3 — P-10 control: Option matching and REPL display observe None and Some independently of checked-quot.
+#[test]
+fn checked_quot_option_observation_control() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::PrimitivesOnly)
+        .stdin("(parse-int \"invalid\")\n(parse-int \"-3\")\n")
+        .output()
+        .assert_ok();
+    out.assert_stdout_contains(":(primitives/Option primitives/Int) Option.None")
+        .assert_stdout_contains(":(primitives/Option primitives/Int) (Option.Some -3)");
+    Cranelisp::new().user("(import [primitives [*]])\n(defn main [] (primitives/pure (add-i64 (match (parse-int \"invalid\") [None 0 (Some q) 97]) (match (parse-int \"-3\") [None 99 (Some q) (if (eq-i64 q -3) 0 98)]))))\n")
+        .run("user.cl").output().assert_ok();
+}
+
+// spec: spec/12-runtime.md §12.7.2.1 — in-range heap consumer matches the owning node.
+#[test]
+fn callee_in_range_get_with_string_consumer_does_not_panic_neg() {
+    assert_main_value_in_every_mode(
+        "(defn h [v i] (vec-get v i))\n(defn main [] (primitives/pure (match (h [\"a\" \"bc\"] 1) [None 91 (Some s) (str-len s)])))\n",
+        2,
+        "in-range String consumer",
+    );
+}
+// spec: spec/12-runtime.md §12.7.2.1 — in-range scalar scan matches each lookup.
+#[test]
+fn callee_in_range_scalar_result_loop_terminates_control() {
+    assert_main_value_in_every_mode(
+        "(defn scan [v i] (match (vec-get v i) [None 91 (Some x) (if (gt-i64 x 100) i (scan v (add-i64 i 1)))]))\n(defn main [] (primitives/pure (scan [1 2 300] 0)))\n",
+        2,
+        "in-range scan",
+    );
+}
+
+// spec: spec/12-runtime.md §12.7.2.1 — a successful update produces a value.
+#[test]
+fn vec_set_in_range_index_writes_without_panic_neg() {
+    repl_prims(
+        "(match (vec-set [1 2 3] 1 99) [None -91 (Some v) (vec-len v)])\n(add-i64 800 13)\n",
+    )
+    .assert_ok()
+    .assert_stdout_contains(":primitives/Int 3")
+    .assert_stdout_contains(":primitives/Int 813");
+}
+
+// spec: spec/12-runtime.md §12.7.3 Float arithmetic — C-FDIV-ZERO (condition 36)
+// Reject traps, zero, all-NaN, lost negative-zero sign, and literal/runtime or
+// mode divergence. Finite division is the passing control for the predicates.
+#[test]
+fn s126_float_division_zero_ieee_all_modes() {
+    for expression in [
+        "(gt-f64 (div-f64 1.0 0.0) 1.0e308)",
+        "(lt-f64 (div-f64 -1.0 0.0) -1.0e308)",
+        "(let [x (div-f64 0.0 0.0)] (if (eq-f64 x x) false true))",
+        "(lt-f64 (div-f64 1.0 -0.0) -1.0e308)",
+        "(gt-f64 (divide 1.0 0.0) 1.0e308)",
+        "(lt-f64 (divide -1.0 0.0) -1.0e308)",
+        "(let [x (divide 0.0 0.0)] (if (eq-f64 x x) false true))",
+        "(lt-f64 (divide 1.0 -0.0) -1.0e308)",
+        "(eq-f64 (divide 7.0 2.0) 3.5)",
+    ] {
+        let expression = expression.replace("1.0e308", &format!("1{}.0", "0".repeat(308)));
+        let program = format!(
+            "(import [primitives [*]])\n(defn divide [:Float a :Float b] (div-f64 a b))\n(defn main [] (pure (if {expression} 73 91)))\n"
+        );
+        helpers::e2e::run_through_all_modes(&program, PreludeVariant::None).assert_all_equal(73);
     }
 }

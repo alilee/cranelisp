@@ -44,7 +44,6 @@ function %twice$macro-clause$0(i64) -> i64 system_v {
     gv1 = symbol userextname4
     gv2 = symbol userextname4
     gv3 = symbol userextname4
-    gv4 = symbol colocated userextname5
     sig0 = (i64) system_v
     sig1 = (i64, i64) -> i64 system_v
     sig2 = (i64) -> i64 system_v
@@ -54,14 +53,12 @@ function %twice$macro-clause$0(i64) -> i64 system_v {
     sig6 = (i64) -> i64 system_v
     sig7 = (i64) system_v
     sig8 = (i64) -> i64 system_v
-    sig9 = (i64, i64) system_v
-    fn0 = colocated u0:36 sig0
-    fn1 = u0:9 sig1
+    fn0 = colocated u0:48 sig0
+    fn1 = u0:8 sig1
     fn2 = u0:0 sig2
     fn3 = u0:0 sig6
-    fn4 = colocated u0:36 sig7
+    fn4 = colocated u0:48 sig7
     fn5 = u0:0 sig8
-    fn6 = u0:2 sig9
 
 block0(v0: i64):
     jump block1(v0)
@@ -129,9 +126,6 @@ block5:
     jump block2(v40)
 
 block3:
-    v42 = global_value.i64 gv4
-    v43 = iconst.i64 12
-    call fn6(v42, v43)  ; v43 = 12
     trap user1
 
 block2(v2: i64):

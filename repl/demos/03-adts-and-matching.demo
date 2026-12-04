@@ -37,10 +37,10 @@ None
 
 ; Result models "value or error" — Ok and Err carry the two cases:
 
-(defn safe-div [a b] (if (= b 0) (Err "divide by zero") (Ok (/ a b))))
-(safe-div 10 2)
-(safe-div 10 0)
-(match (safe-div 10 0) [(Ok v) (str "= " v) (Err why) (str "error: " why)])
+(defn safe-div [a b] (if (= b 0.0) (Err "divide by zero") (Ok (/ a b))))
+(safe-div 10.0 2.0)
+(safe-div 10.0 0.0)
+(match (safe-div 10.0 0.0) [(Ok v) (str "= " v) (Err why) (str "error: " why)])
 
 ; Recursive types describe themselves — a Tree is Leaf or Node-of-Trees:
 

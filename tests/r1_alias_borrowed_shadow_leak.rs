@@ -26,6 +26,7 @@ fn run_prims(src: &str) -> helpers::e2e::CrOutput {
 }
 
 fn rc_alloc_dealloc(stderr: &str) -> (i64, i64) {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))

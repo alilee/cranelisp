@@ -32,6 +32,8 @@ pub enum CrError {
     SpawnFailed(io::Error),
     /// Child did not exit within the configured timeout.
     Timeout(Duration),
+    /// Child reached its bound; stderr was retained after killing it.
+    TimeoutCaptured { duration: Duration, stderr: String },
     /// Writing piped stdin failed (broken pipe, child died early).
     StdinWriteFailed(io::Error),
     /// Fixture source path is missing or unreadable.
@@ -53,6 +55,9 @@ impl std::fmt::Display for CrError {
             }
             CrError::SpawnFailed(e) => write!(f, "spawn failed: {e}"),
             CrError::Timeout(d) => write!(f, "child did not exit within {d:?}"),
+            CrError::TimeoutCaptured { duration, stderr } => {
+                write!(f, "child reached bound {duration:?}; stderr:\n{stderr}")
+            }
             CrError::StdinWriteFailed(e) => write!(f, "stdin write failed: {e}"),
             CrError::FixtureMissing(p) => {
                 write!(f, "fixture missing or unreadable: {}", p.display())
@@ -156,6 +161,7 @@ pub struct Cranelisp {
     use_workspace_platforms: bool,
     /// Hard wall-clock cap.
     timeout: Duration,
+    address_space_limit: Option<u64>,
 }
 
 impl Cranelisp {
@@ -176,6 +182,7 @@ impl Cranelisp {
             use_workspace_stdlib: false,
             use_workspace_platforms: false,
             timeout: Duration::from_secs(30),
+            address_space_limit: None,
         }
     }
 
@@ -419,10 +426,19 @@ impl Cranelisp {
         self
     }
 
-    /// Override the hard wall-clock cap (default 30s). Used by tests that
-    /// EXPECT a hang/park and want to bound it so `try_output` returns
-    /// `CrError::Timeout` rather than blocking the suite. The bound IS the
-    /// assertion for park-detection repros — see FIXME 0276.
+    /// Bound the executing child's virtual address space in bytes (Linux only).
+    /// The limit is installed with `setrlimit(RLIMIT_AS)` between fork and exec.
+    /// In LinkThenRun mode only the linked executable is bounded; the linker
+    /// and compiler remain unrestricted. A control must establish that startup,
+    /// compilation and thread creation fit before interpreting an allocation failure.
+    #[cfg(target_os = "linux")]
+    pub fn address_space_limit(mut self, bytes: u64) -> Self {
+        self.address_space_limit = Some(bytes);
+        self
+    }
+
+    /// Override the hard wall-clock cap (default 30s).
+    /// A timeout retains stderr in `CrError::TimeoutCaptured` for ordinary output.
     pub fn timeout(mut self, dur: Duration) -> Self {
         self.timeout = dur;
         self
@@ -548,6 +564,7 @@ impl Cranelisp {
             stdin: self.stdin,
             stdin_unread_ok: self.stdin_unread_ok,
             timeout: self.timeout,
+            address_space_limit: self.address_space_limit,
             tmpdir: self.tmpdir,
             link_then_run: mode_post,
             linked_environment: self.linked_environment,
@@ -648,10 +665,33 @@ struct CrInvocationOwned {
     /// See [`Cranelisp::expects_exit_without_reading_stdin`].
     stdin_unread_ok: bool,
     timeout: Duration,
+    address_space_limit: Option<u64>,
     tmpdir: tempfile::TempDir,
     /// If Some, after the child completes successfully, exec the produced
     /// binary; its absence is `CrError::LinkedExecutableMissing`.
     link_then_run: Option<(PathBuf, bool)>,
+}
+
+fn apply_address_space_limit(cmd: &mut Command, limit: Option<u64>) {
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = limit {
+        use std::os::unix::process::CommandExt;
+        // Only the async-signal-safe setrlimit call runs in the forked child.
+        unsafe {
+            cmd.pre_exec(move || {
+                let bound = libc::rlimit {
+                    rlim_cur: bytes as libc::rlim_t,
+                    rlim_max: bytes as libc::rlim_t,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &bound) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cmd, limit);
 }
 
 impl CrInvocationOwned {
@@ -668,6 +708,9 @@ impl CrInvocationOwned {
         }
         for (k, v) in &self.env {
             cmd.env(k, v);
+        }
+        if self.link_then_run.is_none() {
+            apply_address_space_limit(&mut cmd, self.address_space_limit);
         }
         cmd
     }
@@ -838,8 +881,11 @@ impl CrInvocationOwned {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(CrError::Timeout(self.timeout));
+                        let output = child.wait_with_output().map_err(CrError::SpawnFailed)?;
+                        return Err(CrError::TimeoutCaptured {
+                            duration: self.timeout,
+                            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                        });
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -883,6 +929,7 @@ impl CrInvocationOwned {
                 if let Some(directory) = &self.linked_directory {
                     cmd2.current_dir(directory);
                 }
+                apply_address_space_limit(&mut cmd2, self.address_space_limit);
                 let mut linked_child = cmd2.spawn().map_err(CrError::SpawnFailed)?;
                 let drain = |mut pipe: Box<dyn Read + Send>| {
                     std::thread::spawn(move || {
@@ -901,8 +948,14 @@ impl CrInvocationOwned {
                         let _ = linked_child.kill();
                         let _ = linked_child.wait();
                         let _ = linked_stdout.join();
-                        let _ = linked_stderr.join();
-                        return Err(CrError::Timeout(self.timeout));
+                        let stderr = linked_stderr
+                            .join()
+                            .unwrap()
+                            .map_err(CrError::SpawnFailed)?;
+                        return Err(CrError::TimeoutCaptured {
+                            duration: self.timeout,
+                            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                        });
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -1241,6 +1294,7 @@ impl CrOutput {
             use_workspace_stdlib: false,
             use_workspace_platforms: false,
             timeout: Duration::from_secs(30),
+            address_space_limit: None,
         }
     }
 }
@@ -2194,5 +2248,67 @@ pub fn assert_spark_spawns(out: &CrOutput, minimum: u64) {
         spawns.is_some_and(|n| n >= minimum),
         "expected at least {minimum} sparks: {spawns:?}\n{}",
         out.stderr
+    );
+}
+
+/// Successful execution may return any Int, including the compiler's refusal
+/// status 1. The diagnostic channel distinguishes those outcomes.
+pub fn assert_no_compiler_refusal(stderr: &str) {
+    assert!(
+        !stderr.contains("error:"),
+        "error diagnostic: program did not complete\n{stderr}"
+    );
+}
+
+/// Batch stdout belongs to the program. REPL stdout also carries diagnostics;
+/// callers declare printed diagnostic-like lines, each backed by a typed result
+/// in the same turn.
+#[derive(Clone, Copy)]
+pub enum OutputContract<'a> {
+    Batch,
+    Repl { printed_error_lines: &'a [&'a str] },
+}
+
+pub fn assert_completed_output(stderr: &str, stdout: &str, contract: OutputContract<'_>) {
+    assert_no_compiler_refusal(stderr);
+    if let OutputContract::Repl {
+        printed_error_lines,
+    } = contract
+    {
+        assert_no_repl_error(stdout, printed_error_lines);
+    }
+}
+
+/// Every turn must succeed. A declared print is exempt only when its own turn
+/// also reports a typed result; a later turn cannot establish that completion.
+pub fn assert_no_repl_error(stdout: &str, printed_error_lines: &[&str]) {
+    let prompt = Regex::new(r"\d+\+\d+ms; \w+> ").unwrap();
+    let continuation = Regex::new(r"^(?:\s*\.\.\.)+").unwrap();
+    let mut lines = Vec::new();
+    for turn in prompt.split(stdout) {
+        let turn_lines: Vec<String> = turn
+            .lines()
+            .map(|line| continuation.replace(line, "").into_owned())
+            .collect();
+        let completed = turn_lines
+            .iter()
+            .rfind(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.starts_with(':'));
+        lines.extend(turn_lines.into_iter().map(|line| (line, completed)));
+    }
+    for expected in printed_error_lines {
+        let index = lines
+            .iter()
+            .position(|(line, _)| line == expected)
+            .unwrap_or_else(|| panic!("missing declared program output {expected:?}\n{stdout}"));
+        assert!(
+            lines[index].1,
+            "error diagnostic: no same-turn completion evidence for declared program output {expected:?}\n{stdout}"
+        );
+        lines.remove(index);
+    }
+    assert!(
+        !lines.iter().any(|(line, _)| line.starts_with("Error:")),
+        "error diagnostic: REPL turn did not complete\n{stdout}"
     );
 }

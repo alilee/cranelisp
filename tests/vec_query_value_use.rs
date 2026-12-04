@@ -71,7 +71,7 @@ fn repl_prims(lines: &str) -> helpers::e2e::CrOutput {
 fn vec_get_as_value_through_hof_returns_element() {
     repl_prims(
         "(defn call-get [f v i] (f v i))\n\
-         (call-get vec-get [10 20 30] 1)\n",
+         (match (call-get vec-get [10 20 30] 1) [None -91 (Some x) x])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 20");
@@ -84,7 +84,7 @@ fn vec_get_as_value_through_hof_returns_element() {
 fn vec_set_as_value_through_hof_returns_updated_vec() {
     repl_prims(
         "(defn call-set [f v i x] (f v i x))\n\
-         (vec-get (call-set vec-set [10 20 30] 1 99) 1)\n",
+         (match (call-set vec-set [10 20 30] 1 99) [None -90 (Some v) (match (vec-get v 1) [None -91 (Some x) x])])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 99");
@@ -96,7 +96,7 @@ fn vec_set_as_value_through_hof_returns_updated_vec() {
 fn vec_push_as_value_through_hof_appends() {
     repl_prims(
         "(defn call-push [f v x] (f v x))\n\
-         (vec-get (call-push vec-push [10 20] 30) 2)\n",
+         (match (vec-get (call-push vec-push [10 20] 30) 2) [None -91 (Some x) x])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 30");
@@ -114,7 +114,7 @@ fn vec_get_as_value_run_mode_returns_element() {
             "(import [primitives [*]])\n\
              (defn call-get [f v i] (f v i))\n\
              (defn main []\n\
-             \x20 (primitives/pure (call-get vec-get [10 20 30] 1)))\n",
+             \x20 (primitives/pure (match (call-get vec-get [10 20 30] 1) [None -91 (Some x) x])))\n",
         )
         .run("main.cl")
         .output()
@@ -146,7 +146,7 @@ fn vec_get_as_value_run_mode_returns_element() {
 fn vec_get_curried_partial_applies() {
     repl_prims(
         "(defn use1 [g] (g 1))\n\
-         (use1 (vec-get [10 20 30]))\n",
+         (match (use1 (vec-get [10 20 30])) [None -91 (Some x) x])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 20");
@@ -158,7 +158,7 @@ fn vec_get_curried_partial_applies() {
 fn vec_get_returned_from_fn_applies() {
     repl_prims(
         "(defn pick [] vec-get)\n\
-         ((pick) [10 20 30] 1)\n",
+         (match ((pick) [10 20 30] 1) [None -91 (Some x) x])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 20");
@@ -171,8 +171,8 @@ fn vec_get_returned_from_fn_applies() {
 #[test]
 fn vec_get_stored_in_adt_field_applies() {
     repl_prims(
-        "(deftype VHolder [:(Fn [(Vec Int) Int] Int) vop])\n\
-         (match (VHolder vec-get) [(VHolder f) (f [10 20 30] 1)])\n",
+        "(deftype VHolder [:(Fn [(Vec Int) Int] (Option Int)) vop])\n\
+         (match (VHolder vec-get) [(VHolder f) (match (f [10 20 30] 1) [None -91 (Some x) x])])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 20");
@@ -269,7 +269,7 @@ fn user_fn_over_prelude_vec_get_rejected_even_with_value_use() {
 fn vec_get_as_value_two_instantiations_of_one_hof_repl() {
     repl_prims(
         "(defn apply2 [f v i] (f v i))\n\
-         (add-i64 (apply2 vec-get [10 20 30] 1) (str-len (apply2 vec-get [\"x\" \"yy\"] 1)))\n",
+         (match (apply2 vec-get [10 20 30] 1) [None -91 (Some a) (match (apply2 vec-get [\"x\" \"yy\"] 1) [None -92 (Some s) (add-i64 a (str-len s))])])\n",
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 22");
@@ -288,7 +288,7 @@ fn vec_get_as_value_two_instantiations_of_one_hof_run_mode() {
              (defn main []\n\
              \x20 (let [a (apply2 vec-get [10 20 30] 1)\n\
              \x20       s (apply2 vec-get [\"x\" \"yy\"] 1)]\n\
-             \x20   (primitives/pure (add-i64 a (str-len s)))))\n",
+             \x20   (primitives/pure (match a [None -91 (Some x) (match s [None -92 (Some text) (add-i64 x (str-len text))])]))))\n",
         )
         .run("main.cl")
         .output()
@@ -309,7 +309,7 @@ fn vec_get_and_vec_push_as_values_through_one_hof_run_mode() {
              (defn main []\n\
              \x20 (let [a (apply2 vec-get [10 20 30] 1)\n\
              \x20       v3 (apply2 vec-push [10 20] 99)]\n\
-             \x20   (primitives/pure (add-i64 a (vec-len v3)))))\n",
+             \x20   (primitives/pure (match a [None -91 (Some x) (add-i64 x (vec-len v3))]))))\n",
         )
         .run("main.cl")
         .output()
@@ -366,9 +366,13 @@ fn vec_len_as_value_through_hof_returns_length_control() {
 #[test]
 fn vec_set_as_value_two_instantiations_of_one_hof() {
     repl_prims(
-        "(defn apply-set [f v i x] (f v i x))\n\
-         (add-i64 (vec-get (apply-set vec-set [10 20 30] 0 99) 0)\n\
-         \x20        (str-len (vec-get (apply-set vec-set [\"x\" \"y\"] 1 \"zz\") 1)))\n",
+        r#"(defn apply-set [f v i x] (f v i x))
+(match (apply-set vec-set [10 20 30] 0 99)
+ [None -90 (Some a) (match (apply-set vec-set ["x" "y"] 1 "zz")
+  [None -91 (Some b) (match (vec-get a 0)
+   [None -92 (Some x) (match (vec-get b 1)
+    [None -93 (Some text) (add-i64 x (str-len text))])])])])
+"#,
     )
     .assert_ok()
     .assert_stdout_contains(":primitives/Int 101");
@@ -385,16 +389,22 @@ fn generic_write_pipeline_two_instantiations_value_used() {
     Cranelisp::new()
         .file(
             "main.cl",
-            "(import [primitives [*]])\n\
-             (defn inc [x] (add-i64 x 1))\n\
-             (defn ids [s] s)\n\
-             (defn map-go [f v i n]\n\
-             \x20 (if (eq-i64 i n) v (map-go f (vec-set v i (f (vec-get v i))) (add-i64 i 1) n)))\n\
-             (defn mapf [f v] (map-go f v 0 (vec-len v)))\n\
-             (defn main []\n\
-             \x20 (let [a (mapf inc [0 1 2])\n\
-             \x20       b (mapf ids [\"aa\" \"bb\"])]\n\
-             \x20   (primitives/pure (add-i64 (vec-get a 2) (str-len (vec-get b 0))))))\n",
+            r#"(import [primitives [*]])
+(defn inc [x] (add-i64 x 1))
+(defn ids [s] s)
+(defn map-go [f v i n]
+ (if (eq-i64 i n) (Some v)
+  (match (vec-get v i) [None None (Some x)
+   (match (vec-set v i (f x)) [None None (Some next)
+    (map-go f next (add-i64 i 1) n)])])))
+(defn mapf [f v] (map-go f v 0 (vec-len v)))
+(defn main [] (pure
+ (match (mapf inc [0 1 2]) [None -90 (Some a)
+  (match (mapf ids ["aa" "bb"]) [None -91 (Some b)
+   (match (vec-get a 2) [None -92 (Some x)
+    (match (vec-get b 0) [None -93 (Some text)
+     (add-i64 x (str-len text))])])])])))
+"#,
         )
         .run("main.cl")
         .output()

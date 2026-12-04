@@ -47,6 +47,11 @@
 ; Read the IR: after the bounds check, a load at header offset +8 fetches
 ; the refcount. A comparison with 1 forks to an in-place store or a call to
 ; the copy-on-write fallback. Uniqueness is tested at runtime.
+; The successful paths join, allocate Some, and store the updated vec inside.
+; The bad-index path releases the input vec and returns nullary None.
+; set-first therefore returns Option (Vec Int), as its signature shows.
+
+(set-first 9)
 
 
 ; 4. Reading an owned value still consumes it.

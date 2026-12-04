@@ -1,4 +1,4 @@
-; Cranelisp Ring 4D — Developer Tools & Panic Exit
+; Cranelisp Ring 4D — Developer Tools & Typed Failure
 
 (import [primitives [div-i64]])
 
@@ -19,6 +19,7 @@
 (factorial 6)
 (+ 1 2)
 
-; Division by zero reports a panic and exits the REPL.
+; Division by zero returns typed None; the next expression still runs.
 
 (div-i64 1 0)
+(+ 1 2)

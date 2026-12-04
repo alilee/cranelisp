@@ -1307,6 +1307,7 @@ stdlib_selftest_cells! {
     s124_stdlib_selftests_fn => "fn",
     s124_stdlib_selftests_io => "io",
     s124_stdlib_selftests_num => "num",
+    s126_stdlib_selftests_seq => "seq",
     s124_stdlib_selftests_testing => "testing",
     s124_stdlib_selftests_text => "text",
 }
@@ -1380,4 +1381,30 @@ fn s125_pure_identity_run_neg_no_library_ambiguity() {
         out.stdout,
         out.stderr
     );
+}
+
+// spec: stdlib/plan-stdlib.md §3.3 Division — C-STDLIB-INT-DIV (condition 39)
+// Maintenance only: reject an Int Fractional instance; Float is the control.
+#[test]
+fn s126_reference_library_refuses_int_division() {
+    let out = Cranelisp::new()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .user("(defn main [] (/ 7 2))\n")
+        .run("user.cl")
+        .output();
+    assert!(
+        !out.status.success(),
+        "Int / unexpectedly accepted: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    eprintln!("C-STDLIB-INT-DIV refusal: {}", out.stderr);
+    out.assert_stderr_contains("type error:")
+        .assert_stderr_contains("Fractional");
+    Cranelisp::new()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .stdin("(/ 7.0 2.0)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Float 3.5");
 }

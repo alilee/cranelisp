@@ -64,6 +64,7 @@ fn rc_stats_session(lines: &str) -> helpers::e2e::CrOutput {
 
 /// `allocs - deallocs` from the `[RC_STATS]` exit line on stderr.
 fn alloc_imbalance(stderr: &str) -> i64 {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))
@@ -83,11 +84,9 @@ fn alloc_imbalance(stderr: &str) -> i64 {
 /// 0) so the leak tests' deltas isolate the copy branch.
 fn mutate_branch_control_imbalance() -> i64 {
     let control = rc_stats_session(&format!(
-        "(defn spinc [:Int n :Int acc] \
-           (if (eq-i64 n 0) acc \
-             (let [v [1 2 3]] \
-               (spinc (sub-i64 n 1) (add-i64 acc (vec-get (vec-set v 0 9) 0))))))\n\
-         (spinc {ITERS} 0)\n"
+        r##"(defn spinc [:Int n :Int acc] (if (eq-i64 n 0) acc (let [v [1 2 3]] (spinc (sub-i64 n 1) (match (vec-set v 0 9) [primitives/None -90 (primitives/Some updated) (match (vec-get updated 0) [primitives/None -91 (primitives/Some x) (add-i64 acc x)])])))))
+(spinc {ITERS} 0)
+"##
     ))
     .assert_ok()
     .assert_stdout_contains(&format!(":primitives/Int {}", 9 * ITERS));
@@ -103,11 +102,9 @@ fn mutate_branch_control_imbalance() -> i64 {
 #[test]
 fn vec_set_curried_call_loop_neg_does_not_leak_source_vec() {
     let curried = rc_stats_session(&format!(
-        "(defn spin [:Int n :Int acc] \
-           (if (eq-i64 n 0) acc \
-             (let [v [1 2 3] s (vec-set v)] \
-               (spin (sub-i64 n 1) (add-i64 acc (vec-get (s 0 9) 0))))))\n\
-         (spin {ITERS} 0)\n"
+        r##"(defn spin [:Int n :Int acc] (if (eq-i64 n 0) acc (let [v [1 2 3] s (vec-set v)] (spin (sub-i64 n 1) (match (match (s 0 9) [primitives/None primitives/None (primitives/Some result_vec) (vec-get result_vec 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)])))))
+(spin {ITERS} 0)
+"##
     ))
     .assert_ok()
     // COW value semantics hold: every iteration reads back the written 9.
@@ -137,13 +134,10 @@ fn vec_set_curried_call_loop_neg_does_not_leak_source_vec() {
 #[test]
 fn vec_set_as_value_shared_source_neg_does_not_leak() {
     let hof = rc_stats_session(&format!(
-        "(defn upd [f v] (f v 0 9))\n\
-         (defn use1 [:Int n :Int acc] \
-           (if (eq-i64 n 0) acc \
-             (let [v [1 2 3] r (upd vec-set v)] \
-               (use1 (sub-i64 n 1) \
-                     (add-i64 acc (add-i64 (vec-get r 0) (vec-get v 0)))))))\n\
-         (use1 {ITERS} 0)\n"
+        r##"(defn upd [f v] (f v 0 9))
+(defn use1 [:Int n :Int acc] (if (eq-i64 n 0) acc (let [v [1 2 3] r (upd vec-set v)] (use1 (sub-i64 n 1) (add-i64 acc (match (match r [primitives/None primitives/None (primitives/Some result_vec) (vec-get result_vec 0)]) [primitives/None -91 (primitives/Some left_value) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])]))))))
+(use1 {ITERS} 0)
+"##
     ))
     .assert_ok()
     // COW correctness: r[0]=9 (updated copy) and v[0]=1 (original untouched).
@@ -173,12 +167,9 @@ fn vec_set_as_value_shared_source_neg_does_not_leak() {
 #[test]
 fn vec_set_static_site_shared_source_neg_does_not_leak() {
     let static_shared = rc_stats_session(&format!(
-        "(defn use1c [:Int n :Int acc] \
-           (if (eq-i64 n 0) acc \
-             (let [v [1 2 3] r (vec-set v 0 9)] \
-               (use1c (sub-i64 n 1) \
-                      (add-i64 acc (add-i64 (vec-get r 0) (vec-get v 0)))))))\n\
-         (use1c {ITERS} 0)\n"
+        r##"(defn use1c [:Int n :Int acc] (if (eq-i64 n 0) acc (let [v [1 2 3] r (vec-set v 0 9)] (use1c (sub-i64 n 1) (add-i64 acc (match (match r [primitives/None primitives/None (primitives/Some result_vec) (vec-get result_vec 0)]) [primitives/None -91 (primitives/Some left_value) (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (add-i64 left_value observed)])]))))))
+(use1c {ITERS} 0)
+"##
     ))
     .assert_ok()
     // COW correctness: r[0]=9 (updated copy) and v[0]=1 (original untouched).
@@ -215,12 +206,10 @@ fn vec_set_let_wrapped_in_place_return_does_not_leak() {
     // The source is not re-read, so the let-wrapped return can transfer the
     // in-place result without retaining an extra reference.
     let out = rc_stats_session(&format!(
-        "(defn f [v i x] (let [r (vec-set v i x)] r))\n\
-         (defn spin [:Int n :Int acc] \
-           (if (eq-i64 n 0) acc \
-             (let [v [1 2 3]] \
-               (spin (sub-i64 n 1) (add-i64 acc (vec-get (f v 0 9) 0))))))\n\
-         (spin {ITERS} 0)\n"
+        r##"(defn f [v i x] (let [r (vec-set v i x)] r))
+(defn spin [:Int n :Int acc] (if (eq-i64 n 0) acc (let [v [1 2 3]] (spin (sub-i64 n 1) (match (match (f v 0 9) [primitives/None primitives/None (primitives/Some result_vec) (vec-get result_vec 0)]) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)])))))
+(spin {ITERS} 0)
+"##
     ));
     let out = out
         .assert_ok()

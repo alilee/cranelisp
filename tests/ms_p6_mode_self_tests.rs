@@ -66,7 +66,8 @@ use helpers::e2e::{Cranelisp, PreludeVariant};
 //     subprocess env plumbing that unit tests are structurally blind to.
 //
 // A memory-clean program — a vec build + indexed read, balanced. → 20.
-const CLEAN_PROG: &str = "(defn main [] (primitives/pure (vec-get [10 20 30] 1)))\n";
+const CLEAN_PROG: &str = r##"(defn main [] (primitives/pure (match (vec-get [10 20 30] 1) [primitives/None -91 (primitives/Some observed) observed])))
+"##;
 
 fn run_with(prog: &str, envs: &[(&str, &str)]) -> helpers::e2e::CrOutput {
     let mut b = Cranelisp::new()

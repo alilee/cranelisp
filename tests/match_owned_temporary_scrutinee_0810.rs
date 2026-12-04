@@ -148,6 +148,7 @@ fn measure(program: &str, ownership_off: bool, link: bool) -> Measure {
         b = b.env("CRANELISP_NO_OWNERSHIP", "1");
     }
     let out = b.output();
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
     // The LAST `[RC_STATS]` line: under `--link` the compiler process and the
     // produced binary both emit one, and the produced binary's is last.
     let rc = out
@@ -316,8 +317,7 @@ fn let_bound_scrutinee_supersedes_loop_param(n: i64) -> String {
 }
 
 /// FACE B sibling — the same loop, but the caller MATCHES the returned `Gr`
-/// instead of dropping it. The freed box's tag is read back wrong, so this one
-/// does not fault at all: it exits 1 with `runtime panic: match failed`.
+/// instead of dropping it, exposing a wrong tag read from the freed box.
 fn let_bound_scrutinee_result_outer_matched(n: i64) -> String {
     format!(
         "(deftype (G a) (Gr [:a cells]))\n\
@@ -475,8 +475,7 @@ fn let_bound_scrutinee_payload_outlives_the_match_linked() {
 }
 
 // B2 — the same loop with its RESULT outer-matched instead of dropped. This cell
-// does NOT fault: it exits 1 with `runtime panic: match failed`, having read a
-// wrong tag off the freed box, and its RC balances 102/102. It is the cell that
+// exposed a wrong tag off the freed box while its RC balanced 102/102. It is the cell that
 // makes "the abort stopped" insufficient as a fix criterion — a silent wrong
 // value is the worse half of this defect, and only a VALUE assertion sees it.
 // spec: spec/06-pattern-matching.md §6.2.1 — a constructor pattern matches on the
@@ -535,8 +534,9 @@ fn let_bound_scrutinee_loop_result_still_matches_its_own_tag_linked() {
 // defect: class=uaf locus=crates/cranelisp-backend/src/compiler/match_codegen.rs::compile_var_pattern_arm — var-pattern arm consuming an owned temporary scrutinee releases it twice (0810 is the constructor-pattern sibling) found=S115 fixed=S118/22072a0c owner=/dev
 #[test]
 fn var_pattern_arm_consuming_owned_temporary_releases_it_once_linked() {
-    let program = "(defn f [] (match [7 8 9] [xs (vec-get xs 1)]))\n\
-                   (defn main [] (primitives/pure (f)))\n";
+    let program = r##"(defn f [] (match [7 8 9] [xs (match (vec-get xs 1) [primitives/None -91 (primitives/Some value) value])]))
+(defn main [] (primitives/pure (f)))
+"##;
     assert_contract("0782 var-pattern link", program, 8, false, true);
     assert_contract("0782 var-pattern link", program, 8, true, true);
 }
@@ -550,8 +550,9 @@ fn var_pattern_arm_consuming_owned_temporary_releases_it_once_linked() {
 // spec: spec/06-pattern-matching.md §6.2.4 — same requirement, binding scrutinee.
 #[test]
 fn control_var_pattern_arm_over_let_bound_scrutinee_linked() {
-    let program = "(defn f [] (let [v [7 8 9]] (match v [xs (vec-get xs 1)])))\n\
-                   (defn main [] (primitives/pure (f)))\n";
+    let program = r##"(defn f [] (let [v [7 8 9]] (match v [xs (match (vec-get xs 1) [primitives/None -91 (primitives/Some value) value])])))
+(defn main [] (primitives/pure (f)))
+"##;
     assert_contract("0782 control link", program, 8, false, true);
 }
 

@@ -41,7 +41,7 @@ run_shape s2_projection_reads '(import [primitives [*]])
 (defn walk [v :Int n :Int acc]
   (if (eq-i64 n 0) acc
     (walk v (sub-i64 n 1)
-      (add-i64 acc (add-i64 (str-len (vec-get v 0)) (vec-len v))))))
+      (add-i64 acc (add-i64 (match (vec-get v 0) [None -91 (Some s) (str-len s)]) (vec-len v))))))
 (defn main [] (primitives/pure (walk ["aa" "bbb"] 2000 0)))
 ' || fail=1
 run_shape s3_temporaries '(import [primitives [*]])
@@ -58,8 +58,8 @@ run_shape l_c2a_tco_backedge '(import [primitives [*]])
 (defn main [] (primitives/pure (spin 10000 "xy")))
 ' || fail=1
 run_shape l_d3c_suspension_borrow '(import [primitives [*]])
-(defn leaf [v :Int i] (str-len (vec-get v 0)))
-(defn mid-of [:Int lo :Int hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn leaf [v :Int i] (match (vec-get v 0) [None -91 (Some s) (str-len s)]))
+(defn mid-of [:Int lo :Int hi] (match (div-i64 (sub-i64 hi lo) 2) [None -91 (Some q) (add-i64 lo q)]))
 (defn reduce-range [v :Int lo :Int hi]
   (if (eq-i64 (sub-i64 hi lo) 1) (leaf v lo)
     (let [m (mid-of lo hi)]

@@ -466,7 +466,7 @@ fn polymorphic_higher_order_returning_adt() {
 fn vec_as_function_return_type() {
     repl_prims(
         "(defn make-vec [] [10 20 30])\n\
-         (vec-get (make-vec) 1)\n",
+         (match (vec-get (make-vec) 1) [None -91 (Some x) x])\n",
     )
     .assert_stdout_contains(":primitives/Int 20");
 }
@@ -480,7 +480,7 @@ fn vec_as_function_return_type() {
 #[test]
 fn vec_as_function_argument() {
     repl_prims(
-        "(defn sum-first-two [v] (add-i64 (vec-get v 0) (vec-get v 1)))\n\
+        "(defn sum-first-two [v] (match (vec-get v 0) [None -91 (Some a) (match (vec-get v 1) [None -92 (Some b) (add-i64 a b)])]))\n\
          (sum-first-two [3 4 5])\n",
     )
     .assert_stdout_contains(":primitives/Int 7");
@@ -2526,4 +2526,38 @@ fn s124_trait_scalar_qualified_control() {
 fn s124_trait_scalar_imported_control() {
     s124_trait_scalar_program("(import [primitives [Int]])\n(deftrait T (f [self] Int))")
         .assert_ok();
+}
+
+// spec: spec/03-types.md §3.2.6 — C-PAIR (condition 37)
+// Reject swapped fields and a single type parameter; the REPL swap pins both.
+#[test]
+fn s126_pair_heterogeneous_fields_all_modes() {
+    run_through_all_modes(
+        r#"(import [primitives [pure add-i64 str-len]])
+(defn main [] (pure (match (primitives/Pair 7 "x")
+  [(primitives/Pair a b) (add-i64 a (str-len b))])))"#,
+        PreludeVariant::None,
+    )
+    .assert_all_equal(8);
+    Cranelisp::repl_capture(
+        r#"(import [primitives [Pair]])
+(defn swap [p] (match p [(Pair a b) (Pair b a)]))
+(swap (Pair 1 "z"))
+"#,
+    )
+    .assert_ok()
+    .assert_stdout_contains("(Fn [(primitives/Pair a b)] (primitives/Pair b a))")
+    .assert_stdout_contains(":(primitives/Pair primitives/String primitives/Int) (Pair \"z\" 1)");
+}
+
+// spec: spec/03-types.md §3.2.6 — C-PAIR import negative and control
+// Reject automatic import; the same construction succeeds after explicit import.
+#[test]
+fn s126_pair_requires_import_control() {
+    Cranelisp::repl_capture("(Pair 1 \"z\")\n(import [primitives [Pair]])\n(Pair 1 \"z\")\n")
+        .assert_ok()
+        .assert_stdout_contains("undefined variable: Pair")
+        .assert_stdout_contains(
+            ":(primitives/Pair primitives/Int primitives/String) (Pair 1 \"z\")",
+        );
 }

@@ -1,43 +1,39 @@
-;; prelude.cl — Stable demo prelude for showcase scripts
-;;
-;; This is a COPY of stdlib/prelude.cl, frozen for demo stability.
-;; Demos depend on this file (via CRANELISP_LIB) so that stdlib
-;; development doesn't break showcase playback.
-;;
-;; Update this file deliberately when demos need new prelude features.
+;; Demo-local prelude fixture; showcase playback uses stdlib/prelude.cl.
+;; Keep this fixture aligned with primitive contracts and the library traits.
+
+(export [primitives [*]])
 
 (import [macros [SexpSym SexpStr SexpInt SexpFloat SexpBool SexpList SexpBracket
                  SCons SNil Sexp SList]])
 
-;; ── Core types ───────────────────────────────────────────────────────────
-
-(deftype (Option a) None (Some [:a val]))
-
 ;; ── Traits: Num ──────────────────────────────────────────────────────────
 
 (deftrait Num
-  (+ [self self] self)
-  (- [self self] self)
-  (* [self self] self)
-  (/ [self self] self))
+  (+ [a b] self)
+  (- [a b] self)
+  (* [a b] self))
+
+(deftrait Fractional
+  (/ [a b] self))
 
 (impl Num Int
   (defn + [a b] (add-i64 a b))
   (defn - [a b] (sub-i64 a b))
-  (defn * [a b] (mul-i64 a b))
-  (defn / [a b] (div-i64 a b)))
+  (defn * [a b] (mul-i64 a b)))
 
 (impl Num Float
   (defn + [a b] (add-f64 a b))
   (defn - [a b] (sub-f64 a b))
-  (defn * [a b] (mul-f64 a b))
+  (defn * [a b] (mul-f64 a b)))
+
+(impl Fractional Float
   (defn / [a b] (div-f64 a b)))
 
 ;; ── Traits: Eq ───────────────────────────────────────────────────────────
 
 (deftrait Eq
-  (= [self self] Bool)
-  (!= [self self] Bool))
+  (= [a b] Bool)
+  (!= [a b] Bool))
 
 (impl Eq Int
   (defn = [a b] (eq-i64 a b))
@@ -58,10 +54,10 @@
 ;; ── Traits: Ord ──────────────────────────────────────────────────────────
 
 (deftrait Ord
-  (< [self self] Bool)
-  (> [self self] Bool)
-  (<= [self self] Bool)
-  (>= [self self] Bool))
+  (< [a b] Bool)
+  (> [a b] Bool)
+  (<= [a b] Bool)
+  (>= [a b] Bool))
 
 (impl Ord Int
   (defn < [a b] (lt-i64 a b))
@@ -78,7 +74,7 @@
 ;; ── Traits: Display ──────────────────────────────────────────────────────
 
 (deftrait Display
-  (show [self] String))
+  (show [x] String))
 
 (impl Display Int
   (defn show [x] (int-to-string x)))

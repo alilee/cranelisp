@@ -52,7 +52,8 @@ fn primitive_mul_i64() {
 // spec: spec/appendix-a-builtins.md §A.3 — div-i64
 #[test]
 fn primitive_div_i64() {
-    repl_prims("(div-i64 20 4)\n").assert_stdout_contains(":primitives/Int 5");
+    repl_prims("(match (div-i64 20 4) [None -91 (Some q) q])\n")
+        .assert_stdout_contains(":primitives/Int 5");
 }
 
 // =============================================================================
@@ -184,7 +185,8 @@ fn primitive_vec_len() {
 // spec: spec/appendix-a-builtins.md §A.3 — vec-get
 #[test]
 fn primitive_vec_get_first() {
-    repl_prims("(vec-get [10 20 30] 0)\n").assert_stdout_contains(":primitives/Int 10");
+    repl_prims("(match (vec-get [10 20 30] 0) [None -91 (Some x) x])\n")
+        .assert_stdout_contains(":primitives/Int 10");
 }
 
 // spec: spec/appendix-a-builtins.md §A.3 — vec-push appends
@@ -196,7 +198,8 @@ fn primitive_vec_push_increases_len() {
 // spec: spec/appendix-a-builtins.md §A.3 — vec-set produces equivalent-length Vec
 #[test]
 fn primitive_vec_set_preserves_len() {
-    repl_prims("(vec-len (vec-set [1 2 3] 1 99))\n").assert_stdout_contains(":primitives/Int 3");
+    repl_prims("(match (vec-set [1 2 3] 1 99) [None -91 (Some v) (vec-len v)])\n")
+        .assert_stdout_contains(":primitives/Int 3");
 }
 
 // spec: spec/appendix-a-builtins.md §A.3 — vec-push places the new value at
@@ -205,7 +208,8 @@ fn primitive_vec_set_preserves_len() {
 // (carry: legacy/sketch_port.rs::sketch_vec_push_value)
 #[test]
 fn primitive_vec_push_value_at_last_index() {
-    repl_prims("(vec-get (vec-push [1 2 3] 99) 3)\n").assert_stdout_contains(":primitives/Int 99");
+    repl_prims("(match (vec-get (vec-push [1 2 3] 99) 3) [None -91 (Some x) x])\n")
+        .assert_stdout_contains(":primitives/Int 99");
 }
 
 // spec: spec/appendix-a-builtins.md §A.3 — vec value flows through a `let`
@@ -214,7 +218,7 @@ fn primitive_vec_push_value_at_last_index() {
 // (carry: legacy/sketch_port.rs::sketch_vec_in_let)
 #[test]
 fn primitive_vec_let_bound_then_get() {
-    repl_prims("(let [xs [10 20 30]] (vec-get xs 0))\n")
+    repl_prims("(let [xs [10 20 30]] (match (vec-get xs 0) [None -91 (Some x) x]))\n")
         .assert_stdout_contains(":primitives/Int 10");
 }
 
@@ -224,7 +228,8 @@ fn primitive_vec_let_bound_then_get() {
 // (carry: legacy/sketch_port.rs::sketch_vec_push_empty)
 #[test]
 fn primitive_vec_push_onto_empty() {
-    repl_prims("(vec-get (vec-push [] 42) 0)\n").assert_stdout_contains(":primitives/Int 42");
+    repl_prims("(match (vec-get (vec-push [] 42) 0) [None -91 (Some x) x])\n")
+        .assert_stdout_contains(":primitives/Int 42");
 }
 
 // =============================================================================
@@ -235,11 +240,11 @@ fn primitive_vec_push_onto_empty() {
 // only in `tests/legacy/ring1.rs` (now quarantined).
 // =============================================================================
 
-// spec: spec/appendix-a-builtins.md §A.3 — substring extracts [start, end)
+// spec: spec/appendix-a-builtins.md §A.3 — substring takes a starting index and length
 // (carry: legacy/ring1.rs::string_substring_basic)
 #[test]
 fn primitive_substring_basic() {
-    repl_prims("(str-len (substring \"hello world\" 6 11))\n")
+    repl_prims("(str-len (substring \"hello world\" 6 5))\n")
         .assert_stdout_contains(":primitives/Int 5");
 }
 
@@ -425,7 +430,7 @@ fn primitive_parse_int_invalid() {
 // (carry: legacy/ring1.rs::vec_set_preserves_other_elements)
 #[test]
 fn primitive_vec_set_other_positions_preserved() {
-    repl_prims("(let [v (vec-set [10 20 30] 1 99)] (add-i64 (vec-get v 0) (vec-get v 2)))\n")
+    repl_prims("(match (vec-set [10 20 30] 1 99) [None -90 (Some v) (match (vec-get v 0) [None -91 (Some a) (match (vec-get v 2) [None -92 (Some b) (add-i64 a b)])])])\n")
         .assert_stdout_contains(":primitives/Int 40");
 }
 
@@ -437,7 +442,7 @@ fn primitive_vec_set_other_positions_preserved() {
 // (carry: legacy/ring1.rs::vec_of_strings_get)
 #[test]
 fn primitive_vec_get_string_element() {
-    repl_prims("(str-len (vec-get [\"hello\" \"world\"] 0))\n")
+    repl_prims("(match (vec-get [\"hello\" \"world\"] 0) [None -91 (Some s) (str-len s)])\n")
         .assert_stdout_contains(":primitives/Int 5");
 }
 
@@ -449,7 +454,8 @@ fn primitive_vec_get_string_element() {
 // (carry: legacy/ring1.rs::vec_get_middle)
 #[test]
 fn primitive_vec_get_middle_index() {
-    repl_prims("(vec-get [10 20 30] 1)\n").assert_stdout_contains(":primitives/Int 20");
+    repl_prims("(match (vec-get [10 20 30] 1) [None -91 (Some x) x])\n")
+        .assert_stdout_contains(":primitives/Int 20");
 }
 
 // =============================================================================
@@ -466,7 +472,7 @@ fn primitive_vec_get_middle_index() {
 // (carry: legacy/ring1.rs::vec_set_last)
 #[test]
 fn primitive_vec_set_last_index() {
-    repl_prims("(vec-get (vec-set [1 2 3] 2 99) 2)\n").assert_stdout_contains(":primitives/Int 99");
+    repl_prims("(match (vec-set [1 2 3] 2 99) [None -90 (Some v) (match (vec-get v 2) [None -91 (Some x) x])])\n").assert_stdout_contains(":primitives/Int 99");
 }
 
 // spec: spec/appendix-a-builtins.md §A.3 — chained vec-push through three

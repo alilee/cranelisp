@@ -37,7 +37,7 @@ fn replacing_the_last_reference_to_a_vec_element_releases_its_contents_run() {
     measure(
         "U-11 Vec run",
         "(vec-len [[\"new\"]])",
-        "(vec-len (vec-set [[\"old\"]] 0 [\"new\"]))",
+        r##"(match (vec-set [["old"]] 0 ["new"]) [primitives/None -91 (primitives/Some observed) (vec-len observed)])"##,
         1,
         false,
     )
@@ -51,7 +51,7 @@ fn replacing_the_last_reference_to_an_adt_element_releases_its_field_run() {
     measure(
         "U-11 ADT run",
         "(vec-len [(MkB \"new\")])",
-        "(vec-len (vec-set [(MkB \"old\")] 0 (MkB \"new\")))",
+        r##"(match (vec-set [(MkB "old")] 0 (MkB "new")) [primitives/None -91 (primitives/Some observed) (vec-len observed)])"##,
         1,
         false,
     )
@@ -64,8 +64,8 @@ fn replacing_the_last_reference_to_an_adt_element_releases_its_field_run() {
 fn vec_set_as_a_value_releases_the_old_elements_contents_run() {
     measure(
         "U-11 value position run",
-        "(vec-len (ap vec-set [\"old\"] 0 \"new\"))",
-        "(vec-len (ap vec-set [[\"old\"]] 0 [\"new\"]))",
+        r##"(match (ap vec-set ["old"] 0 "new") [None -91 (Some v) (vec-len v)])"##,
+        r##"(match (ap vec-set [["old"]] 0 ["new"]) [None -91 (Some v) (vec-len v)])"##,
         1,
         false,
     )
@@ -79,7 +79,7 @@ fn replacing_the_last_reference_to_a_vec_element_releases_its_contents_link() {
     measure(
         "U-11 Vec link",
         "(vec-len [[\"new\"]])",
-        "(vec-len (vec-set [[\"old\"]] 0 [\"new\"]))",
+        r##"(match (vec-set [["old"]] 0 ["new"]) [primitives/None -91 (primitives/Some observed) (vec-len observed)])"##,
         1,
         true,
     )
@@ -92,7 +92,7 @@ fn replacing_a_flat_string_element_balances() {
     measure(
         "U-11 flat guard",
         "(vec-len [\"new\"])",
-        "(vec-len (vec-set [\"old\"] 0 \"new\"))",
+        r##"(match (vec-set ["old"] 0 "new") [primitives/None -91 (primitives/Some observed) (vec-len observed)])"##,
         1,
         false,
     )
@@ -103,8 +103,8 @@ fn replacing_a_flat_string_element_balances() {
 #[test]
 fn replacing_a_shared_vec_element_keeps_its_contents_live() {
     measure("U-11 shared-old Vec guard",
-        "(let [old [\"old\"] v [[\"new\"]]] (add-i64 (vec-len v) (str-len (vec-get old 0))))",
-        "(let [old [\"old\"] v (vec-set [old] 0 [\"new\"]) ] (add-i64 (vec-len v) (str-len (vec-get old 0))))", 4, false)
+        r##"(let [old ["old"] v [["new"]]] (add-i64 (vec-len v) (match (vec-get old 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))"##,
+        r##"(let [old ["old"]] (match (vec-set [old] 0 ["new"]) [None -90 (Some v) (match (vec-get old 0) [None -91 (Some text) (add-i64 (vec-len v) (str-len text))])]))"##, 4, false)
         .assert_balanced("a shared old Vec survives replacement and is later released");
 }
 
@@ -113,7 +113,7 @@ fn replacing_a_shared_vec_element_keeps_its_contents_live() {
 fn replacing_a_shared_adt_element_keeps_its_field_live() {
     measure("U-11 shared-old ADT guard",
         "(let [old (MkB \"old\") v [(MkB \"new\")]] (add-i64 (vec-len v) (match old [(MkB s) (str-len s)])))",
-        "(let [old (MkB \"old\") v (vec-set [old] 0 (MkB \"new\"))] (add-i64 (vec-len v) (match old [(MkB s) (str-len s)])))", 4, false)
+        "(let [old (MkB \"old\")] (match (vec-set [old] 0 (MkB \"new\")) [None -91 (Some v) (add-i64 (vec-len v) (match old [(MkB s) (str-len s)]))]))", 4, false)
         .assert_balanced("a shared old ADT survives replacement and is later released");
 }
 
@@ -124,7 +124,7 @@ fn replacing_the_last_reference_to_a_vec_element_releases_its_contents_moves_off
     let m = MarginalPair::new(
         "U-17 Vec moves off",
         child("(vec-len [[\"new\"]])", false).env("CRANELISP_NO_OWNERSHIP", "1"),
-        child("(vec-len (vec-set [[\"old\"]] 0 [\"new\"]))", false)
+        child(r##"(match (vec-set [["old"]] 0 ["new"]) [primitives/None -91 (primitives/Some observed) (vec-len observed)])"##, false)
             .env("CRANELISP_NO_OWNERSHIP", "1"),
     )
     .measure();

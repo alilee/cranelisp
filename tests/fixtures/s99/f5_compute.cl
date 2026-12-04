@@ -36,8 +36,8 @@
 ;; (heavy but bounded), so it does NOT reuse the F1/F2/F3 COPIES=256 synth knob.
 (defn leaves [] 64)   ;;S99-KNOB-LEAVES  tree width (leaf count = # coarse strands)
 
-(defn rem-i64 [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rem-i64 [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [None -91 (Some q) (add-i64 lo q)]))
 
 ;; Naive recursive fib — heavy PURE compute (no alloc, no shared state). Its own
 ;; two recursive apply-args also auto-spark under the syntactic filter (the

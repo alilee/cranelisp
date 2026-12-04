@@ -74,3 +74,7 @@ cpu-perf = { max-threads = 1 }
 filter = 'test(/^(lenient_vec_map_reduce_parallelizes|lenient_vec_map_reduce_prior_binding_stays_serial|apply_arg_single_expensive_stays_serial|apply_arg_par_map_parallelizes|budget_naive_fib_floor_not_slower_than_serial|budget_three_regime_result_equivalence)$/)'
 test-group = 'cpu-perf'
 threads-required = 'num-cpus'
+
+[[profile.default.overrides]]
+filter = 'package(cranelisp) & kind(lib)'
+slow-timeout = { period = "5s", terminate-after = 2 }

@@ -37,7 +37,8 @@
 
 ; Search by TYPE SIGNATURE. Give /search a type shape and it finds every
 ; importable symbol of that shape, up to renaming of type variables. Here:
-; every reachable unary Int -> Int function, across two modules.
+; every reachable unary Int -> Int function, across num.bits, num.int,
+; and primitives.
 
 /search (Fn [primitives/Int] primitives/Int)
 

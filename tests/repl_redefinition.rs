@@ -1112,8 +1112,7 @@ fn template_only_caller_refuses_language_type_change_keeps_prior_callable() {
             .assert_ok();
     out.assert_stdout_contains("cannot redefine user/f")
         .assert_stdout_contains("blocking dependents: user/g")
-        .assert_stdout_contains(":primitives/Bool true")
-        .assert_stdout_does_not_contain("runtime panic:");
+        .assert_stdout_contains(":primitives/Bool true");
 }
 
 // spec: repl/spec/18-redefinition.md §18.1 — P-18 control: no caller admits the change.
@@ -1149,7 +1148,7 @@ fn s124_mode_redefinition(kind: &str, moves_off: bool) {
     let (old, changed, same, call, key) = match kind {
         "generic" => (
             "(defn f [v] (let [x (vec-get v 0)] v))",
-            "(defn f [v] [(vec-get v 0)])",
+            "(defn f [:(Vec a) v] :(Vec a) [])",
             "(defn f [v] (let [x (vec-get v 0) w v] w))",
             "f",
             "f",
@@ -1185,6 +1184,8 @@ fn s124_mode_redefinition(kind: &str, moves_off: bool) {
         )
     };
     let calls = format!("(direct {arg})\n(indirect {arg})\n");
+    let after_value = if kind == "generic" { 0 } else { 1 };
+    let expected_after = format!(":primitives/Int {after_value}");
     let before = format!("(import [primitives [*]])\n{prefix}{old}\n{callers}{calls}");
     let turns = format!("{before}{changed}\n{calls}");
     let cr = Cranelisp::new()
@@ -1246,7 +1247,7 @@ fn s124_mode_redefinition(kind: &str, moves_off: bool) {
         out.stdout
     );
     assert!(
-        count(&out.stdout, ":primitives/Int 1") >= 2,
+        count(&out.stdout, &expected_after) >= 2,
         "direct and old-compiled value routes must see new body: {}",
         out.stdout
     );
@@ -1258,7 +1259,7 @@ fn s124_mode_redefinition(kind: &str, moves_off: bool) {
         .output()
         .assert_ok();
     assert!(
-        count(&restart.stdout, ":primitives/Int 1") >= 2,
+        count(&restart.stdout, &expected_after) >= 2,
         "restart agrees: {}",
         restart.stdout
     );

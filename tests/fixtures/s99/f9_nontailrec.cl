@@ -19,8 +19,8 @@
 
 (defn extent [] 2000000)   ;;S99-KNOB-EXTENT  D&C leaf range (≈ construction count)
 
-(defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rmod [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [None -91 (Some q) (add-i64 lo q)]))
 
 (deftype P (A [:Int x :Int y]) (B [:Int x :Int y]))
 

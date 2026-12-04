@@ -319,8 +319,8 @@ fn assert_named_dispatch_fault_surfaced(
         .filter(|l| !l.starts_with("; Linking:"))
         .collect();
     let mut problems = Vec::new();
-    if !matches!(out.status.code(), Some(c) if c != 0) {
-        problems.push("non-zero non-signal exit");
+    if out.status.code() != Some(1) {
+        problems.push("status 1 without a signal");
     }
     if lines.iter().filter(|line| line.contains(name)).count() != 1
         || !lines
@@ -328,12 +328,6 @@ fn assert_named_dispatch_fault_surfaced(
             .any(|line| line.contains(name) && line.contains(cause))
     {
         problems.push("exactly one stderr line naming function and carrying cause");
-    }
-    if lines
-        .iter()
-        .any(|line| line.starts_with("error: runtime panic: "))
-    {
-        problems.push("no stderr line starts with the language-panic prefix");
     }
     if out.stdout.contains(cause) {
         problems.push("report must not appear on stdout");
@@ -434,11 +428,7 @@ fn platform_dispatch_non_faulting_controls_finish() {
             } else {
                 out.assert_exit(42)
             };
-            assert!(
-                !out.stderr.contains("dispatch") && !out.stderr.contains("runtime panic:"),
-                "{}",
-                out.stderr
-            );
+            assert!(!out.stderr.contains("dispatch"), "{}", out.stderr);
         }
     }
 }

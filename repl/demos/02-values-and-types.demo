@@ -8,7 +8,7 @@
 true
 "cranelisp"
 
-; Operators are trait methods shared across types — one + for Int and Float:
+; The prelude defines operators as trait methods — one + for Int and Float:
 
 /sig +
 (+ 1 2)

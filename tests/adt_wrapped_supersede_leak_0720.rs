@@ -39,10 +39,16 @@ use helpers::e2e::{Cranelisp, PreludeVariant};
 // old one), and the base reads `cells[0]` (forcing the chain observable).
 fn adt_wrapped_loop(n: usize) -> String {
     format!(
-        "(deftype (G2 a) (Gr [:a cells]))\n\
-         (defn set0 [g m] (match g [(Gr cells) (Gr (vec-set cells 0 m))]))\n\
-         (defn go [g m] (if (eq-i64 m 0) (match g [(Gr cells) (vec-get cells 0)]) (go (set0 g m) (add-i64 m -1))))\n\
-         (defn main [] (primitives/pure (go (Gr [5 5]) {n})))\n"
+        r##"(deftype (G2 a) (Gr [:a cells]))
+(defn set0 [g m]
+  (match g [(Gr cells) (match (vec-set cells 0 m)
+    [None None (Some updated) (Some (Gr updated))])]))
+(defn go [g m]
+  (if (eq-i64 m 0)
+    (match g [(Gr cells) (match (vec-get cells 0) [None -91 (Some x) x])])
+    (match (set0 g m) [None -92 (Some next) (go next (sub-i64 m 1))])))
+(defn main [] (primitives/pure (go (Gr [5 5]) {n})))
+"##
     )
 }
 
@@ -57,6 +63,13 @@ fn rc_alloc_dealloc(src: &str, ownership_off: bool) -> (i64, i64) {
         b = b.env("CRANELISP_NO_OWNERSHIP", "1");
     }
     let out = b.output();
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "loop must return its final update: {}",
+        out.stderr
+    );
     let line = out
         .stderr
         .lines()
@@ -124,9 +137,12 @@ fn adt_wrapped_supersede_residue_does_not_scale_with_n() {
 // the tail jump (the W4 MS-P8 fix).
 #[test]
 fn bare_vec_supersede_loop_balances_green() {
-    let bare = "(defn set0 [cells m] (vec-set cells 0 m))\n\
-         (defn go [cells m] (if (eq-i64 m 0) (vec-get cells 0) (go (set0 cells m) (add-i64 m -1))))\n\
-         (defn main [] (primitives/pure (go [5 5] 200)))\n";
+    let bare = r##"(defn set0 [cells m] (vec-set cells 0 m))
+(defn go [cells m]
+  (if (eq-i64 m 0) (match (vec-get cells 0) [None -91 (Some x) x])
+    (match (set0 cells m) [None -92 (Some next) (go next (sub-i64 m 1))])))
+(defn main [] (primitives/pure (go [5 5] 200)))
+"##;
     for ownership_off in [false, true] {
         let (allocs, deallocs) = rc_alloc_dealloc(bare, ownership_off);
         assert_eq!(

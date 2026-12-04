@@ -30,20 +30,21 @@ use helpers::marginal::{Child, Marginal, MarginalPair};
 
 fn program(keep: &str) -> String {
     format!(
-        "(import [primitives [Pair Some None pure str-concat add-i64 eq-i64 vec-len \
-                              vec-get vec-push]])\n\
-         (defn t [] (if true None (Some \"x\")))\n\
-         (defn run-one [pair] (match pair [(Pair name run) name]))\n\
-         (defn sel [pairs keep i lines]\n\
-           (if (eq-i64 i (vec-len pairs))\n\
-               lines\n\
-               (let [pair (vec-get pairs i)]\n\
-                 (sel pairs keep (add-i64 i 1)\n\
-                   (if keep (vec-push lines (run-one pair)) lines)))))\n\
-         (defn main []\n\
-           (let [pairs [(Pair (str-concat \"a\" \"b\") t)]\n\
-                 out (sel pairs {keep} 0 [])]\n\
-             (primitives/pure (vec-len out))))\n"
+        r##"(import [primitives [Pair Some None pure str-concat add-i64 eq-i64 vec-len vec-get vec-push]])
+(defn t [] (if true None (Some "x")))
+(defn run-one [pair] (match pair [(Pair name run) name]))
+(defn sel [pairs keep i lines]
+  (if (eq-i64 i (vec-len pairs)) (Some lines)
+    (let [option (vec-get pairs i)]
+      (match option [None None (Some found)
+        (let [pair found]
+          (sel pairs keep (add-i64 i 1)
+            (if keep (vec-push lines (run-one pair)) lines)))]) )))
+(defn main []
+(let [pairs [(Pair (str-concat "a" "b") t)]
+out (sel pairs {keep} 0 [])]
+(primitives/pure (match out [None -91 (Some selected) (vec-len selected)]))))
+"##
     )
 }
 
@@ -165,18 +166,20 @@ fn param_forwarded_bare_through_an_if_tail_argument_balances() {
 /// never forwarded bare while `pair` stays unused on the taken branch.
 fn d2(keep: &str) -> Child {
     armed(&format!(
-        "(defn t [] (if true None (Some \"x\")))\n\
-         (defn run-one [pair] (match pair [(Pair name run) name]))\n\
-         (defn sel [pairs keep i lines]\n\
-           (if (eq-i64 i (vec-len pairs))\n\
-               lines\n\
-               (let [pair (vec-get pairs i)]\n\
-                 (sel pairs keep (add-i64 i 1)\n\
-                   (if keep (vec-push lines (run-one pair)) (vec-push [] \"y\"))))))\n\
-         (defn main []\n\
-           (let [pairs [(Pair (str-concat \"a\" \"b\") t)]\n\
-                 out (sel pairs {keep} 0 [])]\n\
-             (primitives/pure (vec-len out))))\n"
+        r##"(defn t [] (if true None (Some "x")))
+(defn run-one [pair] (match pair [(Pair name run) name]))
+(defn sel [pairs keep i lines]
+  (if (eq-i64 i (vec-len pairs)) (Some lines)
+    (let [option (vec-get pairs i)]
+      (match option [None None (Some found)
+        (let [pair found]
+          (sel pairs keep (add-i64 i 1)
+            (if keep (vec-push lines (run-one pair)) (vec-push [] "y"))))]) )))
+(defn main []
+(let [pairs [(Pair (str-concat "a" "b") t)]
+out (sel pairs {keep} 0 [])]
+(primitives/pure (match out [None -91 (Some selected) (vec-len selected)]))))
+"##
     ))
 }
 
@@ -408,7 +411,7 @@ fn build_loop(steps: i64) -> Child {
            (if (eq-i64 i n) v (build (vec-push v i) (add-i64 i 1) n)))\n\
          (defn main []\n\
            (let [out (build (vec-push (vec-push [] 7) 7) 0 {steps})]\n\
-             (primitives/pure (add-i64 (vec-len out) (vec-get out (add-i64 (vec-len out) -1))))))\n"
+             (primitives/pure (match (vec-get out (add-i64 (vec-len out) -1)) [primitives/None -91 (primitives/Some x) (add-i64 (vec-len out) x)]))))\n"
     ))
 }
 

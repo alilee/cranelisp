@@ -31,7 +31,7 @@
 #[path = "helpers/mod.rs"]
 mod helpers;
 
-use helpers::e2e::{Cranelisp, PreludeVariant, REPL_IO_NOTICE, repl_output_lines};
+use helpers::e2e::{repl_output_lines, Cranelisp, PreludeVariant, REPL_IO_NOTICE};
 
 // Test-authoring shortcuts: `Cranelisp::repl_capture(lines)` for bare REPL,
 // `Cranelisp::repl_prims_capture(lines)` for REPL with PrimitivesOnly prelude.
@@ -2408,6 +2408,594 @@ fn clif_user_fn_shows_cranelift_ir() {
     );
 }
 
+// spec: repl/spec/03-slash-commands.md §3.1 — /clif shows the current compile.
+#[test]
+fn s126_clif_single_definition_control() {
+    repl("(defn f [] 29)\n(f)\n/clif f\n")
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 29")
+        .assert_stdout_contains("iconst.i64 29")
+        .assert_stdout_does_not_contain("iconst.i64 17");
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1 — /clif shows the new compile after redefinition.
+#[test]
+fn s126_clif_redefinition_neg_no_superseded_body() {
+    repl("(defn f [] 17)\n(f)\n(defn f [] 29)\n(f)\n/clif f\n")
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 29")
+        .assert_stdout_contains("iconst.i64 29")
+        .assert_stdout_does_not_contain("iconst.i64 17");
+}
+
+fn s126_command_responses(out: &helpers::e2e::CrOutput, count: usize) -> Vec<String> {
+    let prompt = regex::Regex::new(r"\d+\+\d+ms; \w+> ").unwrap();
+    let mut turns: Vec<_> = prompt
+        .split(&out.stdout)
+        .skip(1)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(turns.pop().unwrap().trim(), "", "final REPL prompt");
+    assert!(
+        turns.len() >= count,
+        "missing command responses: {}",
+        out.stdout
+    );
+    turns.split_off(turns.len() - count)
+}
+
+fn s126_info_size(response: &str) -> usize {
+    let size = regex::Regex::new(r"\b(\d+) bytes\b").unwrap();
+    let matches: Vec<_> = size.captures_iter(response).collect();
+    assert_eq!(matches.len(), 1, "one code size expected: {response}");
+    matches[0][1].parse().unwrap()
+}
+
+fn s126_instruction_lines(response: &str) -> Vec<&str> {
+    response
+        .lines()
+        .filter(|line| line.trim_start().starts_with("0x"))
+        .collect()
+}
+
+fn s126_per_function_introspection(single: bool) {
+    let aa = "(defn aa [:primitives/Int n] (primitives/add-i64 n 1))\n";
+    let bb = "(defn bb [:primitives/Int n] (primitives/mul-i64 n 7))\n";
+    let names: &[&str] = if single { &["aa"] } else { &["aa", "bb"] };
+    let commands: String = ["clif", "info", "disasm"]
+        .iter()
+        .flat_map(|command| names.iter().map(move |name| format!("/{command} {name}\n")))
+        .collect();
+    let reference = Cranelisp::new()
+        .cli_flag("--no-cache")
+        .stdin(&format!("{aa}{bb}/info aa\n/info bb\n"))
+        .output()
+        .assert_ok();
+    let reference = s126_command_responses(&reference, 2);
+    let module = if single { "one" } else { "two" };
+    let source = if single {
+        aa.to_owned()
+    } else {
+        format!("{aa}{bb}")
+    };
+    let out = Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file(&format!("{module}.cl"), &source)
+        .stdin(&format!(
+            "(import [{module} [{}]])\n(aa 1)\n/mod {module}\n{commands}",
+            names.join(" ")
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 2");
+    let responses = s126_command_responses(&out, names.len() * 3);
+    let mut failures = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let headers: Vec<_> = responses[i]
+            .lines()
+            .filter(|line| line.starts_with("function "))
+            .collect();
+        if headers.len() != 1 || !headers[0].starts_with(&format!("function %{name}(")) {
+            failures.push(format!(
+                "/clif {name}: expected one function named {name}; got {headers:?}"
+            ));
+        }
+        let size = s126_info_size(&responses[names.len() + i]);
+        let expected = s126_info_size(&reference[i]);
+        if size != expected {
+            failures.push(format!(
+                "/info {name}: expected {expected} bytes (separate REPL turn), got {size}"
+            ));
+        }
+        let instructions = s126_instruction_lines(&responses[2 * names.len() + i]);
+        let returns = instructions
+            .iter()
+            .filter(|line| line.split_whitespace().any(|word| word == "ret"))
+            .count();
+        if returns != 1 {
+            failures.push(format!(
+                "/disasm {name}: expected exactly one ret, got {returns}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "C-INTRO-PER-FN:\n{}",
+        failures.join("\n")
+    );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1, §3.6 — C-INTRO-PER-FN, condition 45.
+// defect: class=aggregate-as-member locus=src/worker.rs::record_compiled_artifacts found=S126 owner=/dev
+#[test]
+fn s126_intro_per_fn_neg_no_batch_aggregate() {
+    s126_per_function_introspection(false);
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1, §3.6 — C-INTRO-PER-FN, condition 45 single-function file control.
+#[test]
+fn s126_intro_per_fn_single_function_control() {
+    s126_per_function_introspection(true);
+}
+
+fn s126_qualified_disasm_fixture() -> Cranelisp {
+    Cranelisp::new().cli_flag("--no-cache").file(
+        "one.cl",
+        "(defn aa [:primitives/Int n] (primitives/add-i64 n 1))\n",
+    )
+}
+
+const S126_DISASM_SETUP: &str =
+    "(import [one []])\n(one/aa 1)\n(defn aa [:primitives/Int n] (primitives/mul-i64 n 9))\n";
+
+// spec: repl/spec/03-slash-commands.md §3.10, §3.1 — C-DISASM-QUALIFIED, condition 46.
+// defect: class=wrong-scope-lookup locus=src/repl/commands.rs::handle_disasm found=S126 owner=/dev
+#[test]
+fn s126_disasm_qualified_neg_no_wrong_scope() {
+    let out = s126_qualified_disasm_fixture()
+        .stdin(&format!(
+            "{S126_DISASM_SETUP}/disasm one/aa\n/disasm user/aa\n/disasm aa\n/mod one\n/disasm aa\n"
+        ))
+        .output()
+        .assert_ok();
+    let responses = s126_command_responses(&out, 5);
+    let one = s126_instruction_lines(&responses[4]);
+    let user = s126_instruction_lines(&responses[2]);
+    assert!(
+        !one.is_empty() && !user.is_empty(),
+        "bare disassembly controls: {}",
+        out.stdout
+    );
+    assert_ne!(
+        one, user,
+        "different live functions must discriminate wrong scope"
+    );
+    let mut failures = Vec::new();
+    for (index, name, expected) in [(0, "one/aa", one), (1, "user/aa", user)] {
+        let actual = s126_instruction_lines(&responses[index]);
+        if actual != expected {
+            failures.push(format!("/disasm {name}: expected live bare-name instruction lines {expected:?}, got {actual:?}; response: {}", responses[index].trim()));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "C-DISASM-QUALIFIED:\n{}",
+        failures.join("\n")
+    );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10, §3.1 — C-DISASM-QUALIFIED, condition 46 bare disasm and qualified CLIF controls.
+#[test]
+fn s126_disasm_qualified_bare_and_clif_controls() {
+    let out = s126_qualified_disasm_fixture()
+        .stdin(&format!("{S126_DISASM_SETUP}/disasm aa\n/clif one/aa\n"))
+        .output()
+        .assert_ok();
+    let responses = s126_command_responses(&out, 2);
+    let instructions = s126_instruction_lines(&responses[0]);
+    assert!(
+        !instructions.is_empty(),
+        "bare /disasm aa: {}",
+        responses[0]
+    );
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|line| line.split_whitespace().any(|word| word == "ret"))
+            .count(),
+        1
+    );
+    let headers: Vec<_> = responses[1]
+        .lines()
+        .filter(|line| line.starts_with("function "))
+        .collect();
+    assert_eq!(headers.len(), 1, "qualified /clif one/aa: {}", responses[1]);
+    assert!(headers[0].starts_with("function %aa("), "{}", headers[0]);
+}
+
+const S126_BODY_PRELUDE: &str = "(export [primitives [Int Float]])\n";
+const S126_OVERLOAD: &str = "(defn f ([:Int n] n) ([:Int a :Int b] (primitives/add-i64 a b)))\n";
+
+fn s126_body_fixture() -> Cranelisp {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .prelude(S126_BODY_PRELUDE)
+}
+
+fn s126_assert_no_code(response: &str) {
+    assert!(response.contains("Error:"), "expected refusal: {response}");
+    assert!(
+        !response.contains("function %"),
+        "refusal emitted CLIF: {response}"
+    );
+    assert!(
+        s126_instruction_lines(response).is_empty(),
+        "refusal emitted native code: {response}"
+    );
+}
+
+fn s126_assert_body_list(response: &str, command: &str, name: &str, types: &[&str]) {
+    s126_assert_no_code(response);
+    let lines: Vec<_> = response
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(command))
+        .collect();
+    assert_eq!(lines.len(), types.len(), "body list: {response}");
+    for ty in types {
+        let pasteable = format!("{command} :{ty} {name}");
+        assert!(
+            lines.contains(&pasteable.as_str()),
+            "missing {pasteable}: {response}"
+        );
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — body comparisons ignore unexecuted inline literals.
+#[test]
+fn s126_native_ops_neg_inline_address_decoded_as_instruction() {
+    let first = "0x10000000: ldr x4, #0x10000008\n\
+                 0x10000004: b #0x10000010\n\
+                 0x10000008: str x0, [x0, #0x3ae0]\n\
+                 0x1000000c: .byte 0x00, 0x00, 0x00, 0x00\n\
+                 0x10000010: blr x4\n\
+                 0x10000014: ret\n";
+    let second = first.replace("#0x3ae0", "#0x3e00");
+    let expected = vec!["ldr x4, #<address>", "b #<address>", "blr x4", "ret"];
+    assert_eq!(s126_native_ops(first), expected);
+    assert_eq!(s126_native_ops(&second), expected);
+    let missing_call = second.replace("0x10000010: blr x4\n", "");
+    assert_ne!(s126_native_ops(&missing_call), s126_native_ops(first));
+}
+
+fn s126_assert_native_body(actual: &str, expected: &[String]) {
+    assert_eq!(s126_native_ops(actual), expected, "selected native body");
+}
+
+fn s126_native_ops(response: &str) -> Vec<String> {
+    let instructions = s126_instruction_lines(response);
+    assert!(!instructions.is_empty(), "expected native code: {response}");
+    // Relocated addresses and inline literal bytes differ between compilations.
+    let address = regex::Regex::new(r"0x[0-9a-fA-F]{8,}").unwrap();
+    let mut skip_until = 0;
+    instructions
+        .iter()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pc = u64::from_str_radix(
+                words
+                    .next()
+                    .unwrap()
+                    .trim_end_matches(':')
+                    .trim_start_matches("0x"),
+                16,
+            )
+            .expect("instruction address");
+            if pc < skip_until {
+                return None;
+            }
+            let op = line
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ");
+            // A forward unconditional branch skips literal data even when it
+            // decodes successfully. Retain the branch and its target's code.
+            let mut operands = op.split_whitespace();
+            if matches!(operands.next(), Some("b" | "jmp")) {
+                if let Some(target) = operands.next().and_then(|word| {
+                    u64::from_str_radix(word.trim_start_matches('#').trim_start_matches("0x"), 16)
+                        .ok()
+                }) {
+                    if target > pc {
+                        skip_until = target;
+                    }
+                }
+            }
+            if op.starts_with(".byte ") {
+                return None;
+            }
+            Some(address.replace_all(&op, "<address>").into_owned())
+        })
+        .collect()
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — overload lists are pasteable; qualifiers select the body, not merely its label.
+#[test]
+fn s126_body_selection_overloads_neg_no_implicit_arm() {
+    for command in ["/clif", "/disasm"] {
+        let out = s126_body_fixture().stdin(&format!(
+            "{S126_OVERLOAD}(defn unary [:Int n] n)\n(defn binary [:Int a :Int b] (primitives/add-i64 a b))\n\
+             {command} f\n{command} :(Fn [primitives/Int] primitives/Int) f\n\
+             {command} :(Fn [primitives/Int primitives/Int] primitives/Int) f\n\
+             {command} :(Fn [Int Int] Int) user/f\n{command} unary\n{command} binary\n"
+        )).output().assert_ok();
+        let r = s126_command_responses(&out, 6);
+        s126_assert_body_list(
+            &r[0],
+            command,
+            "f",
+            &[
+                "(Fn [primitives/Int] primitives/Int)",
+                "(Fn [primitives/Int primitives/Int] primitives/Int)",
+            ],
+        );
+        if command == "/clif" {
+            for i in [1, 2, 3, 4, 5] {
+                assert_eq!(r[i].matches("function %").count(), 1, "{}", r[i]);
+            }
+            assert!(!r[1].contains("iadd"), "{}", r[1]);
+            for i in [2, 3, 5] {
+                assert!(r[i].contains("iadd"), "{}", r[i]);
+            }
+            assert!(!r[4].contains("iadd"), "{}", r[4]);
+        } else {
+            let unary = s126_native_ops(&r[4]);
+            let binary = s126_native_ops(&r[5]);
+            assert_ne!(unary, binary, "controls must distinguish overload arms");
+            assert_eq!(s126_native_ops(&r[1]), unary);
+            assert_eq!(s126_native_ops(&r[2]), binary);
+            assert_eq!(s126_native_ops(&r[3]), binary);
+        }
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — session-compiled generic instances list and select by concrete type.
+#[test]
+fn s126_body_selection_generic_instances_neg_no_arbitrary_instance() {
+    for command in ["/clif", "/disasm"] {
+        let out = s126_body_fixture().stdin(&format!(
+            "(defn idt [x y] y)\n(idt 1 2)\n(idt \"heap\" 3)\n\
+             (defn int-id [:Int x :Int y] y)\n(defn heap-id [:primitives/String x :Int y] y)\n\
+             {command} idt\n{command} :(Fn [Int Int] Int) idt\n\
+             {command} :(Fn [primitives/String primitives/Int] primitives/Int) idt\n\
+             {command} :(Fn [primitives/String Int] Int) user/idt\n{command} int-id\n{command} heap-id\n"
+        )).output().assert_ok().assert_stdout_contains(":primitives/Int 2")
+            .assert_stdout_contains(":primitives/Int 3");
+        let r = s126_command_responses(&out, 6);
+        s126_assert_body_list(
+            &r[0],
+            command,
+            "idt",
+            &[
+                "(Fn [primitives/Int primitives/Int] primitives/Int)",
+                "(Fn [primitives/String primitives/Int] primitives/Int)",
+            ],
+        );
+        if command == "/clif" {
+            for (i, ty) in [
+                (
+                    1,
+                    "(user/idt [primitives/Int primitives/Int] primitives/Int)",
+                ),
+                (
+                    2,
+                    "(user/idt [primitives/String primitives/Int] primitives/Int)",
+                ),
+                (
+                    3,
+                    "(user/idt [primitives/String primitives/Int] primitives/Int)",
+                ),
+            ] {
+                let headers: Vec<_> = r[i]
+                    .lines()
+                    .filter(|line| line.starts_with("function %"))
+                    .collect();
+                assert_eq!(headers.len(), 1, "{}", r[i]);
+                assert!(headers[0].contains(ty), "{}", r[i]);
+            }
+            for i in [1, 4] {
+                assert!(
+                    !r[i].contains("call "),
+                    "scalar control must need no release: {}",
+                    r[i]
+                );
+            }
+            for i in [2, 3, 5] {
+                assert!(
+                    r[i].contains("call "),
+                    "heap body must release its unused argument: {}",
+                    r[i]
+                );
+            }
+        } else {
+            let int = s126_native_ops(&r[4]);
+            let heap = s126_native_ops(&r[5]);
+            assert_ne!(
+                int, heap,
+                "heap argument release must distinguish the controls"
+            );
+            // Plant an arbitrary scalar-instance response where the heap
+            // instance was requested; the same comparison must reject it.
+            assert!(std::panic::catch_unwind(|| s126_assert_native_body(&r[4], &heap)).is_err());
+            s126_assert_native_body(&r[1], &int);
+            s126_assert_native_body(&r[2], &heap);
+            s126_assert_native_body(&r[3], &heap);
+        }
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — unmatched and non-concrete qualifiers refuse rather than falling back.
+#[test]
+fn s126_body_selection_neg_unmatched_and_nonconcrete_types() {
+    for command in ["/clif", "/disasm"] {
+        let out = s126_body_fixture()
+            .stdin(&format!(
+                "{S126_OVERLOAD}{command} :(Fn [Float] Float) f\n\
+             {command} :(Fn [a] a) f\n{command} :(Fn [Int Int] Int) f\n"
+            ))
+            .output()
+            .assert_ok();
+        let r = s126_command_responses(&out, 3);
+        assert!(
+            r[0].contains("no single compiled body of that type"),
+            "{}",
+            r[0]
+        );
+        s126_assert_body_list(
+            &r[0],
+            command,
+            "f",
+            &[
+                "(Fn [primitives/Int] primitives/Int)",
+                "(Fn [primitives/Int primitives/Int] primitives/Int)",
+            ],
+        );
+        s126_assert_no_code(&r[1]);
+        assert!(r[1].contains("does not name a concrete type"), "{}", r[1]);
+        if command == "/clif" {
+            assert!(r[2].contains("iadd"), "{}", r[2]);
+        } else {
+            s126_native_ops(&r[2]);
+        }
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — macros, uninstantiated generics and primitives explain why they have no body.
+#[test]
+fn s126_body_selection_neg_noncompiled_kinds() {
+    for command in ["/clif", "/disasm"] {
+        let out = s126_body_fixture()
+            .stdin(&format!(
+                "(defmacro mm [x] x)\n(mm 4)\n(primitives/add-i64 2 3)\n(defn idt [x] x)\n\
+             {command} mm\n{command} idt\n{command} primitives/add-i64\n\
+             (idt 1)\n{command} idt\n"
+            ))
+            .output()
+            .assert_ok()
+            .assert_stdout_contains(":primitives/Int 4")
+            .assert_stdout_contains(":primitives/Int 5");
+        let r = s126_command_responses(&out, 5);
+        for i in 0..3 {
+            s126_assert_no_code(&r[i]);
+        }
+        assert!(
+            r[0].contains("macro") && r[0].contains("expands"),
+            "{}",
+            r[0]
+        );
+        assert!(
+            r[1].contains("generic")
+                && r[1].contains("no instance")
+                && r[1].contains("compiled this session"),
+            "{}",
+            r[1]
+        );
+        assert!(
+            r[2].contains("primitive") && r[2].contains("no compiled body"),
+            "{}",
+            r[2]
+        );
+        if command == "/clif" {
+            assert!(r[4].contains("function %"), "{}", r[4]);
+        } else {
+            s126_native_ops(&r[4]);
+        }
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — a qualifier selects across definitions imported under one bare spelling.
+#[test]
+fn s126_body_selection_imports_neg_no_first_module_winner() {
+    for command in ["/clif", "/disasm"] {
+        let out = s126_body_fixture()
+            .file("one.cl", "(defn f [:Int n] n)\n")
+            .file(
+                "two.cl",
+                "(defn f [:Int a :Int b] (primitives/add-i64 a b))\n",
+            )
+            .stdin(&format!(
+                "(import [one [f]])\n(import [two [f]])\n\
+                 {command} f\n{command} :(Fn [Int] Int) f\n\
+                 {command} :(Fn [Int Int] Int) f\n{command} one/f\n{command} two/f\n"
+            ))
+            .output()
+            .assert_ok();
+        let r = s126_command_responses(&out, 5);
+        s126_assert_body_list(
+            &r[0],
+            command,
+            "f",
+            &[
+                "(Fn [primitives/Int] primitives/Int)",
+                "(Fn [primitives/Int primitives/Int] primitives/Int)",
+            ],
+        );
+        if command == "/clif" {
+            for i in [1, 3] {
+                assert!(
+                    r[i].contains("function %") && !r[i].contains("iadd"),
+                    "{}",
+                    r[i]
+                );
+            }
+            for i in [2, 4] {
+                assert!(r[i].contains("iadd"), "{}", r[i]);
+            }
+        } else {
+            let one = s126_native_ops(&r[3]);
+            let two = s126_native_ops(&r[4]);
+            assert_ne!(one, two);
+            assert_eq!(s126_native_ops(&r[1]), one);
+            assert_eq!(s126_native_ops(&r[2]), two);
+        }
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — restored object code refuses inspection until /mod recompiles it.
+#[test]
+fn s126_body_selection_cache_neg_no_unrecorded_code_then_mod_recompiles() {
+    let cold = Cranelisp::new()
+        .prelude(S126_BODY_PRELUDE)
+        .file(
+            "one.cl",
+            "(defn f [:Int a :Int b] (primitives/add-i64 a b))\n",
+        )
+        .stdin("(import [one [f]])\n(f 2 3)\n/clif one/f\n/disasm one/f\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 5");
+    let r = s126_command_responses(&cold, 2);
+    assert!(r[0].contains("iadd"), "{}", r[0]);
+    s126_native_ops(&r[1]);
+    let warm = cold
+        .run_again()
+        .stdin("(f 2 3)\n/clif one/f\n/disasm one/f\n/mod one\n/clif f\n/disasm f\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 5");
+    let r = s126_command_responses(&warm, 5);
+    for response in &r[..2] {
+        s126_assert_no_code(response);
+        assert!(
+            response.contains("object cache") && response.contains("/mod one"),
+            "{response}"
+        );
+    }
+    assert!(r[3].contains("iadd"), "{}", r[3]);
+    s126_native_ops(&r[4]);
+}
+
 // spec: repl/spec.md §3.1 — `/disasm <name>` is a recognised command.
 // Weak assertion preserved per chunk-3 audit: disasm output content is
 // platform-conditional (varies by arch) so only the recognised-command
@@ -2779,6 +3367,48 @@ fn constraint_display_is_identical_across_definition_sig_and_bare_lookup() {
         out.stdout.matches(needle).count() >= 4,
         "echo, /sig, /info, and bare lookup MUST use one qualified constraint rendering; got:\n{}",
         out.stdout
+    );
+}
+
+// spec: repl/spec/01-display-format.md §1.4; repl/spec/03-slash-commands.md §3.8 — /sig retains inferred inline constraints for file-loaded definitions.
+// defect: class=display-envelope-mirror locus=file-cluster-scheme-publication found=S126 owner=/dev
+#[test]
+fn s126_file_loaded_sig_retains_inferred_constraint() {
+    let out = Cranelisp::new()
+        .user(
+            "(deftrait Combine (combine [a b] self))\n\
+               (impl Combine primitives/Int (defn combine [a b] (primitives/add-i64 a b)))\n\
+               (defn add2 [a b] (combine a b))\n",
+        )
+        .cli_flag("--no-cache")
+        .stdin("/sig add2\n")
+        .output()
+        .assert_ok();
+    out.assert_stdout_contains(":(Fn [:user/Combine a :user/Combine a] a) user/add2");
+}
+
+// spec: repl/spec/01-display-format.md §1.4; repl/spec/03-slash-commands.md §3.8 — prompt-defined control retains the same inferred constraint.
+#[test]
+fn s126_prompt_defined_sig_retains_inferred_constraint_control() {
+    let out = Cranelisp::new()
+        .cli_flag("--no-cache")
+        .stdin(
+            "(deftrait Combine (combine [a b] self))\n\
+                (impl Combine primitives/Int (defn combine [a b] (primitives/add-i64 a b)))\n\
+                (defn add2 [a b] (combine a b))\n/sig add2\n",
+        )
+        .output()
+        .assert_ok();
+    let lines = repl_output_lines(&out.stdout);
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with(":(Fn [:user/Combine a :user/Combine a] a) user/add2"))
+            .count()
+            == 2,
+        "both definition echo and /sig must retain the prompt-defined constraint; got:\n{}\n{}",
+        out.stdout,
+        out.stderr
     );
 }
 
@@ -6140,4 +6770,160 @@ fn s125_resid_display_ambiguous_field_refused_control() {
         !out.stdout.contains("(Option.Some []"),
         "must not guess the residual field representation: {diag}"
     );
+}
+
+// C-QUAL-OWN-HOME — tests/plan/s126-evidence-delta.md §29, condition 47.
+const S126_OWN_HOME_SETUP: &str = "(import [m [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n";
+
+fn s126_own_home_fixture() -> Cranelisp {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file("m.cl", "(defn f [n] (primitives/add-i64 n 1))\n")
+}
+
+fn s126_assert_own_home_sig(response: &str) {
+    assert_eq!(
+        response.trim(),
+        ":(Fn [primitives/Int] primitives/Int) user/f ; defn",
+        "C-QUAL-OWN-HOME: /sig must name only user/f: {response}"
+    );
+}
+
+fn s126_assert_own_home_clif(response: &str, constant: i32) {
+    assert_eq!(
+        response
+            .lines()
+            .filter(|line| line.starts_with("function "))
+            .count(),
+        1,
+        "C-QUAL-OWN-HOME: expected exactly one CLIF function: {response}"
+    );
+    assert!(
+        response.contains(&format!("iconst.i64 {constant}")) && !response.contains("Error:"),
+        "C-QUAL-OWN-HOME: selected body must contain iconst.i64 {constant}: {response}"
+    );
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 3.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_own_home_sig_selects_only_local() {
+    let out = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}/sig user/f\n"))
+        .output()
+        .assert_ok();
+    s126_assert_own_home_sig(&s126_command_responses(&out, 1)[0]);
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 4.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_own_home_clif_selects_only_local() {
+    let out = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}/clif user/f\n"))
+        .output()
+        .assert_ok();
+    s126_assert_own_home_clif(&s126_command_responses(&out, 1)[0], 9);
+}
+
+fn s126_own_home_paste_clif(name: &str, constant: i32) {
+    let refusal = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}/clif f\n"))
+        .output()
+        .assert_ok();
+    let response = &s126_command_responses(&refusal, 1)[0];
+    s126_assert_no_code(response);
+    assert!(response.contains("names several definitions"), "{response}");
+    let offered: Vec<_> = response
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("/clif "))
+        .collect();
+    assert_eq!(
+        offered.len(),
+        2,
+        "bare f must list both definitions: {response}"
+    );
+    for home in ["m/f", "user/f"] {
+        assert!(
+            offered
+                .iter()
+                .any(|line| line.ends_with(&format!(" {home}"))),
+            "{response}"
+        );
+    }
+    let paste = offered
+        .iter()
+        .find(|line| line.ends_with(&format!(" {name}")))
+        .unwrap();
+    let out = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}{paste}\n"))
+        .output()
+        .assert_ok();
+    s126_assert_own_home_clif(&s126_command_responses(&out, 1)[0], constant);
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10; spec/08-modules.md §8.6.5 rule 1 — condition 47 clause 5, local paste.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_own_home_clif_refusal_local_line_pastes() {
+    s126_own_home_paste_clif("user/f", 9);
+}
+
+// spec: repl/spec/03-slash-commands.md §3.10 — condition 47 clause 5, imported paste control.
+#[test]
+fn s126_own_home_clif_refusal_imported_line_pastes() {
+    s126_own_home_paste_clif("m/f", 1);
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 6.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_own_home_disasm_selects_only_local() {
+    let out = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}/disasm user/f\n"))
+        .output()
+        .assert_ok();
+    let response = &s126_command_responses(&out, 1)[0];
+    let instructions = s126_instruction_lines(response);
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|line| line.split_whitespace().any(|word| word == "ret"))
+            .count(),
+        1,
+        "C-QUAL-OWN-HOME: expected exactly one ret: {response}"
+    );
+    assert!(
+        !response.contains("names several definitions") && !response.contains("Error:"),
+        "{response}"
+    );
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 no-import control, clauses 1–4.
+#[test]
+fn s126_own_home_without_import_control() {
+    let definition = "(defn f [n] (primitives/mul-i64 n 9))\n";
+    let out = Cranelisp::new()
+        .cli_flag("--no-cache")
+        .stdin(&format!(
+            "{definition}(user/f 2)\n/sig user/f\n/clif user/f\n"
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_does_not_contain("Error:");
+    let responses = s126_command_responses(&out, 3);
+    assert_eq!(responses[0].trim(), ":primitives/Int 18");
+    s126_assert_own_home_sig(&responses[1]);
+    s126_assert_own_home_clif(&responses[2], 9);
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file(
+            "prog.cl",
+            &format!("{definition}(defn main [] (primitives/pure (prog/f 2)))\n"),
+        )
+        .run("prog.cl")
+        .output()
+        .assert_exit(18)
+        .assert_stderr_empty();
 }

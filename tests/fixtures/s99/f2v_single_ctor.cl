@@ -28,8 +28,10 @@
 (defn leaves [] 64)   ;;S99-KNOB-LEAVES  tree width (leaf count = parallelism)
 (defn copies [] 4)    ;;S99-KNOB-COPIES  shared-grid copies per leaf
 
-(defn rem-i64 [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rem-i64 [a b]
+  (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi]
+  (match (div-i64 (sub-i64 hi lo) 2) [None -92 (Some q) (add-i64 lo q)]))
 
 (defn build-grid [v i n]
   (if (eq-i64 i n) v
@@ -42,9 +44,12 @@
 ;; real shared-copy, not a cheap COW-in-place mutation.
 (defn copy-work [g i k acc]
   (if (le-i64 k 0) acc
-    (let [g2 (vec-set g i (Cell k))]
-      (copy-work g i (sub-i64 k 1)
-        (add-i64 acc (cell-value (vec-get g2 i)))))))
+    (match (vec-set g i (Cell k))
+      [None -93
+       (Some g2) (match (vec-get g2 i)
+                   [None -94
+                    (Some cell) (copy-work g i (sub-i64 k 1)
+                                  (add-i64 acc (cell-value cell)))])])))
 
 (defn leaf-work [g lo]
   (copy-work g (rem-i64 lo (vec-len g)) (copies) 0))

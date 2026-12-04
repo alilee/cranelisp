@@ -68,6 +68,7 @@ fn run_with_rc_stats(src: &str) -> (helpers::e2e::CrOutput, i64) {
 
 /// Parse `[RC_STATS] rc_inc=N rc_dec=N allocs=N deallocs=N` (stderr, at exit).
 fn rc_imbalance(stderr: &str) -> i64 {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))
@@ -187,12 +188,13 @@ fn s1_borrowed_param_heap_balance_iteration_independent() {
 // used again, interleaved, sustained (spine §3.3)
 // =============================================================================
 
-const S2_TEMPLATE: &str = "(import [primitives [*]])\n\
-    (defn walk [v :Int n :Int acc]\n\
-    \x20 (if (eq-i64 n 0) acc\n\
-    \x20   (walk v (sub-i64 n 1)\n\
-    \x20     (add-i64 acc (add-i64 (str-len (vec-get v 0)) (vec-len v))))))\n\
-    (defn main [] (primitives/pure (walk [\"aa\" \"bbb\"] {N} 0)))\n";
+const S2_TEMPLATE: &str = r##"(import [primitives [*]])
+(defn walk [v :Int n :Int acc]
+  (if (eq-i64 n 0) acc
+    (walk v (sub-i64 n 1)
+      (add-i64 acc (add-i64 (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)]) (vec-len v))))))
+(defn main [] (primitives/pure (walk ["aa" "bbb"] {N} 0)))
+"##;
 
 // spec: design/arch/ownership-inference.md §3.3 — S2 behavioral leg:
 // projection skip-inc on a borrowed root; the ROOT is used again (vec-len)
@@ -335,7 +337,7 @@ const D3A_TEMPLATE: &str = "(import [primitives [*]])\n\
     (defn spin [:Int n :Int acc v]\n\
     \x20 (if (eq-i64 n 0) acc\n\
     \x20   (spin (sub-i64 n 1)\n\
-    \x20     (add-i64 acc (add-i64 (str-len (first-of v)) (vec-len v))) v)))\n\
+    \x20     (add-i64 acc (add-i64 (match (first-of v) [primitives/None -91 (primitives/Some s) (str-len s)]) (vec-len v))) v)))\n\
     (defn main [] (primitives/pure (spin {N} 0 [\"hello\" \"bb\"])))\n";
 
 // spec: design/typecheck/ownership-inference.md §4.4 — L-D3a behavioral leg:
@@ -362,12 +364,13 @@ fn l_d3a_projection_returned_heap_balance_iteration_independent() {
 // GREEN at draft.
 #[test]
 fn l_d3b_projection_stored_into_escaping_vec_sustained() {
-    let template = "(import [primitives [*]])\n\
-        (defn spin [:Int n :Int acc v]\n\
-        \x20 (if (eq-i64 n 0) acc\n\
-        \x20   (spin (sub-i64 n 1)\n\
-        \x20     (add-i64 acc (add-i64 (str-len (vec-get (vec-push [] (vec-get v 0)) 0)) (vec-len v))) v)))\n\
-        (defn main [] (primitives/pure (spin {N} 0 [\"hello\" \"bb\"])))\n";
+    let template = r##"(import [primitives [*]])
+(defn spin [:Int n :Int acc v]
+  (if (eq-i64 n 0) acc
+    (spin (sub-i64 n 1)
+      (add-i64 acc (add-i64 (match (vec-get (vec-push [] (vec-get v 0)) 0) [primitives/None -90 (primitives/Some option) (match option [primitives/None -91 (primitives/Some text) (str-len text)])]) (vec-len v))) v)))
+(defn main [] (primitives/pure (spin {N} 0 ["hello" "bb"])))
+"##;
     let out = run_program(&template.replace("{N}", "500"));
     assert_exit_value(out, 500 * (5 + 2));
     assert_iteration_independent_imbalance(template, "L-D3b");
@@ -387,12 +390,13 @@ fn l_d3b_projection_stored_into_escaping_vec_sustained() {
 // 2026-07-03: Int elements, 5 lines, no strings needed.
 #[test]
 fn vec_returned_from_generic_fn_consumed_by_vec_op_releases_temp() {
-    let template = "(import [primitives [*]])\n\
-        (defn stash [v] (vec-push [] (vec-get v 0)))\n\
-        (defn spin [:Int n :Int acc v]\n\
-        \x20 (if (eq-i64 n 0) acc\n\
-        \x20   (spin (sub-i64 n 1) (add-i64 acc (vec-get (stash v) 0)) v)))\n\
-        (defn main [] (primitives/pure (spin {N} 0 [7 8])))\n";
+    let template = r##"(import [primitives [*]])
+(defn stash [v] (vec-push [] (vec-get v 0)))
+(defn spin [:Int n :Int acc v]
+  (if (eq-i64 n 0) acc
+    (spin (sub-i64 n 1) (match (vec-get (stash v) 0) [primitives/None -90 (primitives/Some option) (match option [primitives/None -91 (primitives/Some n) (add-i64 acc n)])]) v)))
+(defn main [] (primitives/pure (spin {N} 0 [7 8])))
+"##;
     // Behavioral leg is green (values correct); the leak is the defect.
     let out = run_program(&template.replace("{N}", "20"));
     assert_exit_value(out, 20 * 7);
@@ -408,14 +412,15 @@ fn vec_returned_from_generic_fn_consumed_by_vec_op_releases_temp() {
 // this lane's floor per §3.4 L-C1.
 #[test]
 fn l_d3c_borrowed_capture_crosses_suspension_sustained() {
-    let src = "(import [primitives [*]])\n\
-        (defn leaf [v :Int i] (str-len (vec-get v 0)))\n\
-        (defn mid-of [:Int lo :Int hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-        (defn reduce-range [v :Int lo :Int hi]\n\
-        \x20 (if (eq-i64 (sub-i64 hi lo) 1) (leaf v lo)\n\
-        \x20   (let [m (mid-of lo hi)]\n\
-        \x20     (add-i64 (reduce-range v lo m) (reduce-range v m hi)))))\n\
-        (defn main [] (primitives/pure (reduce-range [\"hello\" \"bb\"] 0 256)))\n";
+    let src = r##"(import [primitives [*]])
+(defn leaf [v :Int i] (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)]))
+(defn mid-of [:Int lo :Int hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(defn reduce-range [v :Int lo :Int hi]
+  (if (eq-i64 (sub-i64 hi lo) 1) (leaf v lo)
+    (let [m (mid-of lo hi)]
+      (add-i64 (reduce-range v lo m) (reduce-range v m hi)))))
+(defn main [] (primitives/pure (reduce-range ["hello" "bb"] 0 256)))
+"##;
     let out = run_program(src);
     // 256 leaves × str-len "hello" = 1280; mod 256 = 0.
     assert_exit_value(out, 256 * 5);
@@ -428,13 +433,14 @@ fn l_d3c_borrowed_capture_crosses_suspension_sustained() {
 // read correctly after the write. Small, CLIF-inspectable. GREEN at draft.
 #[test]
 fn l_d3d_root_last_use_write_with_live_projected_borrow() {
-    let src = "(import [primitives [*]])\n\
-        (defn probe []\n\
-        \x20 (let [v [\"aa\" \"bbb\"]\n\
-        \x20       e (vec-get v 0)\n\
-        \x20       w (vec-set v 0 \"cccc\")]\n\
-        \x20   (add-i64 (str-len e) (str-len (vec-get w 0)))))\n\
-        (defn main [] (primitives/pure (probe)))\n";
+    let src = r##"(import [primitives [*]])
+(defn probe []
+  (let [v ["aa" "bbb"]
+        e (vec-get v 0)
+        w (vec-set v 0 "cccc")]
+    (match e [primitives/None -90 (primitives/Some before) (match w [primitives/None -91 (primitives/Some next) (match (vec-get next 0) [primitives/None -92 (primitives/Some after) (add-i64 (str-len before) (str-len after))])])])))
+(defn main [] (primitives/pure (probe)))
+"##;
     let out = run_program(src);
     // e must still read "aa" (2) after the COW write; w[0] is "cccc" (4).
     assert_exit_value(out, 2 + 4);
@@ -613,16 +619,17 @@ fn fact_row_neq_string_both_comparands_survive() {
 }
 
 // spec: design/typecheck/ownership-inference.md §9.3 — rows `vec-len` (extern
-// leaf, Borrowed-analysis) and `vec-get` (inline projection vocabulary:
-// params [Borrowed], result ProjectionOf(0)).
+// leaf, Borrowed-analysis) and `vec-get` (inline leaf:
+// params [Borrowed], result Fresh Option).
 #[test]
 fn fact_row_vec_len_and_vec_get_root_survives_and_balances() {
-    let template = "(import [primitives [*]])\n\
-        (defn spin [:Int n :Int acc v]\n\
-        \x20 (if (eq-i64 n 0) acc\n\
-        \x20   (spin (sub-i64 n 1)\n\
-        \x20     (add-i64 acc (add-i64 (vec-len v) (str-len (vec-get v 1)))) v)))\n\
-        (defn main [] (primitives/pure (spin {N} 0 [\"aa\" \"bbb\"])))\n";
+    let template = r##"(import [primitives [*]])
+(defn spin [:Int n :Int acc v]
+  (if (eq-i64 n 0) acc
+    (spin (sub-i64 n 1)
+      (add-i64 acc (add-i64 (vec-len v) (match (vec-get v 1) [primitives/None -91 (primitives/Some observed) (str-len observed)]))) v)))
+(defn main [] (primitives/pure (spin {N} 0 ["aa" "bbb"])))
+"##;
     let out = run_program(&template.replace("{N}", "200"));
     assert_exit_value(out, 200 * (2 + 3));
     assert_iteration_independent_imbalance(template, "vec-len/vec-get");
@@ -647,13 +654,14 @@ fn l_c2a_tco_backedge_allocation_flows_into_recur_args_10k() {
 // spec: spec/12-runtime.md §12.3.1 — sparked branches keep a parent value live.
 #[test]
 fn l_c2b_sparked_branches_read_parent_value_sustained() {
-    let src = "(import [primitives [*]])\n\
-        (defn leaf [v :Int i] (add-i64 (vec-get v 0) i))\n\
-        (defn mid-of [:Int lo :Int hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-        (defn rr [v :Int lo :Int hi]\n\
-        \x20 (if (eq-i64 (sub-i64 hi lo) 1) (leaf v lo)\n\
-        \x20   (let [m (mid-of lo hi)] (add-i64 (rr v lo m) (rr v m hi)))))\n\
-        (defn main [] (primitives/pure (rr [7] 0 128)))\n";
+    let src = r##"(import [primitives [*]])
+(defn leaf [v :Int i] (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (add-i64 observed i)]))
+(defn mid-of [:Int lo :Int hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(defn rr [v :Int lo :Int hi]
+  (if (eq-i64 (sub-i64 hi lo) 1) (leaf v lo)
+    (let [m (mid-of lo hi)] (add-i64 (rr v lo m) (rr v m hi)))))
+(defn main [] (primitives/pure (rr [7] 0 128)))
+"##;
     let out = run_program(src);
     // sum(i=0..127) (7 + i) = 128*7 + 127*128/2 = 896 + 8128 = 9024; mod 256 = 64.
     assert_exit_value(out, 9024);

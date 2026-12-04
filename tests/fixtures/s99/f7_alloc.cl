@@ -33,13 +33,13 @@
 (defn leaves [] 64)     ;;S99-KNOB-LEAVES  shallow tree width (strand count)
 (defn copies [] 40000)  ;;S99-KNOB-COPIES  fresh-vec allocations per leaf (the (a) volume)
 
-(defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rmod [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [None -91 (Some q) (add-i64 lo q)]))
 
 (defn build-vec [v i n]
   (if (eq-i64 i n) v (build-vec (vec-push v (add-i64 i 1)) (add-i64 i 1) n)))
 (defn sum-vec [v i n acc]
-  (if (eq-i64 i n) acc (sum-vec v (add-i64 i 1) n (add-i64 acc (vec-get v i)))))
+  (if (eq-i64 i n) acc (sum-vec v (add-i64 i 1) n (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
 
 ;; One fresh 32-element vec: built, then it escapes into `sum-vec` across the call
 ;; boundary (a genuine heap allocation, single-owner ⇒ RC-light), summed, dropped.

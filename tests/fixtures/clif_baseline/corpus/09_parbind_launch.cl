@@ -8,7 +8,7 @@
 
 (defn leaf [:Int i] (add-i64 (mul-i64 i i) 1))
 
-(defn mid-of [:Int lo :Int hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn mid-of [:Int lo :Int hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
 
 (defn reduce-range [:Int lo :Int hi]
   (if (eq-i64 (sub-i64 hi lo) 1)

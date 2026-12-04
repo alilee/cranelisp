@@ -108,9 +108,14 @@ fn let_yielding_its_binder_consumed_in_frame_releases_the_value() {
 /// `f` binds `w` to `value`, then `bindings`, and returns `w`; `main` takes
 /// its length, 1.
 fn bound_then(value: &str, bindings: &str) -> Child {
+    let length = if value == SET || value == SET_FORWARDED {
+        "(match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some result_vec) (vec-len result_vec)])"
+    } else {
+        "(vec-len (f (vec-push [] 1)))"
+    };
     armed(&format!(
         "(defn f [v] (let [w {value}{bindings}] w))\n\
-         (defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))\n"
+         (defn main [] (primitives/pure {length}))\n"
     ))
 }
 
@@ -159,12 +164,12 @@ fn match_arm_forwarding_a_runtime_cow_copy_keeps_it_live() {
     measure(
         "(match (vec-set v 0 5) [r r]) on a shared v",
         (
-            set_forwarded_by_callee("(primitives/pure (vec-len (f (vec-push [] 1))))"),
+            set_forwarded_by_callee("(primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some result_vec) (vec-len result_vec)]))"),
             1,
         ),
         (
             set_forwarded_by_callee(
-                "(let [v (vec-push [] 1) w (f v)] (primitives/pure (add-i64 (vec-len w) (vec-len v))))",
+                "(let [v (vec-push [] 1) w (f v)] (primitives/pure (match w [primitives/None -91 (primitives/Some result_vec) (add-i64 (vec-len result_vec) (vec-len v))])))",
             ),
             2,
         ),

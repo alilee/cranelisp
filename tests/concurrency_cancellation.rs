@@ -695,6 +695,7 @@ fn race_loser_logging_effect_cancelled_permit_reused_by_trailing_effect() {
     );
 }
 
+// Losing launched work formerly outlived cancellation in these three subjects.
 // spec: spec/10-io.md §10.12.7
 // defect: class=cancellation-scope-escape locus=crates/cranelisp-intrinsics::launched_strand_supervision found=S124 owner=/dev
 #[test]
@@ -762,4 +763,31 @@ fn s124_0977_timeout() {
 (defn fan [n d v] (if (eq-i64 n 0) (bind (poll-read 99 1 d) (fn [x] (primitives/pure (add-i64 x v)))) (let [m (sub-i64 n 1)] (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
 (defn other [d v] (bind (poll-read 98 1 d) (fn [x] (primitives/pure (add-i64 x v)))))
 (defn tail [r] (bind (poll-read 97 1 900) (fn [q] (primitives/pure (add-i64 r (sub-i64 q q)))))) (defn main [] (bind (race (fan 3 3000 3) (sleep 50)) (fn [_] (tail 54))))"#).assert_exit(54).assert_stdout_eq(r#""#);
+}
+
+// spec: spec/10-io.md §10.12.7 item 6 — C-DRAIN-END (condition 34)
+// Reject exit at main (M), waiting for only one strand (ML), and mode divergence.
+// Control: s124_0977_inline_control cancels an unlaunched effect without a log.
+#[test]
+fn s126_drain_end_run_and_link() {
+    let program = r#"(platform poll-pool)
+(import [platform.poll-pool [poll-read poll-log]])
+(import [primitives [*]])
+(defn fan [n d v]
+  (if (eq-i64 n 0)
+    (bind (poll-read 99 1 d) (fn [x] (pure (add-i64 x v))))
+    (let [m (sub-i64 n 1)]
+      (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
+(defn main []
+  (bind (fan 3 50 3) (fn [r]
+    (bind (poll-log 97 1 1 "M") (fn [_] (pure r))))))"#;
+    for mode in ["run", "link"] {
+        let cr = Cranelisp::new().use_workspace_platforms().user(program);
+        let out = if mode == "run" {
+            cr.run("user.cl").output()
+        } else {
+            cr.link_then_run("user.cl").output()
+        };
+        out.assert_exit(53).assert_stdout_eq("MLLL");
+    }
 }

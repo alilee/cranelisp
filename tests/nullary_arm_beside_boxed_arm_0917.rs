@@ -36,46 +36,35 @@ use helpers::marginal::{Child, Instrument, MarginalPair};
 
 /// The two programs differ ONLY in `step`'s returned constructors — the string
 /// below is the whole subject/control axis, substituted into one template.
-fn program(step_arms: &str) -> String {
+fn program(failure: &str) -> String {
     format!(
-        "(platform stdio)\n\
-         (import [primitives [*]])\n\
-         \n\
-         (deftype Item (A [:Int a]) (B [:Int b]))\n\
-         (deftype Box [:(Vec Item) items])\n\
-         \n\
-         (defn item-at [bx i] (match bx [(Box items) (vec-get items i)]))\n\
-         (defn set-item [bx i it] (match bx [(Box items) (Box (vec-set items i it))]))\n\
-         \n\
-         (defn step [bx i d]\n\
-           (let [it (item-at bx i)]\n\
-             (match it\n\
-               [{step_arms}])))\n\
-         \n\
-         (defn subject-loop [bx n acc]\n\
-           (if (eq-i64 n 0) acc\n\
-             (match (step bx 0 5)\n\
-               [(Some b2) (subject-loop bx (sub-i64 n 1) (add-i64 acc 1)) None acc])))\n\
-         \n\
-         (defn main [] (primitives/pure (subject-loop (Box [(A 1) (A 2) (A 3)]) 1100 0)))\n"
+        r##"(import [primitives [*]])
+(deftype Item (A [:Int a]) (B [:Int b]))
+(deftype Box [:(Vec Item) items])
+(defn item-at [bx i] (match bx [(Box items) (vec-get items i)]))
+(defn set-item [bx i it] (match bx [(Box items) (vec-set items i it)]))
+(defn step [bx i d]
+  (match (item-at bx i)
+    [None {failure}
+     (Some it) (match it
+       [(A x) (if (eq-i64 x d) {failure}
+         (match (set-item bx i (A d))
+           [None {failure} (Some items) (Some (Box items))]))
+        (B x) {failure}])]))
+(defn subject-loop [bx n acc]
+  (if (eq-i64 n 0) acc
+    (match (step bx 0 5)
+      [(Some b2) (subject-loop bx (sub-i64 n 1) (add-i64 acc 1)) None -91])))
+(defn main [] (primitives/pure (subject-loop (Box [(A 1) (A 2) (A 3)]) 1100 0)))
+"##
     )
 }
 
-/// One arm returns the NULLARY `None`, the other a boxed `(Some …)`. Neither
-/// `None` arm is ever taken at runtime — its mere presence triggered 0917.
 fn subject() -> String {
-    program(
-        "(A x) (if (eq-i64 x d) None (Some (set-item bx i (A d))))\n\
-                (B x) None",
-    )
+    program("None")
 }
-
-/// Identical except that no arm returns a nullary constructor.
 fn control() -> String {
-    program(
-        "(A x) (if (eq-i64 x d) (Some bx) (Some (set-item bx i (A d))))\n\
-                (B x) (Some bx)",
-    )
+    program("(Some bx)")
 }
 
 const CONTRACT: &str = "a match whose arms mix a nullary constructor with a \
@@ -88,14 +77,23 @@ const CONTRACT: &str = "a match whose arms mix a nullary constructor with a \
 //   the token corrects that citation and does not move the seam.
 #[test]
 fn nullary_arm_beside_boxed_arm_frees_its_loop_under_run() {
-    MarginalPair::new(
+    let m = MarginalPair::new(
         "nullary-arm vs all-boxed-arm match result, 1100-iteration loop, --run",
         Child::new(&control()),
         Child::new(&subject()),
     )
     .instrument(Instrument::RcStats)
-    .measure()
-    .assert_balanced(CONTRACT);
+    .measure();
+    for child in [m.control(), m.subject()] {
+        assert_eq!(
+            child.exit_code(),
+            Some(1100 % 256),
+            "{}\n{}",
+            m.report(),
+            child.stderr
+        );
+    }
+    m.assert_balanced(CONTRACT);
 }
 
 // The `--link` face of the same pair: the produced executable is measured, not
@@ -107,14 +105,23 @@ fn nullary_arm_beside_boxed_arm_frees_its_loop_under_run() {
 //   the token corrects that citation and does not move the seam.
 #[test]
 fn nullary_arm_beside_boxed_arm_frees_its_loop_under_link() {
-    MarginalPair::new(
+    let m = MarginalPair::new(
         "nullary-arm vs all-boxed-arm match result, 1100-iteration loop, --link",
         Child::new(&control()).link_then_run(),
         Child::new(&subject()).link_then_run(),
     )
     .instrument(Instrument::RcStats)
-    .measure()
-    .assert_balanced(CONTRACT);
+    .measure();
+    for child in [m.control(), m.subject()] {
+        assert_eq!(
+            child.exit_code(),
+            Some(1100 % 256),
+            "{}\n{}",
+            m.report(),
+            child.stderr
+        );
+    }
+    m.assert_balanced(CONTRACT);
 }
 
 // spec: spec/12-runtime.md §12.3.1 — forwarding an owned result must not retain
@@ -124,17 +131,18 @@ fn nullary_arm_beside_boxed_arm_frees_its_loop_under_link() {
 fn forwarding_fresh_option_releases_its_payload() {
     let program = |callee: &str, count: i64| {
         format!(
-            "(import [primitives [*]])\n\
-             (deftype Payload [:(Vec Int) values])\n\
-             (defn make-option [p n] (if (eq-i64 n 0) None (Some p)))\n\
-             (defn forward [p n] (make-option p n))\n\
-             (defn run-loop [n]\n\
-               (if (eq-i64 n 0) 0\n\
-                 (match ({callee} (Payload [1]) n)\n\
-                   [None 100\n\
-                    (Some p) (match p [(Payload xs)\n\
-                      (add-i64 (vec-get xs 0) (run-loop (sub-i64 n 1)))])])))\n\
-             (defn main [] (primitives/pure (run-loop {count})))\n"
+            r##"(import [primitives [*]])
+(deftype Payload [:(Vec Int) values])
+(defn make-option [p n] (if (eq-i64 n 0) None (Some p)))
+(defn forward [p n] (make-option p n))
+(defn run-loop [n]
+(if (eq-i64 n 0) 0
+(match ({callee} (Payload [1]) n)
+[None 100
+(Some p) (match p [(Payload xs)
+(match (vec-get xs 0) [primitives/None -91 (primitives/Some observed) (add-i64 observed (run-loop (sub-i64 n 1)))])])])))
+(defn main [] (primitives/pure (run-loop {count})))
+"##
         )
     };
     let measurements = [8, 32].map(|count| {

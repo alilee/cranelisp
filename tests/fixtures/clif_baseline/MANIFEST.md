@@ -61,7 +61,7 @@ own scoped re-baseline.
 | 7 | 07_trait_dispatch | `corpus/07_trait_dispatch.cl` | deftrait + impls + static dispatch | 8 |
 | 8 | 08_adt_in_vec_projection | `corpus/08_adt_in_vec_projection.cl` | ADT-in-Vec projection-read loop | 45 |
 | 9 | 09_parbind_launch | `corpus/09_parbind_launch.cl` | ParBind/LaunchContinue auto-spark divide-and-conquer | 148 |
-| 10 | 10_nullary_arm_beside_boxed_arm | `corpus/10_nullary_arm_beside_boxed_arm.cl` | nullary/boxed match-result return seam beside an all-boxed control | 200 |
+| 10 | 10_nullary_arm_beside_boxed_arm | `corpus/10_nullary_arm_beside_boxed_arm.cl` | nullary/boxed match-result return seam beside an all-boxed control; RP-1 Option access | 200 |
 | 11 | f1_machinery | `tests/fixtures/s99/f1_machinery.cl` | spark machinery + shared-grid reads | `s99_fixtures.rs` guards |
 | 12 | f2_contention | `tests/fixtures/s99/f2_contention.cl` | shared-Vec-of-ADTs copy contention | `s99_fixtures.rs` guards |
 | 13 | f3_inverted_search | `tests/fixtures/s99/f3_inverted_search.cl` | inverted search | `s99_fixtures.rs` guards |

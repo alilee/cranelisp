@@ -30,12 +30,12 @@
 (defn iters [] 2000000)   ;;S99-KNOB-ITERS  temp-vec construction count (the (a) volume)
 (defn width [] 32)        ;;S99-KNOB-WIDTH  elements per temp vec
 
-(defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
+(defn rmod [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
 
 (defn build-vec [v i n]
   (if (eq-i64 i n) v (build-vec (vec-push v (add-i64 i 1)) (add-i64 i 1) n)))
 (defn sum-vec [v i n acc]
-  (if (eq-i64 i n) acc (sum-vec v (add-i64 i 1) n (add-i64 acc (vec-get v i)))))
+  (if (eq-i64 i n) acc (sum-vec v (add-i64 i 1) n (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
 
 ;;S105-F10-SL-BEGIN
 ;; SL arm: one fresh temp vec built + summed + discarded in a NON-recursive helper.

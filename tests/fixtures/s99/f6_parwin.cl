@@ -57,8 +57,8 @@
 ;; host (~3ns/step), decisively above the ~13µs spawn cost and startup noise.
 (defn iters [] 40000000)         ;;S99-KNOB-ITERS   per-leaf loop length
 
-(defn rem-i64 [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rem-i64 [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [None -91 (Some q) (add-i64 lo q)]))
 
 ;; Heavy leaf: a TAIL-recursive LCG integer loop. pure (no alloc, no shared
 ;; state), tail-recursive (so M-static declines to spark inside it), deterministic

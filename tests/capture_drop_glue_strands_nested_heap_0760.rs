@@ -74,6 +74,7 @@ fn rc_balance(src: &str, ownership_off: bool, linked: bool) -> (i64, i64) {
         b = b.env("CRANELISP_NO_OWNERSHIP", "1");
     }
     let out = b.output();
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
     if linked {
         assert_eq!(
             out.status.code(),
@@ -152,9 +153,9 @@ fn nested_chain(depth: usize) -> String {
 #[test]
 fn closure_capturing_vec_of_strings_does_not_leak() {
     let src = format!(
-        "(defn mk [] (let [v [\"aa\" \"bbb\"]] \
-           (fn [c] (add-i64 c (str-len (vec-get v 0))))))\n\
-         (defn one [] ((mk) 2))\n{DRIVER}"
+        r##"(defn mk [] (let [v ["aa" "bbb"]] (fn [c] (add-i64 c (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))))
+(defn one [] ((mk) 2))
+{DRIVER}"##
     );
     assert_balanced("K (closure capturing a Vec of Strings)", &src);
 }
@@ -184,8 +185,9 @@ fn closure_capturing_adt_with_string_field_does_not_leak() {
 #[test]
 fn closure_capture_controls_balance_green() {
     let vec_of_scalars = format!(
-        "(defn mk [] (let [v [1 2]] (fn [c] (add-i64 c (vec-get v 0)))))\n\
-         (defn one [] ((mk) 2))\n{DRIVER}"
+        r##"(defn mk [] (let [v [1 2]] (fn [c] (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (add-i64 c observed)]))))
+(defn one [] ((mk) 2))
+{DRIVER}"##
     );
     assert_balanced("control (capture a Vec of scalars)", &vec_of_scalars);
 
@@ -209,8 +211,9 @@ fn closure_capture_controls_balance_green() {
 #[test]
 fn borrowed_argument_twins_of_k_and_l_balance_green() {
     let vec_arg = format!(
-        "(defn use [v c] (add-i64 c (str-len (vec-get v 0))))\n\
-         (defn one [] (let [v [\"aa\" \"bbb\"]] (use v 2)))\n{DRIVER}"
+        r##"(defn use [v c] (add-i64 c (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))
+(defn one [] (let [v ["aa" "bbb"]] (use v 2)))
+{DRIVER}"##
     );
     assert_balanced("control (Vec of Strings as a Borrowed argument)", &vec_arg);
 
@@ -241,7 +244,7 @@ fn adt_wrapping_vec_of_adts_balances_green() {
     let scalar_leaf = format!(
         "(deftype (C a) (Cell [:a v]))\n\
          (deftype (G a) (Gr [:a cells]))\n\
-         (defn peek [g] (match g [(Gr cs) (match (vec-get cs 0) [(Cell v) v])]))\n\
+         (defn peek [g] (match g [(Gr cs) (match (vec-get cs 0) [None -91 (Some cell) (match cell [(Cell v) v])])]))\n\
          (defn one [] (peek (Gr [(Cell 5) (Cell 6)])))\n{DRIVER}"
     );
     assert_balanced("nested (ADT → Vec of ADTs → scalar)", &scalar_leaf);
@@ -249,7 +252,7 @@ fn adt_wrapping_vec_of_adts_balances_green() {
     let string_leaf = format!(
         "(deftype (C a) (Cell [:a s]))\n\
          (deftype (G a) (Gr [:a cells]))\n\
-         (defn peek [g] (match g [(Gr cs) (match (vec-get cs 0) [(Cell s) (str-len s)])]))\n\
+         (defn peek [g] (match g [(Gr cs) (match (vec-get cs 0) [None -91 (Some cell) (match cell [(Cell s) (str-len s)])])]))\n\
          (defn one [] (peek (Gr [(Cell \"aa\") (Cell \"bbb\")])))\n{DRIVER}"
     );
     assert_balanced("nested (ADT → Vec of ADTs → String)", &string_leaf);
@@ -314,7 +317,9 @@ fn nested_adt_chain_past_glue_depth_limit_does_not_leak() {
 #[test]
 fn closure_capturing_vec_of_strings_link_balances() {
     let src = format!(
-        "(defn mk [] (let [v [\"aa\" \"bbb\"]] (fn [c] (add-i64 c (str-len (vec-get v 0))))))\n(defn one [] ((mk) 2))\n{DRIVER}"
+        r##"(defn mk [] (let [v ["aa" "bbb"]] (fn [c] (add-i64 c (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) (str-len observed)])))))
+(defn one [] ((mk) 2))
+{DRIVER}"##
     );
     assert_balanced_mode("K linked", &src, true);
 }

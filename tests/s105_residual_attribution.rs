@@ -41,6 +41,7 @@ fn run_rc_stats(src: &str, serial: bool) -> helpers::e2e::CrOutput {
 /// Extract an integer field from the single `[RC_STATS]` line (post-S105 grammar,
 /// `crates/cranelisp-intrinsics/src/rc.rs::rc_stats_line`, incl. `rc_atomic=`, `rc_nonatomic=`, `alloc_bytes=`).
 fn rc_field(stderr: &str, k: &str) -> i64 {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     let line = stderr
         .lines()
         .find(|l| l.contains("[RC_STATS]"))
@@ -53,53 +54,57 @@ fn rc_field(stderr: &str, k: &str) -> i64 {
 
 // F7 miniature — the (a)-isolating shape: shallow coarse D&C, leaf builds fresh
 // unshared Int vecs (heap, RC-light). Scaled DOWN (copies=32) for nextest speed.
-const F7_MINI: &str = "(import [primitives [*]])\n\
-  (defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))\n\
-  (defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-  (defn build-vec [v i n] (if (eq-i64 i n) v (build-vec (vec-push v (add-i64 i 1)) (add-i64 i 1) n)))\n\
-  (defn sum-vec [v i n acc] (if (eq-i64 i n) acc (sum-vec v (add-i64 i 1) n (add-i64 acc (vec-get v i)))))\n\
-  (defn one [n] (sum-vec (build-vec [] 0 8) 0 8 0))\n\
-  (defn leaf-work [lo k acc] (if (le-i64 k 0) acc (leaf-work lo (sub-i64 k 1) (add-i64 acc (one (add-i64 lo k))))))\n\
-  (defn reduce-tree [lo hi] (if (le-i64 (sub-i64 hi lo) 1) (leaf-work lo 32 0)\n\
-    (add-i64 (reduce-tree lo (mid-of lo hi)) (reduce-tree (mid-of lo hi) hi))))\n\
-  (defn main [] (primitives/pure (rmod (reduce-tree 0 16) 251)))\n";
+const F7_MINI: &str = r##"(import [primitives [*]])
+(defn rmod [a b] (sub-i64 a (match (div-i64 a b) [primitives/None -91 (primitives/Some observed) (mul-i64 observed b)])))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(defn build-vec [v i n] (if (eq-i64 i n) v (build-vec (vec-push v (add-i64 i 1)) (add-i64 i 1) n)))
+(defn sum-vec [v i n acc] (if (eq-i64 i n) acc (sum-vec v (add-i64 i 1) n (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
+(defn one [n] (sum-vec (build-vec [] 0 8) 0 8 0))
+(defn leaf-work [lo k acc] (if (le-i64 k 0) acc (leaf-work lo (sub-i64 k 1) (add-i64 acc (one (add-i64 lo k))))))
+(defn reduce-tree [lo hi] (if (le-i64 (sub-i64 hi lo) 1) (leaf-work lo 32 0)
+(add-i64 (reduce-tree lo (mid-of lo hi)) (reduce-tree (mid-of lo hi) hi))))
+(defn main [] (primitives/pure (rmod (reduce-tree 0 16) 251)))
+"##;
 
 // F8 serial arm: non-recursive phi-P construction.
-const F8_SERIAL: &str = "(import [primitives [*]])\n\
-  (defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))\n\
-  (deftype P (A [:Int x :Int y]) (B [:Int bx :Int by]))\n\
-  (defn one [n] (let [p (if (eq-i64 (rmod n 2) 0) (A n (add-i64 n 1)) (B (add-i64 n 2) n))]\n\
-    (match p [(A x y) (add-i64 x y)  (B x y) (sub-i64 x y)])))\n\
-  (defn drive [k acc] (if (le-i64 k 0) acc (drive (sub-i64 k 1) (add-i64 acc (one k)))))\n\
-  (defn main [] (primitives/pure (rmod (drive 256 0) 1000)))\n";
+const F8_SERIAL: &str = r##"(import [primitives [*]])
+(defn rmod [a b] (sub-i64 a (match (div-i64 a b) [primitives/None -91 (primitives/Some observed) (mul-i64 observed b)])))
+(deftype P (A [:Int x :Int y]) (B [:Int bx :Int by]))
+(defn one [n] (let [p (if (eq-i64 (rmod n 2) 0) (A n (add-i64 n 1)) (B (add-i64 n 2) n))]
+(match p [(A x y) (add-i64 x y)  (B x y) (sub-i64 x y)])))
+(defn drive [k acc] (if (le-i64 k 0) acc (drive (sub-i64 k 1) (add-i64 acc (one k)))))
+(defn main [] (primitives/pure (rmod (drive 256 0) 1000)))
+"##;
 
 // F8 parallel arm: phi-P construction inside a recursive divide-and-conquer.
-const F8_PARALLEL: &str = "(import [primitives [*]])\n\
-  (defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))\n\
-  (defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-  (deftype P (A [:Int x :Int y]) (B [:Int bx :Int by]))\n\
-  (defn drive [lo hi] (if (le-i64 (sub-i64 hi lo) 1) lo\n\
-    (add-i64\n\
-      (let [r (drive lo (mid-of lo hi))\n\
-            p (if (eq-i64 (rmod r 2) 0) (A r (add-i64 r 1)) (B (add-i64 r 2) r))]\n\
-        (match p [(A x y) (add-i64 x y)  (B x y) (sub-i64 x y)]))\n\
-      (let [r (drive (mid-of lo hi) hi)\n\
-            q (if (eq-i64 (rmod r 2) 0) (A r (add-i64 r 1)) (B (add-i64 r 2) r))]\n\
-        (match q [(A x y) (add-i64 x y)  (B x y) (sub-i64 x y)])))))\n\
-  (defn main [] (primitives/pure (rmod (drive 0 256) 1000)))\n";
+const F8_PARALLEL: &str = r##"(import [primitives [*]])
+(defn rmod [a b] (sub-i64 a (match (div-i64 a b) [primitives/None -91 (primitives/Some observed) (mul-i64 observed b)])))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(deftype P (A [:Int x :Int y]) (B [:Int bx :Int by]))
+(defn drive [lo hi] (if (le-i64 (sub-i64 hi lo) 1) lo
+(add-i64
+(let [r (drive lo (mid-of lo hi))
+p (if (eq-i64 (rmod r 2) 0) (A r (add-i64 r 1)) (B (add-i64 r 2) r))]
+(match p [(A x y) (add-i64 x y)  (B x y) (sub-i64 x y)]))
+(let [r (drive (mid-of lo hi) hi)
+q (if (eq-i64 (rmod r 2) 0) (A r (add-i64 r 1)) (B (add-i64 r 2) r))]
+(match q [(A x y) (add-i64 x y)  (B x y) (sub-i64 x y)])))))
+(defn main [] (primitives/pure (rmod (drive 0 256) 1000)))
+"##;
 
 // A minimal shared-grid parallel reduce (F3/F2 miniature): cells read across
 // strands. The conservative analysis marks the shared cells Crossing ⇒ atomic RC.
-const F3_SHARED_READ: &str = "(import [primitives [*]])\n\
-  (deftype Cell (Given [:Int given-value]) (Solved [:Int solved-value]))\n\
-  (defn cell-value [c] (match c [(Given v) v  (Solved v) v]))\n\
-  (defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))\n\
-  (defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))\n\
-  (defn build-grid [v i n] (if (eq-i64 i n) v (build-grid (vec-push v (Given (add-i64 (rmod i 9) 1))) (add-i64 i 1) n)))\n\
-  (defn leaf [g lo] (cell-value (vec-get g (rmod lo (vec-len g)))))\n\
-  (defn reduce-tree [g lo hi] (if (le-i64 (sub-i64 hi lo) 1) (leaf g lo)\n\
-    (add-i64 (reduce-tree g lo (mid-of lo hi)) (reduce-tree g (mid-of lo hi) hi))))\n\
-  (defn main [] (let [g (build-grid [] 0 27)] (primitives/pure (rmod (reduce-tree g 0 64) 251))))\n";
+const F3_SHARED_READ: &str = r##"(import [primitives [*]])
+(deftype Cell (Given [:Int given-value]) (Solved [:Int solved-value]))
+(defn cell-value [c] (match c [(Given v) v  (Solved v) v]))
+(defn rmod [a b] (sub-i64 a (match (div-i64 a b) [primitives/None -91 (primitives/Some observed) (mul-i64 observed b)])))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
+(defn build-grid [v i n] (if (eq-i64 i n) v (build-grid (vec-push v (Given (add-i64 (rmod i 9) 1))) (add-i64 i 1) n)))
+(defn leaf [g lo] (match (vec-get g (rmod lo (vec-len g))) [primitives/None -91 (primitives/Some observed) (cell-value observed)]))
+(defn reduce-tree [g lo hi] (if (le-i64 (sub-i64 hi lo) 1) (leaf g lo)
+(add-i64 (reduce-tree g lo (mid-of lo hi)) (reduce-tree g (mid-of lo hi) hi))))
+(defn main [] (let [g (build-grid [] 0 27)] (primitives/pure (rmod (reduce-tree g 0 64) 251))))
+"##;
 
 // =============================================================================
 // Correctness record (GREEN) — parallel ≡ serial exit-match (§9.1 last para).

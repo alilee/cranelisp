@@ -59,7 +59,7 @@ fn t_s2_2_inline_adt_arg_wrapping_vec_preserves_len() {
 (deftype (Box a) [:a cells])
 
 (defn box-set [b idx x] (match b [(Box v) (Box (vec-set v idx x))]))
-(defn box-len [b] (match b [(Box v) (vec-len v)]))
+(defn box-len [b] (match b [(Box option) (match option [None -91 (Some v) (vec-len v)])]))
 
 (defn consume [b] (box-set b 0 1))
 
@@ -163,12 +163,13 @@ fn nested_adt_wrapping_vec_looped_double_use_corrupts_heap_neg() {
 (deftype (Grid a) [:a cells])
 (defn unc [c] (match c [(Cell x) x]))
 (defn gcells [g] (match g [(Grid c) c]))
-(defn set-cell [g idx d] (Grid (vec-set (gcells g) idx (Cell d))))
+(defn set-cell [g idx d] (match (vec-set (gcells g) idx (Cell d)) [primitives/None primitives/None (primitives/Some cells) (primitives/Some (Grid cells))]))
 (defn loop [g i acc]
   (if (le-i64 i 0)
     acc
-    (let [g2 (set-cell g 0 i)]
-      (loop g2 (sub-i64 i 1) (add-i64 acc (unc (vec-get (gcells g2) 0)))))))
+    (match (set-cell g 0 i) [primitives/None -91 (primitives/Some g2)
+      (match (vec-get (gcells g2) 0) [primitives/None -92 (primitives/Some cell)
+        (loop g2 (sub-i64 i 1) (add-i64 acc (unc cell)))])])) )
 (defn main [] (primitives/pure (loop (Grid [(Cell 0) (Cell 1) (Cell 2)]) 50 0)))
 "#;
     let out = Cranelisp::new()
@@ -216,7 +217,8 @@ use std::path::Path;
 
 /// Assert the subprocess did NOT crash by signal. Exit None / 139
 /// (SIGSEGV) / 133 (SIGTRAP) indicate the underlying defect reproduces.
-fn assert_no_signal_crash(label: &str, out: &e2e::CrOutput) {
+fn assert_no_signal_crash(label: &str, out: &e2e::CrOutput, contract: e2e::OutputContract<'_>) {
+    e2e::assert_completed_output(&out.stderr, &out.stdout, contract);
     let exit = out.status.code();
     let crashed = matches!(exit, Some(139) | Some(133)) || exit.is_none();
     if crashed {
@@ -295,10 +297,17 @@ const TRIVIAL_MOD: &str = r#";; Trivial test module — sanity check that the su
 fn d45_baseline_trivial_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", TRIVIAL_MOD)
         .stdin("(import [mymod [test-none-ok]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_baseline_trivial", &out);
+    assert_no_signal_crash(
+        "d45_baseline_trivial",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
     // Extra assertion: the test must actually run, not silently vanish
     // (prevents the test from becoming a vacuous pass if discovery breaks).
     let combined = format!("{}{}", out.stdout, out.stderr);
@@ -331,10 +340,17 @@ const SIMPLE_CONTAINS_MOD: &str = r#";; One test body with a simple str-concat +
 fn d45_single_str_concat_contains_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", SIMPLE_CONTAINS_MOD)
         .stdin("(import [mymod [test-simple-contains]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_single_str_concat_contains", &out);
+    assert_no_signal_crash(
+        "d45_single_str_concat_contains",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
     let combined = format!("{}{}", out.stdout, out.stderr);
     assert!(
         combined.contains("test-simple-contains"),
@@ -366,10 +382,17 @@ const WRAP_TAG_MOD: &str = r#";; Inlined wrap-tag — 5-deep nested str-concat, 
 fn d45_wrap_tag_html_verbatim_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", WRAP_TAG_MOD)
         .stdin("(import [mymod [test-wrap-tag]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_wrap_tag_html_verbatim", &out);
+    assert_no_signal_crash(
+        "d45_wrap_tag_html_verbatim",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const MULTI_CONTAINS_MOD: &str = r#";; Three tests each with str-concat + contains? bodies.
@@ -396,10 +419,17 @@ const MULTI_CONTAINS_MOD: &str = r#";; Three tests each with str-concat + contai
 fn d45_multiple_tests_with_contains_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", MULTI_CONTAINS_MOD)
         .stdin("(import [mymod [test-a]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_multiple_tests_with_contains", &out);
+    assert_no_signal_crash(
+        "d45_multiple_tests_with_contains",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const FORM_LIKE_MOD: &str = r#";; form.cl-like test shape minimized: let + str-eq + Option.
@@ -421,10 +451,17 @@ const FORM_LIKE_MOD: &str = r#";; form.cl-like test shape minimized: let + str-e
 fn d45_form_shaped_body_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", FORM_LIKE_MOD)
         .stdin("(import [mymod [test-url-decode-like]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_form_shaped_body", &out);
+    assert_no_signal_crash(
+        "d45_form_shaped_body",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const TWO_TRIVIAL_MOD: &str = r#"(import [primitives [*]])
@@ -443,10 +480,17 @@ const TWO_TRIVIAL_MOD: &str = r#"(import [primitives [*]])
 fn d45_two_trivial_tests_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", TWO_TRIVIAL_MOD)
         .stdin("(import [mymod [test-a]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_two_trivial_tests", &out);
+    assert_no_signal_crash(
+        "d45_two_trivial_tests",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const TEN_STR_BODIES_MOD: &str = r#"(import [primitives [*]])
@@ -476,10 +520,17 @@ const TEN_STR_BODIES_MOD: &str = r#"(import [primitives [*]])
 fn d45_ten_str_bodies_run_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("mymod.cl", TEN_STR_BODIES_MOD)
         .stdin("(import [mymod [test-01]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_ten_str_bodies", &out);
+    assert_no_signal_crash(
+        "d45_ten_str_bodies",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 // =============================================================================
@@ -509,11 +560,18 @@ const MYMOD_USES_CELL: &str = r#"(import [primitives [*]])
 fn d45_cross_module_adt_basic_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("lib.cl", LIB_SIMPLE_ADT)
         .file("mymod.cl", MYMOD_USES_CELL)
         .stdin("(import [mymod [test-cell-ctor]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_cross_module_adt_basic", &out);
+    assert_no_signal_crash(
+        "d45_cross_module_adt_basic",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const LIB_GRID_ADT: &str = r#"(import [primitives [*]])
@@ -555,11 +613,18 @@ const MYMOD_USES_GRID_NO_TESTS_THAT_BUILD: &str = r#"(import [primitives [*]])
 fn d45_cross_module_import_but_no_use_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("lib.cl", LIB_GRID_ADT)
         .file("mymod.cl", MYMOD_USES_GRID_NO_TESTS_THAT_BUILD)
         .stdin("(import [mymod [test-wrap-tag]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_cross_module_import_but_no_use", &out);
+    assert_no_signal_crash(
+        "d45_cross_module_import_but_no_use",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const MYMOD_BUILDS_GRID_IN_TEST: &str = r#"(import [primitives [*]])
@@ -573,7 +638,7 @@ const MYMOD_BUILDS_GRID_IN_TEST: &str = r#"(import [primitives [*]])
 
 (defn test-grid-build []
   (let [g (make-grid)]
-    (if (eq-i64 (cell-value (cell-at g 0)) 1) None
+    (if (eq-i64 (match (cell-at g 0) [None -91 (Some c) (cell-value c)]) 1) None
       (Some "wrong"))))
 "#;
 
@@ -587,11 +652,20 @@ const MYMOD_BUILDS_GRID_IN_TEST: &str = r#"(import [primitives [*]])
 fn d45_cross_module_grid_build_in_test_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("lib.cl", LIB_GRID_ADT)
         .file("mymod.cl", MYMOD_BUILDS_GRID_IN_TEST)
         .stdin("(import [mymod [test-grid-build]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_cross_module_grid_build_in_test", &out);
+    assert_no_signal_crash(
+        "d45_cross_module_grid_build_in_test",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("1 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const MYMOD_HTML_LIKE: &str = r#"(import [primitives [*]])
@@ -608,11 +682,11 @@ const MYMOD_HTML_LIKE: &str = r#"(import [primitives [*]])
     (str-concat content "</td>")))
 
 (defn solution-cell [g idx]
-  (let [c (cell-at g idx)
-        digit (int-to-string (cell-value c))]
+  (match (cell-at g idx) [None "ACCESS-FAILURE" (Some c)
+    (let [digit (int-to-string (cell-value c))]
     (match c
       [(Given _) (td "given" digit)
-       _ (td "solved" digit)])))
+       _ (td "solved" digit)]))]))
 
 (defn solution-row-helper [g row col acc]
   (if (eq-i64 col 9) acc
@@ -671,11 +745,20 @@ const MYMOD_HTML_LIKE: &str = r#"(import [primitives [*]])
 fn d45_cross_module_html_like_batch_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("lib.cl", LIB_GRID_ADT)
         .file("mymod.cl", MYMOD_HTML_LIKE)
         .stdin("(import [mymod [test-wrap-tag]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_cross_module_html_like_batch", &out);
+    assert_no_signal_crash(
+        "d45_cross_module_html_like_batch",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("4 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const MYMOD_HTML_FULL: &str = r#"(import [primitives [*]])
@@ -716,11 +799,11 @@ const MYMOD_HTML_FULL: &str = r#"(import [primitives [*]])
     (str-concat message "</p>")))
 
 (defn solution-cell [g idx]
-  (let [c (cell-at g idx)
-        digit (int-to-string (cell-value c))]
+  (match (cell-at g idx) [None "ACCESS-FAILURE" (Some c)
+    (let [digit (int-to-string (cell-value c))]
     (match c
       [(Given _) (td "given" digit)
-       _ (td "solved" digit)])))
+       _ (td "solved" digit)]))]))
 
 (defn solution-row-helper [g row col acc]
   (if (eq-i64 col 9) acc
@@ -808,11 +891,20 @@ const MYMOD_HTML_FULL: &str = r#"(import [primitives [*]])
 fn d45_cross_module_html_full_10_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("lib.cl", LIB_GRID_ADT)
         .file("mymod.cl", MYMOD_HTML_FULL)
         .stdin("(import [mymod [test-wrap-tag]])\n/run-tests mymod\n")
         .output();
-    assert_no_signal_crash("d45_cross_module_html_full_10_tests", &out);
+    assert_no_signal_crash(
+        "d45_cross_module_html_full_10_tests",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("10 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 // =============================================================================
@@ -841,12 +933,19 @@ fn d45_real_exemplar_html_run_tests_no_crash() {
     // which sets CRANELISP_LIB and CRANELISP_PLATFORM_PATH explicitly.
     let out = cl
         .repl()
+        .user("")
         .use_workspace_stdlib_for_stdlib_conformance_only()
         .use_workspace_platforms()
         .file("user.cl", "")
         .stdin("(import [html [test-wrap-tag]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_real_exemplar_html", &out);
+    assert_no_signal_crash(
+        "d45_real_exemplar_html",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 // spec: repl/spec/16-test-discovery.md §16.5 — a test callable can be invoked directly.
@@ -856,6 +955,7 @@ fn d45_real_exemplar_html_single_run_test_no_crash() {
     copy_exemplar_into(&cl.tmpdir_path(), ".");
     let out = cl
         .repl()
+        .user("")
         .use_workspace_stdlib_for_stdlib_conformance_only()
         .use_workspace_platforms()
         .file("user.cl", "")
@@ -864,7 +964,13 @@ fn d45_real_exemplar_html_single_run_test_no_crash() {
              (test-wrap-tag)\n",
         )
         .output();
-    assert_no_signal_crash("d45_real_exemplar_html_single", &out);
+    assert_no_signal_crash(
+        "d45_real_exemplar_html_single",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 const GRID_TRIMMED: &str = r#";; Trimmed grid.cl — only the symbols html.cl imports.
@@ -905,13 +1011,20 @@ fn d45_real_html_with_trimmed_grid_no_crash() {
     .expect("read exemplar/html.cl");
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .use_workspace_stdlib_for_stdlib_conformance_only()
         .use_workspace_platforms()
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", &html_body)
         .stdin("(import [html [test-wrap-tag]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_real_html_with_trimmed_grid", &out);
+    assert_no_signal_crash(
+        "d45_real_html_with_trimmed_grid",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 // =============================================================================
@@ -959,12 +1072,12 @@ const HTML_NO_CSS: &str = r#"(import [primitives [*]])
   (str-concat "<html><body><form>" (str-concat (form-rows) "</form></body></html>")))
 
 (defn solution-cell [original solved idx]
-  (let [orig-cell (cell-at original idx)
-        solved-cell (cell-at solved idx)
-        digit (int-to-string (cell-value solved-cell))]
+  (match (cell-at original idx) [None "ORIGINAL-FAILURE" (Some orig-cell)
+    (match (cell-at solved idx) [None "SOLVED-FAILURE" (Some solved-cell)
+      (let [digit (int-to-string (cell-value solved-cell))]
     (match orig-cell
       [(Given _) (td "given" digit)
-       _ (td "solved" digit)])))
+       _ (td "solved" digit)]))])]))
 
 (defn solution-row-helper [original solved row col acc]
   (if (eq-i64 col 9) acc
@@ -1071,11 +1184,20 @@ const HTML_NO_CSS: &str = r#"(import [primitives [*]])
 fn d45_html_no_css_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_NO_CSS)
         .stdin("(import [html [test-wrap-tag]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_no_css", &out);
+    assert_no_signal_crash(
+        "d45_html_no_css",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("10 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_SOLUTION_TESTS_ONLY: &str = r#"(import [primitives [*]])
@@ -1092,12 +1214,12 @@ const HTML_SOLUTION_TESTS_ONLY: &str = r#"(import [primitives [*]])
     (str-concat content "</td>")))
 
 (defn solution-cell [original solved idx]
-  (let [orig-cell (cell-at original idx)
-        solved-cell (cell-at solved idx)
-        digit (int-to-string (cell-value solved-cell))]
+  (match (cell-at original idx) [None "ORIGINAL-FAILURE" (Some orig-cell)
+    (match (cell-at solved idx) [None "SOLVED-FAILURE" (Some solved-cell)
+      (let [digit (int-to-string (cell-value solved-cell))]
     (match orig-cell
       [(Given _) (td "given" digit)
-       _ (td "solved" digit)])))
+       _ (td "solved" digit)]))])]))
 
 (defn solution-row-helper [original solved row col acc]
   (if (eq-i64 col 9) acc
@@ -1166,22 +1288,31 @@ const HTML_SOLUTION_TESTS_ONLY: &str = r#"(import [primitives [*]])
 fn d45_html_solution_tests_only_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_SOLUTION_TESTS_ONLY)
         .stdin("(import [html [test-solution-page-has-digits]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_solution_tests_only", &out);
+    assert_no_signal_crash(
+        "d45_html_solution_tests_only",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("3 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_ONE_TEST: &str = r#"(import [primitives [*]])
 (import [grid [Grid Cell Given Solved Candidates cell-at cell-value]])
 
 (defn solution-cell [g idx]
-  (let [c (cell-at g idx)
-        digit (int-to-string (cell-value c))]
+  (match (cell-at g idx) [None "ACCESS-FAILURE" (Some c)
+    (let [digit (int-to-string (cell-value c))]
     (match c
       [(Given _) (str-concat "g:" digit)
-       _ (str-concat "s:" digit)])))
+       _ (str-concat "s:" digit)]))]))
 
 (defn row-helper [g row col acc]
   (if (eq-i64 col 9) acc
@@ -1218,22 +1349,31 @@ const HTML_ONE_TEST: &str = r#"(import [primitives [*]])
 fn d45_html_one_test_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_ONE_TEST)
         .stdin("(import [html [test-page]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_one_test", &out);
+    assert_no_signal_crash(
+        "d45_html_one_test",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("1 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_TWO_TESTS: &str = r#"(import [primitives [*]])
 (import [grid [Grid Cell Given Solved Candidates cell-at cell-value]])
 
 (defn solution-cell [g idx]
-  (let [c (cell-at g idx)
-        digit (int-to-string (cell-value c))]
+  (match (cell-at g idx) [None "ACCESS-FAILURE" (Some c)
+    (let [digit (int-to-string (cell-value c))]
     (match c
       [(Given _) (str-concat "g:" digit)
-       _ (str-concat "s:" digit)])))
+       _ (str-concat "s:" digit)]))]))
 
 (defn row-helper [g row col acc]
   (if (eq-i64 col 9) acc
@@ -1273,22 +1413,31 @@ const HTML_TWO_TESTS: &str = r#"(import [primitives [*]])
 fn d45_html_two_tests_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_TWO_TESTS)
         .stdin("(import [html [test-page-a]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_two_tests", &out);
+    assert_no_signal_crash(
+        "d45_html_two_tests",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("2 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_THREE_TESTS_MIXED: &str = r#"(import [primitives [*]])
 (import [grid [Grid Cell Given Solved Candidates cell-at cell-value]])
 
 (defn solution-cell [g idx]
-  (let [c (cell-at g idx)
-        digit (int-to-string (cell-value c))]
+  (match (cell-at g idx) [None "ACCESS-FAILURE" (Some c)
+    (let [digit (int-to-string (cell-value c))]
     (match c
       [(Given _) (str-concat "g:" digit)
-       _ (str-concat "s:" digit)])))
+       _ (str-concat "s:" digit)]))]))
 
 (defn row-helper [g row col acc]
   (if (eq-i64 col 9) acc
@@ -1346,11 +1495,20 @@ const HTML_THREE_TESTS_MIXED: &str = r#"(import [primitives [*]])
 fn d45_html_three_tests_mixed_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_THREE_TESTS_MIXED)
         .stdin("(import [html [test-page-a]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_three_tests_mixed", &out);
+    assert_no_signal_crash(
+        "d45_html_three_tests_mixed",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("3 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_TWO_ARG_SOLUTION: &str = r#"(import [primitives [*]])
@@ -1367,12 +1525,12 @@ const HTML_TWO_ARG_SOLUTION: &str = r#"(import [primitives [*]])
     (str-concat content "</td>")))
 
 (defn solution-cell [original solved idx]
-  (let [orig-cell (cell-at original idx)
-        solved-cell (cell-at solved idx)
-        digit (int-to-string (cell-value solved-cell))]
+  (match (cell-at original idx) [None "ORIGINAL-FAILURE" (Some orig-cell)
+    (match (cell-at solved idx) [None "SOLVED-FAILURE" (Some solved-cell)
+      (let [digit (int-to-string (cell-value solved-cell))]
     (match orig-cell
       [(Given _) (td "given" digit)
-       _ (td "solved" digit)])))
+       _ (td "solved" digit)]))])]))
 
 (defn row-helper [original solved row col acc]
   (if (eq-i64 col 9) acc
@@ -1416,23 +1574,32 @@ const HTML_TWO_ARG_SOLUTION: &str = r#"(import [primitives [*]])
 fn d45_html_two_arg_solution_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_TWO_ARG_SOLUTION)
         .stdin("(import [html [test-page-digits]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_two_arg_solution", &out);
+    assert_no_signal_crash(
+        "d45_html_two_arg_solution",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("2 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_MIN_V1: &str = r#"(import [primitives [*]])
 (import [grid [Grid Cell Given Solved Candidates cell-at cell-value]])
 
 (defn solution-cell [original solved idx]
-  (let [orig-cell (cell-at original idx)
-        solved-cell (cell-at solved idx)
-        digit (int-to-string (cell-value solved-cell))]
+  (match (cell-at original idx) [None "ORIGINAL-FAILURE" (Some orig-cell)
+    (match (cell-at solved idx) [None "SOLVED-FAILURE" (Some solved-cell)
+      (let [digit (int-to-string (cell-value solved-cell))]
     (match orig-cell
       [(Given _) (str-concat "g:" digit)
-       _ (str-concat "s:" digit)])))
+       _ (str-concat "s:" digit)]))])]))
 
 (defn row-helper [original solved col acc]
   (if (eq-i64 col 9) acc
@@ -1464,23 +1631,32 @@ const HTML_MIN_V1: &str = r#"(import [primitives [*]])
 fn d45_html_min_v1_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_MIN_V1)
         .stdin("(import [html [test-page]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_min_v1", &out);
+    assert_no_signal_crash(
+        "d45_html_min_v1",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("1 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 const HTML_MIN_V2: &str = r#"(import [primitives [*]])
 (import [grid [Grid Cell Given Solved Candidates cell-at cell-value]])
 
 (defn solution-cell [original solved idx]
-  (let [orig-cell (cell-at original idx)
-        solved-cell (cell-at solved idx)
-        digit (int-to-string (cell-value solved-cell))]
+  (match (cell-at original idx) [None "ORIGINAL-FAILURE" (Some orig-cell)
+    (match (cell-at solved idx) [None "SOLVED-FAILURE" (Some solved-cell)
+      (let [digit (int-to-string (cell-value solved-cell))]
     (match orig-cell
       [(Given _) (str-concat "g:" digit)
-       _ (str-concat "s:" digit)])))
+       _ (str-concat "s:" digit)]))])]))
 
 (defn make-grid [] (Grid (vec-push [] (Given 1))))
 
@@ -1500,11 +1676,20 @@ const HTML_MIN_V2: &str = r#"(import [primitives [*]])
 fn d45_html_min_v2_no_crash() {
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_MIN_V2)
         .stdin("(import [html [test-one]])\n/run-tests html\n")
         .output();
-    assert_no_signal_crash("d45_html_min_v2", &out);
+    assert_no_signal_crash(
+        "d45_html_min_v2",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+    out.assert_stdout_contains("1 passed in")
+        .assert_stdout_does_not_contain("FAIL");
 }
 
 // spec: spec/12-runtime.md §12.3 — consuming convention RC balance across
@@ -1533,18 +1718,25 @@ fn d45_solution_cell_single_call_no_rc_underflow() {
 ";
     let out = Cranelisp::new()
         .repl()
+        .user("")
         .file("grid.cl", GRID_TRIMMED)
         .file("html.cl", HTML_MIN_V2)
         .stdin(input)
         .output();
-    assert_no_signal_crash("d45_solution_cell_single_call", &out);
+    assert_no_signal_crash(
+        "d45_solution_cell_single_call",
+        &out,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
 }
 
 // =============================================================================
 // §E — d6: synthetic Vec/ADT/Grid COW reductions (--run mode)
 // =============================================================================
 
-const VEC_COW_LOOP_MOD: &str = r#";; Minimal Vec COW stress — build, then recursively update in place.
+const VEC_COW_LOOP_MOD: &str = r##";; Minimal Vec COW stress — build, then recursively update in place.
 ;; No ADTs, no match, no strings. Just Int Vec.
 (import [primitives [*]])
 
@@ -1553,17 +1745,18 @@ const VEC_COW_LOOP_MOD: &str = r#";; Minimal Vec COW stress — build, then recu
     (fill (vec-push v 0) (add-i64 i 1))))
 
 (defn updates [v i]
-  (if (eq-i64 i 400) v
-    (updates (vec-set v (rem-i64 i 81) i) (add-i64 i 1))))
+  (if (eq-i64 i 400) (Some v)
+    (match (rem-i64 i 81) [None None (Some index)
+      (match (vec-set v index i) [None None (Some next) (updates next (add-i64 i 1))])])))
 
 (defn rem-i64 [a b]
-  (sub-i64 a (mul-i64 b (div-i64 a b))))
+  (match (div-i64 a b) [None None (Some q) (Some (sub-i64 a (mul-i64 b q)))]))
 
 (defn main []
   (let [g (fill [] 0)
         g2 (updates g 0)]
-    (vec-get g2 0)))
-"#;
+    (primitives/pure (match g2 [None -91 (Some v) (match (vec-get v 0) [None -92 (Some x) x])]))))
+"##;
 
 // spec: spec/12-runtime.md §12.3 — Vec COW with Int elements
 //
@@ -1577,10 +1770,11 @@ fn d6_vec_cow_int_loop_does_not_segv() {
         .run("repro.cl")
         .file("repro.cl", VEC_COW_LOOP_MOD)
         .output();
-    assert_no_signal_crash("d6_vec_cow_int_loop", &out);
+    assert_no_signal_crash("d6_vec_cow_int_loop", &out, e2e::OutputContract::Batch);
+    out.assert_exit(68);
 }
 
-const VEC_ADT_COW_MOD: &str = r#";; Vec of ADT + COW updates (no Grid wrapper, no match outside main).
+const VEC_ADT_COW_MOD: &str = r##";; Vec of ADT + COW updates (no Grid wrapper, no match outside main).
 (import [primitives [*]])
 
 (deftype Cell (Given [:Int v]) (Solved [:Int v]) (Candidates [:Int mask]))
@@ -1590,17 +1784,19 @@ const VEC_ADT_COW_MOD: &str = r#";; Vec of ADT + COW updates (no Grid wrapper, n
     (fill (vec-push v (Candidates 511)) (add-i64 i 1))))
 
 (defn updates [v i]
-  (if (eq-i64 i 400) v
-    (updates (vec-set v (rem-i64 i 81) (Solved (rem-i64 i 9))) (add-i64 i 1))))
+  (if (eq-i64 i 400) (Some v)
+    (match (rem-i64 i 81) [None None (Some index)
+      (match (rem-i64 i 9) [None None (Some digit)
+        (match (vec-set v index (Solved digit)) [None None (Some next) (updates next (add-i64 i 1))])])])) )
 
 (defn rem-i64 [a b]
-  (sub-i64 a (mul-i64 b (div-i64 a b))))
+  (match (div-i64 a b) [None None (Some q) (Some (sub-i64 a (mul-i64 b q)))]))
 
 (defn main []
   (let [g (fill [] 0)
         g2 (updates g 0)]
-    0))
-"#;
+    (primitives/pure (match g2 [None -91 (Some v) (match (vec-get v 0) [None -92 (Some c) (match c [(Solved x) x (Given x) -93 (Candidates x) -94])])]))))
+"##;
 
 // spec: spec/12-runtime.md §12.3 — Vec COW with ADT (Cell) elements
 //
@@ -1614,10 +1810,11 @@ fn d6_vec_cow_adt_loop_does_not_segv() {
         .run("repro.cl")
         .file("repro.cl", VEC_ADT_COW_MOD)
         .output();
-    assert_no_signal_crash("d6_vec_cow_adt_loop", &out);
+    assert_no_signal_crash("d6_vec_cow_adt_loop", &out, e2e::OutputContract::Batch);
+    out.assert_exit(0);
 }
 
-const GRID_WRAPPER_MOD: &str = r#";; Grid wraps Vec of Cells; set-cell unwraps, updates, rewraps.
+const GRID_WRAPPER_MOD: &str = r##";; Grid wraps Vec of Cells; set-cell unwraps, updates, rewraps.
 ;; This matches the exemplar's set-cell shape and Grid ADT handling.
 (import [primitives [*]])
 
@@ -1628,24 +1825,26 @@ const GRID_WRAPPER_MOD: &str = r#";; Grid wraps Vec of Cells; set-cell unwraps, 
   (match g [(Grid cs) cs]))
 
 (defn set-cell [g idx c]
-  (Grid (vec-set (cells-of g) idx c)))
+  (match (vec-set (cells-of g) idx c) [None None (Some next) (Some (Grid next))]))
 
 (defn fill [v i]
   (if (eq-i64 i 81) v
     (fill (vec-push v (Candidates 511)) (add-i64 i 1))))
 
 (defn updates [g i]
-  (if (eq-i64 i 400) g
-    (updates (set-cell g (rem-i64 i 81) (Solved (rem-i64 i 9))) (add-i64 i 1))))
+  (if (eq-i64 i 400) (Some g)
+    (match (rem-i64 i 81) [None None (Some index)
+      (match (rem-i64 i 9) [None None (Some digit)
+        (match (set-cell g index (Solved digit)) [None None (Some next) (updates next (add-i64 i 1))])])])) )
 
 (defn rem-i64 [a b]
-  (sub-i64 a (mul-i64 b (div-i64 a b))))
+  (match (div-i64 a b) [None None (Some q) (Some (sub-i64 a (mul-i64 b q)))]))
 
 (defn main []
   (let [g (Grid (fill [] 0))
         g2 (updates g 0)]
-    0))
-"#;
+    (primitives/pure (match g2 [None -91 (Some updated) (match (vec-get (cells-of updated) 0) [None -92 (Some c) (match c [(Solved x) x (Given x) -93 (Candidates x) -94])])]))))
+"##;
 
 // spec: spec/12-runtime.md §12.3 — Grid ADT wrapper + COW
 //
@@ -1660,10 +1859,11 @@ fn d6_grid_wrapper_cow_does_not_segv() {
         .run("repro.cl")
         .file("repro.cl", GRID_WRAPPER_MOD)
         .output();
-    assert_no_signal_crash("d6_grid_wrapper_cow", &out);
+    assert_no_signal_crash("d6_grid_wrapper_cow", &out, e2e::OutputContract::Batch);
+    out.assert_exit(0);
 }
 
-const SOLVE_RECURSIVE_MOD: &str = r#";; Recursive solver-shaped function that builds/discards Grids at depth.
+const SOLVE_RECURSIVE_MOD: &str = r##";; Recursive solver-shaped function that builds/discards Grids at depth.
 ;; No propagate (which would be huge) — just the branching search shape.
 (import [primitives [*]])
 
@@ -1675,7 +1875,7 @@ const SOLVE_RECURSIVE_MOD: &str = r#";; Recursive solver-shaped function that bu
   (match g [(Grid cs) cs]))
 
 (defn set-cell [g idx c]
-  (Grid (vec-set (cells-of g) idx c)))
+  (match (vec-set (cells-of g) idx c) [None None (Some next) (Some (Grid next))]))
 
 (defn fill [v i]
   (if (eq-i64 i 81) v
@@ -1684,19 +1884,19 @@ const SOLVE_RECURSIVE_MOD: &str = r#";; Recursive solver-shaped function that bu
 ;; Recursive "try digits" with a depth limit — models backtracking search.
 (defn solve [g depth]
   (if (eq-i64 depth 0) (Success g)
-    (let [g2 (set-cell g (rem-i64 depth 81) (Solved (rem-i64 depth 9)))]
-      (match (solve g2 (sub-i64 depth 1))
-        [(Success s) (Success s)
-         Unsolvable Unsolvable]))))
+    (match (rem-i64 depth 81) [None Unsolvable (Some index)
+      (match (rem-i64 depth 9) [None Unsolvable (Some digit)
+        (match (set-cell g index (Solved digit)) [None Unsolvable (Some g2)
+          (solve g2 (sub-i64 depth 1))])])])) )
 
 (defn rem-i64 [a b]
-  (sub-i64 a (mul-i64 b (div-i64 a b))))
+  (match (div-i64 a b) [None None (Some q) (Some (sub-i64 a (mul-i64 b q)))]))
 
 (defn main []
   (let [g (Grid (fill [] 0))
         r (solve g 30)]
-    0))
-"#;
+    (primitives/pure (match r [Unsolvable -91 (Success result) (match (vec-get (cells-of result) 1) [None -92 (Some c) (match c [(Solved x) x (Given x) -93 (Candidates x) -94])])]))))
+"##;
 
 // spec: spec/12-runtime.md §12.5 — recursive Grid-building with match nesting
 //
@@ -1711,231 +1911,14 @@ fn d6_solve_recursive_adt_does_not_segv() {
         .run("repro.cl")
         .file("repro.cl", SOLVE_RECURSIVE_MOD)
         .output();
-    assert_no_signal_crash("d6_solve_recursive_adt", &out);
+    assert_no_signal_crash("d6_solve_recursive_adt", &out, e2e::OutputContract::Batch);
+    out.assert_exit(1);
 }
 
-// =============================================================================
-// §F — d6: real-exemplar reductions (4 currently FAILING — open Defect 6)
-// =============================================================================
-//
-// These four tests (Sprint 61 Wave 3 escaped carries) fail at audit time
-// (2026-05-05) because Defect 6 (deep recursion stack overflow in JIT'd
-// `propagate`/`solve` on 81-cell Vec-copying ADT traversal) remains open. Per
-// `memory/feedback_failing_not_ignored.md` they MUST land un-ignored as
-// the durable record. They cover the same regression surface as the legacy
-// file's tests under new names — when /backend resolves Defect 6 these
-// carry-forwards become passing regression guards.
-//
-// Disposition: `exemplar-gap (owner=/port, underlying-owner=/backend)`.
-
-// spec: spec/12-runtime.md §12.5 — exemplar solver, no IO, real puzzle
-//
-// FIXME(/backend) — Runs solver against real exemplar source on a
-// 17-clue puzzle, returning a determined-cell count. Sprint 61 Wave 3
-// ledger entry (open Defect 6).
-//
-// REGRESSION-GUARD: Sprint 59 Defect 6 — open ledger.
-// FAILING-NOT-IGNORED per memory/feedback_failing_not_ignored.md.
-//
-// (carry: legacy/sprint59_defects456_repro::d6_exemplar_solve_minimal_puzzle_no_io_does_not_segv)
-#[test]
-fn d6_exemplar_solve_minimal_puzzle_no_io_does_not_segv() {
-    let cl = Cranelisp::new();
-    copy_exemplar_into(&cl.tmpdir_path(), "exemplar");
-    let repro_source = r#";; D6 reduction — solve without IO. Returns determined-cell count.
-(import [primitives [*]])
-(import [grid [Grid Cell Given Solved Candidates SolveResult Success Unsolvable
-               make-grid cell-at cell-determined?]])
-(import [solver [solve]])
-
-(defn count-determined-helper [g i acc]
-  (if (eq-i64 i 81) acc
-    (if (cell-determined? (cell-at g i))
-      (count-determined-helper g (add-i64 i 1) (add-i64 acc 1))
-      (count-determined-helper g (add-i64 i 1) acc))))
-
-(defn main []
-  (match (make-grid "003020600900305001001806400008102900700000008006708200002609500800203009005010300")
-    [None -1
-     (Some g)
-       (match (solve g)
-         [(Success sol) (count-determined-helper sol 0 0)
-          Unsolvable 0])]))
-"#;
-    let out = cl
-        .use_workspace_stdlib_for_stdlib_conformance_only()
-        .use_workspace_platforms()
-        .run("exemplar/d6_repro_no_io.cl")
-        .file("exemplar/d6_repro_no_io.cl", repro_source)
-        .output();
-    assert_no_signal_crash("d6_exemplar_solve_minimal_puzzle_no_io", &out);
-}
-
-// spec: spec/12-runtime.md §12.5 — single propagate call on real puzzle
-//
-// FIXME(/backend) — Runs propagate once (no fixpoint loop) on a real
-// 17-clue puzzle. Sprint 61 Wave 3 ledger entry (open Defect 6).
-//
-// (carry: legacy/sprint59_defects456_repro::d6_exemplar_propagate_only_does_not_segv)
-#[test]
-fn d6_exemplar_propagate_only_does_not_segv() {
-    let cl = Cranelisp::new();
-    copy_exemplar_into(&cl.tmpdir_path(), "exemplar");
-    let repro_source = r#";; D6 reduction — propagate once, no backtracking.
-(import [primitives [*]])
-(import [grid [Grid Cell Given Solved Candidates make-grid]])
-(import [solver [propagate]])
-
-(defn main []
-  (match (make-grid "003020600900305001001806400008102900700000008006708200002609500800203009005010300")
-    [None -1
-     (Some g)
-       (match (propagate g)
-         [None 0
-          (Some _) 1])]))
-"#;
-    let out = cl
-        .use_workspace_stdlib_for_stdlib_conformance_only()
-        .use_workspace_platforms()
-        .run("exemplar/d6_propagate_only.cl")
-        .file("exemplar/d6_propagate_only.cl", repro_source)
-        .output();
-    assert_no_signal_crash("d6_exemplar_propagate_only", &out);
-}
-
-// spec: spec/12-runtime.md §12.5 — solve on all-dots empty puzzle
-//
-// FIXME(/backend) — Runs solve on a maximally empty puzzle. If the bug
-// were puzzle-difficulty-dependent, an empty grid would converge fast.
-// Sprint 61 Wave 3 ledger entry (open Defect 6).
-//
-// (carry: legacy/sprint59_defects456_repro::d6_exemplar_solve_all_dots_does_not_segv)
-#[test]
-fn d6_exemplar_solve_all_dots_does_not_segv() {
-    let cl = Cranelisp::new();
-    copy_exemplar_into(&cl.tmpdir_path(), "exemplar");
-    let repro_source = r#";; D6 reduction — solve on an all-dots (empty) puzzle.
-(import [primitives [*]])
-(import [grid [Grid Cell Given Solved Candidates SolveResult Success Unsolvable
-               make-grid]])
-(import [solver [solve]])
-
-(defn main []
-  (match (make-grid ".................................................................................")
-    [None -1
-     (Some g)
-       (match (solve g)
-         [(Success _) 1
-          Unsolvable 0])]))
-"#;
-    let out = cl
-        .use_workspace_stdlib_for_stdlib_conformance_only()
-        .use_workspace_platforms()
-        .run("exemplar/d6_all_dots.cl")
-        .file("exemplar/d6_all_dots.cl", repro_source)
-        .output();
-    assert_no_signal_crash("d6_exemplar_solve_all_dots", &out);
-}
-
-// spec: spec/12-runtime.md §12.5 — single propagate-pass-helper call
-//
-// FIXME(/backend) — Calls propagate-pass-helper directly (no fixpoint
-// loop). Isolates the crash to the recursive structure inside one pass.
-// Sprint 61 Wave 3 ledger entry (open Defect 6).
-//
-// (carry: legacy/sprint59_defects456_repro::d6_exemplar_propagate_single_pass_does_not_segv)
-#[test]
-fn d6_exemplar_propagate_single_pass_does_not_segv() {
-    let cl = Cranelisp::new();
-    copy_exemplar_into(&cl.tmpdir_path(), "exemplar");
-    let repro_source = r#";; D6 reduction — one call to propagate-pass-helper, no fixpoint loop.
-(import [primitives [*]])
-(import [grid [Grid Cell Given Solved Candidates make-grid]])
-(import [solver [propagate-pass-helper]])
-
-(defn main []
-  (match (make-grid "003020600900305001001806400008102900700000008006708200002609500800203009005010300")
-    [None -1
-     (Some g)
-       (match (propagate-pass-helper g 0)
-         [None 0
-          (Some _) 1])]))
-"#;
-    let out = cl
-        .use_workspace_stdlib_for_stdlib_conformance_only()
-        .use_workspace_platforms()
-        .run("exemplar/d6_one_pass.cl")
-        .file("exemplar/d6_one_pass.cl", repro_source)
-        .output();
-    assert_no_signal_crash("d6_exemplar_propagate_single_pass", &out);
-}
-
-// =============================================================================
-// §G — d6: real-exemplar reductions (currently passing)
-// =============================================================================
-
-// spec: spec/12-runtime.md §12.5 — single eliminate-from-peers call
-//
-// FIXME(/backend) — One eliminate-from-peers call on cell 0. Finest-grain
-// reduction — if this still triggers, the bug reduces to a single
-// eliminate-from-peers invocation. Per ledger §note 2026-04-22, this test
-// passes consistently (verified at audit time 2026-05-05).
-//
-// (carry: legacy/sprint59_defects456_repro::d6_exemplar_eliminate_from_peers_does_not_segv)
-#[test]
-fn d6_exemplar_eliminate_from_peers_does_not_segv() {
-    let cl = Cranelisp::new();
-    copy_exemplar_into(&cl.tmpdir_path(), "exemplar");
-    let repro_source = r#";; D6 reduction — one eliminate-from-peers call on cell 0.
-(import [primitives [*]])
-(import [grid [Grid Cell Given Solved Candidates make-grid]])
-(import [solver [eliminate-from-peers]])
-
-(defn main []
-  (match (make-grid "003020600900305001001806400008102900700000008006708200002609500800203009005010300")
-    [None -1
-     (Some g)
-       (match (eliminate-from-peers g 2 3)
-         [None 0
-          (Some _) 1])]))
-"#;
-    let out = cl
-        .use_workspace_stdlib_for_stdlib_conformance_only()
-        .use_workspace_platforms()
-        .run("exemplar/d6_elim_peers.cl")
-        .file("exemplar/d6_elim_peers.cl", repro_source)
-        .output();
-    assert_no_signal_crash("d6_exemplar_eliminate_from_peers", &out);
-}
-
-// spec: spec/12-runtime.md §12.5 — make-grid only (pre-solver init)
-//
-// FIXME(/backend) — Construct a Grid via make-grid, return None/Some
-// discriminant. If this crashes, the defect is in initial grid
-// construction not the solver. Pre-solver-init rung.
-//
-// (carry: legacy/sprint59_defects456_repro::d6_exemplar_make_grid_only_does_not_segv)
-#[test]
-fn d6_exemplar_make_grid_only_does_not_segv() {
-    let cl = Cranelisp::new();
-    copy_exemplar_into(&cl.tmpdir_path(), "exemplar");
-    let repro_source = r#";; D6 reduction — construct a Grid via make-grid, return None/Some discriminant.
-(import [primitives [*]])
-(import [grid [Grid make-grid]])
-
-(defn main []
-  (match (make-grid "003020600900305001001806400008102900700000008006708200002609500800203009005010300")
-    [None 0
-     (Some _) 1]))
-"#;
-    let out = cl
-        .use_workspace_stdlib_for_stdlib_conformance_only()
-        .use_workspace_platforms()
-        .run("exemplar/d6_make_grid.cl")
-        .file("exemplar/d6_make_grid.cl", repro_source)
-        .output();
-    assert_no_signal_crash("d6_exemplar_make_grid_only", &out);
-}
+// The six historical d6_exemplar_* no-crash reductions are superseded by
+// exemplar::s124_exemplar_tests_runner_{lenient,serial}, which run the grid,
+// propagate, eliminate and solve assertions, and
+// exemplar_ownership_residue_s116::sudoku_warm_serial_solve_retains_nothing.
 
 // =============================================================================
 // Sprint 60 cache-reuse + drop-glue reductions
@@ -2023,33 +2006,65 @@ fn reduce_single_file_10_trials(source: &str, label: &str) {
 /// into a fresh tempdir, run `--run program.cl` twice in the same tempdir
 /// (first populates the cache, second hits the cache), assert neither run
 /// signal-crashed.
-fn assert_two_file_cache_reuse_no_crash(grid_body: &str, program_body: &str, label: &str) {
+fn assert_two_file_cache_reuse_no_crash(
+    grid_body: &str,
+    program_body: &str,
+    label: &str,
+    expected: i32,
+) {
     let first = Cranelisp::new()
         .run("program.cl")
         .file("grid.cl", grid_body)
         .file("program.cl", program_body)
         .output();
     assert_first_not_signal_crashed(label, &first);
-    let second = first.run_again().run("program.cl").output();
-    assert_no_signal_crash(label, &second);
+    assert_eq!(first.status.code(), Some(expected), "{}", first.stderr);
+    let second = first
+        .run_again()
+        .run("program.cl")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .output();
+    assert_no_signal_crash(label, &second, e2e::OutputContract::Batch);
+    assert!(
+        second
+            .stderr
+            .contains("module-trace: cache hit (.meta valid) for grid"),
+        "restored imported module must run: {}",
+        second.stderr
+    );
+    assert_eq!(second.status.code(), Some(expected), "{}", second.stderr);
 }
 
 /// Run a single-file cache-reuse program: write `program_body` into a fresh
 /// tempdir, run twice in the same tempdir, assert neither run signal-crashed.
-fn assert_single_file_cache_reuse_no_crash(program_body: &str, label: &str) {
+fn assert_single_file_cache_reuse_no_crash(program_body: &str, label: &str, expected: i32) {
     let first = Cranelisp::new()
         .run("program.cl")
         .file("program.cl", program_body)
         .output();
     assert_first_not_signal_crashed(label, &first);
-    let second = first.run_again().run("program.cl").output();
-    assert_no_signal_crash(label, &second);
+    assert_eq!(first.status.code(), Some(expected), "{}", first.stderr);
+    let second = first
+        .run_again()
+        .run("program.cl")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .output();
+    assert_no_signal_crash(label, &second, e2e::OutputContract::Batch);
+    assert!(
+        second
+            .stderr
+            .contains("module-trace: entry metadata preloaded for program"),
+        "entry metadata must be restored: {}",
+        second.stderr
+    );
+    assert_eq!(second.status.code(), Some(expected), "{}", second.stderr);
 }
 
 /// First (fresh-cache) run must NOT signal-crash — we require the cache to
 /// be populated. Non-zero exit codes are fine (they reflect main's Int
 /// return), but a signal crash means the test is measuring the wrong thing.
 fn assert_first_not_signal_crashed(label: &str, out: &e2e::CrOutput) {
+    e2e::assert_no_compiler_refusal(&out.stderr);
     let exit = out.status.code();
     let crashed = matches!(exit, Some(139) | Some(133)) || exit.is_none();
     if crashed {
@@ -2082,8 +2097,18 @@ const S60_GRID_EXEMPLAR_SHAPED: &str = r#"(import [primitives [*]])
 (defn make-grid [] (Grid (build-helper [] 0)))
 "#;
 
-const S60_PROGRAM_CALLS_MAKE_GRID: &str = r#"(import [grid [make-grid]])
-(defn main [] (let [g (make-grid)] 0))
+const S60_PROGRAM_CALLS_MAKE_GRID: &str = r#"(import [primitives [*]])
+(import [grid [Grid make-grid]])
+(defn main [] (let [g (make-grid)] (primitives/pure (match g [(Grid cells) (vec-len cells)]))))
+"#;
+
+const S60_PROGRAM_CALLS_MAKE_VEC: &str = r#"(import [primitives [*]])
+(import [grid [make-grid]])
+(defn main [] (let [v (make-grid)] (primitives/pure (vec-len v))))
+"#;
+
+const S60_PROGRAM_CALLS_MAKE_INT: &str = r#"(import [grid [make-grid]])
+(defn main [] (let [value (make-grid)] (primitives/pure value)))
 "#;
 
 // spec: design/backend/jit-object-convergence.md §1.1 — What MUST be identical.
@@ -2107,6 +2132,7 @@ fn s60_cache_reuse_exemplar_shaped_no_crash() {
         S60_GRID_EXEMPLAR_SHAPED,
         S60_PROGRAM_CALLS_MAKE_GRID,
         "s60_cache_reuse_exemplar_shaped",
+        9,
     );
 }
 
@@ -2132,6 +2158,7 @@ fn s60_cache_reuse_no_cell_adt_no_crash() {
         S60_GRID_NO_CELL_ADT,
         S60_PROGRAM_CALLS_MAKE_GRID,
         "s60_cache_reuse_no_cell_adt",
+        9,
     );
 }
 
@@ -2153,8 +2180,9 @@ const S60_GRID_NO_WRAPPER_ADT: &str = r#"(import [primitives [*]])
 fn s60_cache_reuse_no_wrapper_adt_no_crash() {
     assert_two_file_cache_reuse_no_crash(
         S60_GRID_NO_WRAPPER_ADT,
-        S60_PROGRAM_CALLS_MAKE_GRID,
+        S60_PROGRAM_CALLS_MAKE_VEC,
         "s60_cache_reuse_no_wrapper_adt",
+        9,
     );
 }
 
@@ -2174,8 +2202,9 @@ const S60_GRID_NON_RECURSIVE: &str = r#"(import [primitives [*]])
 fn s60_cache_reuse_non_recursive_helper_no_crash() {
     assert_two_file_cache_reuse_no_crash(
         S60_GRID_NON_RECURSIVE,
-        S60_PROGRAM_CALLS_MAKE_GRID,
+        S60_PROGRAM_CALLS_MAKE_VEC,
         "s60_cache_reuse_non_recursive_helper",
+        1,
     );
 }
 
@@ -2195,14 +2224,15 @@ const S60_GRID_NULLARY_VEC_HELPER: &str = r#"(import [primitives [*]])
 fn s60_cache_reuse_nullary_helper_no_crash() {
     assert_two_file_cache_reuse_no_crash(
         S60_GRID_NULLARY_VEC_HELPER,
-        S60_PROGRAM_CALLS_MAKE_GRID,
+        S60_PROGRAM_CALLS_MAKE_VEC,
         "s60_cache_reuse_nullary_helper",
+        1,
     );
 }
 
 const S60_GRID_EMPTY_VEC_HELPER: &str = r#"(import [primitives [*]])
 
-(defn build-helper [] [])
+(defn build-helper [] (let [v :(Vec Int) []] v))
 
 (defn make-grid [] (build-helper))
 "#;
@@ -2216,8 +2246,9 @@ const S60_GRID_EMPTY_VEC_HELPER: &str = r#"(import [primitives [*]])
 fn s60_cache_reuse_empty_vec_helper_no_crash() {
     assert_two_file_cache_reuse_no_crash(
         S60_GRID_EMPTY_VEC_HELPER,
-        S60_PROGRAM_CALLS_MAKE_GRID,
+        S60_PROGRAM_CALLS_MAKE_VEC,
         "s60_cache_reuse_empty_vec_helper",
+        0,
     );
 }
 
@@ -2239,13 +2270,14 @@ const S60_GRID_INT_HELPER: &str = r#"(import [primitives [*]])
 fn s60_cache_reuse_int_helper_no_heap_no_crash() {
     assert_two_file_cache_reuse_no_crash(
         S60_GRID_INT_HELPER,
-        S60_PROGRAM_CALLS_MAKE_GRID,
+        S60_PROGRAM_CALLS_MAKE_INT,
         "s60_cache_reuse_int_helper_no_heap",
+        42,
     );
 }
 
 const S60_PROGRAM_NO_LET: &str = r#"(import [grid [make-grid]])
-(defn main [] (make-grid))
+(defn main [] (primitives/pure (make-grid)))
 "#;
 
 // spec: (same anchor) — THE 5-LOC MINIMUM.
@@ -2276,13 +2308,14 @@ fn s60_cache_reuse_minimal_5_loc_no_crash() {
         S60_GRID_INT_HELPER,
         S60_PROGRAM_NO_LET,
         "s60_cache_reuse_minimal_5_loc",
+        42,
     );
 }
 
 const S60_SINGLE_FILE_WITH_HELPER: &str = r#"(import [primitives [*]])
 (defn build-helper [] 42)
 (defn make-grid [] (build-helper))
-(defn main [] (make-grid))
+(defn main [] (primitives/pure (make-grid)))
 "#;
 
 // REGRESSION-GUARD: control A — single-file. Pins cross-module-import as
@@ -2291,7 +2324,11 @@ const S60_SINGLE_FILE_WITH_HELPER: &str = r#"(import [primitives [*]])
 // (carry: legacy/sprint60_reduction.rs::s60_control_single_file_no_crash)
 #[test]
 fn s60_control_single_file_no_crash() {
-    assert_single_file_cache_reuse_no_crash(S60_SINGLE_FILE_WITH_HELPER, "s60_control_single_file");
+    assert_single_file_cache_reuse_no_crash(
+        S60_SINGLE_FILE_WITH_HELPER,
+        "s60_control_single_file",
+        42,
+    );
 }
 
 const S60_GRID_TRIVIAL_WRAPPER: &str = r#"(import [primitives [*]])
@@ -2310,6 +2347,7 @@ fn s60_control_no_intra_module_call_no_crash() {
         S60_GRID_TRIVIAL_WRAPPER,
         S60_PROGRAM_NO_LET,
         "s60_control_no_intra_module_call",
+        42,
     );
 }
 
@@ -2318,7 +2356,7 @@ const S60_GRID_HELPER_ONLY: &str = r#"(import [primitives [*]])
 "#;
 
 const S60_PROGRAM_CALLS_HELPER_DIRECTLY: &str = r#"(import [grid [build-helper]])
-(defn main [] (build-helper))
+(defn main [] (primitives/pure (build-helper)))
 "#;
 
 // REGRESSION-GUARD: control C — direct call to helper, no wrapper layer in
@@ -2332,6 +2370,7 @@ fn s60_control_direct_helper_call_no_crash() {
         S60_GRID_HELPER_ONLY,
         S60_PROGRAM_CALLS_HELPER_DIRECTLY,
         "s60_control_direct_helper_call",
+        42,
     );
 }
 
@@ -3791,6 +3830,7 @@ fn mono_tier2_all_modes_concreteness_equivalence() {
     // echo); GREEN → the echo is present.
     Cranelisp::new()
         .repl()
+        .user("")
         .with_prelude(PreludeVariant::None)
         .stdin(&format!("{PROGRAM}\n(main)\n"))
         .output()
@@ -4619,7 +4659,7 @@ fn race_with_inline_bind_lambda_branch_compiles_under_lenient() {
 }
 
 // spec: spec/02-grammar.md §2.3
-// defect: class=input-depth-stack-exhaustion locus=compiler::recursive_source_traversal found=S124 owner=/dev
+// defect: class=input-depth-stack-exhaustion locus=crates/cranelisp-typecheck/src/infer.rs::infer_expr found=S124 owner=/dev
 #[test]
 fn s124_1067_subject() {
     let mut expr = String::from("0");
@@ -4637,7 +4677,7 @@ fn s124_1067_subject() {
 }
 
 // spec: spec/02-grammar.md §2.3
-// defect: class=input-depth-stack-exhaustion locus=compiler::recursive_source_traversal found=S124 owner=/dev
+// defect: class=input-depth-stack-exhaustion locus=crates/cranelisp-typecheck/src/infer.rs::infer_expr found=S124 owner=/dev
 #[test]
 fn s124_1067_uncalled() {
     let mut expr = String::from("x");
@@ -4693,4 +4733,214 @@ fn s124_1067_type_depth_control() {
         .run("p.cl")
         .output()
         .assert_exit(5);
+}
+
+// spec: AGENTS.md §Assurance — no-crash evidence must reject compiler refusals.
+#[test]
+fn no_signal_crash_rejects_compiler_refusal() {
+    let capture = |body: &str| {
+        Cranelisp::new()
+            .user(&format!("(defn main [] (primitives/pure {body}))"))
+            .run("user.cl")
+            .output()
+    };
+    let bad = capture("(primitives/add-i64 true 1)");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stderr.contains("error:"));
+    let failure = std::panic::catch_unwind(|| {
+        assert_no_signal_crash("planted refusal", &bad, e2e::OutputContract::Batch)
+    })
+    .expect_err("a compiler refusal must not establish no-crash evidence");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(message.contains("error diagnostic"), "{message}");
+    let valid = capture("1");
+    assert_eq!(valid.status.code(), Some(1));
+    assert_no_signal_crash("computed one", &valid, e2e::OutputContract::Batch);
+}
+
+// spec: AGENTS.md §Assurance — a refused REPL turn cannot establish no-crash evidence.
+#[test]
+fn no_signal_crash_rejects_repl_refusal() {
+    for input in [
+        "(primitives/add-i64 true 1)\n",
+        "(primitives/add-i64\ntrue 1)\n",
+    ] {
+        let bad = Cranelisp::repl_capture(input);
+        assert_eq!(bad.status.code(), Some(0));
+        assert!(bad.stdout.contains("Error: type error"), "{}", bad.stdout);
+        assert!(bad.stderr.is_empty(), "{}", bad.stderr);
+        let failure = std::panic::catch_unwind(|| {
+            assert_no_signal_crash(
+                "REPL refusal",
+                &bad,
+                e2e::OutputContract::Repl {
+                    printed_error_lines: &[],
+                },
+            )
+        })
+        .expect_err("a refused REPL turn must not establish no-crash evidence");
+        let message = failure.downcast_ref::<String>().expect("diagnostic panic");
+        assert!(
+            message.contains("error diagnostic") && message.contains("Error: type error"),
+            "{message}"
+        );
+    }
+    let valid = Cranelisp::repl_capture("(primitives/add-i64 20 22)\n");
+    assert!(
+        valid.stdout.contains(":primitives/Int 42"),
+        "{}",
+        valid.stdout
+    );
+    assert_no_signal_crash(
+        "valid REPL control",
+        &valid,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &[],
+        },
+    );
+}
+
+// spec: AGENTS.md §Assurance — program output is not a compiler diagnostic.
+#[test]
+fn no_signal_crash_accepts_printed_error_text() {
+    let batch = Cranelisp::new().use_workspace_platforms()
+        .user("(platform stdio)\n(import [platform.stdio [print]])\n(defn main [] (print \"Error: example\"))")
+        .run("user.cl").output();
+    assert!(batch.stdout.contains("Error: example"), "{}", batch.stderr);
+    assert_no_signal_crash("printed batch text", &batch, e2e::OutputContract::Batch);
+    let repl = Cranelisp::new()
+        .use_workspace_platforms()
+        .repl()
+        .stdin("(platform stdio)\n(import [platform.stdio [print]])\n(print \"Error: example\")\n")
+        .output();
+    assert!(repl.stdout.contains("Error: example"), "{}", repl.stderr);
+    assert_no_signal_crash(
+        "printed REPL text",
+        &repl,
+        e2e::OutputContract::Repl {
+            printed_error_lines: &["Error: example"],
+        },
+    );
+}
+
+// spec: AGENTS.md §Assurance — the shared output contract rejects undeclared diagnostics.
+#[test]
+fn completed_output_contract_distinguishes_prints_and_repl_diagnostics() {
+    use e2e::OutputContract;
+    for prefix in [
+        "0+0ms; user> ",
+        "0+0ms; user>           ...",
+        "0+0ms; user>           ...           ...",
+    ] {
+        let stdout = format!("{prefix}Error: type error\n");
+        assert!(
+            std::panic::catch_unwind(|| e2e::assert_completed_output(
+                "",
+                &stdout,
+                OutputContract::Repl {
+                    printed_error_lines: &[]
+                }
+            ))
+            .is_err()
+        );
+    }
+    let contract = OutputContract::Repl {
+        printed_error_lines: &["Error: example"],
+    };
+    for stdout in [
+        "0+0ms; user> Error: example\n",
+        "0+0ms; user> Error: example\n0+0ms; user> :primitives/Int 42\n",
+    ] {
+        let failure =
+            std::panic::catch_unwind(|| e2e::assert_completed_output("", stdout, contract))
+                .expect_err("a diagnostic cannot substitute for a missing declared print");
+        let message = failure.downcast_ref::<String>().expect("diagnostic panic");
+        assert!(message.contains("completion evidence"), "{message}");
+    }
+    e2e::assert_completed_output(
+        "",
+        "0+0ms; user> Executing IO…\nError: example\n:primitives/Int 0\n",
+        contract,
+    );
+    assert!(
+        std::panic::catch_unwind(|| e2e::assert_completed_output(
+            "",
+            "0+0ms; user> Error: example\nError: type error\n",
+            contract
+        ))
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| e2e::assert_completed_output(
+            "",
+            "0+0ms; user> Error: example\nError: example\n",
+            contract
+        ))
+        .is_err()
+    );
+    e2e::assert_completed_output("", "Error: example\n", OutputContract::Batch);
+}
+
+fn assert_remainder_failure_distinct(source: &str, expected: i32) {
+    let source_with_failure = source.replace(
+        "(div-i64 a b)",
+        "(if (eq-i64 a 2) (if (eq-i64 b 9) None (div-i64 a b)) (div-i64 a b))",
+    );
+    assert_ne!(source_with_failure, source);
+    let capture = |src: &str| Cranelisp::new().run("user.cl").user(src).output();
+    let out = capture(&source_with_failure);
+    e2e::assert_no_compiler_refusal(&out.stderr);
+    assert!(
+        std::panic::catch_unwind(|| out.assert_exit(expected)).is_err(),
+        "a failed remainder was used as a successful update"
+    );
+    capture(source).assert_exit(expected);
+}
+
+// spec: AGENTS.md §Assurance — failed arithmetic cannot become a successful ADT update.
+#[test]
+fn adt_update_remainder_failure_stays_distinguishable() {
+    assert_remainder_failure_distinct(VEC_ADT_COW_MOD, 0);
+}
+
+// spec: AGENTS.md §Assurance — failed arithmetic cannot become a successful Grid update.
+#[test]
+fn grid_update_remainder_failure_stays_distinguishable() {
+    assert_remainder_failure_distinct(GRID_WRAPPER_MOD, 0);
+}
+
+// spec: AGENTS.md §Assurance — failed arithmetic cannot become a successful solve.
+#[test]
+fn solve_remainder_failure_stays_distinguishable() {
+    assert_remainder_failure_distinct(SOLVE_RECURSIVE_MOD, 1);
+}
+
+// spec: AGENTS.md §Assurance — a refusal cannot substitute for declared program output.
+#[test]
+fn no_signal_crash_rejects_diagnostic_substituted_for_declared_print() {
+    let refused = Cranelisp::new()
+        .repl()
+        .stdin("(primitives/add-i64 true 1)\n(primitives/add-i64 20 22)\n")
+        .output();
+    let diagnostic = e2e::repl_output_lines(&refused.stdout)
+        .into_iter()
+        .find(|line| line.starts_with("Error: type error"))
+        .expect("planted type refusal");
+    assert!(refused.stdout.contains(":primitives/Int 42"));
+    let failure = std::panic::catch_unwind(|| {
+        assert_no_signal_crash(
+            "diagnostic replacing print",
+            &refused,
+            e2e::OutputContract::Repl {
+                printed_error_lines: &[&diagnostic],
+            },
+        );
+    })
+    .expect_err("declaring the diagnostic as a print must not hide the refusal");
+    let message = failure.downcast_ref::<String>().expect("diagnostic panic");
+    assert!(message.contains("completion evidence"), "{message}");
 }

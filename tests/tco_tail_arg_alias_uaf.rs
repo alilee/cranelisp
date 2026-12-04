@@ -39,14 +39,14 @@ fn prims_repl(lines: &str) -> helpers::e2e::CrOutput {
 // The exact reduced shape from the /review B3.1a finding. The tail arg
 // `(if (eq-i64 n 1) a a)` aliases the heap `let`-binding `a` = [7 8 9] into the
 // tail call with no owning inc. On HEAD the flush frees `a`, so the final
-// `(vec-get xs 0)` reads freed memory and returns garbage instead of `7`.
+// `(match (vec-get xs 0) [None -91 (Some x) x])` reads freed memory and returns garbage instead of `7`.
 // spec: spec/12-runtime.md §12.3.1 — heap values MUST stay live while reachable
 #[test]
 fn tco_if_aliased_tail_arg_same_binding_is_not_freed() {
     prims_repl(
         "(defn g [:Int n :(Vec Int) xs] \
            (if (eq-i64 n 0) \
-               (vec-get xs 0) \
+               (match (vec-get xs 0) [None -91 (Some x) x]) \
                (let [a [7 8 9]] \
                  (g (sub-i64 n 1) (if (eq-i64 n 1) a a)))))\n\
          (g 200 [1 2 3])\n",
@@ -68,7 +68,7 @@ fn tco_if_aliased_tail_arg_distinct_bindings_selects_correctly() {
     prims_repl(
         "(defn g [:Int n :(Vec Int) xs] \
            (if (eq-i64 n 0) \
-               (vec-get xs 0) \
+               (match (vec-get xs 0) [None -91 (Some x) x]) \
                (let [lo [1 2 3] hi [7 8 9]] \
                  (g (sub-i64 n 1) (if (eq-i64 n 1) lo hi)))))\n\
          (g 200 [0 0 0])\n",
@@ -94,7 +94,7 @@ fn tco_if_aliased_tail_arg_no_uaf_under_malloc_perturb() {
         .stdin(
             "(defn g [:Int n :(Vec Int) xs] \
                (if (eq-i64 n 0) \
-                   (vec-get xs 0) \
+                   (match (vec-get xs 0) [None -91 (Some x) x]) \
                    (let [a [7 8 9]] \
                      (g (sub-i64 n 1) (if (eq-i64 n 1) a a)))))\n\
              (g 3000 [1 2 3])\n",
@@ -114,7 +114,7 @@ fn tco_match_aliased_tail_arg_is_not_freed() {
         "(deftype Box [:Int v])\n\
          (defn g [:Int n :(Vec Int) xs] \
            (if (eq-i64 n 0) \
-               (vec-get xs 0) \
+               (match (vec-get xs 0) [None -91 (Some x) x]) \
                (let [a [7 8 9]] \
                  (g (sub-i64 n 1) (match (Box n) [(Box k) a])))))\n\
          (g 200 [1 2 3])\n",
@@ -136,7 +136,7 @@ fn tco_bare_var_tail_arg_control_is_correct() {
     prims_repl(
         "(defn g [:Int n :(Vec Int) xs] \
            (if (eq-i64 n 0) \
-               (vec-get xs 0) \
+               (match (vec-get xs 0) [None -91 (Some x) x]) \
                (let [a [7 8 9]] \
                  (g (sub-i64 n 1) a))))\n\
          (g 200 [1 2 3])\n",
@@ -158,12 +158,9 @@ fn tco_surviving_let_binding_still_flushed_no_leak() {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .env("CRANELISP_RC_STATS", "1")
         .stdin(
-            "(defn g [:Int n :Int acc] \
-               (if (eq-i64 n 0) \
-                   acc \
-                   (let [a [7 8 9]] \
-                     (g (sub-i64 n 1) (add-i64 acc (vec-get a 0))))))\n\
-             (g 200 0)\n",
+            r##"(defn g [:Int n :Int acc] (if (eq-i64 n 0) acc (let [a [7 8 9]] (g (sub-i64 n 1) (match (vec-get a 0) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)])))))
+(g 200 0)
+"##,
         )
         .output()
         .assert_ok()

@@ -486,6 +486,7 @@ fn measure(program: &str, toggle: Toggle) -> Measure {
         b = b.env("CRANELISP_NO_OWNERSHIP", "1");
     }
     let out = b.output();
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
     let rc = out
         .stderr
         .lines()
@@ -834,6 +835,14 @@ fn uniform_product(consume: &str) {
                     "constructor" => "(match (MkHold v) [(MkHold r) (vec-len r)])",
                     _ => unreachable!(),
                 };
+                let continuation = if cow == "set" {
+                    let argument = argument.replace("next", "updated");
+                    format!(
+                        "(match next [primitives/None -91 (primitives/Some updated) (go (add-i64 n -1) {argument} spare)])"
+                    )
+                } else {
+                    format!("(go (add-i64 n -1) {argument} spare)")
+                };
                 let program = |n: i32| {
                     format!(
                         "(import [primitives [pure Int add-i64 eq-i64 vec-len vec-push vec-set]])\n\
@@ -841,7 +850,7 @@ fn uniform_product(consume: &str) {
                      (defn read [v] (vec-len v))\n\
                      (defn go [n v spare] (if (eq-i64 n 0) {result}\n\
                        (match v [a (let [k (match spare [{binder} (vec-len {binder})]) next {update}]\n\
-                         (go (add-i64 n -1) {argument} spare))])))\n\
+                         {continuation})])))\n\
                      (defn main [] (primitives/pure (go {n} [7 8 9] [1 2])))\n"
                     )
                 };

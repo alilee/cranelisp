@@ -168,3 +168,89 @@ fn linked_marginal_instrument_detects_one_block_and_identical_control_is_zero() 
     assert_eq!(planted.residual(), 1, "{}", planted.report());
     assert_eq!(planted.allocs(), 0, "{}", planted.report());
 }
+
+// spec: AGENTS.md §Assurance — refused children cannot establish allocator balance.
+#[test]
+fn marginal_harness_rejects_a_pair_of_compiler_refusals() {
+    let refused = || Child::new("(defn main [] (primitives/pure (primitives/add-i64 true 1)))");
+    let failure = std::panic::catch_unwind(|| {
+        MarginalPair::new("planted compiler refusal", refused(), refused())
+            .measure()
+            .assert_balanced("refused programs never ran");
+    })
+    .expect_err("a refused pair must fail even when its counters balance");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(message.contains("error diagnostic"), "{message}");
+    MarginalPair::new("valid control after refusal", mini_child(), mini_child())
+        .measure()
+        .assert_balanced("valid children still balance");
+}
+
+// spec: AGENTS.md §Assurance — refused REPL children cannot establish allocator balance.
+#[test]
+fn marginal_harness_rejects_a_pair_of_repl_refusals() {
+    for input in [
+        "(primitives/add-i64 true 1)\n",
+        "(primitives/add-i64\ntrue 1)\n",
+    ] {
+        let refused = || Child::repl(input);
+        let failure = std::panic::catch_unwind(|| {
+            MarginalPair::new("planted REPL refusal", refused(), refused())
+                .measure()
+                .assert_balanced("refused turns never ran");
+        })
+        .expect_err("refused REPL children must fail even when counters balance");
+        let message = failure.downcast_ref::<String>().expect("diagnostic panic");
+        assert!(
+            message.contains("error diagnostic") && message.contains("Error: type error"),
+            "{message}"
+        );
+    }
+    let valid = || Child::repl("(primitives/add-i64 20 22)\n");
+    let pair = MarginalPair::new("valid REPL control", valid(), valid()).measure();
+    assert!(pair.control().stdout.contains(":primitives/Int 42"));
+    assert!(pair.subject().stdout.contains(":primitives/Int 42"));
+    pair.assert_balanced("valid REPL children still balance");
+}
+
+// spec: AGENTS.md §Assurance — valid printed Error text cannot invalidate balance.
+#[test]
+fn marginal_harness_accepts_declared_printed_error_text() {
+    let turns = "(platform stdio)\n(import [platform.stdio [print]])\n(print \"Error: example\")\n";
+    let child = || Child::repl(turns).printed_error_lines(&["Error: example"]);
+    let pair = MarginalPair::new("declared REPL printed text", child(), child()).measure();
+    assert!(pair.control().stdout.contains("Error: example"));
+    pair.assert_balanced("program output is valid");
+    let program = "(platform stdio)\n(import [platform.stdio [print]])\n(defn main [] (print \"Error: example\"))";
+    let pair = MarginalPair::new(
+        "batch printed text",
+        Child::new(program),
+        Child::new(program),
+    )
+    .measure();
+    assert_eq!(pair.control().stdout.trim(), "Error: example");
+    pair.assert_balanced("batch stdout is program output");
+}
+
+// spec: AGENTS.md §Assurance — declared prints need independent turn completion.
+#[test]
+fn marginal_harness_rejects_diagnostic_substituted_for_declared_print() {
+    let turns = "(primitives/add-i64 true 1)\n(primitives/add-i64 20 22)\n";
+    let refused = helpers::e2e::Cranelisp::new().repl().stdin(turns).output();
+    let diagnostic = helpers::e2e::repl_output_lines(&refused.stdout)
+        .into_iter()
+        .find(|line| line.starts_with("Error: type error"))
+        .expect("planted type refusal");
+    assert!(refused.stdout.contains(":primitives/Int 42"));
+    let child = || Child::repl(turns).printed_error_lines(&[&diagnostic]);
+    let failure = std::panic::catch_unwind(|| {
+        MarginalPair::new("diagnostic replacing print", child(), child()).measure();
+    })
+    .expect_err("a refused pair cannot pass by declaring its diagnostic as output");
+    let message = failure.downcast_ref::<String>().expect("diagnostic panic");
+    assert!(message.contains("completion evidence"), "{message}");
+}

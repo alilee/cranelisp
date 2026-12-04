@@ -73,6 +73,7 @@ fn rc_balance(src: &str, mode: Mode, ownership_off: bool) -> (i64, i64, Option<i
         b = b.env("CRANELISP_NO_OWNERSHIP", "1");
     }
     let out = b.output();
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
     let line = out
         .stderr
         .lines()

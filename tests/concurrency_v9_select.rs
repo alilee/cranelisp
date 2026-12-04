@@ -1,193 +1,9 @@
-//! Sprint 97 — concurrency-track drains: 0475 (empty `(select [])` **fatal,
-//! non-catchable** runtime error — /spec ruling FIXME 0487 resolution (a),
-//! spec/10-io.md §10.12.8) + 0479 (unarmed one-shot suspend trips the deadlock
-//! detector promptly). QA-first (Phase 5 Wave 1) failing-not-ignored e2e acceptance
-//! rows. The S97-era "recoverable" catchability row (4.2) retired S98 band-C — an
-//! empty select ends the process under §12.7.
-//!
-//! Plan: retired S97 QA plan §"Item 4" (0475) + §"Item 5" row 5.2 (0479)
-//! (`git show 7e56a81c:tests/plan/sprint-97.md`).
-//! Contracts of record: `design/intrinsics/reactor.md §9` (0475 — count-zero guard in
-//! `run_select_node`, `io.rs:496-500`) + `§8` (0479 — armed-ness deadlock detector
-//! + `drive_mode` knob). Spec of record: `spec/10-io.md §10.12.8` ("Empty
-//! `select`") / `spec/12-runtime.md §12.7.2` (Runtime Panics — the empty-select raise
-//! is a fatal, non-catchable one, per the §A.3 catchability boundary) / `§12.4.4`
-//! (combinators + cancellation; the "never completes is also non-conforming" clause).
-//!
-//! ## Posture — failing-not-ignored, RED-until the Wave-3 /dev drains
-//!
-//! All rows are RED on HEAD (`memory/feedback_failing_not_ignored.md`):
-//!   - 0475: an empty `(select [])` at a HEAP-typed `a` is today an unsound null —
-//!     it SIGSEGVs (signal termination) when the synthesised `0` is dereferenced.
-//!     The fix routes a "select over empty collection" **fatal** runtime error (a
-//!     clean, prompt, message-bearing abort — NOT catchable; FIXME 0487 (a)). The
-//!     three surviving rows assert that POST-FIX fatal behaviour (raises, non-zero
-//!     exit, no unsound-null, no hang).
-//!   - 0479 (5.2): an unarmed one-shot suspend must trip the deadlock detector
-//!     PROMPTLY. This needs a `/dev` fixture leaf that returns `Pending` with nothing
-//!     armed (design §8.3 describes it as a fixture-future) — absent on HEAD ⇒ clean
-//!     runtime-RED. See the gap-G-D FIXME on 5.2.
-//!
-//! Free-standing per `tests/AGENTS.md`: primitives + special forms only; 5.2 uses
-//! the workspace `poll-pool` fixture platform. ZERO `stdlib/` dependency.
-
+//! Empty-select cancellation and unarmed-suspend evidence.
 #[path = "helpers/mod.rs"]
 mod helpers;
 
 use helpers::e2e::{CrError, Cranelisp};
 use std::time::Duration;
-
-/// The empty-select message of record (`reactor.md §9` / `spec/10-io.md §10.12.8`).
-const EMPTY_SELECT_MSG: &str = "select over empty collection";
-
-/// An empty `(select [])` instantiated at a HEAP-typed `a` (`String`), bound to a
-/// use that dereferences the resulting string. At a heap-typed `a` the as-built
-/// synthesised `0` is an unsound null pointer; `use-str` dereferencing it is the
-/// SIGSEGV the 0475 fix removes. The explicit `:(Vec (IO String))` annotation pins
-/// `a := String` (a heap type) so the empty literal is not ambiguous.
-const EMPTY_SELECT_HEAP_UNCAUGHT: &str = "\
-(import [primitives [select pure bind String]])\n\
-(defn use-str [:primitives/String s] (primitives/pure 0))\n\
-(defn main []\n\
-  (bind (select :(primitives/Vec (primitives/IO primitives/String)) [])\n\
-    (fn [s] (use-str s))))\n";
-
-// =============================================================================
-// Item 4 — 0475: `(select [])` recoverable runtime error.
-// =============================================================================
-
-// spec: spec/10-io.md §10.12.8 — an UNcaught empty `(select [])` at a heap-typed `a`
-// under `--run` MUST surface the recoverable runtime error "select over empty
-// collection" (non-zero exit + the message), NOT an unsound-null SIGSEGV and NOT a
-// hang. RED on HEAD: today the heap-typed empty select dereferences a synthesised
-// null ⇒ SIGSEGV (signal termination, no message). The `.timeout` bounds the no-hang
-// requirement.
-#[test]
-fn empty_select_heap_typed_fatal_runtime_error() {
-    let out = Cranelisp::new()
-        .file("user.cl", EMPTY_SELECT_HEAP_UNCAUGHT)
-        .run("user.cl")
-        .timeout(Duration::from_secs(5))
-        .output();
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "an uncaught empty (select []) MUST be a runtime error (non-zero exit), not a \
-         value\ncombined:\n{combined}"
-    );
-    assert!(
-        combined.contains(EMPTY_SELECT_MSG),
-        "an uncaught empty (select []) MUST surface '{EMPTY_SELECT_MSG}' (spec/10-io.md \
-         §10.12.8); RED on HEAD (today: unsound-null SIGSEGV, no message). Flips GREEN when \
-         the 0475 count-zero guard lands (reactor.md §9).\ncombined:\n{combined}"
-    );
-}
-
-// spec: spec/10-io.md §10.12.8 — negative: the empty-select result MUST NOT be a
-// synthesised `0`/Unit/garbage flowing downstream (the unsound-null path is gone).
-// Distinct from 4.1's message assertion: this asserts the run is NOT signal-
-// terminated. RED on HEAD: the heap-typed empty select SIGSEGVs (signal termination,
-// `status.code() == None`); post-fix it is a clean recoverable runtime error
-// (`status.code()` is `Some` non-zero — a fault slot, not a hardware signal, not 0).
-#[test]
-fn empty_select_heap_typed_not_unit_zero_neg() {
-    let out = Cranelisp::new()
-        .file("user.cl", EMPTY_SELECT_HEAP_UNCAUGHT)
-        .run("user.cl")
-        .timeout(Duration::from_secs(5))
-        .output();
-    assert!(
-        out.status.code().is_some(),
-        "the heap-typed empty select MUST raise a clean recoverable runtime error, NOT \
-         dereference a synthesised null (a hardware SIGSEGV ⇒ signal termination, no exit \
-         code). RED on HEAD (today: SIGSEGV); flips GREEN when 0475 routes it through the \
-         runtime-error slot.\nstatus={:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        out.stdout,
-        out.stderr
-    );
-    assert_ne!(
-        out.status.code(),
-        Some(0),
-        "the empty select MUST NOT exit 0 with a synthesised value — the unsound-null \
-         placeholder path is non-conforming (spec/10-io.md §10.12.8)\nstdout:\n{}\nstderr:\n{}",
-        out.stdout,
-        out.stderr
-    );
-}
-
-// spec: spec/12-runtime.md §12.4.4 — the empty select returns PROMPTLY (a clean
-// fault), not a deadlock-hang ("a guaranteed deadlock is worse than a clean fault";
-// "never completes is also non-conforming"). The `.timeout(5s)` is the no-hang
-// witness; surfacing the error message is what keeps it RED on HEAD (today: SIGSEGV,
-// no message — fast but non-conforming). Flips GREEN when 0475 lands the prompt,
-// message-bearing runtime error.
-#[test]
-fn empty_select_does_not_hang() {
-    let res = Cranelisp::new()
-        .file("user.cl", EMPTY_SELECT_HEAP_UNCAUGHT)
-        .run("user.cl")
-        .timeout(Duration::from_secs(5))
-        .try_output();
-    let out = match res {
-        Ok(o) => o,
-        Err(CrError::Timeout(d)) => panic!(
-            "empty (select []) must return PROMPTLY (a clean runtime error), not deadlock-\
-             hang (spec/12-runtime.md §12.4.4); the run did not complete within {d:?}"
-        ),
-        Err(e) => panic!("empty_select_does_not_hang: harness error: {e}"),
-    };
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    assert!(
-        combined.contains(EMPTY_SELECT_MSG),
-        "empty (select []) must complete promptly WITH the '{EMPTY_SELECT_MSG}' runtime \
-         error (not hang, not a silent SIGSEGV); RED on HEAD until 0475.\ncombined:\n{combined}"
-    );
-}
-
-// =============================================================================
-// FIXME 0499 — REPL/`--run` parity: both modes must abort, neither may return
-// the synthesised unsound-null `:primitives/Int 0`.
-// =============================================================================
-
-/// A scalar-typed (`Int`) empty `(select [])`, entered directly at the REPL —
-/// the exact shape from FIXME 0499's repro. Scalar (not heap-typed) so a
-/// pre-fix REPL run does NOT SIGSEGV; it silently synthesises `0` and DISPLAYS
-/// it (`:primitives/Int 0`), which is the unsound-null violation this test
-/// pins — a divergence a heap-typed repro (which crashes) can't observe.
-const EMPTY_SELECT_REPL_INPUT: &str = "\
-(import [primitives [select pure bind Int]])\n\
-(select :(primitives/Vec (primitives/IO primitives/Int)) [])\n";
-
-// spec: spec/10-io.md §10.12.8 — P-4/C-1: empty select exits both hosts.
-#[test]
-fn empty_select_repl_run_parity_no_unsound_null() {
-    let repl = Cranelisp::repl_capture(&format!(
-        "{EMPTY_SELECT_REPL_INPUT}(primitives/add-i64 800 13)\n"
-    ));
-    let run = Cranelisp::new()
-        .user(EMPTY_SELECT_HEAP_UNCAUGHT)
-        .run("user.cl")
-        .timeout(Duration::from_secs(5))
-        .output();
-    let mut failures = Vec::new();
-    for (host, out, prompts) in [("repl", &repl, Some(2)), ("run", &run, None)] {
-        let problems = helpers::e2e::panic_exit_problems(out, EMPTY_SELECT_MSG, prompts, false);
-        if !problems.is_empty() {
-            failures.push(format!(
-                "{host}: {problems:?}\nstdout:{}\nstderr:{}",
-                out.stdout, out.stderr
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-// =============================================================================
-// Item 5 row 5.2 — 0479: an unarmed one-shot suspend trips the deadlock detector
-// PROMPTLY (the negative face of the idle-armed-server survives row 5.1).
-// =============================================================================
 
 /// The `poll-pool` fixture platform (Chunk-A; `concurrency_fanout.rs`).
 const POLL_PLATFORM: &str = "poll-pool";
@@ -195,8 +11,7 @@ const POLL_PLATFORM: &str = "poll-pool";
 /// that returns `Pending` with NOTHING armed: no fd in `fd_waiters`, no timer, no
 /// bridge, no supervisor, no parked permit). It does NOT exist on HEAD ⇒ a clean
 /// runtime-RED (the binary errors at load — an absent effect, NOT a compile break,
-/// since e2e shells out to the binary; mirrors `POLL_FAULT` in `concurrency_fanout.rs`
-/// §B2-syn). Named WITHOUT an "armed"/"deadlock" substring so the absent-leaf load
+/// since e2e shells out to the binary). Named WITHOUT an "armed"/"deadlock" substring so the absent-leaf load
 /// error cannot false-match the deadlock-diagnostic assertion below.
 const POLL_UNARMED: &str = "poll-no-interest";
 
@@ -255,4 +70,90 @@ fn unarmed_oneshot_suspend_trips_promptly_neg() {
          with no armed interest …', reactor.md §8.2); RED on HEAD (the `poll-no-interest` \
          fixture leaf is absent — see the gap-G-D FIXME above).\ncombined:\n{lc}"
     );
+}
+
+// spec: spec/10-io.md §10.12.8 — C-SELECT-EMPTY cancellable never at Int.
+#[test]
+fn s126_empty_select_int_run() {
+    let cr=Cranelisp::new().user(r#"(import [primitives [*]])
+(defn main [] (bind (select [(select :(Vec (IO Int)) []) (bind (sleep 200) (fn [_] (pure 7)))]) (fn [x] (pure (if (eq-i64 x 7) 7 91)))))
+"#).timeout(Duration::from_secs(5));
+    let out = cr.run("user.cl").output();
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "run: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: spec/10-io.md §10.12.8 — C-SELECT-EMPTY cancellable never at String.
+#[test]
+fn s126_empty_select_string_run() {
+    let cr=Cranelisp::new().user(r#"(import [primitives [*]])
+(defn main [] (bind (select [(select :(Vec (IO String)) []) (bind (sleep 200) (fn [_] (pure "winner")))]) (fn [x] (pure (if (str-eq x "winner") 7 91)))))
+"#).timeout(Duration::from_secs(5));
+    let out = cr.run("user.cl").output();
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "run: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: spec/10-io.md §10.12.8 — C-SELECT-EMPTY cancellable never at Int.
+#[test]
+fn s126_empty_select_int_link() {
+    let cr=Cranelisp::new().user(r#"(import [primitives [*]])
+(defn main [] (bind (select [(select :(Vec (IO Int)) []) (bind (sleep 200) (fn [_] (pure 7)))]) (fn [x] (pure (if (eq-i64 x 7) 7 91)))))
+"#).timeout(Duration::from_secs(5));
+    let out = cr.link_then_run("user.cl").output();
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "link: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: spec/10-io.md §10.12.8 — C-SELECT-EMPTY cancellable never at String.
+#[test]
+fn s126_empty_select_string_link() {
+    let cr=Cranelisp::new().user(r#"(import [primitives [*]])
+(defn main [] (bind (select [(select :(Vec (IO String)) []) (bind (sleep 200) (fn [_] (pure "winner")))]) (fn [x] (pure (if (str-eq x "winner") 7 91)))))
+"#).timeout(Duration::from_secs(5));
+    let out = cr.link_then_run("user.cl").output();
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "link: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: spec/10-io.md §10.12.8 — C-SELECT-EMPTY cancellable never at Int.
+#[test]
+fn s126_empty_select_int_repl() {
+    let cr=Cranelisp::new().user(r#"(import [primitives [*]])
+(defn main [] (bind (select [(select :(Vec (IO Int)) []) (bind (sleep 200) (fn [_] (pure 7)))]) (fn [x] (pure (if (eq-i64 x 7) 7 91)))))
+"#).timeout(Duration::from_secs(5));
+    let out = cr.stdin("(main)\n").output();
+    out.assert_ok()
+        .assert_stdout_contains(":primitives/Int 7\n");
+}
+
+// spec: spec/10-io.md §10.12.8 — C-SELECT-EMPTY cancellable never at String.
+#[test]
+fn s126_empty_select_string_repl() {
+    let cr=Cranelisp::new().user(r#"(import [primitives [*]])
+(defn main [] (bind (select [(select :(Vec (IO String)) []) (bind (sleep 200) (fn [_] (pure "winner")))]) (fn [x] (pure (if (str-eq x "winner") 7 91)))))
+"#).timeout(Duration::from_secs(5));
+    let out = cr.stdin("(main)\n").output();
+    out.assert_ok()
+        .assert_stdout_contains(":primitives/Int 7\n");
 }

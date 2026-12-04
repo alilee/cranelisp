@@ -35,13 +35,10 @@ block1(v2: i64, v3: i64):
 ; === end CLIF user::Shape.Rect ===
 ; === CLIF user::area ===
 function %area(i64) -> i64 system_v {
-    gv0 = symbol colocated userextname1
     sig0 = (i64) system_v
     sig1 = (i64) system_v
-    sig2 = (i64, i64) system_v
-    fn0 = colocated u0:39 sig0
-    fn1 = colocated u0:39 sig1
-    fn2 = u0:2 sig2
+    fn0 = colocated u0:51 sig0
+    fn1 = colocated u0:51 sig1
 
 block0(v0: i64):
     jump block1(v0)
@@ -83,9 +80,6 @@ block9:
     jump block2(v15)
 
 block3:
-    v16 = global_value.i64 gv0
-    v17 = iconst.i64 12
-    call fn2(v16, v17)  ; v17 = 12
     trap user1
 
 block2(v2: i64):

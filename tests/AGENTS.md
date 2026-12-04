@@ -325,7 +325,7 @@ codepath diverges the pair and the failing twin names the site.
 ## `--link` / platform prerequisites (nextest setup script)
 
 The `--link` path links five workspace members it has **no Cargo dependency
-edge to** — it resolves them by scanning `target/debug/` at runtime. A plain
+edge to** — it resolves them by scanning `target/debug/` at runtime. A plain <!-- doc-check: literal reason="Generated Cargo build directory resolved at runtime" -->
 `cargo nextest run` never compiles them, so `--link` fails with
 `could not find libcranelisp_exe_bundle.a`. The fix is a nextest **setup
 script** (`.config/nextest.toml` → `tests/scripts/build-link-prereqs.sh`) that
@@ -349,8 +349,8 @@ bash tests/scripts/run-agent-lane.sh
 ```
 
 The launcher sets `CARGO_TARGET_DIR=target/agent` so the agent-featured binary
-lives at `target/agent/debug/cranelisp` and can never clobber the default
-`target/debug/cranelisp` mid-suite. The e2e harness (`helpers/e2e.rs::binary_path`)
+lives at `target/agent/debug/cranelisp` and can never clobber the default <!-- doc-check: literal reason="Generated binary in the isolated agent build directory" -->
+`target/debug/cranelisp` mid-suite. The e2e harness (`helpers/e2e.rs::binary_path`) <!-- doc-check: literal reason="Generated default compiler binary" -->
 resolves the binary root from `CARGO_TARGET_DIR`, so each lane execs its own
 binary — isolation by construction. A shared target directory lets a
 differently-featured build replace the binary a feature-off test then spawns.
@@ -549,7 +549,11 @@ never pollutes the frequency counts.
 | `slot-bypass` | An emitted call reaches a slotted callable by a route other than a load of its slot, so whatever acts by replacing slot contents does not reach that call. Instance: the wrapper for a function used as a value called a same-unit target directly, so a trace recorded no frame for it and a redefinition left the old body running behind the value, while the same value taken in a later unit loaded the slot (S124, ACT-1088 (closed S124)). Class the emission site. Distinct from `null-got-slot` (a call through a slot that holds nothing) and `mode-divergence` (the face here, when the units differ by mode) (added S124, /qa) |
 | `unrecorded-value` | A producer holds a value the specification requires a user-visible result to carry, and releases it without writing it there, so the field keeps its initial placeholder. Nothing fails and every mode agrees. Instance: the trace form discards its body's value and collects the root frame with no result, so the root's result is the empty string where the formatted value is required (S124, ACT-1094 (closed S124)). Class the PRODUCER that drops the value. Distinct from `carrier-loss` (a compiler-internal keyed carrier never written, met by a loud consumer miss; here the result is a runtime value and the miss is silent), `partial-record-update` (carriers of one record disagree after a commit decision) and `error-swallow` (a raised diagnostic lost in flight) (added S124, /qa) |
 | `consuming-force` | Forcing an `IO` value writes to its published node, so a later or concurrent force of the same value reads what the first left behind, where the specification makes an `IO` value a reusable description ([§10.8.1](../spec/10-io.md)). Instance: a force of a launch node moves its sub-tree out and stores a zero in its place; a second force of the same value ends the process on a signal (S125, `tests/plan/s125-evidence-delta.md` §27.3). Class the WRITE in the force path. Distinct from `uaf` (no freed value is read), `rc-miscount` (the heap balances) and `shared-state-write-race` (a sequential second force fails; no interleaving is needed) (added S125, /qa) |
+| `activation-state-overwrite` | State allocated once per code site is written on every entry of that site, so an entry made while an earlier entry still depends on the state replaces it. The outcome is the same on every run and needs one thread. Instance: each entry of a trace form loads the live GOT slots into the site's one `originals` buffer; an entry made while the same site records loads the installed wrappers, and the next covered call runs a wrapper that calls itself until the stack is exhausted (S126, [record](plan/s126-evidence-delta.md#11-defect-intake-a-trace-site-re-entered-while-it-records-2026-12-01)). Class the WRITE that is made per entry. Distinct from `shared-state-write-race` (a concurrent writer, and an outcome that varies with interleaving), `consuming-force` (a force writes its own published `IO` node) and `binder-name-underkey` (two lexical binders share one compiler-side entry) (added S126, /qa) |
+| `host-abort-in-primitive` | A primitive's host body panics on an argument its declared type admits. The Rust panic cannot unwind through the extern boundary, so the process aborts where [§12.7](../spec/12-runtime.md#127-error-model) requires the failure to be reported through the result type. Instance: `substring` clamps byte indices and slices a `str`, so an index inside a multi-byte character aborts Run, Link and the REPL (S126, [record](plan/s126-evidence-delta.md#61-substring-aborts-the-process-on-a-byte-index-inside-a-character)). Class the host BODY, not the face (`SIGABRT`). Distinct from `missing-runtime-check` (a required panic was not raised; here no panic is permitted) and `unpropagated-panic` (a raised language panic failed to stop its callers; here the host's own panic ends the process) (added S126, /qa) |
 | `spelling-keyed-decision` | A compiler decision is keyed on a declaration's bare spelling where its resolved identity is required, so an unrelated declaration that shares the spelling takes the decision. Instance: a trait spelled `Num`, `Eq`, `Ord` or `Display`, declared in the user's own module, has its implementation for a primitive type replaced by a primitive, whatever the body says (S124, ACT-1103). Class the DECISION site. Distinct from `wrong-scope-lookup` (a lookup rooted at the wrong scope; here no lookup happens), `binder-name-underkey` (two lexical binders share one entry) and `artifact-underkey` (a compiled artifact served under an incomplete key) (added S124, /qa) |
+| `decode-stops-on-data` | A disassembler stops at inline data and omits the instructions that follow it. Instance: `/disasm` on aarch64 stops at a literal embedded in a trace-bearing function before reaching `ret` ([S126 condition 44](plan/s126-evidence-delta.md#44-c-disasm-whole-disasm-shows-the-whole-function-intake)). Class the DECODER site. Distinct from `partial-record-update` (the address and size describe different compilations; here decoding stops within the supplied code) (added S126, /qa) |
+| `aggregate-as-member` | A value computed over a set is recorded as a fact of each member, so every member reports the set. Class the WRITER. Distinct from `partial-record-update` (the carriers disagree on generation; here they agree and are wrong) and `artifact-underkey` (a cached artifact served under an incomplete key) ([S126 condition 45](plan/s126-evidence-delta.md#45-c-intro-per-fn-each-member-of-a-multi-function-compile-introspects-as-itself-lead-1), /qa). |
 
 **Rules:**
 
@@ -663,7 +667,7 @@ Cranelift JIT at runtime; LLVM instrumentation covers only the Rust compiler
 code, not the generated machine code. Coverage numbers reflect how much of the
 *compiler* is exercised, not how much of the *language surface* is tested. E2E
 subprocess coverage likewise reflects only harness code unless the subprocess is
-built with `LLVM_PROFILE_FILE` set. `coverage/` is gitignored.
+built with `LLVM_PROFILE_FILE` set. `coverage/` is gitignored. <!-- doc-check: literal reason="Generated, git-ignored coverage output directory" -->
 
 ## Build & run
 

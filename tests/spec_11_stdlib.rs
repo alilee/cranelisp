@@ -523,10 +523,13 @@ fn arithmetic_mul_int() {
     assert_repl_eval_contains("(* 2 3)", ":primitives/Int 6");
 }
 
-// spec: spec/07-traits.md §7.1 — Num trait: Int division
+// spec: spec/appendix-a-builtins.md §A.3 — integer division returns Option
 #[test]
 fn arithmetic_div_int() {
-    assert_repl_eval_contains("(/ 10 2)", ":primitives/Int 5");
+    assert_repl_eval_contains(
+        "(import [primitives [div-i64]]) (match (div-i64 10 2) [None -91 (Some q) q])",
+        ":primitives/Int 5",
+    );
 }
 
 // =============================================================================
@@ -941,7 +944,7 @@ fn macro_vec_empty_pinned_ok() {
 fn macro_vec_access() {
     assert_repl_eval_contains(
         "(import [primitives [vec-get]]) (vec-get (vec 10 20 30) 1)",
-        ":primitives/Int 20",
+        ":(primitives/Option primitives/Int) (Option.Some 20)",
     );
 }
 

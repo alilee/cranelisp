@@ -83,8 +83,9 @@ fn matrix(program: &str) -> SafetyMatrix {
 #[test]
 fn if_yielded_borrowed_param_match_scrutinee_not_double_released() {
     matrix(
-        "(defn f [v b] (match (if b v v) [xs (vec-get xs 0)]))\n\
-         (defn main [] (primitives/pure (f [9 9 9] false)))\n",
+        r##"(defn f [v b] (match (if b v v) [xs (match (vec-get xs 0) [primitives/None -91 (primitives/Some value) value])]))
+(defn main [] (primitives/pure (f [9 9 9] false)))
+"##,
     )
     .assert();
 }
@@ -100,8 +101,9 @@ fn if_yielded_borrowed_param_match_scrutinee_not_double_released() {
 #[test]
 fn let_yielded_binding_match_scrutinee_not_double_released() {
     matrix(
-        "(defn f [v] (match (let [w v] w) [xs (vec-get xs 0)]))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n",
+        r##"(defn f [v] (match (let [w v] w) [xs (match (vec-get xs 0) [primitives/None -91 (primitives/Some value) value])]))
+(defn main [] (primitives/pure (f [9 9 9])))
+"##,
     )
     .assert();
 }
@@ -118,9 +120,10 @@ fn let_yielded_binding_match_scrutinee_not_double_released() {
 #[test]
 fn if_yielded_borrowed_adt_scrutinee_constructor_pattern_not_double_released() {
     matrix(
-        "(deftype Wrap (MkWrap [:(Vec Int) items]))\n\
-         (defn f [t b] (match (if b t t) [(MkWrap xs) (vec-get xs 0)]))\n\
-         (defn main [] (primitives/pure (f (MkWrap [9 9 9]) false)))\n",
+        r##"(deftype Wrap (MkWrap [:(Vec Int) items]))
+(defn f [t b] (match (if b t t) [(MkWrap xs) (match (vec-get xs 0) [primitives/None -91 (primitives/Some value) value])]))
+(defn main [] (primitives/pure (f (MkWrap [9 9 9]) false)))
+"##,
     )
     .assert();
 }
@@ -137,8 +140,9 @@ fn if_yielded_borrowed_adt_scrutinee_constructor_pattern_not_double_released() {
 #[test]
 fn let_yielded_binding_vec_get_container_not_released() {
     matrix(
-        "(defn f [v] (vec-get (let [w v] w) 0))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n",
+        r##"(defn f [v] (match (vec-get (let [w v] w) 0) [primitives/None -91 (primitives/Some value) value]))
+(defn main [] (primitives/pure (f [9 9 9])))
+"##,
     )
     .assert();
 }
@@ -154,8 +158,9 @@ fn let_yielded_binding_vec_get_container_not_released() {
 #[test]
 fn if_yielded_borrowed_param_vec_get_container_not_released() {
     matrix(
-        "(defn f [v b] (vec-get (if b v v) 0))\n\
-         (defn main [] (primitives/pure (f [9 9 9] false)))\n",
+        r##"(defn f [v b] (match (vec-get (if b v v) 0) [primitives/None -91 (primitives/Some value) value]))
+(defn main [] (primitives/pure (f [9 9 9] false)))
+"##,
     )
     .assert();
 }
@@ -170,8 +175,9 @@ fn if_yielded_borrowed_param_vec_get_container_not_released() {
 #[test]
 fn bare_var_match_scrutinee_control_stays_clean() {
     matrix(
-        "(defn f [v] (match v [xs (vec-get xs 0)]))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n",
+        r##"(defn f [v] (match v [xs (match (vec-get xs 0) [primitives/None -91 (primitives/Some value) value])]))
+(defn main [] (primitives/pure (f [9 9 9])))
+"##,
     )
     .assert();
 }
@@ -181,8 +187,9 @@ fn bare_var_match_scrutinee_control_stays_clean() {
 #[test]
 fn bare_var_vec_get_container_control_stays_clean() {
     matrix(
-        "(defn f [v] (vec-get v 0))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n",
+        r##"(defn f [v] (match (vec-get v 0) [primitives/None -91 (primitives/Some value) value]))
+(defn main [] (primitives/pure (f [9 9 9])))
+"##,
     )
     .assert();
 }

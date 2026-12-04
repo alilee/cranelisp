@@ -84,9 +84,14 @@ fn ensure_platform_cdylibs_built() {
 }
 
 const ECHO_INPUT: &str = "Ada\nLove\nlace\nhello\n";
+const TYPED_FAILURE_INPUT: &str = "4\nnot-a-number\n0\n";
 
 fn example_input(path: &Path) -> Option<&'static str> {
-    (path.file_name().and_then(|name| name.to_str()) == Some("24-io-echo.cl")).then_some(ECHO_INPUT)
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("24-io-echo.cl") => Some(ECHO_INPUT),
+        Some("24a-typed-failure.cl") => Some(TYPED_FAILURE_INPUT),
+        _ => None,
+    }
 }
 
 fn execute_with_stdin(command: &mut Command, input: Option<&str>) -> Output {
@@ -139,7 +144,7 @@ fn run_example_with_stdin(path: &Path, input: Option<&str>) -> Output {
 /// `16-modules` is a sub-directory, not a top-level file, so it is absent.
 fn expected_exits() -> Vec<(&'static str, &'static [i32])> {
     vec![
-        ("01-integers.cl", &[69]),
+        ("01-integers.cl", &[68]),
         ("02-booleans.cl", &[5]),
         ("03-let-bindings.cl", &[97]),
         ("04-functions.cl", &[135]),
@@ -149,7 +154,7 @@ fn expected_exits() -> Vec<(&'static str, &'static [i32])> {
         // at Bool/String/Int plus `first-of` at two type pairs, in one body),
         // contributing 1: 42 + 10 + 10 + 20 + 7 + 30 + 1 = 120 (was 119).
         ("07-polymorphism.cl", &[120]),
-        ("08-floats.cl", &[10]),
+        ("08-floats.cl", &[13]),
         ("09-strings.cl", &[55]),
         ("10-adts.cl", &[9]),
         ("11-destructuring.cl", &[71]),
@@ -174,6 +179,7 @@ fn expected_exits() -> Vec<(&'static str, &'static [i32])> {
         // and exhaustion checks: 1 + 1 + 1 + 1 = 4. Closed stdin passes only
         // exhaustion (exit 1); both transcripts are pinned below.
         ("24-io-echo.cl", &[4]),
+        ("24a-typed-failure.cl", &[3]),
         // 25: curry. S115 6b added two sub-tests — currying a local closure
         // VALUE (`((g 1) 2)` = 13) and a trait-operator partial (`(+ 5)` then
         // applied = 8) — and the example now consumes `examples/lib/operators.cl`
@@ -193,6 +199,7 @@ fn expected_exits() -> Vec<(&'static str, &'static [i32])> {
         ("26-functor.cl", &[133]),
         ("27-lazy-seq.cl", &[183]),
         ("28-parallel.cl", &[67]),
+        ("28a-trace.cl", &[5]),
         // 29: type annotations (:Type binds the following form). Sum of
         // sub-test pass counts = 7 + 1 + 42 + 5 + 64 + 1 = 120 (the S114
         // `space-form` sub-test — `: Int` whitespace tolerance — adds +1 over
@@ -205,9 +212,9 @@ fn expected_exits() -> Vec<(&'static str, &'static [i32])> {
         // pass counts = 19 → exit 19.
         ("31-bitwise.cl", &[19]),
         // 32: explicit-control concurrency combinators (race / select / sleep +
-        // the inline timeout pattern). main returns the sum of 6 sub-test pass
-        // counts = 6 → exit 6.
-        ("32-concurrency-combinators.cl", &[6]),
+        // the inline timeout pattern). main returns the sum of 7 sub-test pass
+        // counts = 7 → exit 7.
+        ("32-concurrency-combinators.cl", &[7]),
         // 33: direct calls, forward references, and dependency chains within
         // one compilation cluster, including trait dispatch: six pass counts.
         ("33-definition-ordering.cl", &[6]),
@@ -727,4 +734,34 @@ fn program_tests_example_reports_four_passes_under_test_mode() {
         !stderr.contains("warning"),
         "no function of 38 is a mistyped test, so --test MUST NOT warn\n{diag}"
     );
+}
+
+// spec: examples/AGENTS.md §Verification — typed-failure scripted and closed-stdin transcripts.
+#[test]
+fn typed_failure_example_reads_scripted_input_and_handles_closed_stdin() {
+    // read-only on project_root — runs/copies the checked-in example project.
+    let path = examples_dir().join("24a-typed-failure.cl");
+    let artifacts = tempfile::tempdir().expect("typed-failure example artifacts");
+    for (label, input, exit, stdout) in [
+        (
+            "scripted",
+            Some(TYPED_FAILURE_INPUT),
+            3,
+            "quotient: 30\nno quotient\nno quotient\n",
+        ),
+        ("closed", None, 2, "no quotient\nno quotient\nno quotient\n"),
+    ] {
+        let run = run_example_with_stdin(&path, input);
+        let linked =
+            link_and_execute_example_with_stdin(&path, &artifacts.path().join(label), input)
+                .unwrap_or_else(|diag| panic!("{label}: {diag}"));
+        for (mode, out) in [("--run", run), ("linked", linked)] {
+            assert_eq!(
+                (out.status.code(), out.stdout.as_slice()),
+                (Some(exit), stdout.as_bytes()),
+                "24a-typed-failure {label} {mode}: stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
 }

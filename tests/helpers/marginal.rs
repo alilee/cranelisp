@@ -224,6 +224,7 @@ pub struct Child {
     lib: Lib,
     drive: Drive,
     extra_env: Vec<(String, String)>,
+    printed_error_lines: Vec<String>,
 }
 
 impl Child {
@@ -234,6 +235,7 @@ impl Child {
             lib: Lib::None,
             drive: Drive::Run,
             extra_env: Vec::new(),
+            printed_error_lines: Vec::new(),
         }
     }
 
@@ -250,7 +252,17 @@ impl Child {
             lib: Lib::None,
             drive: Drive::Repl,
             extra_env: Vec::new(),
+            printed_error_lines: Vec::new(),
         }
+    }
+
+    /// Declare REPL program output that starts with `Error:`. Each line is
+    /// consumed once and requires a typed result in that same turn; a further
+    /// diagnostic with the same text still fails.
+    pub fn printed_error_lines(mut self, lines: &[&str]) -> Self {
+        assert_eq!(self.drive, Drive::Repl);
+        self.printed_error_lines = lines.iter().map(|line| line.to_string()).collect();
+        self
     }
 
     /// Drive this child through `--link` and then exec the produced binary,
@@ -620,22 +632,37 @@ fn run_child(spec: &Child, instrument: Instrument, timeout: Duration, role: &str
         status = produced_out.status;
     }
 
+    // An armed seam check (`CRANELISP_RC_DEC_CHECK`) stops the child at the
+    // faulting release, before it can report counters. That is the cell's
+    // verdict, not a harness failure, so name it as such.
+    if let Some(stop) = stderr.lines().find(|l| {
+        l.contains("STALE RC DEC") || l.contains("SEAM VIOLATION") || l.contains("USE-AFTER-FREE")
+    }) {
+        panic!(
+            "marginal {role} child was stopped by an armed allocator seam check \
+             before reporting counters:\n  {stop}\n\
+             exit={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            status.code()
+        );
+    }
+
+    super::e2e::assert_no_compiler_refusal(&stderr);
+    if spec.drive == Drive::Repl {
+        super::e2e::assert_no_repl_error(
+            &stdout,
+            &spec
+                .printed_error_lines
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(
+        status.code().is_some() || matches!(instrument, Instrument::AllocParity),
+        "marginal {role} program did not complete: {status:?}\n{stderr}"
+    );
+
     let (allocs, deallocs) = instrument.parse(&stderr).unwrap_or_else(|e| {
-        // An armed seam check (`CRANELISP_RC_DEC_CHECK`) stops the child at the
-        // faulting release, before it can report counters. That is the cell's
-        // verdict, not a harness failure, so name it as such.
-        if let Some(stop) = stderr.lines().find(|l| {
-            l.contains("STALE RC DEC")
-                || l.contains("SEAM VIOLATION")
-                || l.contains("USE-AFTER-FREE")
-        }) {
-            panic!(
-                "marginal {role} child was stopped by an armed allocator seam check \
-                 before reporting counters:\n  {stop}\n\
-                 exit={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                status.code()
-            );
-        }
         panic!(
             "marginal {role} child produced no readable {instrument:?} counters ({e}).\n\
              A pair cannot be subtracted if one side did not report — this is a harness \

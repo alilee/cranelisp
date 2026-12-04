@@ -44,8 +44,8 @@
 
 (defn test-fmap-some [] (if (= (match (fmap (+ 1) (Some 41)) [(Some v) v None 0]) 42) None (Some "fmap Some")))
 (defn test-fmap-none [] (if (= (match (fmap (+ 1) None) [(Some _) false None true]) true) None (Some "fmap None")))
-(defn test-lazy-take [] (if (= (get (take 3 (range-from 10)) 0) 10) None (Some "lazy take")))
-(defn test-lazy-filter [] (if (= (get (take 1 (seq-filter even? (range-from 1))) 0) 2) None (Some "lazy filter")))
+(defn test-lazy-take [] (if (match (get (take 3 (range-from 10)) 0) [None false (Some x) (= x 10)]) None (Some "lazy take")))
+(defn test-lazy-filter [] (if (match (get (take 1 (seq-filter even? (range-from 1))) 0) [None false (Some x) (= x 2)]) None (Some "lazy filter")))
 
 ; Pretty-printed output — /source shows indented, syntax-highlighted S-expressions
 
@@ -53,7 +53,8 @@
 
 /run-tests
 
-; Checked division — division by zero reports a panic and exits the REPL.
+; Integer division returns Some quotient or None.
 
-(/ 10 3)
-(/ 10 0)
+(import [num.int [quot]])
+(quot 10 3)
+(quot 10 0)

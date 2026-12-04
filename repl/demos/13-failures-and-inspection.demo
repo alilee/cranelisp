@@ -1,0 +1,63 @@
+; Values and running code — typed failure, Unicode, trace data and inspection
+; spec: spec/12-runtime.md §12.7.3; spec/04-expressions.md §4.12;
+; spec: spec/appendix-a-builtins.md §A.3; repl/spec/03-slash-commands.md §3.1, §3.10
+
+; A failed operation is a value; the next prompt still evaluates normally.
+(import [primitives [div-i64 vec-get str-len substring]])
+div-i64
+(div-i64 1 0)
+; :(primitives/Option primitives/Int) Option.None
+(+ 1 2)
+; :primitives/Int 3
+vec-get
+(vec-get [10 20] 4)
+; :(primitives/Option primitives/Int) Option.None
+(vec-get [10 20] 1)
+; :(primitives/Option primitives/Int) (Option.Some 20)
+
+; Strings count Unicode scalar values. substring takes (s from n).
+str-len
+(str-len "aé🙂z")
+; :primitives/Int 4
+substring
+(substring "aé🙂z" 1 2)
+; :primitives/String "é🙂"
+
+; trace returns data. Read its result field without printing variable timings.
+trace
+(defn trace-result [t] (match t [(primitives/TraceCall _ _ result _ _) result]))
+(trace-result (trace (div-i64 1 0)))
+; :primitives/String "Option.None"
+(trace-result (trace (fn [:Int x] x)))
+; :primitives/String "#closure"
+
+; One concrete compiled body can be inspected by name.
+(defn echo [x] x)
+(echo 7)
+/clif echo
+/disasm echo
+
+; A second concrete type makes the bare name ambiguous: both tools list types.
+(echo "hello")
+/clif echo
+/disasm echo
+
+; Select exactly one body by type, with a bare or module-qualified name.
+/clif :(Fn [Int] Int) echo
+/disasm :(Fn [String] String) user/echo
+
+; A macro expands; it has no compiled body of its own.
+/clif vec
+/disasm vec
+
+; A module restored on restart needs /mod to recompile before inspection.
+/sh printf '%s\n' '(defn step [:primitives/Int x] (primitives/add-i64 x 1))' > inspect.cl
+(import [inspect [step]])
+(step 41)
+/quit
+/clif inspect/step
+/disasm inspect/step
+/mod inspect
+/clif inspect/step
+/disasm inspect/step
+(step 41)

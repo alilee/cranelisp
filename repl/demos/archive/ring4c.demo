@@ -13,6 +13,7 @@ None
 
 ; Prelude types available immediately — no import needed
 
-(defn safe-div [a b] (if (= b 0) None (Some (/ a b))))
+(import [num.int [quot]])
+(defn safe-div [a b] (quot a b))
 (safe-div 10 3)
 (safe-div 10 0)

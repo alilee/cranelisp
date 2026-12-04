@@ -276,7 +276,7 @@ fn let_shadowed_multi_sig_base_value_ref_returned_resolves_to_local_not_overload
 // PS-SH1 completion NEW #2 (S114 allocation) — the multi-sig-base value-ref
 // STORED-IN-CONTAINER position (a third value-ref position: the shadowed name is
 // placed in a vec, projected out, then applied). MUST resolve to the LOCAL closure
-// → `((vec-get (g) 0) 5)` = 100. Same seam as NEW #1, different value-ref position
+// → `(match (vec-get (g) 0) [None -91 (Some f) (f 5)])` = 100. Same seam as NEW #1, different value-ref position
 // (the matrix pressures ONE codepath — a per-position fix that greens one but not
 // the sibling names a divergent resolver). Flips with the Track-A drain. RED today.
 // spec: spec/05-definitions.md §5.1.2 + spec/04-expressions.md §4.6 — a let binding
@@ -290,14 +290,14 @@ fn let_shadowed_multi_sig_base_value_ref_in_container_resolves_to_local_not_over
         .user(
             "(defn h ([x] x) ([a b] a))\n\
              (defn g [] (let [h (fn [y] 100)] [h]))\n\
-             (defn main [] (primitives/pure ((vec-get (g) 0) 5)))\n",
+             (defn main [] (primitives/pure (match (vec-get (g) 0) [None -91 (Some f) (f 5)])))\n",
         )
         .output();
     let c = format!("{}{}", out.stdout, out.stderr);
     assert!(
         out.status.code() == Some(100) && !c.contains("cannot be used as a value"),
         "a CONTAINER-STORED value-ref of a let-shadowed multi-sig base `h` MUST \
-         resolve to the LOCAL closure `(fn [y] 100)` (`((vec-get (g) 0) 5)` = 100), \
+         resolve to the LOCAL closure `(fn [y] 100)` (`(match (vec-get (g) 0) [None -91 (Some f) (f 5)])` = 100), \
          NOT the module overload base; got exit {:?}:\n{c}",
         out.status.code()
     );

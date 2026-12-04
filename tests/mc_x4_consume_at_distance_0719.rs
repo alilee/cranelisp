@@ -73,10 +73,10 @@ const PEERS_SEED_ZERO: &str = "(defn peers\n\
 fn param_distance_recursive_consumer_seed_zero_green() {
     assert_run_and_link(
         &format!(
-            "{PEERS_SEED_ZERO}\
-             (defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (add-i64 acc (vec-get v i)))))\n\
-             (defn consume [v] (sum-from v 0 0))\n\
-             (defn main [] (primitives/pure (consume (peers 3))))\n"
+            r##"{PEERS_SEED_ZERO}(defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
+(defn consume [v] (sum-from v 0 0))
+(defn main [] (primitives/pure (consume (peers 3))))
+"##
         ),
         6,
     );
@@ -90,10 +90,10 @@ fn param_distance_recursive_consumer_seed_zero_green() {
 fn param_distance_recursive_consumer_seed_empty_green() {
     assert_run_and_link(
         &format!(
-            "{PEERS_SEED_EMPTY}\
-             (defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (add-i64 acc (vec-get v i)))))\n\
-             (defn consume [v] (sum-from v 0 0))\n\
-             (defn main [] (primitives/pure (consume (peers 3))))\n"
+            r##"{PEERS_SEED_EMPTY}(defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
+(defn consume [v] (sum-from v 0 0))
+(defn main [] (primitives/pure (consume (peers 3))))
+"##
         ),
         6,
     );
@@ -108,13 +108,14 @@ fn param_distance_recursive_consumer_seed_empty_green() {
 fn untyped_adt_field_distance_green() {
     assert_run_and_link(
         &format!(
-            "(deftype (Box a) (Bx [:a contents]))\n\
-             (defn peers\n\
-             \x20 ([idx]     (peers idx [0]))\n\
-             \x20 ([idx acc] (if (eq-i64 idx 0) (Bx acc) (peers (add-i64 idx -1) (vec-push acc idx)))))\n\
-             (defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (add-i64 acc (vec-get v i)))))\n\
-             (defn consume [b] (match b [(Bx v) (sum-from v 0 0)]))\n\
-             (defn main [] (primitives/pure (consume (peers 3))))\n"
+            r##"(deftype (Box a) (Bx [:a contents]))
+(defn peers
+  ([idx]     (peers idx [0]))
+  ([idx acc] (if (eq-i64 idx 0) (Bx acc) (peers (add-i64 idx -1) (vec-push acc idx)))))
+(defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
+(defn consume [b] (match b [(Bx v) (sum-from v 0 0)]))
+(defn main [] (primitives/pure (consume (peers 3))))
+"##
         ),
         6,
     );
@@ -131,10 +132,11 @@ fn cross_module_untyped_field_distance_green() {
          (defn peers\n\
          \x20 ([idx]     (peers idx [0]))\n\
          \x20 ([idx acc] (if (eq-i64 idx 0) (Bx acc) (peers (add-i64 idx -1) (vec-push acc idx)))))\n";
-    let user = "(import [bld [Box Bx peers]])\n\
-         (defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (add-i64 acc (vec-get v i)))))\n\
-         (defn consume [b] (match b [(Bx v) (sum-from v 0 0)]))\n\
-         (defn main [] (primitives/pure (consume (peers 3))))\n";
+    let user = r##"(import [bld [Box Bx peers]])
+(defn sum-from [v i acc] (if (eq-i64 i (vec-len v)) acc (sum-from v (add-i64 i 1) (match (vec-get v i) [primitives/None -91 (primitives/Some observed) (add-i64 acc observed)]))))
+(defn consume [b] (match b [(Bx v) (sum-from v 0 0)]))
+(defn main [] (primitives/pure (consume (peers 3))))
+"##;
     for link in [false, true] {
         let b = Cranelisp::new()
             .with_prelude(PreludeVariant::PrimitivesOnly)

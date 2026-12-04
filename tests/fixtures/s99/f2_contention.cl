@@ -12,8 +12,8 @@
 ;; Purpose: the CLEAN CONTENTION probe and the honest "slight discount per core"
 ;; witness. Both serial and parallel do identical total work → any N-worker
 ;; slowdown over 1-worker is contention (allocator-lock + atomic-RC bouncing).
-;;   (F2 − F1) at N-workers  =  the contention term, isolated.
-;;   user-vs-sys split of that delta  =  (b) atomic-RC (user) vs (a) alloc (sys).
+;; F1 now allocates Some nodes for its reads, so F2 - F1 does not isolate
+;; contention. Any timing attribution requires measurement on the current build.
 ;;
 ;; This directly exercises the "~N RC bumps + fresh cells per copy per node"
 ;; volume claim — CRANELISP_RC_STATS reports it.
@@ -31,8 +31,10 @@
 (defn leaves [] 64)   ;;S99-KNOB-LEAVES  tree width (leaf count = parallelism)
 (defn copies [] 4)    ;;S99-KNOB-COPIES  shared-grid copies per leaf
 
-(defn rem-i64 [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn rem-i64 [a b]
+  (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
+(defn mid-of [lo hi]
+  (match (div-i64 (sub-i64 hi lo) 2) [None -92 (Some q) (add-i64 lo q)]))
 
 (defn build-grid [v i n]
   (if (eq-i64 i n) v
@@ -45,9 +47,12 @@
 ;; cheap COW-in-place mutation.
 (defn copy-work [g i k acc]
   (if (le-i64 k 0) acc
-    (let [g2 (vec-set g i (Solved k))]
-      (copy-work g i (sub-i64 k 1)
-        (add-i64 acc (cell-value (vec-get g2 i)))))))
+    (match (vec-set g i (Solved k))
+      [None -93
+       (Some g2) (match (vec-get g2 i)
+                   [None -94
+                    (Some cell) (copy-work g i (sub-i64 k 1)
+                                  (add-i64 acc (cell-value cell)))])])))
 
 (defn leaf-work [g lo]
   (copy-work g (rem-i64 lo (vec-len g)) (copies) 0))

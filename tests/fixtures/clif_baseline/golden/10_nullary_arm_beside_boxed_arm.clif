@@ -34,11 +34,8 @@ block1(v1: i64):
 ; === end CLIF user::Box ===
 ; === CLIF user::Box.items ===
 function %Box.items(i64) -> i64 system_v {
-    gv0 = symbol colocated userextname1
     sig0 = (i64) system_v
-    sig1 = (i64, i64) system_v
-    fn0 = colocated u0:47 sig0
-    fn1 = u0:2 sig1
+    fn0 = colocated u0:59 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -64,9 +61,6 @@ block6:
     jump block2(v6)
 
 block3:
-    v10 = global_value.i64 gv0
-    v11 = iconst.i64 12
-    call fn1(v10, v11)  ; v11 = 12
     trap user1
 
 block2(v2: i64):
@@ -110,16 +104,13 @@ block1(v1: i64):
 ; === CLIF user::control-loop ===
 function %control-loop(i64, i64, i64) -> i64 system_v {
     gv0 = symbol userextname1
-    gv1 = symbol colocated userextname3
     sig0 = (i64) system_v
     sig1 = (i64, i64, i64) -> i64 system_v
     sig2 = (i64) system_v
     sig3 = (i64) system_v
-    sig4 = (i64, i64) system_v
-    fn0 = colocated u0:47 sig0
-    fn1 = colocated u0:46 sig2
-    fn2 = colocated u0:47 sig3
-    fn3 = u0:2 sig4
+    fn0 = colocated u0:59 sig0
+    fn1 = colocated u0:58 sig2
+    fn2 = colocated u0:59 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -144,7 +135,7 @@ block3:
     v13 = iconst.i64 0
     v14 = iconst.i64 5
     v15 = global_value.i64 gv0
-    v16 = iadd_imm v15, 64
+    v16 = iadd_imm v15, 72
     v17 = load.i64 notrap aligned v16
     v18 = call_indirect sig1, v17(v3, v13, v14)  ; v13 = 0, v14 = 5
     jump block7
@@ -185,12 +176,10 @@ block13:
 
 block12:
     call fn2(v3)
-    jump block5(v5)
+    v38 = iconst.i64 -91
+    jump block5(v38)  ; v38 = -91
 
 block6:
-    v38 = global_value.i64 gv1
-    v39 = iconst.i64 12
-    call fn3(v38, v39)  ; v39 = 12
     trap user1
 
 block5(v19: i64):
@@ -207,25 +196,38 @@ function %control-step(i64, i64, i64) -> i64 system_v {
     gv2 = symbol userextname0
     gv3 = symbol userextname0
     gv4 = symbol userextname0
-    gv5 = symbol colocated userextname3
+    gv5 = symbol userextname0
+    gv6 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
-    sig1 = (i64) system_v
-    sig2 = (i64) -> i64 system_v
-    sig3 = (i64) -> i64 system_v
-    sig4 = (i64, i64, i64) -> i64 system_v
+    sig1 = (i64) -> i64 system_v
+    sig2 = (i64) system_v
+    sig3 = (i64) system_v
+    sig4 = (i64) -> i64 system_v
     sig5 = (i64) -> i64 system_v
-    sig6 = (i64) system_v
+    sig6 = (i64, i64, i64) -> i64 system_v
     sig7 = (i64) -> i64 system_v
-    sig8 = (i64, i64) system_v
-    fn0 = colocated u0:49 sig1
-    fn1 = u0:0 sig3
-    fn2 = colocated u0:49 sig6
-    fn3 = u0:2 sig8
+    sig8 = (i64) system_v
+    sig9 = (i64) system_v
+    sig10 = (i64) -> i64 system_v
+    sig11 = (i64) -> i64 system_v
+    sig12 = (i64) system_v
+    sig13 = (i64) -> i64 system_v
+    fn0 = colocated u0:63 sig2
+    fn1 = colocated u0:61 sig3
+    fn2 = u0:0 sig5
+    fn3 = colocated u0:64 sig8
+    fn4 = colocated u0:59 sig9
+    fn5 = u0:0 sig10
+    fn6 = colocated u0:61 sig12
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
 
 block1(v3: i64, v4: i64, v5: i64):
+    v41 -> v3
+    v74 -> v3
+    v40 -> v4
+    v36 -> v5
     v6 = iadd_imm v3, 8
     v7 = iconst.i64 1
     v8 = atomic_rmw.i64 add v6, v7  ; v7 = 1
@@ -236,69 +238,159 @@ block1(v3: i64, v4: i64, v5: i64):
     jump block4
 
 block4:
-    jump block6
-
-block6:
-    v14 = load.i64 notrap aligned v12+16
-    v15 = iconst.i64 0
-    v16 = icmp eq v14, v15  ; v15 = 0
-    brif v16, block7, block5
+    v14 = iconst.i64 1024
+    v15 = icmp.i64 ult v12, v14  ; v14 = 1024
+    brif v15, block7, block5
 
 block7:
-    v17 = load.i64 notrap aligned v12+24
-    call fn0(v12)
-    v18 = icmp eq v17, v5
-    v19 = uextend.i64 v18
-    brif v19, block8, block9
+    v16 = iconst.i64 0
+    v17 = icmp.i64 eq v12, v16  ; v16 = 0
+    brif v17, block6, block5
 
-block8:
-    v21 = global_value.i64 gv1
-    v22 = iadd_imm v21, 32
-    v23 = load.i64 notrap aligned v22
-    v24 = call_indirect sig2, v23(v3)
-    jump block10(v24)
-
-block9:
-    v25 = iconst.i64 16
-    v26 = call fn1(v25)  ; v25 = 16
-    v27 = iconst.i64 0
-    store notrap aligned v27, v26+16  ; v27 = 0
-    store.i64 notrap aligned v5, v26+24
-    v28 = global_value.i64 gv2
-    v29 = iadd_imm v28, 48
-    v30 = load.i64 notrap aligned v29
-    v31 = call_indirect sig4, v30(v3, v4, v26)
-    v32 = global_value.i64 gv3
-    v33 = iadd_imm v32, 32
-    v34 = load.i64 notrap aligned v33
-    v35 = call_indirect sig5, v34(v31)
-    jump block10(v35)
-
-block10(v20: i64):
-    jump block2(v20)
+block6:
+    v18 = global_value.i64 gv1
+    v19 = iadd_imm v18, 32
+    v20 = load.i64 notrap aligned v19
+    v21 = call_indirect sig1, v20(v3)
+    jump block2(v21)
 
 block5:
-    jump block11
+    v22 = iconst.i64 1024
+    v23 = icmp.i64 uge v12, v22  ; v22 = 1024
+    brif v23, block8, block3
 
-block11:
-    v36 = load.i64 notrap aligned v12+16
-    v37 = iconst.i64 1
-    v38 = icmp eq v36, v37  ; v37 = 1
-    brif v38, block12, block3
+block8:
+    v24 = load.i64 notrap aligned v12+16
+    v25 = iconst.i64 1
+    v26 = icmp eq v24, v25  ; v25 = 1
+    brif v26, block9, block3
+
+block9:
+    v27 = load.i64 notrap aligned v12+24
+    v28 = iadd_imm v27, 8
+    v29 = iconst.i64 1
+    v30 = atomic_rmw.i64 add v28, v29  ; v29 = 1
+    call fn0(v12)
+    jump block12
 
 block12:
-    v39 = load.i64 notrap aligned v12+24
-    call fn2(v12)
-    v40 = global_value.i64 gv4
-    v41 = iadd_imm v40, 32
-    v42 = load.i64 notrap aligned v41
-    v43 = call_indirect sig7, v42(v3)
-    jump block2(v43)
+    jump block14
+
+block14:
+    v32 = load.i64 notrap aligned v27+16
+    v33 = iconst.i64 0
+    v34 = icmp eq v32, v33  ; v33 = 0
+    brif v34, block15, block13
+
+block15:
+    v35 = load.i64 notrap aligned v27+24
+    call fn1(v27)
+    v37 = icmp eq v35, v5
+    v38 = uextend.i64 v37
+    brif v38, block16, block17
+
+block16:
+    v42 = global_value.i64 gv2
+    v43 = iadd_imm v42, 32
+    v44 = load.i64 notrap aligned v43
+    v45 = call_indirect sig4, v44(v3)
+    jump block18(v45)
+
+block17:
+    v46 = iadd_imm.i64 v41, 8
+    v47 = iconst.i64 1
+    v48 = atomic_rmw.i64 add v46, v47  ; v47 = 1
+    v49 = iconst.i64 16
+    v50 = call fn2(v49)  ; v49 = 16
+    v51 = iconst.i64 0
+    store notrap aligned v51, v50+16  ; v51 = 0
+    store.i64 notrap aligned v36, v50+24
+    v52 = global_value.i64 gv3
+    v53 = iadd_imm v52, 48
+    v54 = load.i64 notrap aligned v53
+    v55 = call_indirect sig6, v54(v41, v40, v50)
+    jump block21
+
+block21:
+    v57 = iconst.i64 1024
+    v58 = icmp.i64 ult v55, v57  ; v57 = 1024
+    brif v58, block24, block22
+
+block24:
+    v59 = iconst.i64 0
+    v60 = icmp.i64 eq v55, v59  ; v59 = 0
+    brif v60, block23, block22
+
+block23:
+    v61 = global_value.i64 gv4
+    v62 = iadd_imm v61, 32
+    v63 = load.i64 notrap aligned v62
+    v64 = call_indirect sig7, v63(v41)
+    jump block19(v64)
+
+block22:
+    v65 = iconst.i64 1024
+    v66 = icmp.i64 uge v55, v65  ; v65 = 1024
+    brif v66, block25, block20
+
+block25:
+    v67 = load.i64 notrap aligned v55+16
+    v68 = iconst.i64 1
+    v69 = icmp eq v67, v68  ; v68 = 1
+    brif v69, block26, block20
+
+block26:
+    v70 = load.i64 notrap aligned v55+24
+    v71 = iadd_imm v70, 8
+    v72 = iconst.i64 1
+    v73 = atomic_rmw.i64 add v71, v72  ; v72 = 1
+    call fn3(v55)
+    call fn4(v3)
+    v75 = iconst.i64 16
+    v76 = call fn5(v75)  ; v75 = 16
+    v77 = iconst.i64 0
+    store notrap aligned v77, v76+16  ; v77 = 0
+    store notrap aligned v70, v76+24
+    v78 = global_value.i64 gv5
+    v79 = iadd_imm v78, 32
+    v80 = load.i64 notrap aligned v79
+    v81 = call_indirect sig11, v80(v76)
+    jump block19(v81)
+
+block20:
+    trap user1
+
+block19(v56: i64):
+    jump block18(v56)
+
+block18(v39: i64):
+    jump block10(v39)
+
+block13:
+    jump block27
+
+block27:
+    v82 = load.i64 notrap aligned v27+16
+    v83 = iconst.i64 1
+    v84 = icmp eq v82, v83  ; v83 = 1
+    brif v84, block28, block11
+
+block28:
+    v85 = load.i64 notrap aligned v27+24
+    call fn6(v27)
+    v86 = global_value.i64 gv6
+    v87 = iadd_imm v86, 32
+    v88 = load.i64 notrap aligned v87
+    v89 = call_indirect sig13, v88(v41)
+    jump block10(v89)
+
+block11:
+    trap user1
+
+block10(v31: i64):
+    jump block2(v31)
 
 block3:
-    v44 = global_value.i64 gv5
-    v45 = iconst.i64 12
-    call fn3(v44, v45)  ; v45 = 12
     trap user1
 
 block2(v13: i64):
@@ -307,18 +399,14 @@ block2(v13: i64):
 ; === end CLIF user::control-step ===
 ; === CLIF user::item-at ===
 function %item-at(i64, i64) -> i64 system_v {
-    gv0 = symbol colocated userextname1
-    gv1 = symbol colocated userextname5
     sig0 = (i64) system_v
-    sig1 = (i64, i64) system_v
+    sig1 = (i64) -> i64 system_v
     sig2 = (i64) -> i64 system_v
     sig3 = (i64, i64) system_v
-    sig4 = (i64, i64) system_v
-    fn0 = colocated u0:47 sig0
-    fn1 = u0:2 sig1
-    fn2 = colocated u0:50 sig2
+    fn0 = colocated u0:59 sig0
+    fn1 = u0:0 sig1
+    fn2 = colocated u0:62 sig2
     fn3 = u0:11 sig3
-    fn4 = u0:2 sig4
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -348,40 +436,43 @@ block6:
     v16 = bor v14, v15
     brif v16, block8, block7
 
-block8:
-    v17 = global_value.i64 gv0
-    v18 = iconst.i64 28
-    call fn1(v17, v18)  ; v18 = 28
-    trap user1
-
 block7:
-    v19 = load.i64 notrap aligned v8+32
-    v20 = iconst.i64 8
-    v21 = imul.i64 v3, v20  ; v20 = 8
-    v22 = iadd v19, v21
-    v23 = load.i64 notrap aligned v22
-    v24 = iadd_imm v23, 8
-    v25 = iconst.i64 1
-    v26 = atomic_rmw.i64 add v24, v25  ; v25 = 1
-    v27 = func_addr.i64 fn2
-    v28 = iadd_imm.i64 v8, 8
-    v29 = iconst.i64 1
-    v30 = atomic_rmw.i64 sub v28, v29  ; v29 = 1
-    v31 = icmp eq v30, v29  ; v29 = 1
-    brif v31, block10, block9
+    v18 = load.i64 notrap aligned v8+32
+    v19 = iconst.i64 8
+    v20 = imul.i64 v3, v19  ; v19 = 8
+    v21 = iadd v18, v20
+    v22 = load.i64 notrap aligned v21
+    v23 = iadd_imm v22, 8
+    v24 = iconst.i64 1
+    v25 = atomic_rmw.i64 add v23, v24  ; v24 = 1
+    v26 = iconst.i64 16
+    v27 = call fn1(v26)  ; v26 = 16
+    v28 = iconst.i64 1
+    store notrap aligned v28, v27+16  ; v28 = 1
+    store notrap aligned v22, v27+24
+    jump block9(v27)
+
+block8:
+    v29 = iconst.i64 0
+    jump block9(v29)  ; v29 = 0
+
+block9(v17: i64):
+    v30 = iadd_imm.i64 v8, 8
+    v31 = iconst.i64 1
+    v32 = atomic_rmw.i64 sub v30, v31  ; v31 = 1
+    v33 = icmp eq v32, v31  ; v31 = 1
+    brif v33, block11, block10
+
+block11:
+    fence 
+    v34 = func_addr.i64 fn2
+    call fn3(v8, v34)
+    jump block10
 
 block10:
-    fence 
-    call fn3(v8, v27)
-    jump block9
-
-block9:
-    jump block2(v23)
+    jump block2(v17)
 
 block3:
-    v32 = global_value.i64 gv1
-    v33 = iconst.i64 12
-    call fn4(v32, v33)  ; v33 = 12
     trap user1
 
 block2(v4: i64):
@@ -408,12 +499,12 @@ function %main() -> i64 system_v {
     fn0 = u0:0 sig0
     fn1 = u0:0 sig1
     fn2 = u0:0 sig2
-    fn3 = u0:10 sig3
+    fn3 = u0:9 sig3
     fn4 = u0:0 sig4
     fn5 = u0:0 sig6
     fn6 = u0:0 sig7
     fn7 = u0:0 sig8
-    fn8 = u0:10 sig9
+    fn8 = u0:9 sig9
     fn9 = u0:0 sig10
     fn10 = u0:0 sig12
 
@@ -455,7 +546,7 @@ block1:
     v19 = iconst.i64 100
     v20 = iconst.i64 0
     v21 = global_value.i64 gv0
-    v22 = iadd_imm v21, 72
+    v22 = iadd_imm v21, 64
     v23 = load.i64 notrap aligned v22
     v24 = call_indirect sig5, v23(v17, v19, v20)  ; v19 = 100, v20 = 0
     v25 = iconst.i64 1
@@ -508,26 +599,26 @@ block1:
 ; === end CLIF user::main ===
 ; === CLIF user::set-item ===
 function %set-item(i64, i64, i64) -> i64 system_v {
-    gv0 = symbol colocated userextname3
-    gv1 = symbol colocated userextname8
     sig0 = (i64) system_v
     sig1 = (i64) -> i64 system_v
     sig2 = (i64) -> i64 system_v
-    sig3 = (i64, i64) system_v
+    sig3 = (i64, i64, i64, i64) -> i64 system_v
     sig4 = (i64) -> i64 system_v
-    sig5 = (i64, i64, i64, i64) -> i64 system_v
-    sig6 = (i64, i64) system_v
+    sig5 = (i64, i64) system_v
+    sig6 = (i64) -> i64 system_v
     sig7 = (i64) -> i64 system_v
     sig8 = (i64, i64) system_v
-    fn0 = colocated u0:47 sig0
-    fn1 = colocated u0:51 sig1
-    fn2 = colocated u0:50 sig2
-    fn3 = u0:2 sig3
-    fn4 = colocated u0:50 sig4
-    fn5 = u0:20 sig5
-    fn6 = u0:11 sig6
-    fn7 = u0:0 sig7
-    fn8 = u0:2 sig8
+    sig9 = (i64) -> i64 system_v
+    fn0 = colocated u0:59 sig0
+    fn1 = colocated u0:62 sig1
+    fn2 = colocated u0:65 sig2
+    fn3 = u0:21 sig3
+    fn4 = colocated u0:62 sig4
+    fn5 = u0:11 sig5
+    fn6 = u0:0 sig6
+    fn7 = colocated u0:62 sig7
+    fn8 = u0:11 sig8
+    fn9 = colocated u0:62 sig9
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -550,65 +641,77 @@ block6:
     v12 = iconst.i64 1
     v13 = atomic_rmw.i64 add v11, v12  ; v12 = 1
     call fn0(v3)
-    v14 = func_addr.i64 fn1
-    v15 = func_addr.i64 fn2
-    v16 = load.i64 notrap aligned v10+16
-    v17 = iconst.i64 0
-    v18 = icmp.i64 slt v4, v17  ; v17 = 0
-    v19 = icmp.i64 sge v4, v16
-    v20 = bor v18, v19
-    brif v20, block8, block7
-
-block8:
-    v21 = global_value.i64 gv0
-    v22 = iconst.i64 28
-    call fn3(v21, v22)  ; v22 = 28
-    trap user1
+    v14 = load.i64 notrap aligned v10+16
+    v15 = iconst.i64 0
+    v16 = icmp.i64 slt v4, v15  ; v15 = 0
+    v17 = icmp.i64 sge v4, v14
+    v18 = bor v16, v17
+    brif v18, block8, block7
 
 block7:
-    v23 = load.i64 notrap aligned v10+8
-    v24 = iconst.i64 1
-    v25 = icmp eq v23, v24  ; v24 = 1
-    brif v25, block9, block10
-
-block9:
-    v27 = load.i64 notrap aligned v10+32
-    v28 = iconst.i64 8
-    v29 = imul.i64 v4, v28  ; v28 = 8
-    v30 = iadd v27, v29
-    v31 = load.i64 notrap aligned v30
-    v32 = call fn4(v31)
-    store.i64 notrap aligned v5, v30
-    jump block11(v10)
+    v20 = load.i64 notrap aligned v10+8
+    v21 = iconst.i64 1
+    v22 = icmp eq v20, v21  ; v21 = 1
+    brif v22, block10, block11
 
 block10:
-    v33 = call fn5(v10, v4, v5, v14)
-    v34 = iadd_imm.i64 v10, 8
-    v35 = iconst.i64 1
-    v36 = atomic_rmw.i64 sub v34, v35  ; v35 = 1
-    v37 = icmp eq v36, v35  ; v35 = 1
-    brif v37, block13, block12
+    v24 = load.i64 notrap aligned v10+32
+    v25 = iconst.i64 8
+    v26 = imul.i64 v4, v25  ; v25 = 8
+    v27 = iadd v24, v26
+    v28 = load.i64 notrap aligned v27
+    v29 = call fn1(v28)
+    store.i64 notrap aligned v5, v27
+    jump block12(v10)
+
+block11:
+    v30 = func_addr.i64 fn2
+    v31 = call fn3(v10, v4, v5, v30)
+    v32 = iadd_imm.i64 v10, 8
+    v33 = iconst.i64 1
+    v34 = atomic_rmw.i64 sub v32, v33  ; v33 = 1
+    v35 = icmp eq v34, v33  ; v33 = 1
+    brif v35, block14, block13
+
+block14:
+    fence 
+    v36 = func_addr.i64 fn4
+    call fn5(v10, v36)
+    jump block13
 
 block13:
+    jump block12(v31)
+
+block12(v23: i64):
+    v37 = iconst.i64 16
+    v38 = call fn6(v37)  ; v37 = 16
+    v39 = iconst.i64 1
+    store notrap aligned v39, v38+16  ; v39 = 1
+    store notrap aligned v23, v38+24
+    jump block9(v38)
+
+block8:
+    v40 = iadd_imm.i64 v10, 8
+    v41 = iconst.i64 1
+    v42 = atomic_rmw.i64 sub v40, v41  ; v41 = 1
+    v43 = icmp eq v42, v41  ; v41 = 1
+    brif v43, block16, block15
+
+block16:
     fence 
-    call fn6(v10, v15)
-    jump block12
+    v44 = func_addr.i64 fn7
+    call fn8(v10, v44)
+    jump block15
 
-block12:
-    jump block11(v33)
+block15:
+    v45 = call fn9(v5)
+    v46 = iconst.i64 0
+    jump block9(v46)  ; v46 = 0
 
-block11(v26: i64):
-    v38 = iconst.i64 16
-    v39 = call fn7(v38)  ; v38 = 16
-    v40 = iconst.i64 0
-    store notrap aligned v40, v39+16  ; v40 = 0
-    store notrap aligned v26, v39+24
-    jump block2(v39)
+block9(v19: i64):
+    jump block2(v19)
 
 block3:
-    v41 = global_value.i64 gv1
-    v42 = iconst.i64 12
-    call fn8(v41, v42)  ; v42 = 12
     trap user1
 
 block2(v6: i64):
@@ -618,16 +721,13 @@ block2(v6: i64):
 ; === CLIF user::subject-loop ===
 function %subject-loop(i64, i64, i64) -> i64 system_v {
     gv0 = symbol userextname1
-    gv1 = symbol colocated userextname3
     sig0 = (i64) system_v
     sig1 = (i64, i64, i64) -> i64 system_v
     sig2 = (i64) system_v
     sig3 = (i64) system_v
-    sig4 = (i64, i64) system_v
-    fn0 = colocated u0:47 sig0
-    fn1 = colocated u0:46 sig2
-    fn2 = colocated u0:47 sig3
-    fn3 = u0:2 sig4
+    fn0 = colocated u0:59 sig0
+    fn1 = colocated u0:58 sig2
+    fn2 = colocated u0:59 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -693,12 +793,10 @@ block13:
 
 block12:
     call fn2(v3)
-    jump block5(v5)
+    v38 = iconst.i64 -91
+    jump block5(v38)  ; v38 = -91
 
 block6:
-    v38 = global_value.i64 gv1
-    v39 = iconst.i64 12
-    call fn3(v38, v39)  ; v39 = 12
     trap user1
 
 block5(v19: i64):
@@ -713,27 +811,35 @@ function %subject-step(i64, i64, i64) -> i64 system_v {
     gv0 = symbol userextname0
     gv1 = symbol userextname0
     gv2 = symbol userextname0
-    gv3 = symbol colocated userextname4
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
     sig2 = (i64) system_v
-    sig3 = (i64) -> i64 system_v
-    sig4 = (i64, i64, i64) -> i64 system_v
+    sig3 = (i64) system_v
+    sig4 = (i64) system_v
     sig5 = (i64) -> i64 system_v
-    sig6 = (i64) system_v
+    sig6 = (i64, i64, i64) -> i64 system_v
     sig7 = (i64) system_v
-    sig8 = (i64, i64) system_v
-    fn0 = colocated u0:49 sig1
-    fn1 = colocated u0:47 sig2
-    fn2 = u0:0 sig3
-    fn3 = colocated u0:49 sig6
-    fn4 = colocated u0:47 sig7
-    fn5 = u0:2 sig8
+    sig8 = (i64) -> i64 system_v
+    sig9 = (i64) -> i64 system_v
+    sig10 = (i64) system_v
+    sig11 = (i64) system_v
+    fn0 = colocated u0:59 sig1
+    fn1 = colocated u0:63 sig2
+    fn2 = colocated u0:61 sig3
+    fn3 = colocated u0:59 sig4
+    fn4 = u0:0 sig5
+    fn5 = colocated u0:64 sig7
+    fn6 = u0:0 sig8
+    fn7 = colocated u0:61 sig10
+    fn8 = colocated u0:59 sig11
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
 
 block1(v3: i64, v4: i64, v5: i64):
+    v37 -> v3
+    v38 -> v4
+    v33 -> v5
     v6 = iadd_imm v3, 8
     v7 = iconst.i64 1
     v8 = atomic_rmw.i64 add v6, v7  ; v7 = 1
@@ -744,65 +850,146 @@ block1(v3: i64, v4: i64, v5: i64):
     jump block4
 
 block4:
-    jump block6
-
-block6:
-    v14 = load.i64 notrap aligned v12+16
-    v15 = iconst.i64 0
-    v16 = icmp eq v14, v15  ; v15 = 0
-    brif v16, block7, block5
+    v14 = iconst.i64 1024
+    v15 = icmp.i64 ult v12, v14  ; v14 = 1024
+    brif v15, block7, block5
 
 block7:
-    v17 = load.i64 notrap aligned v12+24
-    call fn0(v12)
-    v18 = icmp eq v17, v5
-    v19 = uextend.i64 v18
-    brif v19, block8, block9
+    v16 = iconst.i64 0
+    v17 = icmp.i64 eq v12, v16  ; v16 = 0
+    brif v17, block6, block5
 
-block8:
-    call fn1(v3)
-    v21 = iconst.i64 0
-    jump block10(v21)  ; v21 = 0
-
-block9:
-    v22 = iconst.i64 16
-    v23 = call fn2(v22)  ; v22 = 16
-    v24 = iconst.i64 0
-    store notrap aligned v24, v23+16  ; v24 = 0
-    store.i64 notrap aligned v5, v23+24
-    v25 = global_value.i64 gv1
-    v26 = iadd_imm v25, 48
-    v27 = load.i64 notrap aligned v26
-    v28 = call_indirect sig4, v27(v3, v4, v23)
-    v29 = global_value.i64 gv2
-    v30 = iadd_imm v29, 32
-    v31 = load.i64 notrap aligned v30
-    v32 = call_indirect sig5, v31(v28)
-    jump block10(v32)
-
-block10(v20: i64):
-    jump block2(v20)
+block6:
+    call fn0(v3)
+    v18 = iconst.i64 0
+    jump block2(v18)  ; v18 = 0
 
 block5:
-    jump block11
+    v19 = iconst.i64 1024
+    v20 = icmp.i64 uge v12, v19  ; v19 = 1024
+    brif v20, block8, block3
 
-block11:
-    v33 = load.i64 notrap aligned v12+16
-    v34 = iconst.i64 1
-    v35 = icmp eq v33, v34  ; v34 = 1
-    brif v35, block12, block3
+block8:
+    v21 = load.i64 notrap aligned v12+16
+    v22 = iconst.i64 1
+    v23 = icmp eq v21, v22  ; v22 = 1
+    brif v23, block9, block3
+
+block9:
+    v24 = load.i64 notrap aligned v12+24
+    v25 = iadd_imm v24, 8
+    v26 = iconst.i64 1
+    v27 = atomic_rmw.i64 add v25, v26  ; v26 = 1
+    call fn1(v12)
+    jump block12
 
 block12:
-    v36 = load.i64 notrap aligned v12+24
-    call fn3(v12)
-    call fn4(v3)
-    v37 = iconst.i64 0
-    jump block2(v37)  ; v37 = 0
+    jump block14
+
+block14:
+    v29 = load.i64 notrap aligned v24+16
+    v30 = iconst.i64 0
+    v31 = icmp eq v29, v30  ; v30 = 0
+    brif v31, block15, block13
+
+block15:
+    v32 = load.i64 notrap aligned v24+24
+    call fn2(v24)
+    v34 = icmp eq v32, v5
+    v35 = uextend.i64 v34
+    brif v35, block16, block17
+
+block16:
+    call fn3(v3)
+    v39 = iconst.i64 0
+    jump block18(v39)  ; v39 = 0
+
+block17:
+    v40 = iconst.i64 16
+    v41 = call fn4(v40)  ; v40 = 16
+    v42 = iconst.i64 0
+    store notrap aligned v42, v41+16  ; v42 = 0
+    store.i64 notrap aligned v33, v41+24
+    v43 = global_value.i64 gv1
+    v44 = iadd_imm v43, 48
+    v45 = load.i64 notrap aligned v44
+    v46 = call_indirect sig6, v45(v37, v38, v41)
+    jump block21
+
+block21:
+    v48 = iconst.i64 1024
+    v49 = icmp.i64 ult v46, v48  ; v48 = 1024
+    brif v49, block24, block22
+
+block24:
+    v50 = iconst.i64 0
+    v51 = icmp.i64 eq v46, v50  ; v50 = 0
+    brif v51, block23, block22
+
+block23:
+    v52 = iconst.i64 0
+    jump block19(v52)  ; v52 = 0
+
+block22:
+    v53 = iconst.i64 1024
+    v54 = icmp.i64 uge v46, v53  ; v53 = 1024
+    brif v54, block25, block20
+
+block25:
+    v55 = load.i64 notrap aligned v46+16
+    v56 = iconst.i64 1
+    v57 = icmp eq v55, v56  ; v56 = 1
+    brif v57, block26, block20
+
+block26:
+    v58 = load.i64 notrap aligned v46+24
+    v59 = iadd_imm v58, 8
+    v60 = iconst.i64 1
+    v61 = atomic_rmw.i64 add v59, v60  ; v60 = 1
+    call fn5(v46)
+    v62 = iconst.i64 16
+    v63 = call fn6(v62)  ; v62 = 16
+    v64 = iconst.i64 0
+    store notrap aligned v64, v63+16  ; v64 = 0
+    store notrap aligned v58, v63+24
+    v65 = global_value.i64 gv2
+    v66 = iadd_imm v65, 32
+    v67 = load.i64 notrap aligned v66
+    v68 = call_indirect sig9, v67(v63)
+    jump block19(v68)
+
+block20:
+    trap user1
+
+block19(v47: i64):
+    jump block18(v47)
+
+block18(v36: i64):
+    jump block10(v36)
+
+block13:
+    jump block27
+
+block27:
+    v69 = load.i64 notrap aligned v24+16
+    v70 = iconst.i64 1
+    v71 = icmp eq v69, v70  ; v70 = 1
+    brif v71, block28, block11
+
+block28:
+    v72 = load.i64 notrap aligned v24+24
+    call fn7(v24)
+    call fn8(v37)
+    v73 = iconst.i64 0
+    jump block10(v73)  ; v73 = 0
+
+block11:
+    trap user1
+
+block10(v28: i64):
+    jump block2(v28)
 
 block3:
-    v38 = global_value.i64 gv3
-    v39 = iconst.i64 12
-    call fn5(v38, v39)  ; v39 = 12
     trap user1
 
 block2(v13: i64):

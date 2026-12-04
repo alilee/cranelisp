@@ -865,16 +865,16 @@ fn polymorphic_accumulator_fold_does_not_over_unify() {
         .file(
             "user.cl",
             "(import [primitives \
-                [add-i64 ge-i64 vec-len vec-get vec-push pure]])\n\
+                [add-i64 ge-i64 vec-len vec-get vec-push pure Some None]])\n\
              (defn reduce [f init v] (reduce-loop f init v (vec-len v) 0))\n\
              (defn reduce-loop \
                 [f acc v :primitives/Int len :primitives/Int i]\n  \
-               (if (ge-i64 i len) acc \
-                 (reduce-loop f (f acc (vec-get v i)) v len (add-i64 i 1))))\n\
+               (if (ge-i64 i len) (Some acc) \
+                 (match (vec-get v i) [None None (Some x) (reduce-loop f (f acc x) v len (add-i64 i 1))])) )\n\
              ;; sibling use with a (Vec a) accumulator — this is what collapses\n\
              ;; `reduce`'s scheme today.\n\
              (defn collect [vv] (reduce vec-push [] vv))\n\
-             (defn main [] (primitives/pure (reduce add-i64 0 [1 2 3])))",
+             (defn main [] (primitives/pure (match (reduce add-i64 0 [1 2 3]) [None -91 (Some total) total])))",
         )
         .run("user.cl")
         .output()

@@ -179,7 +179,7 @@ fn parameter_set_at_its_last_use_and_forwarded_by_a_match_arm_balances() {
         "(match (vec-set v 0 5) [r r]) at v's last use",
         (on_two_elements("(vec-len (match v [r r]))"), 2),
         (
-            on_two_elements("(vec-len (match (vec-set v 0 5) [r r]))"),
+            on_two_elements("(match (match (vec-set v 0 5) [r r]) [primitives/None -91 (primitives/Some result_vec) (vec-len result_vec)])"),
             2,
         ),
     )

@@ -9,7 +9,7 @@ a fence counts as green only when its plain-execution leg in
 layout, so the behavioural legs remain the always-on guards.
 
 - **Default leg:** the glibc checking allocator,
-  `MALLOC_CHECK_=3 MALLOC_PERTURB_=42`, against `target/debug/cranelisp`.
+  `MALLOC_CHECK_=3 MALLOC_PERTURB_=42`, against `target/debug/cranelisp`. <!-- doc-check: literal reason="Generated compiler binary used by the checking-allocator lane" -->
 - **Optional ASan leg:** set `CRANELISP_ASAN_BINARY` to a binary built on
   nightly with `RUSTFLAGS=-Zsanitizer=address`.
 - **Verdict:** each shape runs twice via `--run`; the lane fails on differing

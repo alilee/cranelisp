@@ -47,31 +47,45 @@
 
 (defn cval [c] (match c [(Given x) x (Solved x) x]))
 (defn cell-at [g idx] (match g [(Grid cells) (get cells idx)]))
-(defn set-cell [g idx c] (match g [(Grid cells) (Grid (assoc cells idx c))]))
+(defn set-cell [g idx c]
+  (match g [(Grid cells) (match (assoc cells idx c)
+    [primitives/None primitives/None (primitives/Some next) (primitives/Some (Grid next))])]))
 (defn build [v i] (if (le-i64 i 0) v (build (conj v (Given i)) (sub-i64 i 1))))
 
 ;; Derive a second grid from g via set-cell (assoc) churn — g and the result are
 ;; BOTH live during the render below (the `(solution-page solution g)` shape).
-(defn churn [g i] (if (le-i64 i 0) g (churn (set-cell g (sub-i64 i 1) (Solved i)) (sub-i64 i 1))))
+(defn churn [g i]
+  (if (le-i64 i 0) (primitives/Some g)
+    (match (set-cell g (sub-i64 i 1) (Solved i))
+      [primitives/None primitives/None
+       (primitives/Some next) (churn next (sub-i64 i 1))])))
 
 (defn td [cls d] (str-concat (str-concat "<td class=\"" cls) (str-concat "\">" (str-concat d "</td>"))))
 
 ;; solution-cell shape: read BOTH orig + solved grids, match orig, td-wrap.
 (defn scell [orig sol idx]
-  (let [oc (cell-at orig idx)
-        sc (cell-at sol idx)
-        digit (int-to-string (cval sc))]
-    (match oc [(Given _) (td "given" digit) _ (td "solved" digit)])))
+  (match (cell-at orig idx)
+    [primitives/None primitives/None
+     (primitives/Some oc) (match (cell-at sol idx)
+       [primitives/None primitives/None
+        (primitives/Some sc) (let [digit (int-to-string (cval sc))]
+          (primitives/Some (match oc
+            [(Given _) (td "given" digit) _ (td "solved" digit)])))])]))
 
 (defn render [orig sol i acc]
-  (if (le-i64 i 0) acc
-    (render orig sol (sub-i64 i 1) (str-concat acc (scell orig sol (sub-i64 i 1))))))
+  (if (le-i64 i 0) (primitives/Some acc)
+    (match (scell orig sol (sub-i64 i 1))
+      [primitives/None primitives/None
+       (primitives/Some cell) (render orig sol (sub-i64 i 1) (str-concat acc cell))])))
 
 ;; PURE — computed as the argument to the `send-conn` leaf inside the strand.
 (defn make-resp [req]
-  (let [g (Grid (build [] 81))
-        s (churn g 81)]
-    (Response 200 "text/html" (str-concat "<title>Solution</title>" (render g s 81 "")))))
+  (let [g (Grid (build [] 81))]
+    (match (churn g 81)
+      [primitives/None (Response 500 "text/html" "UPDATE-FAILED")
+       (primitives/Some s) (match (render g s 81 "")
+         [primitives/None (Response 500 "text/html" "LOOKUP-FAILED")
+          (primitives/Some html) (Response 200 "text/html" (str-concat "<title>Solution</title>" html))])])) )
 
 ;; ── The launched serve loop (inferred launch-and-continue — NO `spawn`) ──────
 (defn serve-loop [listener]

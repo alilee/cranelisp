@@ -65,6 +65,100 @@ fn s124_trait_program(declarations: &str, expression: &str) -> helpers::e2e::CrO
         .output()
 }
 
+fn s126_operator_output(
+    name: &str,
+    ty: &str,
+    expression: &str,
+    mode: &str,
+) -> helpers::e2e::CrOutput {
+    let program = format!(
+        "(import [primitives [Int String]])\n\
+         (defn {name} [:{ty} a :{ty} b] 42)\n\
+         (defn main [] (primitives/pure {expression}))\n"
+    );
+    let compiler = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user(&program);
+    match mode {
+        "run" => compiler.run("user.cl").output(),
+        "link" => compiler.link_then_run("user.cl").output(),
+        "repl" => compiler.repl().stdin(&format!("{expression}\n")).output(),
+        _ => unreachable!(),
+    }
+}
+
+fn s126_assert_operator_result(name: &str, expression: &str, mode: &str) {
+    let out = s126_operator_output(name, "Int", expression, mode);
+    if mode == "repl" {
+        out.assert_ok()
+            .assert_stdout_contains(":primitives/Int 42\n");
+    } else {
+        out.assert_exit(42);
+    }
+}
+
+// spec: spec/07-traits.md §7.5, §7.6 — operator symbols are ordinary function names.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+#[test]
+fn s126_operator_global_value_run_calls_own_body() {
+    s126_assert_operator_result("+", "(let [f +] (f 10 2))", "run");
+}
+
+// spec: spec/07-traits.md §7.5, §7.6 — operator symbols are ordinary function names.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+#[test]
+fn s126_operator_global_value_link_calls_own_body() {
+    s126_assert_operator_result("+", "(let [f +] (f 10 2))", "link");
+}
+
+// spec: spec/07-traits.md §7.5, §7.6 — operator symbols are ordinary function names.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+#[test]
+fn s126_operator_global_value_repl_calls_own_body() {
+    s126_assert_operator_result("+", "(let [f +] (f 10 2))", "repl");
+}
+
+// spec: spec/07-traits.md §7.5, §7.6 — no operator spelling replaces a global's body.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+#[test]
+fn s126_operator_global_value_all_ten_spellings_call_own_body() {
+    let mut failures = Vec::new();
+    for name in ["+", "-", "*", "/", "=", "!=", "<", ">", "<=", ">="] {
+        let expression = format!("(let [f {name}] (f 10 2))");
+        let out = s126_operator_output(name, "Int", &expression, "run");
+        if out.status.code() != Some(42) {
+            failures.push(format!(
+                "{name}: expected exit 42, got {}\nstdout:\n{}\nstderr:\n{}",
+                out.status, out.stdout, out.stderr
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: spec/07-traits.md §7.5, §7.6 — a global operator retains its declared argument types.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/literals.rs::operator_primitive_name found=S126 owner=/dev
+#[test]
+fn s126_operator_global_string_value_calls_own_body() {
+    s126_operator_output("+", "String", "(let [f +] (f \"ab\" \"cd\"))", "run").assert_exit(42);
+}
+
+// spec: spec/07-traits.md §7.5 — direct-call control for an operator-named global.
+#[test]
+fn s126_operator_global_direct_call_control() {
+    for mode in ["run", "link", "repl"] {
+        s126_assert_operator_result("+", "(+ 10 2)", mode);
+    }
+}
+
+// spec: spec/07-traits.md §7.5, §7.6 — spelling control for a global used as a value.
+#[test]
+fn s126_operator_global_plus_spelling_control() {
+    for mode in ["run", "link", "repl"] {
+        s126_assert_operator_result("plus", "(let [f plus] (f 10 2))", mode);
+    }
+}
+
 fn s124_impl_value(declarations: &str, expression: &str, expected: i32) {
     s124_trait_program(declarations, expression).assert_exit(expected);
 }
@@ -541,7 +635,7 @@ fn trait_method_dispatched_by_arg_type() {
 // §7.5 Operators as Trait Methods (Num.+)
 // =============================================================================
 
-// spec: spec/07-traits.md §7.5 — + is a Num method, dispatches per type
+// spec: spec/07-traits.md §7.5 — the test prelude binds + as a Num method that dispatches per type
 #[test]
 fn operator_plus_int() {
     repl_std("(+ 5 6)\n").assert_stdout_contains(":primitives/Int 11");
@@ -5536,7 +5630,7 @@ fn s124_1076_subject_e_repl() {
 }
 
 const S124_FUNCTOR: &str = "(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))";
-const S124_VEC_GO: &str = "(defn go [g v i acc] (if (primitives/eq-i64 i (primitives/vec-len v)) acc (go g v (primitives/add-i64 i 1) (primitives/vec-push acc (g (primitives/vec-get v i))))))";
+const S124_VEC_GO: &str = "(defn go [g v i acc] (match (primitives/vec-get v i) [primitives/None acc (primitives/Some x) (go g v (primitives/add-i64 i 1) (primitives/vec-push acc (g x)))]))";
 
 // spec: spec/07-traits.md §7.2.3 — T-VEC-FUNCTOR higher-kinded Vec target
 // defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S124 owner=/dev (ACT-1104)
@@ -5544,7 +5638,7 @@ const S124_VEC_GO: &str = "(defn go [g v i acc] (if (primitives/eq-i64 i (primit
 fn s124_vec_functor_maps_builtin_vec() {
     s124_trait_program(
         &format!("{S124_FUNCTOR}\n{S124_VEC_GO}\n(impl (Functor f) (Functor Vec) (defn fmap [g x] (go g x 0 [])))"),
-        "(primitives/vec-get (fmap (fn [x] (primitives/add-i64 x 1)) [1 2 3]) 2)",
+        "(match (primitives/vec-get (fmap (fn [x] (primitives/add-i64 x 1)) [1 2 3]) 2) [primitives/None -91 (primitives/Some x) x])",
     ).assert_exit(4);
 }
 
@@ -5562,7 +5656,7 @@ fn s124_vec_functor_option_control() {
 fn s124_vec_functor_helper_control() {
     s124_trait_program(
         S124_VEC_GO,
-        "(primitives/vec-get (go (fn [x] (primitives/add-i64 x 1)) [1 2 3] 0 []) 2)",
+        "(match (primitives/vec-get (go (fn [x] (primitives/add-i64 x 1)) [1 2 3] 0 []) 2) [primitives/None -91 (primitives/Some x) x])",
     )
     .assert_exit(4);
 }

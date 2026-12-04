@@ -33,6 +33,27 @@ mod helpers;
 
 use helpers::e2e::{Cranelisp, PreludeVariant, SafetyMatrix, assert_safety_matrix};
 
+fn assert_computed_one(out: helpers::e2e::CrOutput) {
+    let out = out.assert_exit(1);
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
+}
+
+// spec: AGENTS.md §Assurance — distinguish a computed exit 1 from a compile error.
+#[test]
+fn s126_computed_one_rejects_compile_error() {
+    let capture = |body: &str| {
+        Cranelisp::new()
+            .user(&format!("(defn main [] (primitives/pure {body}))"))
+            .run("user.cl")
+            .output()
+    };
+    assert_computed_one(capture("1"));
+    let bad = capture("(primitives/add-i64 true 1)");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stderr.contains("error:"));
+    assert!(std::panic::catch_unwind(|| assert_computed_one(bad)).is_err());
+}
+
 // MS-P2 ACCEPTANCE (RED day one) — 0641 B-1. `(defn f [v] (vec-get [v] 0))`
 // returns its own param `v` via a fresh-container projection; the ownership walk
 // publishes a false `result=Fresh`, the return protect is elided, and the alias
@@ -47,8 +68,9 @@ use helpers::e2e::{Cranelisp, PreludeVariant, SafetyMatrix, assert_safety_matrix
 #[test]
 fn safety_lane_b1_false_fresh_returned_alias_differential_red() {
     SafetyMatrix::new(
-        "(defn f [v] (vec-get [v] 0))\n\
-         (defn main [] (primitives/pure (vec-get (f [1 2 3]) 1)))\n",
+        r##"(defn f [v] (vec-get [v] 0))
+(defn main [] (primitives/pure (match (match (f [1 2 3]) [None None (Some checked_vec_1) (vec-get checked_vec_1 1)]) [primitives/None -91 (primitives/Some observed) observed])))
+"##,
     )
     .prelude(PreludeVariant::PrimitivesOnly)
     .expect_exit(2)
@@ -63,7 +85,8 @@ fn safety_lane_b1_false_fresh_returned_alias_differential_red() {
 #[test]
 fn safety_lane_clean_vec_read_green() {
     assert_safety_matrix(
-        "(defn main [] (primitives/pure (vec-get [10 20 30] 1)))\n",
+        r##"(defn main [] (primitives/pure (match (vec-get [10 20 30] 1) [primitives/None -91 (primitives/Some observed) observed])))
+"##,
         PreludeVariant::PrimitivesOnly,
         20,
     );
@@ -73,23 +96,27 @@ fn safety_lane_clean_vec_read_green() {
 // element 0 = 9. Under `--run` the answer is correct (9); the `--link` binary
 // DETERMINISTICALLY ABORTS ("corrupted double-linked list"). The §3.7 `MayAliasOf`
 // COW-truth work (S111) did NOT cover this direct COW-set→project shape.
-const COW_SET_READ_PROG: &str = "(defn f [v] (vec-get (vec-set v 0 9) 0))\n\
-     (defn main [] (primitives/pure (f [1 2 3])))\n";
+const COW_SET_READ_PROG: &str = r##"(defn f [v] (match (vec-set v 0 9) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))
+(defn main [] (primitives/pure (match (f [1 2 3]) [None -91 (Some answer) answer])))
+"##;
 
 // 0706 face (a) — nested COW projected out in one frame: inner (vec-set v 0 1) is the
 // unprotected inner may-alias link; f [9 9 9] → 1.
-const CHAINED_NESTED_COW_PROG: &str = "(defn f [v] (vec-get (vec-set (vec-set v 0 1) 1 2) 0))\n\
-     (defn main [] (primitives/pure (f [9 9 9])))\n";
+const CHAINED_NESTED_COW_PROG: &str = r##"(defn f [v] (match (match (vec-set v 0 1) [None None (Some checked_vec_1) (vec-set checked_vec_1 1 2)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))
+(defn main [] (primitives/pure (match (f [9 9 9]) [None -91 (Some answer) answer])))
+"##;
 
 // 0706 face (b) — let-bound intermediate `w`, single set over the alias, projected
 // out; `w` is the unprotected inner may-alias link; f [9 9 9] → 1.
-const CHAINED_LET_COW_PROG: &str = "(defn f [v] (let [w (vec-set v 0 1)] (vec-get (vec-set w 1 2) 0)))\n\
-     (defn main [] (primitives/pure (f [9 9 9])))\n";
+const CHAINED_LET_COW_PROG: &str = r##"(defn f [v] (let [w (vec-set v 0 1)] (match (match w [None None (Some checked_vec_1) (vec-set checked_vec_1 1 2)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)])))
+(defn main [] (primitives/pure (match (f [9 9 9]) [None -91 (Some answer) answer])))
+"##;
 
 // 0706 negative control — whole-value nested transfer, caller-projected; CLEAN both
 // modes. f [9 9 9] → [1 2 9]; (vec-get (f …) 0) → 1.
-const WHOLE_VALUE_NESTED_TRANSFER_PROG: &str = "(defn f [v] (vec-set (vec-set v 0 1) 1 2))\n\
-     (defn main [] (primitives/pure (vec-get (f [9 9 9]) 0)))\n";
+const WHOLE_VALUE_NESTED_TRANSFER_PROG: &str = r##"(defn f [v] (match (vec-set v 0 1) [None None (Some checked_vec_2) (vec-set checked_vec_2 1 2)]))
+(defn main [] (primitives/pure (match (match (f [9 9 9]) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]) [primitives/None -91 (primitives/Some observed) observed])))
+"##;
 
 // MS-P7 (immediate-link face FIXED S114 W7; chained faces carry — 0706 pins below)
 // — the SPEC-CORRECT CONTRACT for the FLAT/single-link shape, now a GREEN regression
@@ -136,7 +163,9 @@ fn safety_lane_cow_set_read_returns_set_value_abort_free_red() {
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin("(defn f [v] (vec-get (vec-set v 0 9) 0))\n(f [1 2 3])\n")
+        .stdin(r##"(defn f [v] (match (vec-set v 0 9) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))
+(match (f [1 2 3]) [None -91 (Some answer) answer])
+"##)
         .output()
         .assert_stdout_contains(":primitives/Int 9");
 }
@@ -161,24 +190,28 @@ fn safety_lane_cow_set_read_returns_set_value_abort_free_red() {
 #[test]
 fn safety_lane_chained_nested_cow_projection_returns_set_value_abort_free_red() {
     // --run: returns the correct set value 1.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(CHAINED_NESTED_COW_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(CHAINED_NESTED_COW_PROG)
+            .output(),
+    );
     // --link: MUST also return 1 (currently the `--link`-abort RED — 0706, fix S115).
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(CHAINED_NESTED_COW_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(CHAINED_NESTED_COW_PROG)
+            .output(),
+    );
     // REPL: MUST evaluate to 1 (JIT tolerates in-process, like the flat MS-P7 face).
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin("(defn f [v] (vec-get (vec-set (vec-set v 0 1) 1 2) 0))\n(f [9 9 9])\n")
+        .stdin(r##"(defn f [v] (match (match (vec-set v 0 1) [None None (Some checked_vec_1) (vec-set checked_vec_1 1 2)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))
+(match (f [9 9 9]) [None -91 (Some answer) answer])
+"##)
         .output()
         .assert_stdout_contains(":primitives/Int 1");
 }
@@ -200,26 +233,29 @@ fn safety_lane_chained_nested_cow_projection_returns_set_value_abort_free_red() 
 #[test]
 fn safety_lane_chained_let_bound_cow_projection_returns_set_value_abort_free_red() {
     // --run: returns the correct set value 1.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(CHAINED_LET_COW_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(CHAINED_LET_COW_PROG)
+            .output(),
+    );
     // --link: MUST also return 1 (currently the `--link`-abort RED — 0706, fix S115).
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(CHAINED_LET_COW_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(CHAINED_LET_COW_PROG)
+            .output(),
+    );
     // REPL: MUST evaluate to 1 (JIT tolerates in-process, like the flat MS-P7 face).
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(
-            "(defn f [v] (let [w (vec-set v 0 1)] (vec-get (vec-set w 1 2) 0)))\n\
-             (f [9 9 9])\n",
+            r##"(defn f [v] (let [w (vec-set v 0 1)] (match (match w [None None (Some checked_vec_1) (vec-set checked_vec_1 1 2)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)])))
+(match (f [9 9 9]) [None -91 (Some answer) answer])
+"##,
         )
         .output()
         .assert_stdout_contains(":primitives/Int 1");
@@ -239,19 +275,21 @@ fn safety_lane_chained_let_bound_cow_projection_returns_set_value_abort_free_red
 #[test]
 fn safety_lane_whole_value_nested_transfer_clean_green() {
     // --run: whole-value nested transfer, caller-projected → exit 1, no abort.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(WHOLE_VALUE_NESTED_TRANSFER_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(WHOLE_VALUE_NESTED_TRANSFER_PROG)
+            .output(),
+    );
     // --link: MUST also be clean exit 1 (the chained-face defect does NOT reach here).
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(WHOLE_VALUE_NESTED_TRANSFER_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(WHOLE_VALUE_NESTED_TRANSFER_PROG)
+            .output(),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -285,22 +323,26 @@ fn safety_lane_whole_value_nested_transfer_clean_green() {
 // and never inverts on the fix (no cell asserts "it aborts").
 
 // 0772 A1 — bare `If`, COW producer in the SECOND (else) arm. RED (`--link` 134).
-const IF_JOINED_COW_ARM_SECOND_PROG: &str = "(defn f [v b] (vec-get (if b v (vec-set v 0 1)) 0))\n\
-     (defn main [] (primitives/pure (f [9 9 9] false)))\n";
+const IF_JOINED_COW_ARM_SECOND_PROG: &str = r##"(defn f [v b] (match (if b (Some v) (vec-set v 0 1)) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]))
+(defn main [] (primitives/pure (match (f [9 9 9] false) [None -91 (Some answer) answer])))
+"##;
 
 // 0772 A2 — the ARM-SWAPPED TWIN of A1. Same runtime path, same contract; only
 // the static arm order differs. GREEN today — which is the finding, not comfort.
-const IF_JOINED_COW_ARM_FIRST_PROG: &str = "(defn f [v b] (vec-get (if b (vec-set v 0 1) v) 0))\n\
-     (defn main [] (primitives/pure (f [9 9 9] true)))\n";
+const IF_JOINED_COW_ARM_FIRST_PROG: &str = r##"(defn f [v b] (match (if b (vec-set v 0 1) (Some v)) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]))
+(defn main [] (primitives/pure (match (f [9 9 9] true) [None -91 (Some answer) answer])))
+"##;
 
 // 0772 B1/B2 — the `let`-mediated `If` join: the COW result is bound to `w`, and
 // the join is over {param `v`, binding `w`}. Aborts in BOTH arm orders, so this
 // face is not covered by the row-4 union at all (row 2 / row 4 composition
 // through the binding env).
-const LET_IF_JOINED_COW_ARM_SECOND_PROG: &str = "(defn f [v b] (let [w (vec-set v 0 1)] (vec-get (if b v w) 0)))\n\
-     (defn main [] (primitives/pure (f [9 9 9] false)))\n";
-const LET_IF_JOINED_COW_ARM_FIRST_PROG: &str = "(defn f [v b] (let [w (vec-set v 0 1)] (vec-get (if b w v) 0)))\n\
-     (defn main [] (primitives/pure (f [9 9 9] true)))\n";
+const LET_IF_JOINED_COW_ARM_SECOND_PROG: &str = r##"(defn f [v b] (let [w (vec-set v 0 1)] (match (if b (Some v) w) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)])))
+(defn main [] (primitives/pure (match (f [9 9 9] false) [None -91 (Some answer) answer])))
+"##;
+const LET_IF_JOINED_COW_ARM_FIRST_PROG: &str = r##"(defn f [v b] (let [w (vec-set v 0 1)] (match (if b w (Some v)) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)])))
+(defn main [] (primitives/pure (match (f [9 9 9] true) [None -91 (Some answer) answer])))
+"##;
 
 // 0772 A1 — `If`-joined COW container, COW producer in the SECOND arm.
 // `(vec-get (if b v (vec-set v 0 1)) 0)` on `[9 9 9]` with `b` = false MUST
@@ -325,24 +367,28 @@ const LET_IF_JOINED_COW_ARM_FIRST_PROG: &str = "(defn f [v b] (let [w (vec-set v
 #[test]
 fn safety_lane_if_joined_cow_arm_second_returns_set_value_abort_free_red() {
     // --run: returns the correct set value 1.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(IF_JOINED_COW_ARM_SECOND_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(IF_JOINED_COW_ARM_SECOND_PROG)
+            .output(),
+    );
     // --link: MUST also return 1 (currently the `--link`-abort RED — 0772).
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(IF_JOINED_COW_ARM_SECOND_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(IF_JOINED_COW_ARM_SECOND_PROG)
+            .output(),
+    );
     // REPL: MUST evaluate to 1 (JIT tolerates in-process, like the sibling faces).
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin("(defn f [v b] (vec-get (if b v (vec-set v 0 1)) 0))\n(f [9 9 9] false)\n")
+        .stdin(r##"(defn f [v b] (match (if b (Some v) (vec-set v 0 1)) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]))
+(match (f [9 9 9] false) [None -91 (Some answer) answer])
+"##)
         .output()
         .assert_stdout_contains(":primitives/Int 1");
 }
@@ -370,24 +416,28 @@ fn safety_lane_if_joined_cow_arm_second_returns_set_value_abort_free_red() {
 #[test]
 fn safety_lane_if_joined_cow_arm_first_order_symmetry_twin_green() {
     // --run: returns the correct set value 1.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(IF_JOINED_COW_ARM_FIRST_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(IF_JOINED_COW_ARM_FIRST_PROG)
+            .output(),
+    );
     // --link: clean today (this arm order masks 0772) — MUST STAY clean.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(IF_JOINED_COW_ARM_FIRST_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(IF_JOINED_COW_ARM_FIRST_PROG)
+            .output(),
+    );
     // REPL: MUST evaluate to 1.
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin("(defn f [v b] (vec-get (if b (vec-set v 0 1) v) 0))\n(f [9 9 9] true)\n")
+        .stdin(r##"(defn f [v b] (match (if b (vec-set v 0 1) (Some v)) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]))
+(match (f [9 9 9] true) [None -91 (Some answer) answer])
+"##)
         .output()
         .assert_stdout_contains(":primitives/Int 1");
 }
@@ -415,26 +465,29 @@ fn safety_lane_if_joined_cow_arm_first_order_symmetry_twin_green() {
 #[test]
 fn safety_lane_let_bound_if_joined_cow_arm_second_returns_set_value_abort_free_red() {
     // --run: returns the correct set value 1.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(LET_IF_JOINED_COW_ARM_SECOND_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(LET_IF_JOINED_COW_ARM_SECOND_PROG)
+            .output(),
+    );
     // --link: MUST also return 1 (currently the `--link`-abort RED — 0772).
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(LET_IF_JOINED_COW_ARM_SECOND_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(LET_IF_JOINED_COW_ARM_SECOND_PROG)
+            .output(),
+    );
     // REPL: MUST evaluate to 1.
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(
-            "(defn f [v b] (let [w (vec-set v 0 1)] (vec-get (if b v w) 0)))\n\
-             (f [9 9 9] false)\n",
+            r##"(defn f [v b] (let [w (vec-set v 0 1)] (match (if b (Some v) w) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)])))
+(match (f [9 9 9] false) [None -91 (Some answer) answer])
+"##,
         )
         .output()
         .assert_stdout_contains(":primitives/Int 1");
@@ -456,26 +509,29 @@ fn safety_lane_let_bound_if_joined_cow_arm_second_returns_set_value_abort_free_r
 #[test]
 fn safety_lane_let_bound_if_joined_cow_arm_first_returns_set_value_abort_free_red() {
     // --run: returns the correct set value 1.
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .run("user.cl")
-        .user(LET_IF_JOINED_COW_ARM_FIRST_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .run("user.cl")
+            .user(LET_IF_JOINED_COW_ARM_FIRST_PROG)
+            .output(),
+    );
     // --link: MUST also return 1 (currently the `--link`-abort RED — 0772).
-    Cranelisp::new()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .link_then_run("user.cl")
-        .user(LET_IF_JOINED_COW_ARM_FIRST_PROG)
-        .output()
-        .assert_exit(1);
+    assert_computed_one(
+        Cranelisp::new()
+            .with_prelude(PreludeVariant::PrimitivesOnly)
+            .link_then_run("user.cl")
+            .user(LET_IF_JOINED_COW_ARM_FIRST_PROG)
+            .output(),
+    );
     // REPL: MUST evaluate to 1.
     Cranelisp::new()
         .repl()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .stdin(
-            "(defn f [v b] (let [w (vec-set v 0 1)] (vec-get (if b w v) 0)))\n\
-             (f [9 9 9] true)\n",
+            r##"(defn f [v b] (let [w (vec-set v 0 1)] (match (if b w (Some v)) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)])))
+(match (f [9 9 9] true) [None -91 (Some answer) answer])
+"##,
         )
         .output()
         .assert_stdout_contains(":primitives/Int 1");
@@ -495,23 +551,27 @@ fn safety_lane_let_bound_if_joined_cow_arm_first_returns_set_value_abort_free_re
 // a call boundary, projected by the caller, is memory-safe in all modes.
 #[test]
 fn safety_lane_if_joined_whole_value_transfer_clean_green() {
-    const ARM_SECOND: &str = "(defn f [v b] (if b v (vec-set v 0 1)))\n\
-         (defn main [] (primitives/pure (vec-get (f [9 9 9] false) 0)))\n";
-    const ARM_FIRST: &str = "(defn f [v b] (if b (vec-set v 0 1) v))\n\
-         (defn main [] (primitives/pure (vec-get (f [9 9 9] true) 0)))\n";
+    const ARM_SECOND: &str = r##"(defn f [v b] (if b (Some v) (vec-set v 0 1)))
+(defn main [] (primitives/pure (match (match (f [9 9 9] false) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]) [primitives/None -91 (primitives/Some observed) observed])))
+"##;
+    const ARM_FIRST: &str = r##"(defn f [v b] (if b (vec-set v 0 1) (Some v)))
+(defn main [] (primitives/pure (match (match (f [9 9 9] true) [None None (Some checked_vec_1) (vec-get checked_vec_1 0)]) [primitives/None -91 (primitives/Some observed) observed])))
+"##;
     for prog in [ARM_SECOND, ARM_FIRST] {
-        Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .run("user.cl")
-            .user(prog)
-            .output()
-            .assert_exit(1);
-        Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .link_then_run("user.cl")
-            .user(prog)
-            .output()
-            .assert_exit(1);
+        assert_computed_one(
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::PrimitivesOnly)
+                .run("user.cl")
+                .user(prog)
+                .output(),
+        );
+        assert_computed_one(
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::PrimitivesOnly)
+                .link_then_run("user.cl")
+                .user(prog)
+                .output(),
+        );
     }
 }
 
@@ -531,27 +591,31 @@ fn safety_lane_if_joined_whole_value_transfer_clean_green() {
 // caller returns the set value and is memory-safe in all modes.
 #[test]
 fn safety_lane_chained_cow_generalization_shapes_clean_green() {
-    const THREE_LINK_NESTED: &str = "(defn f [v] (vec-get (vec-set (vec-set (vec-set v 0 1) 1 2) 2 3) 0))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n";
-    const ACROSS_FN_BOUNDARY: &str = "(defn g [v] (vec-set v 0 1))\n\
-         (defn f [v] (vec-get (vec-set (g v) 1 2) 0))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n";
-    const NESTED_LET_THREE_LINK: &str = "(defn f [v] (let [w (vec-set v 0 1)] \
-           (let [x (vec-set w 1 2)] (vec-get (vec-set x 2 3) 0))))\n\
-         (defn main [] (primitives/pure (f [9 9 9])))\n";
+    const THREE_LINK_NESTED: &str = r##"(defn f [v] (match (match (match (vec-set v 0 1) [None None (Some checked_vec_1) (vec-set checked_vec_1 1 2)]) [None None (Some checked_vec_2) (vec-set checked_vec_2 2 3)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))
+(defn main [] (primitives/pure (match (f [9 9 9]) [None -91 (Some answer) answer])))
+"##;
+    const ACROSS_FN_BOUNDARY: &str = r##"(defn g [v] (vec-set v 0 1))
+(defn f [v] (match (match (g v) [None None (Some checked_vec_1) (vec-set checked_vec_1 1 2)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))
+(defn main [] (primitives/pure (match (f [9 9 9]) [None -91 (Some answer) answer])))
+"##;
+    const NESTED_LET_THREE_LINK: &str = r##"(defn f [v] (let [w (vec-set v 0 1)] (let [x (match w [None None (Some checked_vec_2) (vec-set checked_vec_2 1 2)])] (match (match x [None None (Some checked_vec_1) (vec-set checked_vec_1 2 3)]) [primitives/None primitives/None (primitives/Some updated) (vec-get updated 0)]))))
+(defn main [] (primitives/pure (match (f [9 9 9]) [None -91 (Some answer) answer])))
+"##;
     for prog in [THREE_LINK_NESTED, ACROSS_FN_BOUNDARY, NESTED_LET_THREE_LINK] {
-        Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .run("user.cl")
-            .user(prog)
-            .output()
-            .assert_exit(1);
-        Cranelisp::new()
-            .with_prelude(PreludeVariant::PrimitivesOnly)
-            .link_then_run("user.cl")
-            .user(prog)
-            .output()
-            .assert_exit(1);
+        assert_computed_one(
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::PrimitivesOnly)
+                .run("user.cl")
+                .user(prog)
+                .output(),
+        );
+        assert_computed_one(
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::PrimitivesOnly)
+                .link_then_run("user.cl")
+                .user(prog)
+                .output(),
+        );
     }
 }
 

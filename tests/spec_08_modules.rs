@@ -1629,12 +1629,12 @@ fn imported_fn_as_higher_order_arg_in_repl_mode() {
             // spec/03-types.md §3.1: bare type refs (`:Int`, `:Bool`) MUST be
             // imported or fully-qualified — so the type names are imported
             // alongside the functions (RT1 fixture fix, S77 W-Fix).
-            "(import [primitives [Int Bool eq-i64 sub-i64 mul-i64 div-i64]])
-(defn rem [:Int a :Int b] :Int (sub-i64 a (mul-i64 (div-i64 a b) b)))
+            r##"(import [primitives [Int Bool eq-i64 sub-i64 mul-i64 div-i64]])
+(defn rem [:Int a :Int b] :Int (sub-i64 a (match (div-i64 a b) [primitives/None -91 (primitives/Some observed) (mul-i64 observed b)])))
 (defn even? [:Int x] :Bool (eq-i64 (rem x 2) 0))
 (defn apply-fn [f x] (f x))
 (apply-fn even? 4)
-",
+"##,
         )
         .output();
     assert!(
@@ -4139,12 +4139,6 @@ fn imported_bare_nullary_ctor_match_compiles_to_tag_not_closure() {
         .file("main.cl", entry)
         .run("main.cl")
         .output();
-    assert!(
-        !combined(&run).to_lowercase().contains("match failed"),
-        "the cross-module nullary ctor MUST NOT compile to a closure whose tag \
-         comparison fails at runtime (AN-2 soundness); {}",
-        combined(&run)
-    );
     run.assert_exit(1);
     // --link
     Cranelisp::new()
@@ -4324,7 +4318,7 @@ fn fq_generic_value_ref_in_vector_position_never_reaches_codegen() {
         .file(
             "main.cl",
             "(import [primitives [pure Vec vec-get]])\n\
-             (defn main [] (primitives/pure ((vec-get [mathx/gcount] 0) [1 2 3])))\n",
+             (defn main [] (primitives/pure (match (vec-get [mathx/gcount] 0) [primitives/None -91 (primitives/Some f) (f [1 2 3])])))\n",
         )
         .run("main.cl")
         .output();

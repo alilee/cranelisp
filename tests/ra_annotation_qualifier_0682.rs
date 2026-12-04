@@ -151,7 +151,7 @@ fn bare_slash_division_stays_legal_green() {
     Cranelisp::new()
         .with_prelude(PreludeVariant::TestStandard)
         .run("user.cl")
-        .user("(defn main [] (primitives/pure (/ 6 2)))\n")
+        .user("(defn / [a b] (match (primitives/div-i64 a b) [primitives/None -91 (primitives/Some q) q]))\n(defn main [] (primitives/pure (/ 6 2)))\n")
         .output()
         .assert_exit(3);
 }

@@ -119,8 +119,8 @@ fn forwarding_let_balances_run() {
 fn forwarding_set_balances_run() {
     check(
         "U-2 set",
-        "(defn f [v] (vec-set v 0 5))\n(defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))",
-        "(defn f [v] (let [w (vec-set v 0 5)] w))\n(defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))",
+        "(defn f [v] (vec-set v 0 5))\n(defn main [] (primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some v) (vec-len v)])))",
+        "(defn f [v] (let [w (vec-set v 0 5)] w))\n(defn main [] (primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some v) (vec-len v)])))",
         1,
         "run",
     );
@@ -191,8 +191,8 @@ fn forwarding_let_balances_link() {
 fn forwarding_set_balances_link() {
     check(
         "U-2 set",
-        "(defn f [v] (vec-set v 0 5))\n(defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))",
-        "(defn f [v] (let [w (vec-set v 0 5)] w))\n(defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))",
+        "(defn f [v] (vec-set v 0 5))\n(defn main [] (primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some v) (vec-len v)])))",
+        "(defn f [v] (let [w (vec-set v 0 5)] w))\n(defn main [] (primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some v) (vec-len v)])))",
         1,
         "link",
     );
@@ -263,17 +263,32 @@ fn forwarding_let_balances_repl() {
 fn forwarding_set_balances_repl() {
     check(
         "U-2 set",
-        "(defn f [v] (vec-set v 0 5))\n(defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))",
-        "(defn f [v] (let [w (vec-set v 0 5)] w))\n(defn main [] (primitives/pure (vec-len (f (vec-push [] 1)))))",
+        "(defn f [v] (vec-set v 0 5))\n(defn main [] (primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some v) (vec-len v)])))",
+        "(defn f [v] (let [w (vec-set v 0 5)] w))\n(defn main [] (primitives/pure (match (f (vec-push [] 1)) [primitives/None -91 (primitives/Some v) (vec-len v)])))",
         1,
         "repl",
     );
 }
 
 fn loop_program(update: &str, wrapper: &str, shared: bool, push: bool, n: usize) -> String {
+    let step = if push {
+        if shared {
+            format!("(go (add-i64 n -1) {update} keep)")
+        } else {
+            format!("(go (add-i64 n -1) {update})")
+        }
+    } else if shared {
+        format!(
+            "(match {update} [primitives/None -91 (primitives/Some next) (go (add-i64 n -1) next keep)])"
+        )
+    } else {
+        format!(
+            "(match {update} [primitives/None -91 (primitives/Some next) (go (add-i64 n -1) next)])"
+        )
+    };
     if shared {
         format!(
-            "{wrapper}\n(defn go [n v keep] (if (eq-i64 n 0) (add-i64 (vec-len v) (vec-len keep)) (go (add-i64 n -1) {update} keep)))\n(defn main [] (primitives/pure (let [a (vec-push [] 0)] (go {n} a a))))\n"
+            "{wrapper}\n(defn go [n v keep] (if (eq-i64 n 0) (add-i64 (vec-len v) (vec-len keep)) {step}))\n(defn main [] (primitives/pure (let [a (vec-push [] 0)] (go {n} a a))))\n"
         )
     } else {
         let init = if push && wrapper.is_empty() {
@@ -282,7 +297,7 @@ fn loop_program(update: &str, wrapper: &str, shared: bool, push: bool, n: usize)
             "(vec-push [] 0)"
         };
         format!(
-            "{wrapper}\n(defn go [n v] (if (eq-i64 n 0) (vec-len v) (go (add-i64 n -1) {update})))\n(defn main [] (primitives/pure (go {n} {init})))\n"
+            "{wrapper}\n(defn go [n v] (if (eq-i64 n 0) (vec-len v) {step}))\n(defn main [] (primitives/pure (go {n} {init})))\n"
         )
     }
 }
@@ -830,7 +845,7 @@ fn operand_order_vec_literal_duplicates_before_moving() {
     ordered_or_wrapped(
         "U-15 Vec literal",
         "",
-        "(primitives/pure (let [v [1 2 3] both [v v]] (add-i64 (vec-len (vec-get both 0)) (vec-len (vec-get both 1)))))",
+        r##"(primitives/pure (let [v [1 2 3] both [v v]] (add-i64 (match (vec-get both 0) [primitives/None -91 (primitives/Some observed) (vec-len observed)]) (match (vec-get both 1) [primitives/None -91 (primitives/Some observed) (vec-len observed)]))))"##,
         6,
     );
 }

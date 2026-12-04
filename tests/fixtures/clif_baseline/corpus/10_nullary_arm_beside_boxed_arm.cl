@@ -1,46 +1,35 @@
-;; L-B1 golden-CLIF corpus 10 — a match mixing a NULLARY-constructor arm with a
-;; boxed arm, beside its all-boxed control, in ONE module (FIXME 0917).
-;;
-;; The committed repro program of `tests/nullary_arm_beside_boxed_arm_0917.rs`,
-;; with the repro's two children folded into one module so both `step` frames
-;; land in the same capture and the subject's return seam can be read directly
-;; against the control's. The subject/control axis is what it is in the repro —
-;; `step`'s returned constructors, one token — and nothing else differs. The
-;; `None` arms are never taken at runtime; their presence alone is the defect.
-;; What the entry pins is that seam: after the fix the two must agree.
-;;
+;; L-B1 entry 10: RP-1 Option access. Subject/control differ only in step's
+;; never-taken arms, including failure arms for vec-get and vec-set. Shared
+;; helpers contain no mixed nullary/boxed match result that could cancel 0917.
 (import [primitives [*]])
-
 (deftype Item (A [:Int a]) (B [:Int b]))
 (deftype Box [:(Vec Item) items])
-
 (defn item-at [bx i] (match bx [(Box items) (vec-get items i)]))
-(defn set-item [bx i it] (match bx [(Box items) (Box (vec-set items i it))]))
-
-;; SUBJECT — one nullary arm (`None`) beside the boxed `(Some …)` arms.
+(defn set-item [bx i it] (match bx [(Box items) (vec-set items i it)]))
 (defn subject-step [bx i d]
-  (let [it (item-at bx i)]
-    (match it
-      [(A x) (if (eq-i64 x d) None (Some (set-item bx i (A d))))
-       (B x) None])))
-
-;; CONTROL — identical except that no arm returns a nullary constructor.
-(defn control-step [bx i d]
-  (let [it (item-at bx i)]
-    (match it
-      [(A x) (if (eq-i64 x d) (Some bx) (Some (set-item bx i (A d))))
-       (B x) (Some bx)])))
-
+  (match (item-at bx i)
+    [None None
+     (Some it) (match it
+       [(A x) (if (eq-i64 x d) None
+         (match (set-item bx i (A d))
+           [None None (Some items) (Some (Box items))]))
+        (B x) None])]))
 (defn subject-loop [bx n acc]
   (if (eq-i64 n 0) acc
     (match (subject-step bx 0 5)
-      [(Some b2) (subject-loop bx (sub-i64 n 1) (add-i64 acc 1)) None acc])))
-
+      [(Some b2) (subject-loop bx (sub-i64 n 1) (add-i64 acc 1)) None -91])))
+(defn control-step [bx i d]
+  (match (item-at bx i)
+    [None (Some bx)
+     (Some it) (match it
+       [(A x) (if (eq-i64 x d) (Some bx)
+         (match (set-item bx i (A d))
+           [None (Some bx) (Some items) (Some (Box items))]))
+        (B x) (Some bx)])]))
 (defn control-loop [bx n acc]
   (if (eq-i64 n 0) acc
     (match (control-step bx 0 5)
-      [(Some b2) (control-loop bx (sub-i64 n 1) (add-i64 acc 1)) None acc])))
-
-(defn main []
-  (primitives/pure (add-i64 (subject-loop (Box [(A 1) (A 2) (A 3)]) 100 0)
-                 (control-loop (Box [(A 1) (A 2) (A 3)]) 100 0))))
+      [(Some b2) (control-loop bx (sub-i64 n 1) (add-i64 acc 1)) None -91])))
+(defn main [] (primitives/pure
+  (add-i64 (subject-loop (Box [(A 1) (A 2) (A 3)]) 100 0)
+           (control-loop (Box [(A 1) (A 2) (A 3)]) 100 0))))

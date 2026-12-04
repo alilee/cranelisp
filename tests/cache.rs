@@ -27,6 +27,81 @@ use std::time::{Duration, SystemTime};
 
 use helpers::e2e::Cranelisp;
 
+// spec: design/int/int.md §7.6.5; §7.6.3 — C-IMPORTER-BEFORE-REGEN (condition 33)
+// defect: class=artifact-underkey locus=src/cache/dependency_record.rs::ModuleSources::current_key found=S126 owner=/dev
+#[test]
+fn s126_importer_cached_before_byte_identical_regeneration_keeps_call_valid() {
+    for regenerate in [false, true] {
+        let leg = if regenerate { "subject" } else { "control" };
+        let first = Cranelisp::new()
+            .file("m.cl", "(defn a [] 10)\n(defn f [] 20)\n")
+            .file("w.cl", "")
+            .file("q.cl", "(import [m [f]])\n(defn qf [] (f))\n")
+            .file(
+                "p.cl",
+                "(import [q [qf]])\n(defn main [] (primitives/pure (qf)))\n",
+            )
+            .cli_flag("m.cl")
+            .stdin("(defn f [] \"s\")\n(defn f [] 20)\n/quit\n")
+            .output()
+            .assert_ok();
+        let before = first.read_tmp("m.cl");
+        let second = first
+            .run_again()
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .cli_flag("m.cl")
+            .stdin(if regenerate {
+                "/mod w\n(import [q [qf]])\n(qf)\n/mod m\n(defn f [] 20)\n/quit\n"
+            } else {
+                "/mod w\n(import [q [qf]])\n(qf)\n/quit\n"
+            })
+            .output()
+            .assert_ok()
+            .assert_stdout_contains(":primitives/Int 20");
+        assert!(
+            second.stderr.contains("entry metadata preloaded for m"),
+            "{leg}: entry layout must be preloaded: {}",
+            second.stderr
+        );
+        assert_eq!(second.read_tmp("m.cl"), before, "{leg}: identical bytes");
+        assert!(
+            second.tmp_exists(".cranelisp-cache/q.meta.json"),
+            "{leg}: importer must have metadata: {}",
+            second.stderr
+        );
+        let cached = second
+            .run_again()
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .run("p.cl")
+            .output();
+        if !regenerate {
+            assert!(
+                trace_hit(&cached, "q") && trace_hit(&cached, "m"),
+                "control must restore both modules: {}",
+                cached.stderr
+            );
+        }
+        // Check the oracle before asserting the cached result so a red retains both legs.
+        let status = cached.status;
+        let diag = format!("stdout:\n{}\nstderr:\n{}", cached.stdout, cached.stderr);
+        let uncached = cached
+            .run_again()
+            .run("p.cl")
+            .cli_flag("--no-cache")
+            .output()
+            .assert_exit(20);
+        eprintln!(
+            "condition 33 {leg}: uncached={}, cached={status}\n{diag}",
+            uncached.status
+        );
+        assert_eq!(
+            status.code(),
+            Some(20),
+            "condition 33 {leg}: expected exit 20, got {status}\n{diag}"
+        );
+    }
+}
+
 // spec: design/int/int.md §7.6; design/int/index-worker-isolation.md §3.3 — REPRO-1083.
 // defect: class=partial-record-update locus=src/session_v4/index_worker.rs::write_index_meta found=S124 owner=/dev fixed=S124/f2317af0
 // ACT-1083: an index pass formerly rekeyed a stale importer while its old object remained.
@@ -129,7 +204,7 @@ fn cache_index_importer_calls(index_session: bool, move_slots: bool) {
 // spec: design/int/int.md §7.6; design/int/session-transaction.md §7.1;
 // repl/spec/00-cli-invocation.md §0.6 — K-6 in tests/plan/s123-evidence-delta.md §3.7.
 // defect: class=artifact-underkey locus=src/cache/dependency_record.rs::DependencyRecord found=S123 owner=/dev fixed=S124/3c4c0f7b
-// ACT-1052: restoring a reverted dependency formerly left importer calls using its intervening ABI.
+// ACT-1052: a reverted dependency formerly left importer calls using its intervening ABI.
 #[test]
 fn cache_restored_text_after_abi_change_preserves_importer_calls_across_modes() {
     cache_edit_and_revert_importer_calls("(defn f [] \"s\")", "primitives/String");
@@ -205,6 +280,7 @@ fn cache_edit_and_revert_importer_calls(edit: &str, edited_type: &str) {
         failures.join("\n")
     );
 
+    // Regenerated user.cl misses (§7.6.5); importer calls must use its recompiled layout.
     let cached = uncached.run_again().run("app.cl").output();
     check_cache_edit_leg(&cached, "4: cached --run", 41, &[""], &mut failures);
 
@@ -2910,15 +2986,19 @@ struct ReplTurn<'a> {
     holds: fn(&helpers::e2e::CrOutput, &str) -> bool,
 }
 
-/// QR-1's fixture with `a_src` as `a.cl`: a cold `--run`, then the REPL
-/// `turn`, which must restore `a`, then an optional unchanged `--run` that must
-/// hit `a`, then an edit of `r` and the uncached oracle and cached `--run`
-/// reported as `leg`, then an unchanged `--run` that must hit `a`.
+enum CacheAfterRepl {
+    SettleRewrite,
+    KeepWarmHit,
+    EditImmediately,
+}
+
+/// QR-1's cold run and restored REPL turn, then the selected cache check,
+/// an edit of `r`, an uncached oracle, and cached and warm runs.
 fn repl_turn_in_restored_module_then_lookup_change(
     a_src: &str,
     turn: &ReplTurn,
     leg: &str,
-    hit_after_rewrite: bool,
+    cache_after_repl: CacheAfterRepl,
 ) {
     let cold = run_main(
         project(&[
@@ -2953,8 +3033,23 @@ fn repl_turn_in_restored_module_then_lookup_change(
         turn.expectation,
     );
 
-    let before_edit = if hit_after_rewrite {
-        let unchanged = run_main(session.run_again(), &[]).output();
+    let before_edit = if matches!(cache_after_repl, CacheAfterRepl::EditImmediately) {
+        session
+    } else {
+        let settled = if matches!(cache_after_repl, CacheAfterRepl::SettleRewrite) {
+            let regenerated = run_main(session.run_again(), &[]).output().assert_exit(11);
+            assert!(
+                !trace_hit(&regenerated, "a"),
+                "the unchanged run after the REPL rewrite must not hit `a`\n\
+                 stdout:\n{}\nstderr:\n{}\n{session_report}",
+                regenerated.stdout,
+                regenerated.stderr
+            );
+            regenerated
+        } else {
+            session
+        };
+        let unchanged = run_main(settled.run_again(), &[]).output();
         assert!(
             unchanged.status.code() == Some(11) && trace_hit(&unchanged, "a"),
             "the unchanged run after the REPL session must exit 11 and hit `a`\n\
@@ -2964,8 +3059,6 @@ fn repl_turn_in_restored_module_then_lookup_change(
             unchanged.stderr
         );
         unchanged
-    } else {
-        session
     };
 
     let cache_before = cache_snapshot(&before_edit.tmpdir);
@@ -2995,24 +3088,23 @@ const DEFINE_H: ReplTurn = ReplTurn {
 };
 
 // spec: design/int/int.md §7.6 — Dependency record and validity (a REPL rewrite
-// of a restored module keeps its recorded lookup dependencies, §7.6.2)
+// of a restored module; §7.6.2 lookup dependencies; §7.6.5 regeneration keys)
 // defect: class=artifact-underkey locus=src/cache/dependency_record.rs::ModuleEdges found=S122 owner=/dev fixed=S122/56e4d2e1
 #[test]
 fn cache_repl_rewrite_of_restored_module_then_lookup_change_matches_uncached_run() {
-    // The edge-supplied sibling runs first and proves the REPL turn writes an
-    // entry for `a` that the next session restores. The subject must not run
-    // an unchanged `--run` between the rewrite and the edit.
+    // The edge-supplied sibling settles the rewritten cache with a miss then
+    // a hit. The qualified-only subject edits r immediately after the rewrite.
     repl_turn_in_restored_module_then_lookup_change(
         "(import [r [anchor]])\n(defn g [] (r/f))\n",
         &DEFINE_H,
         EDGE_SUPPLIED_SIBLING,
-        true,
+        CacheAfterRepl::SettleRewrite,
     );
     repl_turn_in_restored_module_then_lookup_change(
         "(defn g [] (r/f))\n",
         &DEFINE_H,
         QUALIFIED_ONLY_SUBJECT,
-        false,
+        CacheAfterRepl::EditImmediately,
     );
 }
 
@@ -3035,7 +3127,7 @@ fn cache_repl_expression_turn_in_restored_module_keeps_warm_hit_and_matches_unca
             },
         },
         "expression-turn subject",
-        true,
+        CacheAfterRepl::KeepWarmHit,
     );
 }
 
@@ -3603,9 +3695,9 @@ fn s124_restored_parent_child(mode: &str, remove_metadata: bool) {
             _ => unreachable!(),
         };
         let parent_hit = trace_hit(&out, "P");
-        assert_eq!(
-            parent_hit, !remove_metadata,
-            "fixture attempt {attempt}: parent hit must distinguish object-only removal from metadata removal: {}",
+        assert!(
+            !parent_hit,
+            "fixture attempt {attempt}: a missing child object must make its parent miss (remove_metadata={remove_metadata}): {}",
             out.stderr
         );
         let correct = if mode == "repl" {
@@ -3637,7 +3729,9 @@ fn s124_restored_parent_child(mode: &str, remove_metadata: bool) {
 
 // spec: spec/08-modules.md §8.3.8; spec/07-traits.md §7.11.1; design/int/int.md §6.11 — restored parent completion includes declared children.
 // defect: class=shared-state-write-race locus=src/process_form/cache_restore.rs::restored-parent-completion found=S124 owner=/dev fixed=S124/a205a29f
-// A restored parent formerly completed before its object-missing child rebuilt its implementation.
+// A missing child object now makes the parent miss (design/int/int.md §7.6.5).
+// The completion race is guarded by src/scheduler/tests.rs's restored-parent rows
+// and src/session_v4/index_worker.rs's burn-down pair (design/int/int.md §6.11).
 #[test]
 fn s124_restored_parent_child_object_removed_run() {
     s124_restored_parent_child("run", false);
@@ -3651,7 +3745,9 @@ fn s124_restored_parent_child_both_files_removed_control_run() {
 
 // spec: spec/08-modules.md §8.3.8; spec/07-traits.md §7.11.1; design/int/int.md §6.11 — restored parent completion includes declared children.
 // defect: class=shared-state-write-race locus=src/process_form/cache_restore.rs::restored-parent-completion found=S124 owner=/dev fixed=S124/a205a29f
-// A restored parent formerly completed before its object-missing child rebuilt its implementation.
+// A missing child object now makes the parent miss (design/int/int.md §7.6.5).
+// The completion race is guarded by src/scheduler/tests.rs's restored-parent rows
+// and src/session_v4/index_worker.rs's burn-down pair (design/int/int.md §6.11).
 #[test]
 fn s124_restored_parent_child_object_removed_link() {
     s124_restored_parent_child("link", false);
@@ -3665,7 +3761,9 @@ fn s124_restored_parent_child_both_files_removed_control_link() {
 
 // spec: spec/08-modules.md §8.3.8; spec/07-traits.md §7.11.1; design/int/int.md §6.11 — restored parent completion includes declared children.
 // defect: class=shared-state-write-race locus=src/process_form/cache_restore.rs::restored-parent-completion found=S124 owner=/dev fixed=S124/a205a29f
-// A restored parent formerly completed before its object-missing child rebuilt its implementation.
+// A missing child object now makes the parent miss (design/int/int.md §7.6.5).
+// The completion race is guarded by src/scheduler/tests.rs's restored-parent rows
+// and src/session_v4/index_worker.rs's burn-down pair (design/int/int.md §6.11).
 #[test]
 fn s124_restored_parent_child_object_removed_repl() {
     s124_restored_parent_child("repl", false);
@@ -3675,4 +3773,150 @@ fn s124_restored_parent_child_object_removed_repl() {
 #[test]
 fn s124_restored_parent_child_both_files_removed_control_repl() {
     s124_restored_parent_child("repl", true);
+}
+
+fn s126_macro_warm_fixture(expansion: &str, inside_clause_module: bool) -> Cranelisp {
+    let mut clause =
+        "(import [macros [SexpInt]])\n(defmacro tm [] (SexpInt (p/f 1)))\n".to_string();
+    if inside_clause_module {
+        clause.push_str("(defn value [] (tm))\n");
+    }
+    Cranelisp::new()
+        .with_prelude(helpers::e2e::PreludeVariant::None)
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .env("CRANELISP_GOT_TRACE", "1")
+        .file("p.cl", "(import [primitives [Int add-i64]])\n(defn f [:Int n] (add-i64 n 1))\n")
+        .file("c.cl", &clause)
+        .file(
+            "app.cl",
+            &format!("(import [c [tm]])\n(import [primitives [pure add-i64]])\n(defn main [] (pure (add-i64 40 {expansion})))\n"),
+        )
+}
+
+fn s126_macro_warm(cr: Cranelisp, modules: &[&str]) {
+    let cold = cr.run("app.cl").output().assert_exit(42);
+    let warm = cold
+        .run_again()
+        .run("app.cl")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .env("CRANELISP_GOT_TRACE", "1")
+        .output();
+    for module in modules {
+        assert!(
+            warm.stderr
+                .contains(&format!("cache hit (.meta valid) for {module}")),
+            "warm launch must restore {module}: {}",
+            warm.stderr
+        );
+    }
+    assert_eq!(
+        warm.status.code(),
+        Some(42),
+        "R-MACRO-WARM: warm expansion must exit 42; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        warm.status,
+        warm.stdout,
+        warm.stderr
+    );
+}
+
+// spec: spec/09-macros.md §9; design/int/int.md §7.1 — Load before clause execution (R-MACRO-WARM)
+// defect: class=null-got-slot locus=src/process_form/macro_resolution.rs::SymbolTableMacroResolver::recognize found=S126 owner=/dev
+// Attribution: tests/plan/s126-evidence-delta.md §27.8.
+// Cold and --no-cache are controls; the warm expansion must not fault.
+#[test]
+fn s126_macro_warm_cross_module_expansion() {
+    let cold = s126_macro_warm_fixture("(tm)", false)
+        .run("app.cl")
+        .output()
+        .assert_exit(42);
+    let uncached = cold
+        .run_again()
+        .run("app.cl")
+        .cli_flag("--no-cache")
+        .output()
+        .assert_exit(42);
+    let warm = uncached
+        .run_again()
+        .run("app.cl")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .env("CRANELISP_GOT_TRACE", "1")
+        .output();
+    for module in ["c", "p"] {
+        assert!(
+            warm.stderr
+                .contains(&format!("cache hit (.meta valid) for {module}")),
+            "warm launch must restore {module}: {}",
+            warm.stderr
+        );
+    }
+    assert_eq!(
+        warm.status.code(),
+        Some(42),
+        "R-MACRO-WARM: warm expansion must exit 42; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        warm.status,
+        warm.stdout,
+        warm.stderr
+    );
+}
+
+// spec: spec/09-macros.md §9; design/int/int.md §7.1 — Load before clause execution (R-MACRO-WARM transitive twin)
+// defect: class=null-got-slot locus=src/process_form/macro_resolution.rs::SymbolTableMacroResolver::recognize found=S126 owner=/dev
+// Attribution: tests/plan/s126-evidence-delta.md §27.8.
+#[test]
+fn s126_macro_warm_transitive_cross_module_expansion() {
+    let cold = s126_macro_warm_fixture("(tm)", false)
+        .file(
+            "q.cl",
+            "(import [primitives [Int add-i64]])\n(defn g [:Int n] (add-i64 n 1))\n",
+        )
+        .file("p.cl", "(import [q [g]])\n(defn f [n] (g n))\n")
+        .run("app.cl")
+        .output()
+        .assert_exit(42);
+    let cold_status = cold.status;
+    let uncached = cold
+        .run_again()
+        .run("app.cl")
+        .cli_flag("--no-cache")
+        .output()
+        .assert_exit(42);
+    eprintln!(
+        "R-MACRO-WARM transitive controls: cold={cold_status}, --no-cache={}",
+        uncached.status
+    );
+    let warm = uncached
+        .run_again()
+        .run("app.cl")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .env("CRANELISP_GOT_TRACE", "1")
+        .output();
+    for module in ["c", "p", "q"] {
+        assert!(
+            trace_hit(&warm, module),
+            "warm launch must restore {module}: {}",
+            warm.stderr
+        );
+    }
+    assert_eq!(
+        warm.status.code(),
+        Some(42),
+        "R-MACRO-WARM: warm transitive expansion must exit 42; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        warm.status,
+        warm.stdout,
+        warm.stderr
+    );
+}
+
+// spec: spec/09-macros.md §9; design/int/int.md §7.1 — Load before clause execution (R-MACRO-WARM sibling 1)
+// Importing tm without expanding it must survive a warm launch.
+#[test]
+fn s126_macro_warm_import_without_expansion_control() {
+    s126_macro_warm(s126_macro_warm_fixture("2", false), &["c", "p"]);
+}
+
+// spec: spec/09-macros.md §9; design/int/int.md §7.1 — Load before clause execution (R-MACRO-WARM sibling 2)
+// Expansion inside the clause's own module must survive a warm launch.
+#[test]
+fn s126_macro_warm_expansion_inside_clause_module_control() {
+    s126_macro_warm(s126_macro_warm_fixture("(c/value)", true), &["c", "p"]);
 }

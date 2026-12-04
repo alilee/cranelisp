@@ -22,7 +22,7 @@
 
 (defn iters [] 2000000)   ;;S99-KNOB-ITERS  loop trip count
 
-(defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
+(defn rmod [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
 
 (deftype P (A [:Int x :Int y]) (B [:Int x :Int y]))
 

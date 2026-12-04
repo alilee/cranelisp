@@ -17,9 +17,10 @@ use std::fs;
 use std::time::Duration;
 
 // The B-2 shape: a COW `vec-set` bound by a match var-pattern, projected by the
-// caller. `(vec-set [1 2 3] 1 99)` = `[1 99 3]`; `(vec-get (h [1 2 3]) 1)` = 99.
-const B2_PROG: &str = "(defn h [v] (match (vec-set v 1 99) [r r]))\n\
-     (defn main [] (primitives/pure (vec-get (h [1 2 3]) 1)))\n";
+// caller. `(vec-set [1 2 3] 1 99)` = `[1 99 3]`; `(match (h [1 2 3]) [primitives/None primitives/None (primitives/Some v) (vec-get v 1)])` = 99.
+const B2_PROG: &str = r##"(defn h [v] (match (vec-set v 1 99) [r r]))
+(defn main [] (primitives/pure (match (h [1 2 3]) [primitives/None -90 (primitives/Some v) (match (vec-get v 1) [primitives/None -91 (primitives/Some x) x])])))
+"##;
 
 fn nap() {
     std::thread::sleep(Duration::from_millis(50));

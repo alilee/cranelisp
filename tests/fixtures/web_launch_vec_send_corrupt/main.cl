@@ -54,13 +54,20 @@
 (defn build [v i] (if (le-i64 i 0) v (build (conj v i) (sub-i64 i 1))))
 ;; churn derives a SECOND vec via assoc (vec-set on a Var param) — g and s are
 ;; BOTH live during the render below (the load-bearing two-live-vec shape).
-(defn churn [v i] (if (le-i64 i 0) v (churn (assoc v (sub-i64 i 1) i) (sub-i64 i 1))))
+(defn churn [v i]
+  (if (le-i64 i 0) (primitives/Some v)
+    (match (assoc v (sub-i64 i 1) i)
+      [primitives/None primitives/None
+       (primitives/Some next) (churn next (sub-i64 i 1))])))
 
 (defn render [a b i acc]
-  (if (le-i64 i 0) acc
-    (render a b (sub-i64 i 1)
-      (str-concat acc (str-concat (int-to-string (get a (sub-i64 i 1)))
-                                  (int-to-string (get b (sub-i64 i 1))))))))
+  (if (le-i64 i 0) (primitives/Some acc)
+    (match (get a (sub-i64 i 1))
+      [primitives/None primitives/None
+       (primitives/Some x) (match (get b (sub-i64 i 1))
+         [primitives/None primitives/None
+          (primitives/Some y) (render a b (sub-i64 i 1)
+            (str-concat acc (str-concat (int-to-string x) (int-to-string y))))])])) )
 
 ;; PURE — computed as the argument to the `send-conn` leaf inside the launched
 ;; strand. g (original) and s (assoc-churned) are BOTH live during render. Sizes
@@ -69,9 +76,12 @@
 ;; under full-suite parallel contention (the smaller 81-size shape's window can
 ;; close under 1795-way parallelism; see the .rs header determinism note).
 (defn make-resp [req]
-  (let [g (build [] 400)
-        s (churn g 400)]
-    (Response 200 "text/html" (render g s 400 ""))))
+  (let [g (build [] 400)]
+    (match (churn g 400)
+      [primitives/None (Response 500 "text/html" "UPDATE-FAILED")
+       (primitives/Some s) (match (render g s 400 "")
+         [primitives/None (Response 500 "text/html" "LOOKUP-FAILED")
+          (primitives/Some html) (Response 200 "text/html" html)])])) )
 
 ;; ── The launched serve loop (inferred launch-and-continue — NO `spawn`) ──────
 (defn serve-loop [listener]

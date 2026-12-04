@@ -129,6 +129,7 @@ fn measure(program: &str, ownership_off: bool, link: bool) -> Measure {
         b = b.env("CRANELISP_NO_OWNERSHIP", "1");
     }
     let out = b.output();
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
     // The LAST `[RC_STATS]` line: under `--link` the compiler process and the
     // produced binary each emit one, and the produced binary's is last.
     let rc = out

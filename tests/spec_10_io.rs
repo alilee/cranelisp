@@ -636,7 +636,6 @@ fn run_mode_main_returns_bind_exit_code() {
 // and forced twice in sequence yields its value each time.
 // defect: class=wrong-reject locus=crates/cranelisp-intrinsics/src/io.rs::force_pure_node found=S122 owner=/dev fixed=S122/57253cf2
 //
-// Pre-fix this exited 1 with `runtime panic: pure node forced more than once`.
 // The refusal aborted the program, so exit 7 was unreachable while it stood and
 // discriminated it without matching on the message; 7 rather than 0 also
 // discriminates a correction that yields a stale or zero second value.
@@ -818,6 +817,7 @@ fn sequential_poll_leaf_output(second: &str) -> helpers::e2e::CrOutput {
     ))
 }
 
+// A second force formerly reused the first force's completed poll state.
 // spec: spec/10-io.md §10.8.1 — each sequential force must suspend again, not reuse a completed timer.
 // defect: class=consuming-force locus=crates/cranelisp-intrinsics/src/io.rs::await_poll_node found=S125 owner=/dev
 #[test]
@@ -2140,50 +2140,6 @@ fn auto_io_par_grouping_uniform_across_modes() {
          (wall-clock {link_ms}ms >= {RS_MIDPOINT_MS}ms) — the auto-scheduling pass \
          is dormant in --link (mode-uniformity hole; spec §10.12)."
     );
-}
-
-/// A two-binding Commutative `bind` chain where the FIRST branch's argument
-/// raises a div-by-zero runtime panic: `(commutative-sleep-ms (div-i64 200 0))`.
-/// The other branch is a clean 200ms sleep. Data-independent (`a` not free in
-/// the second binding) → 0367 Par-groups it; the panic fires inside the first
-/// branch's spark. The terminal `pure (add-i64 a b)` would make `main : IO Int`
-/// were both branches to complete — but the panic must abort first.
-fn par_branch_panic_program() -> String {
-    format!(
-        "(platform test-capture)\n\
-         (import [platform.test-capture [commutative-sleep-ms]])\n\
-         (import [primitives [bind pure]])\n\
-         (defn main []\n\
-           (bind (commutative-sleep-ms (primitives/div-i64 {RS_SLEEP_MS} 0)) (fn [a]\n\
-             (bind (commutative-sleep-ms {RS_SLEEP_MS}) (fn [b]\n\
-               (primitives/pure (primitives/add-i64 a b)))))))\n"
-    )
-}
-
-// spec: spec/12-runtime.md §12.7.2 — P-4: a Par branch panic ends the process.
-#[test]
-fn auto_io_par_branch_panic_exits_neg() {
-    let src = par_branch_panic_program();
-    let out = Cranelisp::new()
-        .use_workspace_platforms()
-        .user(&src)
-        .run("user.cl")
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", None, false);
-}
-
-// spec: spec/12-runtime.md §12.7.4.1 — C-1: a Par panic exits before the next form.
-#[test]
-fn auto_io_par_branch_panic_no_slot_pollution_neg() {
-    let session = format!(
-        "{}(main)\n(primitives/add-i64 800 13)\n",
-        par_branch_panic_program()
-    );
-    let out = Cranelisp::new()
-        .use_workspace_platforms()
-        .stdin(&session)
-        .output();
-    helpers::e2e::assert_panic_exit(&out, "division by zero", Some(5), false);
 }
 
 fn s124_value(cr: helpers::e2e::Cranelisp, program: &str, mode: &str, expected: i32) {
@@ -4587,8 +4543,6 @@ fn s124_io_surface() -> Cranelisp {
 fn s124_io_compile_refusal(code: Option<i32>, diag: &str) -> bool {
     code.is_some()
         && (diag.contains("error:") || diag.contains("Error:"))
-        && !diag.contains("runtime panic")
-        && !diag.contains("match failed")
         && !diag.contains("usage:")
 }
 
@@ -4615,7 +4569,7 @@ fn s124_io_opaque_refusal_checker_controls() {
     for (code, diag) in [
         (None, "error: opaque IO"),
         (Some(5), ""),
-        (Some(1), "error: runtime panic: match failed"),
+        (Some(1), "runtime trap"),
         (Some(1), "usage: cranelisp\nerror: bad invocation"),
     ] {
         assert!(!s124_io_compile_refusal(code, diag), "{code:?}: {diag}");

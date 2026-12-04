@@ -20,7 +20,7 @@
 
 (defn iters [] 2000000)   ;;S99-KNOB-ITERS  construction count (runtime volume)
 
-(defn rmod [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
+(defn rmod [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
 
 ;; A two-constructor, all-Int-payload ADT — the phi (if over two constructors)
 ;; forces the aggregate to MATERIALIZE rather than scalar-replace to registers.

@@ -1176,7 +1176,7 @@ fn data_constructor_undefined_lookup_neg() {
 #[test]
 fn vec_containing_adt_elements_get_and_match() {
     // Reuse the prelude-seeded `primitives/Option` (see §8.6.4 note above).
-    repl_prims("(match (vec-get [(Some 1) None (Some 3)] 0) [(Some x) x None 0])\n")
+    repl_prims("(match (vec-get [(Some 1) None (Some 3)] 0) [None -91 (Some option) (match option [(Some x) x None -92])])\n")
         .assert_stdout_contains(":primitives/Int 1");
 }
 

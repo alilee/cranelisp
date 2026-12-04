@@ -31,7 +31,7 @@
 (deftype (SolveResult a) (Success [:a grid]) Unsolvable)
 
 ;; ── Arithmetic / bit helpers (native primitives) ────────────────────────
-(defn rem-i64 [a b] (sub-i64 a (mul-i64 (div-i64 a b) b)))
+(defn rem-i64 [a b] (match (div-i64 a b) [None -91 (Some q) (sub-i64 a (mul-i64 q b))]))
 (defn full-mask [] 511)
 (defn bit-set? [mask d] (not (eq-i64 (bit-and mask (shl 1 (sub-i64 d 1))) 0)))
 (defn bit-clear [mask d] (bit-and mask (bit-not (shl 1 (sub-i64 d 1)))))
@@ -41,13 +41,18 @@
 (defn bit-lowest [mask] (bit-lowest-helper mask 1))
 
 ;; ── Grid index helpers ──────────────────────────────────────────────────
-(defn row-of [idx] (div-i64 idx 9))
+(defn row-of [idx] (match (div-i64 idx 9) [None -91 (Some q) q]))
 (defn col-of [idx] (rem-i64 idx 9))
-(defn box-of [idx] (add-i64 (mul-i64 (div-i64 (row-of idx) 3) 3) (div-i64 (col-of idx) 3)))
+(defn box-of [idx]
+  (match (div-i64 (row-of idx) 3)
+    [None -91 (Some row) (match (div-i64 (col-of idx) 3)
+      [None -92 (Some col) (add-i64 (mul-i64 row 3) col)])]))
 
 ;; ── Grid accessors ──────────────────────────────────────────────────────
 (defn cell-at [g idx] (match g [(Grid cells) (vec-get cells idx)]))
-(defn set-cell [g idx c] (match g [(Grid cells) (Grid (vec-set cells idx c))]))
+(defn set-cell [g idx c]
+  (match g [(Grid cells)
+    (match (vec-set cells idx c) [None None (Some next) (Some (Grid next))])]))
 (defn cell-value [c] (match c [(Given v) v  (Solved v) v  (Candidates _) 0]))
 
 ;; ── Peers ───────────────────────────────────────────────────────────────
@@ -83,81 +88,85 @@
 
 ;; ── is-solved ───────────────────────────────────────────────────────────
 (defn is-solved-helper [g i]
-  (if (eq-i64 i 81) true
+  (if (eq-i64 i 81) (Some true)
     (match (cell-at g i)
-      [(Given _) (is-solved-helper g (add-i64 i 1))
-       (Solved _) (is-solved-helper g (add-i64 i 1))
-       (Candidates _) false])))
+      [None None
+       (Some cell) (match cell
+         [(Given _) (is-solved-helper g (add-i64 i 1))
+          (Solved _) (is-solved-helper g (add-i64 i 1))
+          (Candidates _) (Some false)])])))
 (defn is-solved [g] (is-solved-helper g 0))
 
 ;; ── Constraint propagation ──────────────────────────────────────────────
 (defn eliminate [g idx d]
-  (let [cell (cell-at g idx)]
-    (match cell
-      [(Given v)  (if (eq-i64 v d) None (Some g))
-       (Solved v) (if (eq-i64 v d) None (Some g))
-       (Candidates mask)
-         (if (not (bit-set? mask d))
-           (Some g)
-           (let [new-mask (bit-clear mask d)]
-             (if (eq-i64 new-mask 0)
-               None
-               (if (eq-i64 (bit-count new-mask) 1)
-                 (Some (set-cell g idx (Solved (bit-lowest new-mask))))
-                 (Some (set-cell g idx (Candidates new-mask)))))))])))
+  (match (cell-at g idx)
+    [None None
+     (Some cell) (match cell
+       [(Given v) (if (eq-i64 v d) None (Some g))
+        (Solved v) (if (eq-i64 v d) None (Some g))
+        (Candidates mask)
+          (if (not (bit-set? mask d)) (Some g)
+            (let [new-mask (bit-clear mask d)]
+              (if (eq-i64 new-mask 0) None
+                (if (eq-i64 (bit-count new-mask) 1)
+                  (set-cell g idx (Solved (bit-lowest new-mask)))
+                  (set-cell g idx (Candidates new-mask))))))])]))
 
 (defn eliminate-from-peers-helper [g peer-list d i]
   (if (eq-i64 i (vec-len peer-list)) (Some g)
-    (let [peer-idx (vec-get peer-list i)]
-      (match (eliminate g peer-idx d)
-        [None None
-         (Some g2) (eliminate-from-peers-helper g2 peer-list d (add-i64 i 1))]))))
+    (match (vec-get peer-list i)
+      [None None
+       (Some peer-idx) (match (eliminate g peer-idx d)
+         [None None
+          (Some g2) (eliminate-from-peers-helper g2 peer-list d (add-i64 i 1))])])))
 (defn eliminate-from-peers [g idx d] (eliminate-from-peers-helper g (peers idx) d 0))
 
 (defn propagate-pass-helper [g i]
   (if (eq-i64 i 81) (Some g)
-    (let [cell (cell-at g i)]
-      (match cell
-        [(Given v)
-           (match (eliminate-from-peers g i v)
-             [None None  (Some g2) (propagate-pass-helper g2 (add-i64 i 1))])
-         (Solved v)
-           (match (eliminate-from-peers g i v)
-             [None None  (Some g2) (propagate-pass-helper g2 (add-i64 i 1))])
-         (Candidates _) (propagate-pass-helper g (add-i64 i 1))]))))
+    (match (cell-at g i)
+      [None None
+       (Some cell) (match cell
+         [(Given v) (match (eliminate-from-peers g i v)
+            [None None (Some g2) (propagate-pass-helper g2 (add-i64 i 1))])
+          (Solved v) (match (eliminate-from-peers g i v)
+            [None None (Some g2) (propagate-pass-helper g2 (add-i64 i 1))])
+          (Candidates _) (propagate-pass-helper g (add-i64 i 1))])])) )
 
 (defn grids-differ-helper [g1 g2 i]
-  (if (eq-i64 i 81) false
-    (let [c1 (cell-at g1 i)  c2 (cell-at g2 i)]
-      (match c1
-        [(Candidates m1)
-           (match c2
-             [(Candidates m2) (if (eq-i64 m1 m2) (grids-differ-helper g1 g2 (add-i64 i 1)) true)
-              _ true])
-         (Given _)
-           (match c2 [(Given _) (grids-differ-helper g1 g2 (add-i64 i 1))  _ true])
-         (Solved _)
-           (match c2 [(Solved _) (grids-differ-helper g1 g2 (add-i64 i 1))  _ true])]))))
+  (if (eq-i64 i 81) (Some false)
+    (match (cell-at g1 i)
+      [None None
+       (Some c1) (match (cell-at g2 i)
+         [None None
+          (Some c2) (match c1
+            [(Candidates m1) (match c2
+               [(Candidates m2) (if (eq-i64 m1 m2)
+                  (grids-differ-helper g1 g2 (add-i64 i 1)) (Some true))
+                _ (Some true)])
+             (Given _) (match c2
+               [(Given _) (grids-differ-helper g1 g2 (add-i64 i 1)) _ (Some true)])
+             (Solved _) (match c2
+               [(Solved _) (grids-differ-helper g1 g2 (add-i64 i 1)) _ (Some true)])])])])) )
 
 (defn propagate [g]
   (match (propagate-pass-helper g 0)
     [None None
-     (Some g2)
-       (if (grids-differ-helper g g2 0) (propagate g2) (Some g2))]))
+     (Some g2) (match (grids-differ-helper g g2 0)
+       [None None (Some differs) (if differs (propagate g2) (Some g2))])]))
 
 ;; ── MRV heuristic ───────────────────────────────────────────────────────
 (defn find-min-helper [g i best-idx best-count]
   (if (eq-i64 i 81)
     (if (eq-i64 best-idx -1) None (Some best-idx))
-    (let [cell (cell-at g i)]
-      (match cell
-        [(Candidates mask)
-           (let [cnt (bit-count mask)]
-             (if (if (eq-i64 best-idx -1) true (lt-i64 cnt best-count))
-               (find-min-helper g (add-i64 i 1) i cnt)
-               (find-min-helper g (add-i64 i 1) best-idx best-count)))
-         (Given _) (find-min-helper g (add-i64 i 1) best-idx best-count)
-         (Solved _) (find-min-helper g (add-i64 i 1) best-idx best-count)]))))
+    (match (cell-at g i)
+      [None None
+       (Some cell) (match cell
+         [(Candidates mask) (let [cnt (bit-count mask)]
+            (if (if (eq-i64 best-idx -1) true (lt-i64 cnt best-count))
+              (find-min-helper g (add-i64 i 1) i cnt)
+              (find-min-helper g (add-i64 i 1) best-idx best-count)))
+          (Given _) (find-min-helper g (add-i64 i 1) best-idx best-count)
+          (Solved _) (find-min-helper g (add-i64 i 1) best-idx best-count)])])))
 (defn find-min-candidates [g] (find-min-helper g 0 -1 10))
 
 ;; ── Parallel backtracking search ────────────────────────────────────────
@@ -170,7 +179,7 @@
 
 (defn first-success [a b] (match a [(Success s) (Success s)  _ b]))
 
-(defn mid-of [lo hi] (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+(defn mid-of [lo hi] (match (div-i64 (sub-i64 hi lo) 2) [primitives/None -91 (primitives/Some observed) (add-i64 lo observed)]))
 
 ;; Copy-free index-range D&C over the candidate digits. The two recursive
 ;; solve-range calls are the independent apply-args of first-success and
@@ -178,7 +187,10 @@
 ;; the source. Speculative: every branch is evaluated; losers are discarded.
 (defn solve-range [g idx digits lo hi]
   (if (le-i64 (sub-i64 hi lo) 1)
-    (solve (set-cell g idx (Solved (vec-get digits lo))))
+    (match (vec-get digits lo)
+      [None Unsolvable
+       (Some digit) (match (set-cell g idx (Solved digit))
+         [None Unsolvable (Some next) (solve next)])])
     (first-success
       (solve-range g idx digits lo (mid-of lo hi))
       (solve-range g idx digits (mid-of lo hi) hi))))
@@ -186,25 +198,25 @@
 (defn solve [g]
   (match (propagate g)
     [None Unsolvable
-     (Some g2)
-       (if (is-solved g2)
-         (Success g2)
-         (match (find-min-candidates g2)
-           [None Unsolvable
-            (Some idx)
-              (let [cell (cell-at g2 idx)]
-                (match cell
-                  [(Candidates mask)
-                     (let [digits (mask-to-digits mask)]
-                       (if (eq-i64 (vec-len digits) 0)
-                         Unsolvable
-                         (solve-range g2 idx digits 0 (vec-len digits))))
-                   _ Unsolvable]))]))]))
+     (Some g2) (match (is-solved g2)
+       [None Unsolvable
+        (Some solved) (if solved (Success g2)
+          (match (find-min-candidates g2)
+            [None Unsolvable
+             (Some idx) (match (cell-at g2 idx)
+               [None Unsolvable
+                (Some cell) (match cell
+                  [(Candidates mask) (let [digits (mask-to-digits mask)]
+                     (if (eq-i64 (vec-len digits) 0) Unsolvable
+                       (solve-range g2 idx digits 0 (vec-len digits))))
+                   _ Unsolvable])])]))])]))
 
 ;; ── Checksum (correctness witness: identical under serial and parallel) ──
 (defn checksum-helper [g i acc]
   (if (eq-i64 i 81) acc
-    (checksum-helper g (add-i64 i 1) (add-i64 acc (cell-value (cell-at g i))))))
+    (match (cell-at g i)
+      [None -91
+       (Some cell) (checksum-helper g (add-i64 i 1) (add-i64 acc (cell-value cell)))])))
 (defn checksum [g] (checksum-helper g 0 0))
 
 ;; COMMITTED puzzle: an ALREADY-SOLVED grid (0 blanks) so the committed

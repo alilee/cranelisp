@@ -7,6 +7,7 @@
 
 (import [collections.vec [count get assoc]])
 (import [primitives [not]])
+(import [num.bits [bit-shift-right]])
 
 ; === Domain types — a cell is one of three things ===
 ; This is exactly exemplar/grid.cl's Cell, in miniature:
@@ -18,41 +19,56 @@
 
 ; === Grid geometry — row, column, and box from a flat index ===
 
-(defn row4 [i] (/ i 4))
-(defn col4 [i] (- i (* (/ i 4) 4)))
-(defn box4 [i] (+ (* (/ (row4 i) 2) 2) (/ (col4 i) 2)))
+(defn row4 [i] (bit-shift-right i 2))
+(defn col4 [i] (- i (* (row4 i) 4)))
+(defn box4 [i] (+ (* (bit-shift-right (row4 i) 1) 2) (bit-shift-right (col4 i) 1)))
 (str "cell 5 lives at row " (row4 5) ", col " (col4 5) ", box " (box4 5))
 
 ; === Constraint check — may val sit at pos without conflicting? ===
 
 (defn no-conflict [board pos val i]
-  (if (= i 16) true
+  (if (= i 16) (Ok true)
     (if (= i pos) (no-conflict board pos val (+ i 1))
-      (if (= (get board i) 0) (no-conflict board pos val (+ i 1))
-        (let [peer (if (= (row4 i) (row4 pos)) true
-                     (if (= (col4 i) (col4 pos)) true (= (box4 i) (box4 pos))))]
-          (if peer
-            (if (= (get board i) val) false (no-conflict board pos val (+ i 1)))
-            (no-conflict board pos val (+ i 1))))))))
+      (match (get board i)
+        [None (Err "board index out of bounds")
+         (Some digit)
+           (if (= digit 0) (no-conflict board pos val (+ i 1))
+             (let [peer (if (= (row4 i) (row4 pos)) true
+                          (if (= (col4 i) (col4 pos)) true (= (box4 i) (box4 pos))))]
+               (if peer
+                 (if (= digit val) (Ok false) (no-conflict board pos val (+ i 1)))
+                 (no-conflict board pos val (+ i 1)))))]))))
 
 ; === Backtracking solver — place a digit, recurse, undo on failure ===
 ; assoc returns a NEW board, so each guess is tried on its own copy.
 
 (defn solve [board pos guess]
-  (if (= pos 16) board
-    (if (not (= (get board pos) 0)) (solve board (+ pos 1) 1)
-      (if (> guess 4) (vec)
-        (if (no-conflict board pos guess 0)
-          (let [result (solve (assoc board pos guess) (+ pos 1) 1)]
-            (if (= (count result) 0) (solve board pos (+ guess 1)) result))
-          (solve board pos (+ guess 1)))))))
+  (if (= pos 16) (Ok board)
+    (match (get board pos)
+      [None (Err "board index out of bounds")
+       (Some digit)
+         (if (not (= digit 0)) (solve board (+ pos 1) 1)
+           (if (> guess 4) (Ok :(primitives/Vec Int) (vec))
+             (match (no-conflict board pos guess 0)
+               [(Err why) (Err why)
+                (Ok allowed)
+                  (if allowed
+                    (match (assoc board pos guess)
+                      [None (Err "board update out of bounds")
+                       (Some next)
+                         (match (solve next (+ pos 1) 1)
+                           [(Err why) (Err why)
+                            (Ok result) (if (= (count result) 0) (solve board pos (+ guess 1)) (Ok result))])])
+                    (solve board pos (+ guess 1)))]) ))])))
 
 ; === Display — fold the flat board into rows of text ===
 
 (defn fmt-cell [v] (if (= v 0) "." (show v)))
 (defn fmt-row [b r c a]
   (if (= c 4) a
-    (fmt-row b r (+ c 1) (str a (if (= c 0) "" " ") (fmt-cell (get b (+ (* r 4) c)))))))
+    (match (get b (+ (* r 4) c))
+      [None "board display index out of bounds"
+       (Some digit) (fmt-row b r (+ c 1) (str a (if (= c 0) "" " ") (fmt-cell digit)))])))
 (defn fmt-grid [b r a]
   (if (= r 4) a
     (fmt-grid b (+ r 1) (str a (if (= r 0) "" "\n") (fmt-row b r 0 "")))))
@@ -66,7 +82,7 @@
 ; Solve it and show the completed grid:
 
 (def answer (solve puzzle 0 1))
-(fmt-grid answer 0 "")
+(match answer [(Err why) why (Ok board) (fmt-grid board 0 "")])
 
 ; === Print the result through the stdio platform ===
 ; Pure computation in the middle, the single effect at the edge — the same
@@ -74,11 +90,11 @@
 
 (platform stdio)
 (import [platform.stdio [print]])
-(print (str "Sudoku solved:\n" (fmt-grid answer 0 "")))
+(print (str "Sudoku solved:\n" (match answer [(Err why) why (Ok board) (fmt-grid board 0 "")])))
 
 ; === Unsolvable detection ===
 ; Two 2s in row 0 of an otherwise-empty grid contradict; solve exhausts its
 ; guesses and returns the empty Vec:
 
 (def contradiction (vec 2 2 0 0  0 0 0 0  0 0 0 0  0 0 0 0))
-(let [s (solve contradiction 0 1)] (if (= (count s) 0) "unsolvable" (fmt-grid s 0 "")))
+(match (solve contradiction 0 1) [(Err why) why (Ok s) (if (= (count s) 0) "unsolvable" (fmt-grid s 0 ""))])

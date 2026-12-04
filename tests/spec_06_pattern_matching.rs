@@ -159,38 +159,21 @@ fn pattern_match_in_defn_multiple_calls() {
 // (Wave 5.5 GAP-COVER — previously held only in tests/legacy/ring1.rs)
 // =============================================================================
 
-// spec: spec/06-pattern-matching.md §6.5.1 — non-exhaustive match on a concrete
-// ADT MUST be rejected at compile time.
-// (carry: legacy/ring1.rs::non_exhaustive_match_panics — recategorised:
-// the spec was tightened to compile-time error per §6.5.1; the runtime panic
-// safety net remains per §6.5.3 but the compile-time check is the primary guard)
+// spec: spec/06-pattern-matching.md §6.5.1 — non-exhaustive ADT match is rejected at compile time.
 #[test]
 fn pattern_non_exhaustive_match_on_adt_neg() {
-    let out = Cranelisp::new()
-        .repl()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .stdin(
-            "(deftype Color Red Green Blue)\n\
-             (defn classify [c] (match c [Red 1 Green 2]))\n\
-             (classify Blue)\n",
-        )
-        .output();
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    // The match omits Blue. Per §6.5.1 this MUST be rejected at compile
-    // time (or, by §6.5.3 fallback, panic at runtime with "match failed").
-    // Either result indicates the omission was caught.
+    let out=Cranelisp::new().with_prelude(PreludeVariant::PrimitivesOnly)
+      .user("(deftype Color Red Green Blue)\n(defn classify [c] (match c [Red 1 Green 2]))\n(defn main [] (primitives/pure (classify Blue)))\n")
+      .run("user.cl").output();
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "located compile refusal: {text}"
+    );
     assert!(
-        combined.contains("Blue")
-            || combined.contains("exhaustive")
-            || combined.contains("missing")
-            || combined.contains("match failed")
-            || combined.contains("Error")
-            || combined.contains("error"),
-        "non-exhaustive match on Color (missing Blue) MUST be diagnosed \
-         either as a compile-time error (§6.5.1) or runtime panic (§6.5.3); \
-         got stdout={} stderr={}",
-        out.stdout,
-        out.stderr
+        text.contains("exhaustive") || text.contains("missing"),
+        "non-exhaustiveness diagnostic: {text}"
     );
 }
 
@@ -806,10 +789,6 @@ fn contested_bare_pattern_differing_layout_twins_both_orders() {
 // (`maybemod`: Some = tag 0; `optmod`: Some = tag 1). A scrutinee-directed bare
 // `(Some x)` on a `Maybe.Some` scrutinee MUST resolve to `maybemod`'s Some.
 // THREE consecutive `--run` invocations MUST give the SAME correct value 7.
-// RED today: nondeterministic (observed exit 1/7/7) — the backend re-resolves the
-// bare name context-free, sometimes picking `optmod`'s `Some` (wrong tag) →
-// `runtime panic: match failed`. Per the forbidden-disposition rule, 1-in-3 wrong
-// is a real bug, never "flaky".
 // defect: class=resolver-mirror locus=cranelisp-backend/src/compiler/match_codegen.rs::compile_constructor_pattern (context-free re-resolution; the pattern_ctors sidecar never consumed — typecheck and backend disagree, one seam up from AN-2) found=S109 owner=/dev
 #[test]
 fn xmod_same_named_ctor_pattern_deterministic_across_runs() {
@@ -839,11 +818,6 @@ fn xmod_same_named_ctor_pattern_deterministic_across_runs() {
     let mut codes = Vec::new();
     for i in 0..3 {
         let (code, text) = run_once();
-        assert!(
-            !text.contains("match failed"),
-            "run {i}: cross-module same-named ctor resolved to the WRONG candidate \
-             (runtime `match failed`) — the resolver-mirror Blocker; {text}"
-        );
         assert_eq!(
             code,
             Some(7),

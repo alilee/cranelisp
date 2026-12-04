@@ -174,6 +174,7 @@ fn measure_repl(lines: &str) -> Measure {
 }
 
 fn parse_rc(stderr: &str) -> Option<(i64, i64)> {
+    helpers::e2e::assert_no_compiler_refusal(stderr);
     stderr
         .lines()
         .rev()

@@ -1,18 +1,14 @@
 // qualified_self_reference_mc_x3.rs — MC-X3 (S113, FIXME 0655).
 //
-// USER RULING (2026-07-19, TB-25 resolved-identity): a qualified own-module
-// self-reference (`user/qloop` inside module `user`) is LEGAL — another spelling of
-// the local binding. The dual-path audit (§3.5) found ONE resolver with a
-// structural blind spot on the qualified leg; the fix normalizes the spelling at
-// the ONE Var entry (a current-module qualifier IS the bare name), so all three
-// modes collapse to the bare twin's behavior. The fix has LANDED: the three cells
-// below (batch / REPL-fresh / REPL-redefine), originally ruling-agnostic
-// no-codegen-leak pins, are now GREEN accept fences (MC-X3d — the §2.7 backend
-// "carrier-absent = unreachable for well-typed" annotation is TRUE again). The
-// `// defect:` line stays as the greppable record (past-tense). MC-X3a/b add the
-// per-mode qualified≡bare accept twins + the absent-member uniform-diagnostic neg;
-// MC-X5 pins the multi-sig self-qualified self-call still failing at the infer_apply
-// raw-name gate. Free-standing (no stdlib).
+// A module-qualified name naming the current module (`user/qloop` inside module
+// `user`) always means that module's declaration (spec §8.6.1; user ruling
+// 2026-12-03, "own-module qualified names are canonical"). It is not another
+// spelling of the bare name: a `let`, `fn` or `match` binder never captures it,
+// and it selects the current module's declaration where the bare spelling is
+// ambiguous with an import (§8.6.5 rule 1). An unshadowed self-reference inside
+// a definition's own body behaves as the bare self-call does, so the cells below
+// that compare a qualified self-reference with its bare twin hold. The
+// `s126_own_home_*` cells pin the canonical reading. Free-standing (no stdlib).
 
 #[path = "helpers/mod.rs"]
 mod helpers;
@@ -227,4 +223,416 @@ fn multi_sig_bare_self_call_control_green() {
         )
         .output()
         .assert_exit(6);
+}
+
+// C-QUAL-OWN-HOME — tests/plan/s126-evidence-delta.md §29, condition 47.
+fn s126_own_home_fixture() -> Cranelisp {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file("m.cl", "(defn f [n] (primitives/add-i64 n 1))\n")
+}
+
+const S126_OWN_HOME_SETUP: &str = "(import [m [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n";
+
+// spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 clause 1.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_own_home_qualified_repl_selects_local() {
+    s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(user/f 2)\n"))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 18")
+        .assert_stdout_does_not_contain("Error:");
+}
+
+// spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 clause 2, staged same-cluster definition.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_own_home_qualified_run_selects_staged_local() {
+    s126_own_home_fixture()
+        .file(
+            "prog.cl",
+            &format!("{S126_OWN_HOME_SETUP}(defn main [] (primitives/pure (prog/f 2)))\n"),
+        )
+        .run("prog.cl")
+        .output()
+        .assert_exit(18)
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.4, §8.6.5 — condition 47 clause 7; qualification must not introduce bare-name shadowing.
+#[test]
+fn s126_own_home_neg_bare_call_stays_ambiguous() {
+    let out = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(f 2)\n"))
+        .output()
+        .assert_ok();
+    let diagnostic = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        diagnostic.contains("ambiguous bare name 'f'")
+            && diagnostic.contains("m/f")
+            && diagnostic.contains("user/f"),
+        "{diagnostic}"
+    );
+    out.assert_stdout_does_not_contain(":primitives/Int 18")
+        .assert_stdout_does_not_contain(":primitives/Int 3");
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — condition 47 control: other module's own definition excludes its private imports.
+#[test]
+fn s126_own_home_other_module_control() {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file("k.cl", "(defn f [n] (primitives/add-i64 n 1))\n")
+        .file(
+            "j.cl",
+            "(import [k [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n",
+        )
+        .stdin("(j/f 2)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 18")
+        .assert_stdout_does_not_contain("Error:");
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — condition 47 control: imported definition has its own distinguishable value.
+#[test]
+fn s126_own_home_imported_definition_control() {
+    s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(m/f 2)\n"))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 3")
+        .assert_stdout_does_not_contain(":primitives/Int 18")
+        .assert_stdout_does_not_contain("Error:");
+}
+
+fn s126_own_home_dotted_fixture() -> Cranelisp {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .file("m.cl", "(deftype T (MkT [:primitives/Int x]))\n")
+}
+
+const S126_OWN_HOME_DOTTED_LOCAL: &str = "(deftype T (MkT [:primitives/Int x]))\n";
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — a self-qualified dotted constructor selects the local parent despite an imported T (S126 §31.2 A).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+#[test]
+fn s126_own_home_dotted_run_selects_local_parent() {
+    s126_own_home_dotted_fixture()
+        .file(
+            "prog.cl",
+            &format!(
+                "(import [m [T]])\n{S126_OWN_HOME_DOTTED_LOCAL}\
+             (defn main [] (primitives/pure (match (prog/T.MkT 4) [(MkT v) v])))\n"
+            ),
+        )
+        .run("prog.cl")
+        .output()
+        .assert_exit(4)
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — a self-qualified dotted constructor selects the local parent despite an imported T (S126 §31.2 A).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+#[test]
+fn s126_own_home_dotted_repl_selects_local_parent() {
+    s126_own_home_dotted_fixture()
+        .stdin(&format!(
+            "(import [m [T]])\n{S126_OWN_HOME_DOTTED_LOCAL}\
+             (match (user/T.MkT 2) [(MkT v) v])\n"
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 2")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — no-import control for the self-qualified dotted constructor under --run.
+#[test]
+fn s126_own_home_dotted_run_no_import_control() {
+    s126_own_home_dotted_fixture()
+        .file(
+            "prog.cl",
+            &format!(
+                "{S126_OWN_HOME_DOTTED_LOCAL}\
+             (defn main [] (primitives/pure (match (prog/T.MkT 4) [(MkT v) v])))\n"
+            ),
+        )
+        .run("prog.cl")
+        .output()
+        .assert_exit(4)
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — no-import control for the self-qualified dotted constructor at the REPL.
+#[test]
+fn s126_own_home_dotted_repl_no_import_control() {
+    s126_own_home_dotted_fixture()
+        .stdin(&format!(
+            "{S126_OWN_HOME_DOTTED_LOCAL}(match (user/T.MkT 2) [(MkT v) v])\n"
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 2")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// §31.2 B: the module function returns 45; a captured identity binder returns 5.
+const S126_OWN_HOME_FUNCTION: &str =
+    "(defn f [:primitives/Int n] :primitives/Int (primitives/mul-i64 n 9))\n";
+
+fn s126_own_home_binder_run(definition: &str, call: &str) -> helpers::e2e::CrOutput {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .with_prelude(PreludeVariant::None)
+        .file(
+            "prog.cl",
+            &format!(
+                "{S126_OWN_HOME_FUNCTION}{definition}\n(defn main [] (primitives/pure {call}))\n"
+            ),
+        )
+        .run("prog.cl")
+        .output()
+}
+
+fn s126_own_home_parameter_definition(home: &str, binder: &str) -> String {
+    format!(
+        "(defn g [:(Fn [primitives/Int] primitives/Int) {binder}] :primitives/Int ({home}/f 5))"
+    )
+}
+
+fn s126_own_home_parameter_repl(binder: &str) -> helpers::e2e::CrOutput {
+    Cranelisp::new()
+        .cli_flag("--no-cache")
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{S126_OWN_HOME_FUNCTION}{}\n(g (fn [x] x))\n",
+            s126_own_home_parameter_definition("user", binder)
+        ))
+        .output()
+}
+
+// spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named fn parameter under --run.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+#[test]
+fn s126_own_home_parameter_shadow_run_selects_module_function() {
+    s126_own_home_binder_run(
+        &s126_own_home_parameter_definition("prog", "f"),
+        "(g (fn [x] x))",
+    )
+    .assert_exit(45)
+    .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named fn parameter in the REPL.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+#[test]
+fn s126_own_home_parameter_shadow_repl_selects_module_function() {
+    s126_own_home_parameter_repl("f")
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 45")
+        .assert_stdout_does_not_contain(":primitives/Int 5")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named let binder.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+#[test]
+fn s126_own_home_let_shadow_run_selects_module_function() {
+    s126_own_home_binder_run(
+        "(defn g [] (let [f (fn [:primitives/Int x] x)] (prog/f 5)))",
+        "(g)",
+    )
+    .assert_exit(45)
+    .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — qualification bypasses a same-named match binder.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S126 owner=/dev
+#[test]
+fn s126_own_home_match_shadow_run_selects_module_function() {
+    s126_own_home_binder_run(
+        "(defn g [] (match (fn [:primitives/Int x] x) [f (prog/f 5)]))",
+        "(g)",
+    )
+    .assert_exit(45)
+    .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — renamed-parameter control for the qualified call under --run.
+#[test]
+fn s126_own_home_parameter_renamed_run_control() {
+    s126_own_home_binder_run(
+        &s126_own_home_parameter_definition("prog", "h"),
+        "(g (fn [x] x))",
+    )
+    .assert_exit(45)
+    .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — renamed-parameter control for the qualified call in the REPL.
+#[test]
+fn s126_own_home_parameter_renamed_repl_control() {
+    s126_own_home_parameter_repl("h")
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 45")
+        .assert_stdout_does_not_contain(":primitives/Int 5")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — renamed-let-binder control for the qualified call.
+#[test]
+fn s126_own_home_let_renamed_run_control() {
+    s126_own_home_binder_run(
+        "(defn g [] (let [h (fn [:primitives/Int x] x)] (prog/f 5)))",
+        "(g)",
+    )
+    .assert_exit(45)
+    .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1 — renamed-match-binder control for the qualified call.
+#[test]
+fn s126_own_home_match_renamed_run_control() {
+    s126_own_home_binder_run(
+        "(defn g [] (match (fn [:primitives/Int x] x) [h (prog/f 5)]))",
+        "(g)",
+    )
+    .assert_exit(45)
+    .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — an import alone does not define user/f (S126 §32.3).
+// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_import_only_neg_qualified_repl_value_is_undefined() {
+    let out = s126_own_home_fixture()
+        .stdin("(import [m [f]])\n(user/f 2)\n")
+        .output()
+        .assert_ok();
+    let diagnostic = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        diagnostic.contains("f")
+            && (diagnostic.contains("undefined") || diagnostic.contains("no member")),
+        "import-only user/f must be undefined; got:\n{diagnostic}"
+    );
+    out.assert_stdout_does_not_contain(":primitives/Int 3");
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — an import alone does not define user/f under --run (S126 §32.3).
+// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_import_only_neg_qualified_run_is_undefined() {
+    let out = s126_own_home_fixture()
+        .user("(import [m [f]])\n(defn main [] (primitives/pure (user/f 2)))\n")
+        .run("user.cl")
+        .output()
+        .assert_exit(1);
+    let diagnostic = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        diagnostic.contains("f")
+            && (diagnostic.contains("undefined") || diagnostic.contains("no member")),
+        "import-only user/f must be undefined; got:\n{diagnostic}"
+    );
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — /sig must not expose an import as user/f (S126 §32.3).
+// defect: class=silent-accept locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev
+#[test]
+fn s126_import_only_neg_qualified_sig_is_undefined() {
+    let out = s126_own_home_fixture()
+        .stdin("(import [m [f]])\n/sig user/f\n")
+        .output()
+        .assert_ok();
+    let diagnostic = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        diagnostic.contains("user/f")
+            && (diagnostic.contains("unknown symbol")
+                || diagnostic.contains("undefined")
+                || diagnostic.contains("not found")
+                || diagnostic.contains("no member")),
+        "/sig user/f must report an undefined name; got:\n{diagnostic}"
+    );
+    out.assert_stdout_does_not_contain(") m/f ; defn");
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — the imported function remains callable through its defining home.
+#[test]
+fn s126_import_only_defining_home_control() {
+    s126_own_home_fixture()
+        .stdin("(import [m [f]])\n(m/f 2)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 3")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — the import still supplies the bare spelling.
+#[test]
+fn s126_import_only_bare_name_control() {
+    s126_own_home_fixture()
+        .stdin("(import [m [f]])\n(f 2)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 3")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — an export permits another module to use exporter/f.
+#[test]
+fn s126_import_only_exported_name_control() {
+    s126_own_home_fixture()
+        .file("exporter.cl", "(export [m [f]])\n")
+        .stdin("(exporter/f 2)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 3")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — a definition in user supplies user/f.
+#[test]
+fn s126_import_only_local_definition_control() {
+    s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(user/f 2)\n"))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 18")
+        .assert_stdout_does_not_contain(":primitives/Int 3")
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1; spec/06-pattern-matching.md §6.2.1 — a self-qualified pattern selects its own parent, not the import (S126 §32.3).
+#[test]
+fn s126_own_home_dotted_pattern_run_selects_local_parent() {
+    for (value_home, expected_exit) in [("prog", 4), ("m", 1)] {
+        let out = s126_own_home_dotted_fixture()
+            .file(
+                "prog.cl",
+                &format!(
+                    "(import [m [T]])\n{S126_OWN_HOME_DOTTED_LOCAL}\
+                     (defn main [] (primitives/pure \
+                     (match ({value_home}/T.MkT 4) [(prog/T.MkT v) v])))\n"
+                ),
+            )
+            .run("prog.cl")
+            .output()
+            .assert_exit(expected_exit);
+        if value_home == "prog" {
+            out.assert_stderr_empty();
+        } else {
+            out.assert_stderr_contains("type mismatch: m/T vs prog/T");
+        }
+    }
 }

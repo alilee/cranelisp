@@ -24,6 +24,23 @@ mod marginal;
 use e2e::{Cranelisp, PreludeVariant};
 use marginal::{Child, Instrument, MarginalPair};
 
+fn assert_fixture_value(name: &str, code: i32) {
+    let expected = match name {
+        // F1 reads the 64 cyclic digits four times: 1264 mod 251.
+        "f1.cl" => 9,
+        // F2 sums 4+3+2+1 in each of 64 leaves: 640 mod 251.
+        "f2.cl" | "f2v.cl" => 138,
+        // F3's last leaf wins with its index plus its copy-work sum.
+        "f3.cl" => 73,
+        "f4.cl" => 154,
+        _ => return,
+    };
+    assert_eq!(
+        code, expected,
+        "{name}: checksum; an Option failure must not pass as equal serial and parallel results"
+    );
+}
+
 /// Run a fixture under the given lenient mode; return (exit_code, stderr).
 fn run_mode(name: &str, src: &str, serial: bool) -> (i32, String) {
     let mut c = Cranelisp::new()
@@ -37,6 +54,7 @@ fn run_mode(name: &str, src: &str, serial: bool) -> (i32, String) {
         .status
         .code()
         .unwrap_or_else(|| panic!("{name} terminated by signal; stderr:\n{}", out.stderr));
+    assert_fixture_value(name, code);
     (code, out.stderr)
 }
 
@@ -73,6 +91,7 @@ fn run_with_env(name: &str, src: &str, envs: &[(&str, &str)]) -> (i32, String) {
             out.stderr
         )
     });
+    assert_fixture_value(name, code);
     (code, out.stderr)
 }
 
@@ -405,7 +424,7 @@ fn last_repl_int(stdout: &str) -> i64 {
 const S121_BUILDER_AND_CONSUMER: &str = concat!(
     "(defn mk [i acc] (if (eq-i64 i 20) acc (mk (add-i64 i 1) (vec-push acc i))))\n",
     "(defn sum [pl i acc]\n",
-    "  (if (eq-i64 i (vec-len pl)) acc (sum pl (add-i64 i 1) (add-i64 acc (vec-get pl i)))))\n"
+    "  (if (eq-i64 i (vec-len pl)) acc (sum pl (add-i64 i 1) (match (vec-get pl i) [None -91 (Some x) (add-i64 acc x)]))))\n"
 );
 
 /// The expected fold of `mk`'s vector: 0+1+…+19.

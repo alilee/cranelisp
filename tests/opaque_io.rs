@@ -936,7 +936,16 @@ fn lift_program(shape: &str, payload: &str) -> String {
         "passed" => format!("(lift primitives/pure {payload})"),
         "bound" => format!("(let [p primitives/pure] (p {payload}))"),
         "captured" => format!("(let [p primitives/pure f (fn [x] (p x))] (f {payload}))"),
-        "stored" => format!("(let [ps [primitives/pure]] ((primitives/vec-get ps 0) {payload}))"),
+        "stored" => {
+            let failure = if payload.starts_with('"') {
+                "\"LOOKUP-FAILED\""
+            } else {
+                "-91"
+            };
+            format!(
+                "(let [ps [primitives/pure]] (match (primitives/vec-get ps 0) [primitives/None (primitives/pure {failure}) (primitives/Some f) (f {payload})]))"
+            )
+        }
         _ => unreachable!(),
     };
     let result = if payload.starts_with('"') {

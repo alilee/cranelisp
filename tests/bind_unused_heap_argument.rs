@@ -91,7 +91,7 @@ fn nested_unused_heap_argument_is_released_run_moves_on() {
 #[test]
 fn used_and_named_continuations_balance_run_moves_on() {
     check(
-        "(bind (primitives/pure [49]) (fn [v] (primitives/pure (vec-get v 0))))",
+        r##"(bind (primitives/pure [49]) (fn [v] (primitives/pure (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) observed]))))"##,
         "[49]",
         Mode::Run,
         false,
@@ -127,7 +127,7 @@ fn nested_unused_heap_argument_is_released_run_moves_off() {
 #[test]
 fn used_and_named_continuations_balance_run_moves_off() {
     check(
-        "(bind (primitives/pure [49]) (fn [v] (primitives/pure (vec-get v 0))))",
+        r##"(bind (primitives/pure [49]) (fn [v] (primitives/pure (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) observed]))))"##,
         "[49]",
         Mode::Run,
         true,
@@ -163,7 +163,7 @@ fn nested_unused_heap_argument_is_released_link_moves_on() {
 #[test]
 fn used_and_named_continuations_balance_link_moves_on() {
     check(
-        "(bind (primitives/pure [49]) (fn [v] (primitives/pure (vec-get v 0))))",
+        r##"(bind (primitives/pure [49]) (fn [v] (primitives/pure (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) observed]))))"##,
         "[49]",
         Mode::Link,
         false,
@@ -199,7 +199,7 @@ fn nested_unused_heap_argument_is_released_link_moves_off() {
 #[test]
 fn used_and_named_continuations_balance_link_moves_off() {
     check(
-        "(bind (primitives/pure [49]) (fn [v] (primitives/pure (vec-get v 0))))",
+        r##"(bind (primitives/pure [49]) (fn [v] (primitives/pure (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) observed]))))"##,
         "[49]",
         Mode::Link,
         true,
@@ -235,7 +235,7 @@ fn nested_unused_heap_argument_is_released_repl_moves_on() {
 #[test]
 fn used_and_named_continuations_balance_repl_moves_on() {
     check(
-        "(bind (primitives/pure [49]) (fn [v] (primitives/pure (vec-get v 0))))",
+        r##"(bind (primitives/pure [49]) (fn [v] (primitives/pure (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) observed]))))"##,
         "[49]",
         Mode::Repl,
         false,
@@ -271,7 +271,7 @@ fn nested_unused_heap_argument_is_released_repl_moves_off() {
 #[test]
 fn used_and_named_continuations_balance_repl_moves_off() {
     check(
-        "(bind (primitives/pure [49]) (fn [v] (primitives/pure (vec-get v 0))))",
+        r##"(bind (primitives/pure [49]) (fn [v] (primitives/pure (match (vec-get v 0) [primitives/None -91 (primitives/Some observed) observed]))))"##,
         "[49]",
         Mode::Repl,
         true,
