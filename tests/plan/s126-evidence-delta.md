@@ -13,7 +13,7 @@
 > and its revised evidence in §26;
 > `arch`, for the boundary questions of §2.3 and §3.3;
 > the user, through `sprint`, for the latency figures of §30.1.
-> **Authority:** the [S126 sprint plan](../../sprints/SPRINT.md) scope and its
+> **Authority:** the [S126 sprint plan](../../sprints/archive/sprint-126.md) scope and its
 > Phase 3 gate decisions; the specification as rewritten in the working tree
 > ([§12.7](../../spec/12-runtime.md#127-error-model),
 > [§4.12](../../spec/04-expressions.md#412-trace-expression)); the designs
@@ -175,12 +175,12 @@ Recorded so that the next comparison is by name.
 exits 1 with 512 findings.
 
 - **507 are `ignored-path`,** the class S125 carried (514 then).
-- **Five are new and close without a repair to the gate:** `sprints/SPRINT.md`
+- **Five are new and close without a repair to the gate:** `sprints/archive/sprint-126.md`
   and `standing-documents.toml` cite this document and
   `sprints/s126-architecture-review.md` before either existed. `arch`'s
   packet is now in the tree, and this document resolves the other three.
 - **Seven stale-exception notices** name the declaration's exceptions for an
-  absent `sprints/SPRINT.md`. They are notices, not findings; the plan
+  absent active sprint plan. They are notices, not findings; the plan
   exists while a sprint is active.
 
 ## 2. Attribution of 1018: `cranelisp-platform`
@@ -574,7 +574,7 @@ ran the `neq-i64` programs below.
 ## 7. The evidence delta for `test`
 
 Authority: the specification as rewritten in the working tree, the
-[Phase 3 gate decisions](../../sprints/SPRINT.md), and the designs cited per
+[Phase 3 gate decisions](../../sprints/archive/sprint-126.md), and the designs cited per
 condition. Nothing in this section is in source except where a row says so.
 
 ### 7.1 Decisions that shape the migration
@@ -969,7 +969,7 @@ scalar.** §3.1; appendix A.3; primitives design §2.6.
 
 **19. C-SUBSTR — `(substring x from n)` returns the scalars at positions
 `[from, from + n)` that the string has.** S126-Q9, as the
-[Phase 3 gate decisions](../../sprints/SPRINT.md) record it; §3.1;
+[Phase 3 gate decisions](../../sprints/archive/sprint-126.md) record it; §3.1;
 primitives design §2.6 for the shared index step.
 
 - Wrong implementations: the third argument read as an end (`3 1` on M
@@ -3508,7 +3508,7 @@ then the stress run of §21.3.
   `check_documents.py` exits 1 with 505 findings: 502 `ignored-path`, the
   class of §1.4, and two `source-symbol` findings in `ACT-1111`, which `arch`
   closes at the checkpoint (dispatch log, W3 `arch` row on RP-1 citations).
-  A `sprints/SPRINT.md` anchor finding seen during this pass was repaired by
+  A `sprints/archive/sprint-126.md` anchor finding seen during this pass was repaired by
   its owner before the pass ended.
 
 ### 21.3 Condition 23 is final
@@ -4330,7 +4330,7 @@ their child cells run the real terminator.
   Wave 5's stale comments.
 
 **Document findings outside `tests/plan/`, for their owners:** the
-`sprints/SPRINT.md` link to the deleted DQ-2 directory (`sprint`);
+`sprints/archive/sprint-126.md` link to the deleted DQ-2 directory (`sprint`);
 `sprints/s126-architecture-review.md`'s `raise.rs` path and
 `operator_primitive_name` symbol (`sprint`, already queued); `src/AGENTS.md`
 line 122's anchor to the renamed io-integration section (`dev`(`src/`),
@@ -4588,7 +4588,7 @@ record. There are three reasons:
    "no maintenance red".
 2. **The red has been blind since S122.** A gate that is always red cannot
    show a new finding. Wave 5 added three stale live citations: §24's
-   deleted directory, `sprints/SPRINT.md`'s citation of a marshal test file
+   deleted directory, `sprints/archive/sprint-126.md`'s citation of a marshal test file
    that does not exist, and a section reference. They showed only as a changed count that someone had
    to read. Root `AGENTS.md` §Assurance calls a check like this "continuously
    measured" only when it can fire.
