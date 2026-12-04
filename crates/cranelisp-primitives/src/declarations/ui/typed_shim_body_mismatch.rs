@@ -29,8 +29,16 @@ fn body_requires_owner(value: Owned) -> i64 {
     value.0
 }
 
+struct Symbol(&'static str);
+
+impl AsRef<str> for Symbol {
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
 struct PrimitiveDef {
-    name: String,
+    name: Symbol,
     ty: (),
     param_names: Vec<String>,
     docstring: &'static str,
@@ -63,7 +71,7 @@ primitive_declarations! {
         name: "typed-shim-body-mismatch",
         shim: shim_typed_mismatch(value: i64) -> i64 => body_requires_owner, call: (value),
         metadata: PrimitiveDef {
-            name: "typed-shim-body-mismatch".to_owned(),
+            name: Symbol("typed-shim-body-mismatch"),
             ty: (),
             param_names: vec!["value".to_owned()],
             docstring: "compile-fail fixture",

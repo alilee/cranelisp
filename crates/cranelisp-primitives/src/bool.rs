@@ -11,7 +11,7 @@ use cranelisp_intrinsics::heap_string;
 use crate::abi_facts::adopt_produced_value;
 
 /// Convert a Bool (0 or 1) to "true" or "false".
-/// Returns a new HeapString (rc=1).
+/// Returns a new String (rc=1).
 pub(crate) fn bool_to_string(b: i64) -> Owned {
     let s = if b != 0 { "true" } else { "false" };
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
@@ -28,7 +28,7 @@ mod tests {
         let result = bool_to_string(1);
         unsafe {
             assert_eq!(
-                heap_string::read_string_as_str(result.raw_for_read()),
+                heap_string::read_string_as_str(result.as_borrowed()),
                 "true"
             );
         }
@@ -41,7 +41,7 @@ mod tests {
         let result = bool_to_string(0);
         unsafe {
             assert_eq!(
-                heap_string::read_string_as_str(result.raw_for_read()),
+                heap_string::read_string_as_str(result.as_borrowed()),
                 "false"
             );
         }
@@ -54,7 +54,7 @@ mod tests {
         let result = bool_to_string(42);
         unsafe {
             assert_eq!(
-                heap_string::read_string_as_str(result.raw_for_read()),
+                heap_string::read_string_as_str(result.as_borrowed()),
                 "true"
             );
         }

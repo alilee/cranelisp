@@ -59,6 +59,14 @@ fn vec_a() -> Type {
     )
 }
 
+fn option(ty: Type) -> Type {
+    Type::adt(
+        ModuleFullPath::from("primitives"),
+        TypeName::from("Option"),
+        vec![ty],
+    )
+}
+
 fn sexp_type() -> Type {
     Type::adt(
         ModuleFullPath::from("macros"),
@@ -108,15 +116,15 @@ primitive_declarations! {
         }
         user_extern {
             name: "div-i64",
-            shim: shim_div_i64(a: i64, b: i64) -> i64 => crate::ring0::div_i64, call: (a, b),
+            shim: shim_div_i64(a: i64, b: i64) -> Owned => crate::int::div_i64, call: (a, b),
             metadata: PrimitiveDef {
             name: Symbol::from("div-i64"),
-            ty: Type::Fn(vec![Type::Int, Type::Int], Box::new(Type::Int)),
+            ty: Type::Fn(vec![Type::Int, Type::Int], Box::new(option(Type::Int))),
             param_names: vec![Symbol::from("lhs"), Symbol::from("rhs")],
-            docstring: "Integer division",
+            docstring: "Integer quotient truncated toward zero; None for a zero divisor or Int.MIN / -1",
         },
             type_vars: vec![],
-            ownership: ownership_facts::copy_fresh_for_type(&Type::Fn(vec![Type::Int, Type::Int], Box::new(Type::Int)))
+            ownership: ownership_facts::copy_fresh_for_type(&Type::Fn(vec![Type::Int, Type::Int], Box::new(option(Type::Int))))
         }
         user_extern {
             name: "add-f64",
@@ -413,7 +421,7 @@ primitive_declarations! {
             name: Symbol::from("str-eq"),
             ty: Type::Fn(vec![Type::String, Type::String], Box::new(Type::Bool)),
             param_names: vec![Symbol::from("a"), Symbol::from("b")],
-            docstring: "String equality (byte-wise)",
+            docstring: "String equality",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(vec![Type::String, Type::String], Box::new(Type::Bool)), Mode::Borrowed)
@@ -425,7 +433,7 @@ primitive_declarations! {
             name: Symbol::from("neq-string"),
             ty: Type::Fn(vec![Type::String, Type::String], Box::new(Type::Bool)),
             param_names: vec![Symbol::from("a"), Symbol::from("b")],
-            docstring: "String inequality (byte-wise)",
+            docstring: "String inequality",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(vec![Type::String, Type::String], Box::new(Type::Bool)), Mode::Borrowed)
@@ -437,7 +445,7 @@ primitive_declarations! {
             name: Symbol::from("str-len"),
             ty: Type::Fn(vec![Type::String], Box::new(Type::Int)),
             param_names: vec![Symbol::from("s")],
-            docstring: "String length in bytes",
+            docstring: "Number of Unicode scalar values",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(vec![Type::String], Box::new(Type::Int)), Mode::Borrowed)
@@ -497,7 +505,7 @@ primitive_declarations! {
             name: Symbol::from("parse-int"),
             ty: Type::Fn(
                 vec![Type::String],
-                Box::new(Type::adt(ModuleFullPath::from("primitives"), TypeName::from("Option"), vec![Type::Int])),
+                Box::new(option(Type::Int)),
             ),
             param_names: vec![Symbol::from("s")],
             docstring: "Parse decimal integer; None on failure",
@@ -505,36 +513,18 @@ primitive_declarations! {
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(
                 vec![Type::String],
-                Box::new(Type::adt(ModuleFullPath::from("primitives"), TypeName::from("Option"), vec![Type::Int])),
+                Box::new(option(Type::Int)),
             ), Mode::Owned)
         }
         user_extern {
-            name: "checked-quot",
-            shim: shim_checked_quot(a: i64, b: i64) -> Owned => crate::int::checked_quot, call: (a, b),
-            metadata: PrimitiveDef {
-            name: Symbol::from("checked-quot"),
-            ty: Type::Fn(
-                vec![Type::Int, Type::Int],
-                Box::new(Type::adt(ModuleFullPath::from("primitives"), TypeName::from("Option"), vec![Type::Int])),
-            ),
-            param_names: vec![Symbol::from("lhs"), Symbol::from("rhs")],
-            docstring: "Integer quotient truncated toward zero; None for a zero divisor or Int.MIN / -1",
-        },
-            type_vars: vec![],
-            ownership: ownership_facts::copy_fresh_for_type(&Type::Fn(
-                vec![Type::Int, Type::Int],
-                Box::new(Type::adt(ModuleFullPath::from("primitives"), TypeName::from("Option"), vec![Type::Int])),
-            ))
-        }
-        user_extern {
             name: "substring",
-            shim: shim_str_substring(s: Owned, start: i64, end: i64) -> Owned => crate::string::str_substring, call: (s, start, end),
+            shim: shim_str_substring(s: Owned, from: i64, n: i64) -> Owned => crate::string::str_substring, call: (s, from, n),
             metadata: PrimitiveDef {
             name: Symbol::from("substring"),
             ty: Type::Fn(vec![Type::String, Type::Int, Type::Int], Box::new(Type::String)),
-            param_names: vec![Symbol::from("s"), Symbol::from("start"), Symbol::from("end")],
-            docstring: "Extract substring from start (inclusive) to end (exclusive); \
-                        clamps out-of-bounds indices",
+            param_names: vec![Symbol::from("s"), Symbol::from("from"), Symbol::from("n")],
+            docstring: "The Unicode scalar values at positions [from, from + n) that lie \
+                        within the string; empty string when there are none",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(vec![Type::String, Type::Int, Type::Int], Box::new(Type::String)), Mode::Owned)
@@ -546,8 +536,8 @@ primitive_declarations! {
             name: Symbol::from("char-at"),
             ty: Type::Fn(vec![Type::String, Type::Int], Box::new(Type::String)),
             param_names: vec![Symbol::from("s"), Symbol::from("idx")],
-            docstring: "Character at byte index as single-character string; empty \
-                        string if out of bounds",
+            docstring: "Unicode scalar value at the scalar-value index as a one-scalar \
+                        string; empty string if out of bounds",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(vec![Type::String, Type::Int], Box::new(Type::String)), Mode::Owned)
@@ -562,7 +552,8 @@ primitive_declarations! {
                 Box::new(Type::adt(ModuleFullPath::from("primitives"), TypeName::from("Vec"), vec![Type::String])),
             ),
             param_names: vec![Symbol::from("s"), Symbol::from("sep")],
-            docstring: "Split string by separator",
+            docstring: "Split string by separator, keeping empty pieces; an empty \
+                        separator yields each Unicode scalar value",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(
@@ -595,7 +586,8 @@ primitive_declarations! {
             name: Symbol::from("replace"),
             ty: Type::Fn(vec![Type::String, Type::String, Type::String], Box::new(Type::String)),
             param_names: vec![Symbol::from("s"), Symbol::from("from"), Symbol::from("to")],
-            docstring: "Replace all occurrences of from with to",
+            docstring: "Replace every occurrence of from with to; an empty from inserts \
+                        to between Unicode scalar values only",
         },
             type_vars: vec![],
             ownership: ownership_facts::uniform_for_type(&Type::Fn(vec![Type::String, Type::String, Type::String], Box::new(Type::String)), Mode::Owned)
@@ -699,9 +691,9 @@ primitive_declarations! {
             name: "vec-get",
             metadata: PrimitiveDef {
     name: Symbol::from("vec-get"),
-    ty: Type::Fn(vec![vec_a(), Type::Int], Box::new(Type::Var(A))),
+    ty: Type::Fn(vec![vec_a(), Type::Int], Box::new(option(Type::Var(A)))),
     param_names: vec![Symbol::from("v"), Symbol::from("idx")],
-    docstring: "Index (bounds-checked; panics on out-of-bounds)",
+    docstring: "Element at index; None if out of bounds",
 },
             type_vars: vec![A],
             ownership: ownership_facts::vec_get()
@@ -710,9 +702,9 @@ primitive_declarations! {
             name: "vec-set",
             metadata: PrimitiveDef {
     name: Symbol::from("vec-set"),
-    ty: Type::Fn(vec![vec_a(), Type::Int, Type::Var(A)], Box::new(vec_a())),
+    ty: Type::Fn(vec![vec_a(), Type::Int, Type::Var(A)], Box::new(option(vec_a()))),
     param_names: vec![Symbol::from("v"), Symbol::from("idx"), Symbol::from("val")],
-    docstring: "Return new Vec with element at index replaced",
+    docstring: "Some new Vec with the element at index replaced; None if out of bounds",
 },
             type_vars: vec![A],
             ownership: ownership_facts::vec_set()

@@ -62,23 +62,27 @@ pub(crate) fn alias_of_zero() -> ModeSummary {
     )
 }
 
+/// `vec-get`: reads the vector; the result is always a fresh `Some` node
+/// holding its own counted reference to the element, or `None` (design §3.2).
 pub(crate) fn vec_get() -> ModeSummary {
     summary(
         vec![Mode::Borrowed, Mode::Copy],
         vec![ParamFlow::Consumed, ParamFlow::Consumed],
-        ResultMode::ProjectionOf(0),
+        ResultMode::Fresh,
     )
 }
 
+/// `vec-set`: the vector and the value flow into a fresh `Some` node or are
+/// consumed on `None`; the result is never the vector itself (design §3.2).
 pub(crate) fn vec_set() -> ModeSummary {
     summary(
         vec![Mode::Owned, Mode::Copy, Mode::Owned],
         vec![
-            ParamFlow::Consumed,
+            ParamFlow::IntoResult,
             ParamFlow::Consumed,
             ParamFlow::IntoResult,
         ],
-        ResultMode::MayAliasOf(0),
+        ResultMode::Fresh,
     )
 }
 

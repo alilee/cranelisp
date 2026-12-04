@@ -1,97 +1,33 @@
-//! Runtime marshalling helpers for Sexp and SList ADT values.
+//! Runtime marshalling of Sexp and SList values: `quote-sexp` and the
+//! harvest-only `sconcat`, which back quasiquote.
 //!
-//! Provides `quote_sexp` and `sconcat` as extern "C" functions callable from
-//! JIT-compiled code. These operate directly on i64 runtime representations
-//! without the compiler's `Sexp` enum.
-//!
-//! Tag constants are imported from `cranelisp_types::marshal` (single source
-//! of truth). See that module for constructor order documentation.
-//!
-//! ## Heap-layout offsets — single source of truth
-//!
-//! The payload base and the RC offset derive from
-//! [`cranelisp_types::HeapHeader`] (`SIZE` / `RC_OFFSET`, whose const rustdoc
-//! +static asserts are the canonical statement) — never local copies (single
-//! source of truth, Principle 7). The ADT field offsets (`FIELD0`/`FIELD1`)
-//! are derived from `HeapHeader::SIZE` plus the local i64 field stride, so the
-//! payload base stays single-sourced and only the stride is local. This is the
-//! pattern `string.rs`/`vec.rs`/`int.rs` already follow; a `HeapHeader` layout
-//! change is now caught here at compile time (the `const _` asserts below)
-//! rather than silently corrupting the raw `read_i64`/`write_i64` accesses.
-//!
-//! Per Decision 43 (see the crate-root `//!` and `bounded-contexts.md` §4a):
-//! these are user-callable primitives (kebab-case JIT names `sconcat` /
-//! `quote-sexp`, registered in the synthetic `primitives` module's symbol
-//! table). The bodies were lifted from the pre-D43 runtime crate.
+//! Tag constants come from `cranelisp_types::marshal`. Every node built or read
+//! here goes through the crate's one ADT node constructor and its readers
+//! (`crate::adt`), on intrinsics' `HeapAdt` layout; this module defines no
+//! heap offset of its own.
 
-use cranelisp_intrinsics::alloc::alloc_with_rc;
 use cranelisp_intrinsics::drop::{consume_sexp, consume_slist};
 use cranelisp_intrinsics::handle::{Borrowed, Owned};
 use cranelisp_intrinsics::heap_string::alloc_string;
-use cranelisp_types::HeapHeader;
 use cranelisp_types::{
     TAG_SCONS, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT, TAG_SEXP_LIST,
     TAG_SEXP_STR, TAG_SEXP_SYM, TAG_SNIL,
 };
 
 use crate::abi_facts::adopt_produced_value;
-
-// Heap-layout offsets (base-pointer convention, Decision 10), single-sourced
-// from `cranelisp_types::HeapHeader` (Principle 7). The payload (first ADT
-// slot, the tag) sits immediately after the header; subsequent i64 fields are
-// strided by `FIELD_STRIDE`.
-const FIELD_STRIDE: usize = core::mem::size_of::<i64>(); // 8
-/// Offset of the ADT payload (tag) — first slot after the heap header.
-const PAYLOAD_OFFSET: usize = HeapHeader::SIZE; // 16
-/// Offset of ADT field 0 (one i64 past the tag).
-const FIELD0_OFFSET: usize = PAYLOAD_OFFSET + FIELD_STRIDE; // 24
-/// Offset of ADT field 1 (two i64s past the tag).
-const FIELD1_OFFSET: usize = PAYLOAD_OFFSET + 2 * FIELD_STRIDE; // 32
-
-// Compile-time assertions mirroring the sibling files — fail the build if the
-// derived offsets ever diverge from the layout these bodies were written for.
-const _: () = assert!(PAYLOAD_OFFSET == 16);
-const _: () = assert!(FIELD0_OFFSET == 24);
-const _: () = assert!(FIELD1_OFFSET == 32);
+use crate::adt::{AdtField, adt_node, child_field, scalar_field, tag_of};
 
 /// Threshold below which values are bare nullary tags, not heap pointers.
 const NULLARY_THRESHOLD: i64 = cranelisp_types::NULLARY_TAG_THRESHOLD as i64;
 
-// ---------------------------------------------------------------------------
-// Heap allocation helpers
-// ---------------------------------------------------------------------------
-
-/// Allocate a 2-slot ADT cell: [tag, field].
-enum StoredField {
-    Scalar(i64),
-    Owned(Owned),
+/// A one-field node holding an owned reference.
+fn wrap(tag: i64, field: Owned) -> Owned {
+    adt_node(tag, [AdtField::Owned(field)])
 }
 
-fn alloc_adt_2(tag: i64, field: StoredField) -> Owned {
-    let payload_size = 16; // tag(8) + field(8)
-    let base = alloc_with_rc(payload_size) as i64;
-    unsafe {
-        write_i64(base, PAYLOAD_OFFSET, tag);
-        match field {
-            StoredField::Scalar(value) => write_i64(base, FIELD0_OFFSET, value),
-            StoredField::Owned(owner) => write_i64(base, FIELD0_OFFSET, owner.into_raw()),
-        }
-    }
-    // SAFETY: both slots are initialized and `base` is a fresh RC=1 ADT.
-    unsafe { adopt_produced_value(base) }
-}
-
-/// Allocate a 3-slot ADT cell: [tag, field0, field1].
-fn alloc_adt_3(tag: i64, field0: Owned, field1: Owned) -> Owned {
-    let payload_size = 24; // tag(8) + field0(8) + field1(8)
-    let base = alloc_with_rc(payload_size) as i64;
-    unsafe {
-        write_i64(base, PAYLOAD_OFFSET, tag);
-        write_i64(base, FIELD0_OFFSET, field0.into_raw());
-        write_i64(base, FIELD1_OFFSET, field1.into_raw());
-    }
-    // SAFETY: all three slots are initialized and `base` is a fresh RC=1 ADT.
-    unsafe { adopt_produced_value(base) }
+/// An `SCons` node of `head` onto `tail`.
+fn scons(head: Owned, tail: Owned) -> Owned {
+    adt_node(TAG_SCONS, [AdtField::Owned(head), AdtField::Owned(tail)])
 }
 
 /// Build a runtime SList from a fixed array of owned values.
@@ -100,7 +36,7 @@ fn build_runtime_list<const N: usize>(items: [Owned; N]) -> Owned {
     // SAFETY: `TAG_SNIL` is the canonical produced nullary list value.
     let mut list = unsafe { adopt_produced_value(TAG_SNIL) };
     for item in items.into_iter().rev() {
-        list = alloc_adt_3(TAG_SCONS, item, list);
+        list = scons(item, list);
     }
     list
 }
@@ -108,25 +44,20 @@ fn build_runtime_list<const N: usize>(items: [Owned; N]) -> Owned {
 /// Read items from a runtime SList (SCons chain) into a Vec.
 ///
 /// # Safety
-/// `ptr` must be a valid SList value (SNil tag or heap pointer to SCons).
+/// `list` must be a valid SList value (SNil tag or a live SCons node).
 unsafe fn read_slist<'a>(mut list: Borrowed<'a>) -> Vec<Borrowed<'a>> {
     let mut result = Vec::new();
-    loop {
-        if list.raw_for_read() < NULLARY_THRESHOLD {
-            break;
-        }
+    while list.raw_for_read() >= NULLARY_THRESHOLD {
         // SAFETY: the loop guard establishes the current node is an SCons;
         // its closed layout carries reference-bearing head and tail fields.
-        let head = unsafe { borrowed_field(list, FIELD0_OFFSET) };
-        // SAFETY: same live SCons parent and closed layout as the head.
-        let tail = unsafe { borrowed_field(list, FIELD1_OFFSET) };
+        let (head, tail) = unsafe { (child_field(list, 0), child_field(list, 1)) };
         result.push(head);
         list = tail;
     }
     result
 }
 
-/// Allocate a runtime string from bytes. Returns the base pointer as i64.
+/// Allocate a runtime string from bytes.
 fn alloc_runtime_string(name: &str) -> Owned {
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
     unsafe { adopt_produced_value(alloc_string(name.as_bytes()) as i64) }
@@ -134,33 +65,7 @@ fn alloc_runtime_string(name: &str) -> Owned {
 
 /// Build a runtime SexpSym with the given name.
 fn make_sexp_sym(name: &str) -> Owned {
-    let s = alloc_runtime_string(name);
-    alloc_adt_2(TAG_SEXP_SYM, StoredField::Owned(s))
-}
-
-// ---------------------------------------------------------------------------
-// Raw memory access
-// ---------------------------------------------------------------------------
-
-unsafe fn read_i64(base: i64, offset: usize) -> i64 {
-    unsafe { *((base as *const u8).add(offset) as *const i64) }
-}
-
-unsafe fn write_i64(base: i64, offset: usize, value: i64) {
-    unsafe { *((base as *mut u8).add(offset) as *mut i64) = value }
-}
-
-/// Project a reference-bearing child through its live parent borrow.
-///
-/// # Safety
-///
-/// `offset` must identify a live reference-bearing field in the parent's
-/// established ADT layout.
-unsafe fn borrowed_field<'a>(parent: Borrowed<'a>, offset: usize) -> Borrowed<'a> {
-    let raw = unsafe { read_i64(parent.raw_for_read(), offset) };
-    // SAFETY: the caller established the field's retained-reference contract;
-    // the return type narrows the raw assertion to the parent lifetime.
-    unsafe { Borrowed::from_abi(raw) }
+    wrap(TAG_SEXP_SYM, alloc_runtime_string(name))
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +141,7 @@ pub(crate) fn sconcat(xs: Owned, ys: Owned) -> Owned {
         for item in items.into_iter().rev() {
             // Inc each item so it survives when the original xs chain is freed.
             let item = shallow_rc_inc(item);
-            acc = alloc_adt_3(TAG_SCONS, item, acc);
+            acc = scons(item, acc);
         }
         acc
     };
@@ -278,70 +183,81 @@ pub(crate) fn quote_sexp(val: Owned) -> Owned {
 /// extern entry and `quote_slist` (which feeds items that are still owned
 /// by the parent SList).
 fn quote_sexp_build(val: Borrowed<'_>) -> Owned {
-    // SAFETY: val is a valid heap pointer to a Sexp ADT cell.
-    let tag = unsafe { read_i64(val.raw_for_read(), PAYLOAD_OFFSET) };
+    // SAFETY: every Sexp constructor carries a field, so `val` is a live node.
+    let tag = unsafe { tag_of(val) };
 
     match tag {
         TAG_SEXP_INT => {
-            let field0 = unsafe { read_i64(val.raw_for_read(), FIELD0_OFFSET) };
+            // SAFETY: this tag's field 0 is a scalar.
+            let field0 = unsafe { scalar_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpInt");
-            let original = alloc_adt_2(TAG_SEXP_INT, StoredField::Scalar(field0));
+            let original = adt_node(TAG_SEXP_INT, [AdtField::Scalar(field0)]);
             let items = build_runtime_list([ctor, original]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
         TAG_SEXP_FLOAT => {
-            let field0 = unsafe { read_i64(val.raw_for_read(), FIELD0_OFFSET) };
+            // SAFETY: this tag's field 0 is a scalar.
+            let field0 = unsafe { scalar_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpFloat");
-            let original = alloc_adt_2(TAG_SEXP_FLOAT, StoredField::Scalar(field0));
+            let original = adt_node(TAG_SEXP_FLOAT, [AdtField::Scalar(field0)]);
             let items = build_runtime_list([ctor, original]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
         TAG_SEXP_BOOL => {
-            let field0 = unsafe { read_i64(val.raw_for_read(), FIELD0_OFFSET) };
+            // SAFETY: this tag's field 0 is a scalar.
+            let field0 = unsafe { scalar_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpBool");
-            let original = alloc_adt_2(TAG_SEXP_BOOL, StoredField::Scalar(field0));
+            let original = adt_node(TAG_SEXP_BOOL, [AdtField::Scalar(field0)]);
             let items = build_runtime_list([ctor, original]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
         TAG_SEXP_STR => {
             // The cloned ADT reuses field0 (a String pointer) — inc it so
             // both the input and the new wrapper own a reference.
             // SAFETY: this tag's field 0 is a retained String reference.
-            let field0 = unsafe { borrowed_field(val, FIELD0_OFFSET) };
+            let field0 = unsafe { child_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpStr");
-            let original = alloc_adt_2(TAG_SEXP_STR, StoredField::Owned(field0.to_owned()));
+            let original = wrap(TAG_SEXP_STR, field0.to_owned());
             let items = build_runtime_list([ctor, original]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
         TAG_SEXP_SYM => {
             // Symbol name (string ptr) -> wrap as SexpStr for the argument.
             // Inc so the new SexpStr owns an independent reference.
             // SAFETY: this tag's field 0 is a retained String reference.
-            let field0 = unsafe { borrowed_field(val, FIELD0_OFFSET) };
+            let field0 = unsafe { child_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpSym");
-            let str_val = alloc_adt_2(TAG_SEXP_STR, StoredField::Owned(field0.to_owned()));
+            let str_val = wrap(TAG_SEXP_STR, field0.to_owned());
             let items = build_runtime_list([ctor, str_val]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
         TAG_SEXP_LIST => {
             // SAFETY: this tag's field 0 is a retained SList reference.
-            let field0 = unsafe { borrowed_field(val, FIELD0_OFFSET) };
+            let field0 = unsafe { child_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpList");
             let quoted_list = quote_slist(field0);
             let items = build_runtime_list([ctor, quoted_list]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
         TAG_SEXP_BRACKET => {
             // SAFETY: this tag's field 0 is a retained SList reference.
-            let field0 = unsafe { borrowed_field(val, FIELD0_OFFSET) };
+            let field0 = unsafe { child_field(val, 0) };
             let ctor = make_sexp_sym("macros/SexpBracket");
             let quoted_list = quote_slist(field0);
             let items = build_runtime_list([ctor, quoted_list]);
-            alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(items))
+            wrap(TAG_SEXP_LIST, items)
         }
-        _ => {
-            let msg = "unknown Sexp tag in quote-sexp";
-            cranelisp_intrinsics::panic::runtime_panic(msg.as_ptr(), msg.len())
+        // Every Sexp value carries one of the closed constructor tags above, so
+        // this arm is a defect, not a language failure: end the process at
+        // once without unwinding (design §2.5). The diagnostic write ignores
+        // its error: `eprintln!` panics, and so unwinds, when stderr fails.
+        unknown => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "cranelisp: defect: quote-sexp read unknown Sexp tag {unknown}"
+            );
+            std::process::abort()
         }
     }
 }
@@ -361,7 +277,7 @@ fn quote_slist(slist: Borrowed<'_>) -> Owned {
     quoted.into_iter().rev().fold(nil, |acc, item| {
         let scons_sym = make_sexp_sym("macros/SCons");
         let list_items = build_runtime_list([scons_sym, item, acc]);
-        alloc_adt_2(TAG_SEXP_LIST, StoredField::Owned(list_items))
+        wrap(TAG_SEXP_LIST, list_items)
     })
 }
 

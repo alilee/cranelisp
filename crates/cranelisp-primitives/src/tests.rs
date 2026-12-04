@@ -7,47 +7,6 @@ fn extern_shims() -> std::collections::HashMap<&'static str, *const u8> {
 }
 
 #[test]
-fn primitives_table_contains_every_user_declaration() {
-    for row in declarations::declarations() {
-        let name = match row {
-            declarations::PrimitiveDecl::UserExtern { name, .. }
-            | declarations::PrimitiveDecl::UserInline { name, .. } => name,
-            declarations::PrimitiveDecl::HarvestExtern { .. } => continue,
-        };
-        assert!(
-            PRIMITIVES_TABLE.get(name).is_some(),
-            "missing entry for {}",
-            name
-        );
-    }
-}
-
-#[test]
-fn primitives_table_contains_vec_query_family() {
-    // All four Vec-query primitives must resolve by name (FIXME 0277 — the
-    // production prelude's stdlib/collections/vec.cl uses vec-get/vec-set/
-    // vec-push/vec-len; only vec-len was previously present).
-    for name in ["vec-get", "vec-set", "vec-push", "vec-len"] {
-        assert!(
-            PRIMITIVES_TABLE.get(name).is_some(),
-            "missing Vec-query primitive {name}"
-        );
-    }
-}
-
-#[test]
-fn primitives_table_is_non_empty_with_expected_minimum() {
-    // ring0 (20) + ring1 (~17) + ring3 (1) + vec-query (4) = ~42.
-    // Hold the floor at 30 to absorb small registry churn without
-    // requiring this test to track an exact count.
-    assert!(
-        PRIMITIVES_TABLE.all_symbols().count() >= 30,
-        "expected at least 30 entries, got {}",
-        PRIMITIVES_TABLE.all_symbols().count(),
-    );
-}
-
-#[test]
 fn every_entry_is_a_callable_target() {
     // The invariant is *callability*, not slot-presence: every entry is a
     // call target, either slot-dispatched (extern) or directly lowered
@@ -135,11 +94,11 @@ fn got_slots_hold_extern_ptrs_for_harvested_shims() {
 }
 
 // -----------------------------------------------------------------------
-// Content harness (deliverable C(a)) — assert the spec contract
-// (`spec/appendix-a-builtins.md` §A.2/§A.3/§A.5) against each inserted
-// table entry. Parity-iterate the `ring{0,1,3}_primitives()` builders
-// (the constructor input) so the harness checks the insert path round-trips
-// builder input → table output, plus an explicit `vec-len` row.
+// Content harness — every user declaration row is present in the real
+// `PRIMITIVES_TABLE` static with the row's scheme, parameter names, callable
+// target and primitive origin; the Vec query rows are also pinned against
+// independently written appendix-A schemes (`spec/appendix-a-builtins.md`
+// §A.3).
 // -----------------------------------------------------------------------
 
 /// Assert one inserted entry against its expected `(ty, param_names)`.
@@ -182,7 +141,6 @@ fn assert_content_row(name: &str, expected_ty: &cranelisp_types::Type, expected_
 
 #[test]
 fn content_harness_declarations_round_trip() {
-    let mut count = 0usize;
     for row in declarations::declarations() {
         let (name, scheme, param_names) = match row {
             declarations::PrimitiveDecl::UserExtern {
@@ -201,9 +159,7 @@ fn content_harness_declarations_round_trip() {
         };
         let params: Vec<&str> = param_names.iter().map(|p| p.as_ref()).collect();
         assert_content_row(name, &scheme.ty, &params);
-        count += 1;
     }
-    assert!(count >= 30, "expected >=30 declaration rows, got {count}");
 }
 
 #[test]
@@ -221,16 +177,26 @@ fn content_harness_vec_query_rows() {
             vec![Type::Var(0)],
         )
     };
-    // vec-get :: forall a. (Fn [(Vec a) Int] a)
+    let option = |ty| {
+        Type::adt(
+            ModuleFullPath::from("primitives"),
+            TypeName::from("Option"),
+            vec![ty],
+        )
+    };
+    // vec-get :: forall a. (Fn [(Vec a) Int] (Option a))
     assert_content_row(
         "vec-get",
-        &Type::Fn(vec![vec_a(), Type::Int], Box::new(Type::Var(0))),
+        &Type::Fn(vec![vec_a(), Type::Int], Box::new(option(Type::Var(0)))),
         &["v", "idx"],
     );
-    // vec-set :: forall a. (Fn [(Vec a) Int a] (Vec a))
+    // vec-set :: forall a. (Fn [(Vec a) Int a] (Option (Vec a)))
     assert_content_row(
         "vec-set",
-        &Type::Fn(vec![vec_a(), Type::Int, Type::Var(0)], Box::new(vec_a())),
+        &Type::Fn(
+            vec![vec_a(), Type::Int, Type::Var(0)],
+            Box::new(option(vec_a())),
+        ),
         &["v", "idx", "val"],
     );
     // vec-push :: forall a. (Fn [(Vec a) a] (Vec a))
@@ -298,31 +264,42 @@ fn behavioural_ring0_int_arithmetic() {
     assert_eq!(call_i64_i64("add-i64", 2, 3), 5);
     assert_eq!(call_i64_i64("sub-i64", 7, 4), 3);
     assert_eq!(call_i64_i64("mul-i64", 6, 7), 42);
-    // div-i64: only the non-zero happy path here; the zero-divisor path
-    // raises and ends the process, so it is e2e evidence.
-    assert_eq!(call_i64_i64("div-i64", 6, 2), 3);
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-10: checked-quot's GOT slot reaches the generated wrapper.
+// spec: spec/12-runtime.md §12.7.3 — div-i64's GOT slot reaches the generated
+// wrapper, whose raw result is an `Option Int`: the nullary `None` for a zero
+// divisor and for `Int.MIN / -1`, otherwise a `Some` node holding the quotient.
 #[test]
-fn behavioural_checked_quot_through_got_slot() {
-    assert_eq!(
-        call_i64_i64("checked-quot", 1, 0),
-        0,
-        "zero divisor is None"
-    );
-    assert_eq!(
-        call_i64_i64("checked-quot", i64::MIN, -1),
-        0,
-        "MIN / -1 is None"
-    );
-    let some = call_i64_i64("checked-quot", 7, -2);
-    assert_ne!(some, 0, "7 / -2 is Some");
-    // SAFETY: a non-zero result is a fresh RC=1 Some node owned here.
-    let quotient =
-        unsafe { *((some as *const u8).add(cranelisp_types::HeapHeader::SIZE + 8) as *const i64) };
-    assert_eq!(quotient, -3);
-    cranelisp_intrinsics::rc::consume_shallow(crate::abi_facts::test_owned(some));
+fn behavioural_div_i64_through_got_slot() {
+    use cranelisp_intrinsics::alloc::HeapAdt;
+    assert_eq!(call_i64_i64("div-i64", 1, 0), 0, "zero divisor is None");
+    assert_eq!(call_i64_i64("div-i64", i64::MIN, -1), 0, "MIN / -1 is None");
+    for (a, b, quotient) in [(7, -2, -3), (6, 2, 3), (i64::MIN, 1, i64::MIN)] {
+        let some = call_i64_i64("div-i64", a, b);
+        assert!(
+            some >= cranelisp_types::NULLARY_TAG_THRESHOLD as i64,
+            "{a} / {b} is a Some node, got {some}"
+        );
+        // SAFETY: an above-threshold result is a fresh RC=1 Some node owned
+        // here until the release below.
+        let (tag, field) = unsafe {
+            let base = some as *const u8;
+            (
+                *(base.add(HeapAdt::TAG_OFFSET as usize) as *const i64),
+                *(base.add(HeapAdt::field_offset(0) as usize) as *const i64),
+            )
+        };
+        assert_eq!((tag, field), (1, quotient), "{a} / {b}");
+        cranelisp_intrinsics::rc::consume_shallow(crate::abi_facts::test_owned(some));
+    }
+}
+
+// spec: spec/appendix-a-builtins.md §A.2 — div-i64 is the sole integer-division
+// primitive (S126-Q2): `checked-quot` is not declared, mounted or harvested.
+#[test]
+fn checked_quot_is_not_a_primitive() {
+    assert!(PRIMITIVES_TABLE.get("checked-quot").is_none());
+    assert!(!extern_shims().contains_key("checked-quot"));
 }
 
 #[test]
@@ -597,7 +574,7 @@ fn every_heap_param_primitive_carries_a_declared_summary() {
 // table for each fact class.
 #[test]
 fn built_table_entries_carry_the_expected_declared_facts() {
-    use cranelisp_types::{Mode, ResultMode};
+    use cranelisp_types::{Mode, ParamFlow, ResultMode};
 
     // Scalar op — all-Copy / Fresh.
     let add = PRIMITIVES_TABLE
@@ -645,14 +622,50 @@ fn built_table_entries_carry_the_expected_declared_facts() {
         .unwrap();
     assert_eq!(ident.result, ResultMode::AliasOf(0));
 
-    // Inline vec family — projection.
+    // Robust rows (design §3.2) — every result is an allocated node or the
+    // canonical `None`, never a parameter or a view of one.
+    let div = PRIMITIVES_TABLE
+        .get("div-i64")
+        .unwrap()
+        .mode_summary()
+        .unwrap();
+    assert_eq!(div.param_modes, vec![Mode::Copy, Mode::Copy]);
+    assert_eq!(div.result, ResultMode::Fresh);
+
     let vget = PRIMITIVES_TABLE
         .get("vec-get")
         .unwrap()
         .mode_summary()
         .unwrap();
     assert_eq!(vget.param_modes, vec![Mode::Borrowed, Mode::Copy]);
-    assert_eq!(vget.result, ResultMode::ProjectionOf(0));
+    assert_eq!(
+        vget.param_flow,
+        vec![ParamFlow::Consumed, ParamFlow::Consumed]
+    );
+    assert_eq!(vget.result, ResultMode::Fresh);
+
+    let vset = PRIMITIVES_TABLE
+        .get("vec-set")
+        .unwrap()
+        .mode_summary()
+        .unwrap();
+    assert_eq!(vset.param_modes, vec![Mode::Owned, Mode::Copy, Mode::Owned]);
+    assert_eq!(
+        vset.param_flow,
+        vec![
+            ParamFlow::IntoResult,
+            ParamFlow::Consumed,
+            ParamFlow::IntoResult
+        ]
+    );
+    assert_eq!(vset.result, ResultMode::Fresh);
+
+    let vpush = PRIMITIVES_TABLE
+        .get("vec-push")
+        .unwrap()
+        .mode_summary()
+        .unwrap();
+    assert_eq!(vpush.result, ResultMode::MayAliasOf(0));
 
     let vlen = PRIMITIVES_TABLE
         .get("vec-len")

@@ -7,14 +7,20 @@
 //!
 //! ## Heap representation boundaries
 //!
-//! These bodies physically live here. They read heap-layout offsets from
-//! `cranelisp-intrinsics`' blessed public layout ABI — never local copies
-//! (single source of truth, Principle 7): string offsets from
-//! [`cranelisp_intrinsics::heap_string::HeapString::LEN_OFFSET`] and
-//! [`HeapString::DATA_OFFSET`] (whose const rustdoc is the canonical
-//! statement). `split`/`join` do not know the Vec representation: they cross
-//! through the purpose-specific owned-construction and scoped-read operations
-//! in [`cranelisp_intrinsics::vec_runtime`].
+//! These bodies hold String semantics, not the String or Vec layout. Every
+//! String read goes through
+//! [`cranelisp_intrinsics::heap_string::read_string_as_str`], whose text lives
+//! as long as the borrow that reached it; lengths and bytes come from that
+//! text. `split`/`join` cross through the owned-construction and scoped-read
+//! operations in [`cranelisp_intrinsics::vec_runtime`].
+//!
+//! ## Unicode text
+//!
+//! A `String` is Unicode text whose unit is the scalar value (spec §3.1).
+//! Bodies that count or take a position walk the UTF-8 text forward through
+//! the one index step, `advance_scalars`, and slice only at boundaries it
+//! returns, so no body cuts a scalar. Matching bodies compare encodings, which
+//! for valid UTF-8 match only at scalar boundaries.
 //!
 //! ## Consuming convention (Decision 24)
 //!
@@ -24,58 +30,12 @@
 //! (`rc::consume_shallow`, `drop::consume_*`) or, in `string-identity`, moved
 //! into the result (design `design/primitives/primitives.md` §2.4).
 
-use cranelisp_intrinsics::handle::{Borrowed, Owned};
-use cranelisp_intrinsics::heap_string::{HeapString, alloc_string};
+use cranelisp_intrinsics::handle::Owned;
+use cranelisp_intrinsics::heap_string::{alloc_string, read_string_as_str};
 use cranelisp_intrinsics::vec_runtime::{vec_strings_from_owned, with_vec_strings};
-use cranelisp_intrinsics::{alloc, drop as drop_glue, rc};
+use cranelisp_intrinsics::{drop as drop_glue, rc};
 
 use crate::abi_facts::adopt_produced_value;
-
-// ---------------------------------------------------------------------------
-// Internal helpers — duplicate of intrinsics::heap_string's private helpers,
-// scoped to this module so the user-callable fns are self-contained.
-// ---------------------------------------------------------------------------
-
-/// Read string bytes from a base pointer. Returns (byte_ptr, byte_len).
-///
-/// # Safety
-///
-/// `base` must point to a valid `HeapString` allocation.
-unsafe fn read_string_parts<'a>(string: Borrowed<'a>) -> (&'a [u8], usize) {
-    let base = string.raw_for_read() as *const u8;
-    let len = unsafe { *(base.add(HeapString::LEN_OFFSET as usize) as *const i64) } as usize;
-    let bytes = if len > 0 {
-        unsafe { std::slice::from_raw_parts(base.add(HeapString::DATA_OFFSET), len) }
-    } else {
-        &[]
-    };
-    (bytes, len)
-}
-
-/// Read a string from a base pointer as a `&str`.
-///
-/// # Safety
-///
-/// `base` must point to a valid `HeapString` with valid UTF-8 content.
-unsafe fn read_str<'a>(string: Borrowed<'a>) -> &'a str {
-    let (bytes, _) = unsafe { read_string_parts(string) };
-    // SAFETY: all strings are created from valid UTF-8 sources.
-    unsafe { std::str::from_utf8_unchecked(bytes) }
-}
-
-/// Read one element whose lifetime is scoped by `with_vec_strings`' callback.
-unsafe fn read_scoped_vec_string<'a>(raw: i64) -> &'a str {
-    let base = raw as *const u8;
-    let len = unsafe { *(base.add(HeapString::LEN_OFFSET as usize) as *const i64) } as usize;
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(base.add(HeapString::DATA_OFFSET), len) }
-    };
-    // SAFETY: runtime Strings contain valid UTF-8 and the callback keeps this
-    // element live for the returned borrow's complete use.
-    unsafe { std::str::from_utf8_unchecked(bytes) }
-}
 
 // ---------------------------------------------------------------------------
 // Extern C interface — user-callable string primitives.
@@ -85,9 +45,10 @@ unsafe fn read_scoped_vec_string<'a>(raw: i64) -> &'a str {
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn str_concat(a: Owned, b: Owned) -> Owned {
-    // SAFETY: a and b are valid HeapString base pointers from JIT code.
-    let a_str = unsafe { read_str(a.as_borrowed()) };
-    let b_str = unsafe { read_str(b.as_borrowed()) };
+    // SAFETY: `a` owns a live String.
+    let a_str = unsafe { read_string_as_str(a.as_borrowed()) };
+    // SAFETY: `b` owns a live String.
+    let b_str = unsafe { read_string_as_str(b.as_borrowed()) };
 
     let combined = format!("{a_str}{b_str}");
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
@@ -97,41 +58,46 @@ pub(crate) fn str_concat(a: Owned, b: Owned) -> Owned {
     result
 }
 
-/// String equality (byte-wise). Returns 1 (true) or 0 (false).
+/// String equality over scalar sequences, with no normalisation. Returns 1
+/// (true) or 0 (false). Comparing the UTF-8 encodings is exactly that.
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn str_eq(a: Owned, b: Owned) -> i64 {
-    let a_str = unsafe { read_str(a.as_borrowed()) };
-    let b_str = unsafe { read_str(b.as_borrowed()) };
+    // SAFETY: `a` owns a live String.
+    let a_str = unsafe { read_string_as_str(a.as_borrowed()) };
+    // SAFETY: `b` owns a live String.
+    let b_str = unsafe { read_string_as_str(b.as_borrowed()) };
     let result = if a_str == b_str { 1 } else { 0 };
     rc::consume_shallow(a);
     rc::consume_shallow(b);
     result
 }
 
-/// String inequality (byte-wise) — logical negation of `str-eq`.
+/// String inequality — logical negation of `str-eq`.
 /// Returns 1 (true) when the strings differ, 0 (false) when equal.
 /// This is the `Eq.!=` String dispatch target (`spec/07-traits.md §7.7.2`),
 /// the not-equal counterpart of `str-eq` exactly as `neq-i64` is to `eq-i64`.
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn neq_string(a: Owned, b: Owned) -> i64 {
-    let a_str = unsafe { read_str(a.as_borrowed()) };
-    let b_str = unsafe { read_str(b.as_borrowed()) };
+    // SAFETY: `a` owns a live String.
+    let a_str = unsafe { read_string_as_str(a.as_borrowed()) };
+    // SAFETY: `b` owns a live String.
+    let b_str = unsafe { read_string_as_str(b.as_borrowed()) };
     let result = if a_str != b_str { 1 } else { 0 };
     rc::consume_shallow(a);
     rc::consume_shallow(b);
     result
 }
 
-/// String length in bytes.
+/// The number of Unicode scalar values.
 ///
 /// Decision 24: consuming convention — dec the heap arg.
 pub(crate) fn str_len(s: Owned) -> i64 {
-    // SAFETY: `s` is a valid HeapString base pointer.
-    let len = unsafe {
-        *((s.raw_for_read() as *const u8).add(HeapString::LEN_OFFSET as usize) as *const i64)
-    };
+    // SAFETY: `s` owns a live String.
+    let len = unsafe { read_string_as_str(s.as_borrowed()) }
+        .chars()
+        .count() as i64;
     rc::consume_shallow(s);
     len
 }
@@ -142,65 +108,78 @@ pub(crate) fn string_identity(s: Owned) -> Owned {
     s
 }
 
-/// Extract a substring from `start` (inclusive) to `end` (exclusive), clamping
-/// out-of-bounds indices. Returns a new heap string (rc=1).
+/// `(substring s from n)`: the scalars at positions `[from, from + n)` that lie
+/// within the string, as a new String; `""` when there are none.
+///
+/// Neither `from + n` nor `-from` is formed: for a negative `from` the
+/// positions before the string use up part of `n`, and `n + from` has
+/// operands of opposite sign.
 ///
 /// Decision 24: consuming convention — dec the heap arg.
-pub(crate) fn str_substring(s: Owned, start: i64, end: i64) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let len = src.len() as i64;
-    let start = start.clamp(0, len) as usize;
-    let end = end.clamp(0, len) as usize;
-    let end = end.max(start);
-    let slice = &src[start..end];
+pub(crate) fn str_substring(s: Owned, from: i64, n: i64) -> Owned {
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    let range = if n <= 0 {
+        0..0
+    } else if from >= 0 {
+        let start = advance_scalars(src, 0, from);
+        start..advance_scalars(src, start, n)
+    } else {
+        0..advance_scalars(src, 0, n + from)
+    };
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
-    let result = unsafe { adopt_produced_value(alloc_string(slice.as_bytes()) as i64) };
+    let result = unsafe { adopt_produced_value(alloc_string(src[range].as_bytes()) as i64) };
     rc::consume_shallow(s);
     result
 }
 
-/// Return the character at byte index `idx` as a single-character string.
-/// Returns an empty string if `idx` is out of bounds.
+/// The scalar at index `idx` as a one-scalar String; `""` when `idx` is
+/// negative or at or past the length.
 ///
 /// Decision 24: consuming convention — dec the heap arg.
 pub(crate) fn str_char_at(s: Owned, idx: i64) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let idx = idx as usize;
-    let raw = match src.get(idx..) {
-        Some(rest) => match rest.chars().next() {
-            Some(ch) => {
-                let mut buf = [0u8; 4];
-                let encoded = ch.encode_utf8(&mut buf);
-                alloc_string(encoded.as_bytes()) as i64
-            }
-            None => alloc_string(b"") as i64,
-        },
-        None => alloc_string(b"") as i64,
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    let scalar = if idx < 0 {
+        ""
+    } else {
+        let start = advance_scalars(src, 0, idx);
+        &src[start..advance_scalars(src, start, 1)]
     };
-    // SAFETY: every match arm returned one fully initialized fresh RC=1 String.
-    let result = unsafe { adopt_produced_value(raw) };
+    // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
+    let result = unsafe { adopt_produced_value(alloc_string(scalar.as_bytes()) as i64) };
     rc::consume_shallow(s);
     result
 }
 
-/// Split a string by a separator. Returns a Vec of heap strings.
+/// Split a string by a separator into a Vec of new Strings. A non-empty
+/// separator keeps every piece, including empty ones at either end and
+/// between adjacent separators. An empty separator yields the scalars only,
+/// one String each, so `""` splits to `[]`; Rust's `str::split("")` would add
+/// an empty piece at each end.
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn str_split(s: Owned, sep: Owned) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let sep_str = unsafe { read_str(sep.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    // SAFETY: `sep` owns a live String.
+    let sep_str = unsafe { read_string_as_str(sep.as_borrowed()) };
 
-    let elements = src
-        .split(sep_str)
+    let pieces: Vec<&str> = if sep_str.is_empty() {
+        scalars(src).collect()
+    } else {
+        src.split(sep_str).collect()
+    };
+    let elements = pieces
+        .into_iter()
         .map(|part| {
             // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
             unsafe { adopt_produced_value(alloc_string(part.as_bytes()) as i64) }
         })
         .collect::<Vec<_>>();
 
-    // SAFETY: every element is a fresh HeapString owned reference. Ownership
-    // of each reference transfers exactly once into the returned Vec.
-    let vec_base = vec_strings_from_owned_handles(elements);
+    // SAFETY: every element is the one owned reference to a fresh String.
+    let vec_base = unsafe { vec_strings_from_owned(elements) };
 
     rc::consume_shallow(s);
     rc::consume_shallow(sep);
@@ -212,25 +191,24 @@ pub(crate) fn str_split(s: Owned, sep: Owned) -> Owned {
 /// Decision 24: consumes the separator and the Vec-of-Strings (elements, Vec
 /// header and data buffer) once each, after the result is allocated.
 pub(crate) fn str_join(sep: Owned, vec: Owned) -> Owned {
-    let sep_str = unsafe { read_str(sep.as_borrowed()) };
+    // SAFETY: `sep` owns a live String.
+    let sep_str = unsafe { read_string_as_str(sep.as_borrowed()) };
 
-    // SAFETY: `vec` is a live, immutable Vec-of-String for the duration of
-    // the callback. The callback borrows element bases only; it performs no
-    // retain, release, or ownership transfer for individual elements.
+    // SAFETY: `vec` owns a live Vec-of-String, which nothing mutates during
+    // the callback.
     let joined = unsafe {
-        with_vec_strings(vec.raw_for_read(), |elements| {
+        with_vec_strings(vec.as_borrowed(), |elements| {
             let parts = elements
                 .iter()
-                .map(|element| {
-                    // SAFETY: `with_vec_strings` keeps each element live for this callback.
-                    read_scoped_vec_string(*element)
+                .map(|&element| {
+                    // SAFETY: each element borrows a live String of the Vec.
+                    read_string_as_str(element)
                 })
                 .collect::<Vec<_>>();
             parts.join(sep_str)
         })
     };
-    // The callback has returned, so the unsafe Vec-element slice borrow has
-    // ended before this unrelated runtime allocation begins.
+    // The element borrows ended with the callback, before this allocation.
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
     let result = unsafe { adopt_produced_value(alloc_string(joined.as_bytes()) as i64) };
 
@@ -240,14 +218,24 @@ pub(crate) fn str_join(sep: Owned, vec: Owned) -> Owned {
     result
 }
 
-/// Replace all occurrences of `from` with `to` in `s`. Returns a new string.
+/// `(replace s from to)`, defined as `(join to (split s from))`, as a new
+/// String. An empty `from` inserts `to` between scalars only; Rust's
+/// `str::replace("", …)` would also insert at both ends.
 ///
 /// Decision 24: consuming convention — dec all three heap args.
 pub(crate) fn str_replace(s: Owned, from: Owned, to: Owned) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let from_str = unsafe { read_str(from.as_borrowed()) };
-    let to_str = unsafe { read_str(to.as_borrowed()) };
-    let raw = alloc_string(src.replace(from_str, to_str).as_bytes()) as i64;
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    // SAFETY: `from` owns a live String.
+    let from_str = unsafe { read_string_as_str(from.as_borrowed()) };
+    // SAFETY: `to` owns a live String.
+    let to_str = unsafe { read_string_as_str(to.as_borrowed()) };
+    let replaced = if from_str.is_empty() {
+        scalars(src).collect::<Vec<_>>().join(to_str)
+    } else {
+        src.replace(from_str, to_str)
+    };
+    let raw = alloc_string(replaced.as_bytes()) as i64;
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
     let result = unsafe { adopt_produced_value(raw) };
     rc::consume_shallow(s);
@@ -260,7 +248,8 @@ pub(crate) fn str_replace(s: Owned, from: Owned, to: Owned) -> Owned {
 ///
 /// Decision 24: consuming convention — dec the heap arg.
 pub(crate) fn str_trim(s: Owned) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
     let result = unsafe { adopt_produced_value(alloc_string(src.trim().as_bytes()) as i64) };
     rc::consume_shallow(s);
@@ -271,8 +260,10 @@ pub(crate) fn str_trim(s: Owned) -> Owned {
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn str_starts_with(s: Owned, prefix: Owned) -> i64 {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let prefix_str = unsafe { read_str(prefix.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    // SAFETY: `prefix` owns a live String.
+    let prefix_str = unsafe { read_string_as_str(prefix.as_borrowed()) };
     let result = if src.starts_with(prefix_str) { 1 } else { 0 };
     rc::consume_shallow(s);
     rc::consume_shallow(prefix);
@@ -283,8 +274,10 @@ pub(crate) fn str_starts_with(s: Owned, prefix: Owned) -> i64 {
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn str_ends_with(s: Owned, suffix: Owned) -> i64 {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let suffix_str = unsafe { read_str(suffix.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    // SAFETY: `suffix` owns a live String.
+    let suffix_str = unsafe { read_string_as_str(suffix.as_borrowed()) };
     let result = if src.ends_with(suffix_str) { 1 } else { 0 };
     rc::consume_shallow(s);
     rc::consume_shallow(suffix);
@@ -295,8 +288,10 @@ pub(crate) fn str_ends_with(s: Owned, suffix: Owned) -> i64 {
 ///
 /// Decision 24: consuming convention — dec both heap args.
 pub(crate) fn str_contains(s: Owned, needle: Owned) -> i64 {
-    let src = unsafe { read_str(s.as_borrowed()) };
-    let needle_str = unsafe { read_str(needle.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
+    // SAFETY: `needle` owns a live String.
+    let needle_str = unsafe { read_string_as_str(needle.as_borrowed()) };
     let result = if src.contains(needle_str) { 1 } else { 0 };
     rc::consume_shallow(s);
     rc::consume_shallow(needle);
@@ -307,7 +302,8 @@ pub(crate) fn str_contains(s: Owned, needle: Owned) -> i64 {
 ///
 /// Decision 24: consuming convention — dec the heap arg.
 pub(crate) fn str_to_upper(s: Owned) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
     let result =
         unsafe { adopt_produced_value(alloc_string(src.to_uppercase().as_bytes()) as i64) };
@@ -319,7 +315,8 @@ pub(crate) fn str_to_upper(s: Owned) -> Owned {
 ///
 /// Decision 24: consuming convention — dec the heap arg.
 pub(crate) fn str_to_lower(s: Owned) -> Owned {
-    let src = unsafe { read_str(s.as_borrowed()) };
+    // SAFETY: `s` owns a live String.
+    let src = unsafe { read_string_as_str(s.as_borrowed()) };
     // SAFETY: `alloc_string` returned a fully initialized fresh RC=1 String.
     let result =
         unsafe { adopt_produced_value(alloc_string(src.to_lowercase().as_bytes()) as i64) };
@@ -327,24 +324,25 @@ pub(crate) fn str_to_lower(s: Owned) -> Owned {
     result
 }
 
-/// Transfer fresh String children into the existing guarded raw Vec receiver.
-fn vec_strings_from_owned_handles(elements: Vec<Owned>) -> Owned {
-    let mut raw_elements = Vec::with_capacity(elements.len());
-    for element in elements {
-        raw_elements.push(element.into_raw());
-    }
-    // SAFETY: capacity was prepared before any child transfer. From function
-    // entry the receiver guards every raw child through Vec construction.
-    let raw_vec = unsafe { vec_strings_from_owned(raw_elements) };
-    // SAFETY: the receiver returned one completed fresh RC=1 Vec.
-    unsafe { adopt_produced_value(raw_vec) }
+/// Each Unicode scalar value of `text` as its own slice.
+fn scalars(text: &str) -> impl Iterator<Item = &str> {
+    text.char_indices()
+        .map(|(start, scalar)| &text[start..start + scalar.len_utf8()])
 }
 
-// Suppress unused-import warning when `alloc` is only referenced via test
-// modules below.
-#[allow(dead_code)]
-fn _force_alloc_dep() {
-    let _ = alloc::alloc_count;
+/// The byte boundary `count` Unicode scalar values after the boundary `from`
+/// in `text`, stopping at the end of the text. A count of zero or less
+/// advances nothing; the count is never converted while negative, so the
+/// `Int` extremes need no special case (design §2.6).
+fn advance_scalars(text: &str, from: usize, count: i64) -> usize {
+    if count <= 0 {
+        return from;
+    }
+    let rest = &text[from..];
+    match rest.char_indices().nth(count as usize) {
+        Some((offset, _)) => from + offset,
+        None => text.len(),
+    }
 }
 
 #[cfg(test)]

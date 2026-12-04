@@ -10,18 +10,20 @@ fn consume_sexp(raw: i64) {
 
 fn alloc_adt_2(tag: i64, field: i64) -> i64 {
     let field = if matches!(tag, TAG_SEXP_INT | TAG_SEXP_FLOAT | TAG_SEXP_BOOL) {
-        StoredField::Scalar(field)
+        AdtField::Scalar(field)
     } else {
-        StoredField::Owned(crate::abi_facts::test_owned(field))
+        AdtField::Owned(crate::abi_facts::test_owned(field))
     };
-    super::alloc_adt_2(tag, field).into_raw()
+    adt_node(tag, [field]).into_raw()
 }
 
 fn alloc_adt_3(tag: i64, field0: i64, field1: i64) -> i64 {
-    super::alloc_adt_3(
+    adt_node(
         tag,
-        crate::abi_facts::test_owned(field0),
-        crate::abi_facts::test_owned(field1),
+        [
+            AdtField::Owned(crate::abi_facts::test_owned(field0)),
+            AdtField::Owned(crate::abi_facts::test_owned(field1)),
+        ],
     )
     .into_raw()
 }
@@ -34,7 +36,7 @@ fn build_runtime_list(items: &[i64]) -> i64 {
 }
 
 unsafe fn read_slist(raw: i64) -> Vec<i64> {
-    unsafe { super::read_slist(crate::abi_facts::test_borrowed(raw)) }
+    unsafe { super::read_slist(crate::abi_facts::test_borrowed(&raw)) }
         .into_iter()
         .map(|item| item.raw_for_read())
         .collect()
@@ -45,7 +47,7 @@ fn make_sexp_sym(name: &str) -> i64 {
 }
 
 fn shallow_rc_inc(raw: i64) {
-    let _ = super::shallow_rc_inc(crate::abi_facts::test_borrowed(raw)).into_raw();
+    let _ = super::shallow_rc_inc(crate::abi_facts::test_borrowed(&raw)).into_raw();
 }
 
 fn sconcat(xs: i64, ys: i64) -> i64 {
@@ -60,33 +62,61 @@ fn quote_sexp(raw: i64) -> i64 {
     super::quote_sexp(crate::abi_facts::test_owned(raw)).into_raw()
 }
 
-use cranelisp_intrinsics::alloc::{alloc_count, dealloc_count};
+use cranelisp_intrinsics::alloc::{HeapAdt, alloc_count, dealloc_count};
+use cranelisp_types::HeapHeader;
 
-// spec: bounded-contexts.md §4a — heap-layout offsets single-sourced from
-// HeapHeader (Principle 7). Guards the HIGH-1 remediation (audit
-// 2026-06-14): the derived offsets MUST equal the canonical layout and the
-// RC offset MUST equal HeapHeader::RC_OFFSET. A future HeapHeader change
-// that shifts these breaks this test (and the `const _` asserts) rather
-// than silently corrupting the raw heap reads/writes.
+/// Word `offset` of a live heap allocation.
+///
+/// # Safety
+///
+/// `base` must be a live allocation whose extent covers `offset`.
+unsafe fn read_i64(base: i64, offset: usize) -> i64 {
+    unsafe { *((base as *const u8).add(offset) as *const i64) }
+}
+
+// spec: design/primitives/primitives.md §5 — the nodes marshal builds (an
+// SList of a SexpSym and a SexpInt) read back at intrinsics' `HeapAdt`
+// offsets, each sized for its field count.
 #[test]
-fn heap_offsets_derive_from_heap_header() {
-    // Payload base is the header size; fields are i64-strided past it.
-    assert_eq!(PAYLOAD_OFFSET, HeapHeader::SIZE);
-    assert_eq!(
-        FIELD0_OFFSET,
-        HeapHeader::SIZE + core::mem::size_of::<i64>()
-    );
-    assert_eq!(
-        FIELD1_OFFSET,
-        HeapHeader::SIZE + 2 * core::mem::size_of::<i64>()
-    );
-    // Behaviour-preserving: identical to the pre-remediation literals.
-    assert_eq!(PAYLOAD_OFFSET, 16);
-    assert_eq!(FIELD0_OFFSET, 24);
-    assert_eq!(FIELD1_OFFSET, 32);
-    // shallow_rc_inc writes the RC field at HeapHeader::RC_OFFSET (was a
-    // magic `.add(8)`); pin it to the canonical RC location.
-    assert_eq!(HeapHeader::RC_OFFSET as usize, 8);
+fn marshal_nodes_read_back_at_heap_adt_offsets() {
+    /// # Safety
+    /// `raw` must be a live heap node whose extent covers `offset`.
+    unsafe fn word(raw: i64, offset: i32) -> i64 {
+        unsafe { read_i64(raw, offset as usize) }
+    }
+
+    let sym = super::make_sexp_sym("name");
+    let int = alloc_adt_2(TAG_SEXP_INT, 7);
+    let sym_raw = sym.raw_for_read();
+    let list = super::build_runtime_list([sym, crate::abi_facts::test_owned(int)]);
+    let first = list.raw_for_read();
+    // SAFETY: `list` owns the whole chain until the release below.
+    unsafe {
+        assert_eq!(word(first, HeapAdt::TAG_OFFSET), TAG_SCONS);
+        assert_eq!(
+            word(first, HeapHeader::ALLOC_SIZE_OFFSET) as usize,
+            HeapHeader::SIZE + HeapAdt::payload_size(2)
+        );
+        assert_eq!(word(first, HeapAdt::field_offset(0)), sym_raw);
+        assert_eq!(word(sym_raw, HeapAdt::TAG_OFFSET), TAG_SEXP_SYM);
+        assert_eq!(
+            word(sym_raw, HeapHeader::ALLOC_SIZE_OFFSET) as usize,
+            HeapHeader::SIZE + HeapAdt::payload_size(1)
+        );
+        let name = word(sym_raw, HeapAdt::field_offset(0));
+        assert_eq!(
+            cranelisp_intrinsics::heap_string::read_string_as_str(crate::abi_facts::test_borrowed(
+                &name
+            )),
+            "name"
+        );
+        let second = word(first, HeapAdt::field_offset(1));
+        assert_eq!(word(second, HeapAdt::TAG_OFFSET), TAG_SCONS);
+        assert_eq!(word(second, HeapAdt::field_offset(0)), int);
+        assert_eq!(word(int, HeapAdt::field_offset(0)), 7);
+        assert_eq!(word(second, HeapAdt::field_offset(1)), TAG_SNIL);
+    }
+    cranelisp_intrinsics::drop::consume_slist(list);
 }
 
 // spec: design/arch/AGENTS.md Decision 24 — shallow_rc_inc increments the
@@ -283,13 +313,13 @@ unsafe fn nodes_and_elements(mut ptr: i64) -> (Vec<i64>, Vec<i64>) {
         nodes.push(ptr);
         // SAFETY: the caller guarantees `ptr` is a live three-slot SCons base,
         // so both field offsets are inside its payload.
-        let head = unsafe { read_i64(ptr, FIELD0_OFFSET) };
+        let head = unsafe { read_i64(ptr, HeapAdt::field_offset(0) as usize) };
         if head >= NULLARY_THRESHOLD {
             elements.push(head);
         }
-        // SAFETY: as above — `FIELD1_OFFSET` is the same node's tail cell, and
-        // the caller's contract extends to the chain it points at.
-        ptr = unsafe { read_i64(ptr, FIELD1_OFFSET) };
+        // SAFETY: as above — field 1 is the same node's tail cell, and the
+        // caller's contract extends to the chain it points at.
+        ptr = unsafe { read_i64(ptr, HeapAdt::field_offset(1) as usize) };
     }
     (nodes, elements)
 }
@@ -820,5 +850,83 @@ fn re1_marshal_has_no_size_scaling_embed_inc() {
         !src.contains("deep_rc_inc"),
         "`deep_rc_inc_slist` was deleted at S118 W2b (RE-1); a successor by \
          any name re-introduces the class"
+    );
+}
+
+/// Child body for `quote_sexp_unknown_tag_aborts_without_unwinding`: quotes a
+/// node carrying no Sexp constructor tag. It acts only when its parent sets
+/// the marker, so an ordinary run passes without quoting.
+#[test]
+fn quote_sexp_unknown_tag_child() {
+    if std::env::var_os("CRANELISP_PRIMITIVES_DEFECT_CHILD").is_none() {
+        return;
+    }
+    let not_a_sexp = adt_node(99, [AdtField::Scalar(0)]);
+    let _ = super::quote_sexp(not_a_sexp);
+}
+
+/// Spawn `quote_sexp_unknown_tag_child` in a fresh process, with stderr either
+/// piped (captured) or redirected to `/dev/full` (every write fails).
+#[cfg(unix)]
+fn run_unknown_tag_child(stderr_to_dev_full: bool) -> std::process::Output {
+    let exe = std::env::current_exe().expect("current_exe for the defect child");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.env_clear();
+    if let Some(p) = std::env::var_os("LD_LIBRARY_PATH") {
+        cmd.env("LD_LIBRARY_PATH", p);
+    }
+    cmd.env("CRANELISP_PRIMITIVES_DEFECT_CHILD", "1");
+    cmd.args([
+        &tally_child_path("quote_sexp_unknown_tag_child"),
+        "--exact",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    if stderr_to_dev_full {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        cmd.stderr(full);
+    }
+    cmd.output().expect("spawn the defect child")
+}
+
+// spec: design/primitives/primitives.md §2.5 — the unknown-tag arm is a defect:
+// it ends the process on the abort path, naming the tag, and does not unwind
+// (an unwinding panic would be caught by libtest and exit with status 101).
+#[cfg(unix)]
+#[test]
+fn quote_sexp_unknown_tag_aborts_without_unwinding() {
+    use std::os::unix::process::ExitStatusExt;
+    let out = run_unknown_tag_child(false);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.signal(),
+        Some(6),
+        "expected SIGABRT, got {:?}:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains("unknown Sexp tag 99"),
+        "the defect names the tag:\n{stderr}"
+    );
+}
+
+// spec: design/primitives/primitives.md §2.5 — the diagnostic write must not
+// itself unwind: with stderr on `/dev/full` (every write fails) the arm still
+// reaches `abort()`. `eprintln!` panics on a failed write, which libtest would
+// catch and report as status 101.
+#[cfg(target_os = "linux")]
+#[test]
+fn quote_sexp_unknown_tag_aborts_when_stderr_write_fails() {
+    use std::os::unix::process::ExitStatusExt;
+    let out = run_unknown_tag_child(true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.signal(),
+        Some(6),
+        "expected SIGABRT with stderr on /dev/full, got {:?}:\n{stdout}",
+        out.status
     );
 }

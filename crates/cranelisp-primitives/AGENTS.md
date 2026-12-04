@@ -14,6 +14,7 @@ Do not restate either here.
 | Sole declaration inventory and its projections | `declarations.rs`, `declaration_macro.rs` | `declarations/tests.rs`, `declarations/ui/` compile-fail cases |
 | Raw-word ↔ typed-handle conversion, ABI kinds, trusted base | `abi_facts.rs` | `abi_facts/tests.rs` |
 | Ownership-summary constructors for rows | `ownership_facts.rs` | `ownership_facts/tests.rs` |
+| The one ADT node constructor and its tag/field reads | `adt.rs` | `adt/tests.rs` |
 | Implementation bodies | `ring0.rs`, `int.rs`, `float.rs`, `bool.rs`, `string.rs`, `marshal.rs` | sibling `*/tests.rs`; `bool.rs` keeps an inline `mod tests` |
 
 `vec.rs` is an item-free public module: the Vec query family has no body here
@@ -64,9 +65,14 @@ question.
 - **No backend dependency.** Primitives builds a `SymbolTable<(), ()>` and never
   names `Code`; the Binary surface concretises it at session mount. A needed
   backend type is an `arch` question.
-- **No local heap offsets.** String offsets come from intrinsics'
-  `HeapString` consts; `marshal.rs` derives ADT field offsets from
-  `HeapHeader::SIZE` behind `const` asserts. Vec layout never appears here.
+- **No local heap offsets.** String text is read only through intrinsics'
+  `heap_string::read_string_as_str`. Every heap node is built and read through
+  `adt.rs` on intrinsics' `HeapAdt`; no other file allocates a node or names an
+  ADT offset, and `abi_facts/tests.rs` guards both. Vec layout never appears
+  here.
+- **String bodies work in Unicode scalar values.** Count or index only through
+  `string.rs::advance_scalars` and slice only at the boundaries it returns;
+  never slice at a computed byte index.
 
 ## Test conventions
 
@@ -91,9 +97,7 @@ question.
   allow-list is in `src/tests.rs::extern_shims_harvest_covers_full_inventory`.
   `neq-string` is a real table entry so it carries the same `Borrowed` facts as
   `str-eq`.
-- **`div-i64` wraps `i64::MIN / -1` to `i64::MIN`; `checked-quot` returns
-  `None` for it.** Only a zero divisor makes `div-i64` raise
-  `"division by zero"`. The shim must not panic on the overflow pair: it must
-  agree with the backend's inline `emit_checked_div` and with
-  `+`, `-`, `*` (spec §12.7.3, `src/ring0.rs` §Integer division).
-  `checked-quot` is the form that reports overflow.
+- **`div-i64` is extern-only and returns `Option Int`.** Its body in `int.rs`
+  is the operation's one realisation (design §2.5); backend calls it through
+  its slot and emits no inline division. The `Some` tag is a local constant
+  that must match the binary's seeding of `primitives/Option`.

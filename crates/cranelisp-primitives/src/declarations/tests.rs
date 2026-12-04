@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
-use cranelisp_types::{CallableOrigin, Life, ModuleFullPath, Realization, SymbolTable};
+use cranelisp_types::{
+    CallableOrigin, Life, ModuleFullPath, Realization, ResultMode, SymbolTable, Type,
+};
 
 use super::{PrimitiveDecl, build_table, declarations, harvest_shims};
 use crate::abi_facts::{AbiKind, abi_kinds_for, result_kind_for};
@@ -137,6 +139,51 @@ fn every_callable_declaration_has_ownership_and_primitive_kind() {
     }
 }
 
+// spec: design/primitives/primitives.md §3.2 — every positional fact a row
+// carries (its parameter names, and its ownership summary's per-parameter
+// vectors and result index) has exactly the arity of the row's scheme. The
+// backend takes a callable's arity from `param_names`; a short `param_modes`
+// would misindex ownership at the consume seam with no diagnostic.
+#[test]
+fn every_callable_row_matches_its_scheme_arity() {
+    for row in declarations() {
+        let (name, scheme, param_names, ownership) = match row {
+            PrimitiveDecl::UserExtern {
+                name,
+                scheme,
+                param_names,
+                ownership,
+                ..
+            }
+            | PrimitiveDecl::UserInline {
+                name,
+                scheme,
+                param_names,
+                ownership,
+                ..
+            } => (name, scheme, param_names, ownership),
+            PrimitiveDecl::HarvestExtern { .. } => continue,
+        };
+        let Type::Fn(params, _) = &scheme.ty else {
+            panic!("{name}: a callable row's scheme must be a function type");
+        };
+        let arity = params.len();
+        assert_eq!(param_names.len(), arity, "{name}: param_names");
+        assert_eq!(ownership.param_modes.len(), arity, "{name}: param_modes");
+        for (vector, len) in [
+            ("param_flow", ownership.param_flow.len()),
+            ("spark_ops", ownership.spark_ops.len()),
+        ] {
+            assert!(len == 0 || len == arity, "{name}: {vector} has {len}");
+        }
+        if let ResultMode::ProjectionOf(i) | ResultMode::AliasOf(i) | ResultMode::MayAliasOf(i) =
+            ownership.result
+        {
+            assert!(i < arity, "{name}: result names parameter {i}");
+        }
+    }
+}
+
 #[test]
 #[should_panic(expected = "duplicate primitive declaration")]
 fn duplicate_callable_name_hard_fails_table_construction() {
@@ -204,80 +251,113 @@ fn primitive_function_exports_exist_only_in_the_declaration_macro() {
     );
 }
 
-fn fixture_line(row: &PrimitiveDecl) -> String {
-    match row {
-        PrimitiveDecl::UserExtern {
-            name,
-            scheme,
-            param_names,
-            docstring,
-            ownership,
-            shim_name,
-            ..
-        } => format!(
-            "{name}|user-extern|{scheme:?}|{param_names:?}|{docstring:?}|{ownership:?}|{shim_name}"
-        ),
-        PrimitiveDecl::UserInline {
-            name,
-            scheme,
-            param_names,
-            docstring,
-            ownership,
-        } => format!("{name}|user-inline|{scheme:?}|{param_names:?}|{docstring:?}|{ownership:?}|-"),
-        PrimitiveDecl::HarvestExtern {
-            name, shim_name, ..
-        } => format!("{name}|harvest-extern|-|-|-|-|{shim_name}"),
-    }
+/// Compile one declaration fixture under `ui/` with the crate's edition. Short
+/// error format puts each diagnostic on one line.
+fn compile_ui_fixture(case: &str, out_dir: &Path) -> std::process::Output {
+    std::process::Command::new("rustc")
+        .arg("--edition=2024")
+        .arg("--error-format=short")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/declarations/ui")
+                .join(case),
+        )
+        .arg("--out-dir")
+        .arg(out_dir)
+        .output()
+        .unwrap()
 }
 
-#[test]
-fn full_pre_migration_projection_fixture_is_unchanged() {
-    let actual = declarations()
-        .iter()
-        .map(fixture_line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(
-        actual.trim(),
-        include_str!("pre_migration_projection.txt").trim()
-    );
+fn ui_out_dir(tag: &str) -> std::path::PathBuf {
+    let out_dir = std::env::temp_dir().join(format!(
+        "cranelisp-primitives-ui-{tag}-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&out_dir).unwrap();
+    out_dir
 }
 
+/// The distinct error messages in short-format rustc stderr, without their
+/// locations or the closing "aborting" summary.
+fn distinct_errors(stderr: &str) -> BTreeSet<&str> {
+    stderr
+        .lines()
+        .filter_map(|line| match line.split_once(": error") {
+            Some((location, _)) => Some(&line[location.len() + 2..]),
+            None => line.starts_with("error").then_some(line),
+        })
+        .filter(|message| !message.starts_with("error: aborting due to"))
+        .collect()
+}
+
+// spec: design/primitives/primitives.md §2.4 — each malformed row fails to
+// compile on exactly its intended diagnostics. The shim tokens are tied to the
+// body in both directions: a parameter token that contradicts the body's
+// parameter and a result token that contradicts the body's result, for the
+// ordinary and the harvest form. One violated bound may be reported at several
+// expansion sites (`from_abi` and `AbiHandle::KIND`), so repeats of an
+// expected message are admitted; any other error fails the case.
 #[test]
 fn malformed_declaration_rows_do_not_compile() {
-    use std::process::Command;
-
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let out_dir =
-        std::env::temp_dir().join(format!("cranelisp-primitives-ui-{}", std::process::id()));
-    fs::create_dir_all(&out_dir).unwrap();
+    let out_dir = ui_out_dir("fail");
     for (case, expected) in [
-        ("extern_without_shim.rs", "no rules expected `metadata`"),
-        ("harvest_only_inline.rs", "no rules expected `metadata`"),
-        ("callable_without_ownership.rs", "no rules expected `}`"),
+        (
+            "extern_without_shim.rs",
+            &["error: no rules expected `metadata`: no rules expected this token in macro call"]
+                as &[&str],
+        ),
+        (
+            "harvest_only_inline.rs",
+            &["error: no rules expected `metadata`: no rules expected this token in macro call"],
+        ),
+        (
+            "callable_without_ownership.rs",
+            &["error: no rules expected `}`: no rules expected this token in macro call"],
+        ),
         (
             "typed_shim_body_mismatch.rs",
-            "expected `Owned`, found `i64`",
+            &["error[E0308]: mismatched types: expected `Owned`, found `i64`"],
+        ),
+        (
+            "typed_shim_result_mismatch.rs",
+            &["error[E0308]: mismatched types: expected `i64`, found `Owned`"],
+        ),
+        (
+            "harvest_shim_result_mismatch.rs",
+            &["error[E0308]: mismatched types: expected `Owned`, found `i64`"],
         ),
         (
             "borrowed_shim_token.rs",
-            "the trait bound `Borrowed<'static>: AbiHandle` is not satisfied",
+            &[
+                "error[E0277]: the trait bound `Borrowed<'static>: AbiHandle` is not satisfied: \
+                 unsatisfied trait bound",
+            ],
         ),
     ] {
-        let source = manifest.join("src/declarations/ui").join(case);
-        let output = Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(&source)
-            .arg("--out-dir")
-            .arg(&out_dir)
-            .output()
-            .unwrap();
+        let output = compile_ui_fixture(case, &out_dir);
         assert!(!output.status.success(), "{case} unexpectedly compiled");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "{case} failed for the wrong reason; expected {expected:?}, got:\n{stderr}"
+        assert_eq!(
+            distinct_errors(&stderr),
+            expected.iter().copied().collect::<BTreeSet<_>>(),
+            "{case} failed for the wrong reason; stderr:\n{stderr}"
         );
     }
+    fs::remove_dir_all(out_dir).unwrap();
+}
+
+// spec: design/primitives/primitives.md §2.4 — the negative leg of the
+// compile-fail cases: rows of both shim forms whose parameter and result
+// tokens match their bodies, for each ABI kind, compile with the same fixture
+// scaffolding.
+#[test]
+fn matching_declaration_rows_compile() {
+    let out_dir = ui_out_dir("pass");
+    let output = compile_ui_fixture("typed_shim_rows_match.rs", &out_dir);
+    assert!(
+        output.status.success(),
+        "matching rows failed to compile:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     fs::remove_dir_all(out_dir).unwrap();
 }

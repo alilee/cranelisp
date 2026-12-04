@@ -12,7 +12,7 @@ use crate::abi_facts::adopt_produced_value;
 
 /// Convert a float to its string representation.
 /// The float is received as its i64 bit pattern (IEEE 754 double).
-/// Returns a new HeapString (rc=1).
+/// Returns a new String (rc=1).
 pub(crate) fn float_to_string(f_bits: i64) -> Owned {
     let f = f64::from_bits(f_bits as u64);
     let s = if f.fract() == 0.0 && f.is_finite() {

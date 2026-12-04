@@ -142,27 +142,19 @@ fn typed_consume_trusted_base_matches_exact_production_callers() {
     );
     assert_eq!(
         token_sites(&sources, "Borrowed::from_abi("),
-        expected(&[
-            ("abi_facts.rs::test_borrowed", 1),
-            ("marshal.rs::borrowed_field", 1),
-        ])
+        expected(&[("abi_facts.rs::test_borrowed", 1)])
     );
-    assert_eq!(
-        token_sites(&sources, "borrowed_field("),
-        expected(&[
-            ("marshal.rs::quote_sexp_build", 4),
-            ("marshal.rs::read_slist", 2),
-        ])
-    );
+    // Child views are intrinsics' `Borrowed::field`; primitives keeps no
+    // child-view adapter of its own.
+    assert_eq!(token_sites(&sources, "borrowed_field"), expected(&[]));
     assert_eq!(
         token_sites(&sources, "adopt_produced_value("),
         expected(&[
+            ("adt.rs::adt_node", 1),
             ("bool.rs::bool_to_string", 1),
             ("float.rs::float_to_string", 1),
             ("int.rs::int_to_string", 1),
-            ("int.rs::option_int", 2),
-            ("marshal.rs::alloc_adt_2", 1),
-            ("marshal.rs::alloc_adt_3", 1),
+            ("int.rs::option_int", 1),
             ("marshal.rs::alloc_runtime_string", 1),
             ("marshal.rs::build_runtime_list", 1),
             ("string.rs::str_char_at", 1),
@@ -174,17 +166,13 @@ fn typed_consume_trusted_base_matches_exact_production_callers() {
             ("string.rs::str_to_lower", 1),
             ("string.rs::str_to_upper", 1),
             ("string.rs::str_trim", 1),
-            ("string.rs::vec_strings_from_owned_handles", 1),
         ])
     );
+    // The owner-to-raw exit into an ADT field happens only inside the one
+    // ADT node constructor.
     assert_eq!(
         token_sites(&sources, ".into_raw()"),
-        expected(&[
-            ("abi_facts.rs::into_abi", 1),
-            ("marshal.rs::alloc_adt_2", 1),
-            ("marshal.rs::alloc_adt_3", 2),
-            ("string.rs::vec_strings_from_owned_handles", 1),
-        ])
+        expected(&[("abi_facts.rs::into_abi", 1), ("adt.rs::adt_node", 1)])
     );
     assert_eq!(
         token_sites(&sources, ".to_owned()"),
@@ -207,4 +195,87 @@ fn typed_consume_trusted_base_matches_exact_production_callers() {
             .count(),
         1
     );
+}
+
+// spec: design/primitives/primitives.md §2.4 — every String read goes through
+// intrinsics' `read_string_as_str`; primitives names no String layout item and
+// does no arithmetic on the String's representation offsets.
+#[test]
+fn string_text_is_read_only_through_intrinsics() {
+    let sources = production_sources();
+    for layout_token in ["HeapString", "LEN_OFFSET", "DATA_OFFSET"] {
+        assert_eq!(
+            token_sites(&sources, layout_token),
+            expected(&[]),
+            "production source names String layout item `{layout_token}`"
+        );
+    }
+}
+
+/// Every way production Rust can turn a word into an addressed memory access.
+/// A local layout copy is harmless until it addresses memory, so the census
+/// keys on these operations, not on how an offset is spelled.
+const MEMORY_ADDRESSING_OPERATIONS: [&str; 18] = [
+    ".add(",
+    ".sub(",
+    ".offset(",
+    "byte_add",
+    "byte_sub",
+    "byte_offset",
+    ".field(",
+    "ptr::read",
+    "ptr::write",
+    "ptr::copy",
+    ".read(",
+    ".write(",
+    "_unaligned",
+    "_volatile",
+    "as *const",
+    "as *mut",
+    "transmute",
+    "provenance",
+];
+
+// spec: design/primitives/primitives.md §2.4 — every heap node primitives
+// builds or reads goes through `adt.rs` on intrinsics' `HeapAdt`: no other
+// production file allocates a node or addresses memory, whatever an offset is
+// called or however it is computed.
+#[test]
+fn adt_layout_is_taken_only_from_heap_adt() {
+    let sources = production_sources();
+    assert_eq!(
+        token_sites(&sources, "alloc_with_rc("),
+        expected(&[("adt.rs::adt_node", 1)])
+    );
+    for operation in MEMORY_ADDRESSING_OPERATIONS {
+        let outside_adt: BTreeMap<_, _> = token_sites(&sources, operation)
+            .into_iter()
+            .filter(|(site, _)| !site.starts_with("adt.rs::"))
+            .collect();
+        // The macro's two casts take a shim function's address; they address
+        // no memory.
+        let allowed = match operation {
+            "as *const" => expected(&[("declaration_macro.rs::declarations", 2)]),
+            _ => expected(&[]),
+        };
+        assert_eq!(
+            outside_adt, allowed,
+            "production source addresses memory outside adt.rs with `{operation}`"
+        );
+    }
+}
+
+// spec: design/primitives/primitives.md §2.5 and invariant 15 — no body
+// raises: production source names no intrinsics panic item, so row PN-1's
+// removal of the panic entry leaves primitives compiling.
+#[test]
+fn no_body_names_an_intrinsics_panic_item() {
+    let sources = production_sources();
+    for panic_token in ["runtime_panic", "intrinsics::panic"] {
+        assert_eq!(
+            token_sites(&sources, panic_token),
+            expected(&[]),
+            "production source names the panic item `{panic_token}`"
+        );
+    }
 }

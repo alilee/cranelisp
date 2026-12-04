@@ -27,7 +27,7 @@ macro_rules! primitive_declarations {
         $(
             #[unsafe(export_name = $ename)]
             pub(crate) extern "C" fn $shim($($arg: i64),*) -> i64 {
-                crate::abi_facts::AbiHandle::into_abi($implementation($(unsafe {
+                <$retty as crate::abi_facts::AbiHandle>::into_abi($implementation($(unsafe {
                     <$argty as crate::abi_facts::AbiHandle>::from_abi($callarg)
                 }),*))
             }
@@ -35,7 +35,7 @@ macro_rules! primitive_declarations {
         $(
             #[unsafe(export_name = $hname)]
             pub(crate) extern "C" fn $hshim($($harg: i64),*) -> i64 {
-                crate::abi_facts::AbiHandle::into_abi($himplementation($(unsafe {
+                <$hretty as crate::abi_facts::AbiHandle>::into_abi($himplementation($(unsafe {
                     <$hargty as crate::abi_facts::AbiHandle>::from_abi($hcallarg)
                 }),*))
             }

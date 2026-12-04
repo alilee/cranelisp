@@ -74,7 +74,7 @@ pub(crate) fn test_owned(raw: i64) -> Owned {
 }
 
 #[cfg(test)]
-pub(crate) fn test_borrowed(raw: i64) -> Borrowed<'static> {
+pub(crate) fn test_borrowed(raw: &i64) -> Borrowed<'_> {
     // SAFETY: module fixtures keep the referenced raw allocation live for the
     // complete use of this returned test borrow.
     unsafe { Borrowed::from_abi(raw) }

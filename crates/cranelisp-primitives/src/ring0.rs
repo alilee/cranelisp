@@ -27,16 +27,6 @@
 //! Comparison ops return `1` (true) or `0` (false) as i64 — matching the
 //! Cranelift `icmp` / `fcmp` `uextend i64` shape that `primitives_inline.rs`
 //! emits.
-//!
-//! ## Integer division
-//!
-//! `div-i64` raises `"division by zero"` on `b == 0` via
-//! `cranelisp_intrinsics::panic::runtime_panic`, which does not return, and
-//! wraps `i64::MIN / -1` to `i64::MIN` like the other integer operators
-//! (spec §12.7.3). The backend's inline path behaves identically, so a
-//! value-use call through this shim and a direct call observe the same result.
-
-use cranelisp_intrinsics::panic::runtime_panic;
 
 // =============================================================================
 // Integer arithmetic — Type::Fn([Int, Int], Int)
@@ -52,14 +42,6 @@ pub(crate) fn sub_i64(a: i64, b: i64) -> i64 {
 
 pub(crate) fn mul_i64(a: i64, b: i64) -> i64 {
     a.wrapping_mul(b)
-}
-
-pub(crate) fn div_i64(a: i64, b: i64) -> i64 {
-    if b == 0 {
-        let msg = b"division by zero";
-        runtime_panic(msg.as_ptr(), msg.len());
-    }
-    a.wrapping_div(b)
 }
 
 // =============================================================================

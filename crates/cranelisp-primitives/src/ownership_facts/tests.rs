@@ -1,4 +1,4 @@
-use cranelisp_types::{Mode, ResultMode, Type};
+use cranelisp_types::{Mode, ParamFlow, ResultMode, Type};
 
 use super::{alias_of_zero, copy_fresh_for_type, uniform_for_type, vec_get, vec_push, vec_set};
 
@@ -15,8 +15,16 @@ fn constructors_pin_each_ownership_vocabulary_shape() {
     assert_eq!(borrowed.param_modes, vec![Mode::Borrowed]);
 
     assert_eq!(alias_of_zero().result, ResultMode::AliasOf(0));
-    assert_eq!(vec_get().result, ResultMode::ProjectionOf(0));
-    assert_eq!(vec_set().result, ResultMode::MayAliasOf(0));
+    assert_eq!(vec_get().result, ResultMode::Fresh);
+    assert_eq!(vec_set().result, ResultMode::Fresh);
+    assert_eq!(
+        vec_set().param_flow,
+        vec![
+            ParamFlow::IntoResult,
+            ParamFlow::Consumed,
+            ParamFlow::IntoResult
+        ]
+    );
     assert_eq!(vec_push().result, ResultMode::MayAliasOf(0));
 }
 

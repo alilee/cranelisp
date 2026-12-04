@@ -1,12 +1,37 @@
 use super::*;
+use cranelisp_intrinsics::alloc::HeapAdt;
 // alloc_count/dealloc_count used via crate::alloc:: in delta assertions
+
+/// Read word `offset` of a live heap node.
+///
+/// # Safety
+///
+/// `raw` must be a live `HeapAdt` base whose payload covers `offset`.
+unsafe fn word_at(raw: i64, offset: i32) -> i64 {
+    unsafe { *((raw as *const u8).add(offset as usize) as *const i64) }
+}
+
+/// The `Some` tag and field of a live one-field `Option Int` node, read at
+/// intrinsics' `HeapAdt` offsets.
+///
+/// # Safety
+///
+/// `raw` must be a live `Some` node produced by this module.
+unsafe fn some_tag_and_value(raw: i64) -> (i64, i64) {
+    unsafe {
+        (
+            word_at(raw, HeapAdt::TAG_OFFSET),
+            word_at(raw, HeapAdt::field_offset(0)),
+        )
+    }
+}
 
 // spec: appendix-a-builtins §A.3 — int-to-string converts positive integer
 #[test]
 fn test_int_to_string_positive() {
     let result = int_to_string(42);
     unsafe {
-        assert_eq!(heap_string::read_string_as_str(result.raw_for_read()), "42");
+        assert_eq!(heap_string::read_string_as_str(result.as_borrowed()), "42");
     }
     cranelisp_intrinsics::rc::consume_shallow(result);
 }
@@ -16,7 +41,7 @@ fn test_int_to_string_positive() {
 fn test_int_to_string_negative() {
     let result = int_to_string(-7);
     unsafe {
-        assert_eq!(heap_string::read_string_as_str(result.raw_for_read()), "-7");
+        assert_eq!(heap_string::read_string_as_str(result.as_borrowed()), "-7");
     }
     cranelisp_intrinsics::rc::consume_shallow(result);
 }
@@ -26,7 +51,7 @@ fn test_int_to_string_negative() {
 fn test_int_to_string_zero() {
     let result = int_to_string(0);
     unsafe {
-        assert_eq!(heap_string::read_string_as_str(result.raw_for_read()), "0");
+        assert_eq!(heap_string::read_string_as_str(result.as_borrowed()), "0");
     }
     cranelisp_intrinsics::rc::consume_shallow(result);
 }
@@ -42,15 +67,8 @@ fn test_parse_int_valid() {
     let raw = result.raw_for_read();
     // Should be Some(42): heap pointer
     assert!(raw > 1024, "expected heap pointer, got {raw}");
-    unsafe {
-        // tag at offset 16 (after HeapHeader)
-        let tag = *((raw as *const u8).add(16) as *const i64);
-        assert_eq!(tag, 1, "expected tag 1 for Some");
-        // value at offset 24
-        let val = *((raw as *const u8).add(24) as *const i64);
-        assert_eq!(val, 42);
-        // Decision 24: extern consumed s — only dealloc the result.
-    }
+    // SAFETY: `result` owns this live Some node until the release below.
+    assert_eq!(unsafe { some_tag_and_value(raw) }, (SOME_TAG, 42));
     cranelisp_intrinsics::rc::consume_shallow(result);
     // Delta-based: at least 2 allocs (string + Some), 2 deallocs (extern consumed s; test freed result).
     assert!(cranelisp_intrinsics::alloc::alloc_count() - allocs_before >= 2);
@@ -65,12 +83,8 @@ fn test_parse_int_negative() {
     let result = parse_int(crate::abi_facts::test_owned(s));
     let raw = result.raw_for_read();
     assert!(raw > 1024);
-    unsafe {
-        let tag = *((raw as *const u8).add(16) as *const i64);
-        assert_eq!(tag, 1);
-        let val = *((raw as *const u8).add(24) as *const i64);
-        assert_eq!(val, -123);
-    }
+    // SAFETY: `result` owns this live Some node until the release below.
+    assert_eq!(unsafe { some_tag_and_value(raw) }, (SOME_TAG, -123));
     cranelisp_intrinsics::rc::consume_shallow(result);
 }
 
@@ -93,10 +107,8 @@ fn test_parse_int_whitespace() {
     let result = parse_int(crate::abi_facts::test_owned(s));
     let raw = result.raw_for_read();
     assert!(raw > 1024);
-    unsafe {
-        let val = *((raw as *const u8).add(24) as *const i64);
-        assert_eq!(val, 99);
-    }
+    // SAFETY: `result` owns this live Some node until the release below.
+    assert_eq!(unsafe { some_tag_and_value(raw) }, (SOME_TAG, 99));
     cranelisp_intrinsics::rc::consume_shallow(result);
 }
 
@@ -159,56 +171,58 @@ fn take_option_int(result: Owned) -> Option<i64> {
     } else {
         // SAFETY: a non-zero `Option Int` from `option_int` is a live Some
         // node owned by `result` until the release below.
-        unsafe {
-            assert_eq!(*((raw as *const u8).add(16) as *const i64), 1, "Some tag");
-            Some(*((raw as *const u8).add(24) as *const i64))
-        }
+        let (tag, value) = unsafe { some_tag_and_value(raw) };
+        assert_eq!(tag, SOME_TAG, "Some tag");
+        Some(value)
     };
     cranelisp_intrinsics::rc::consume_shallow(result);
     value
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-10: checked-quot returns None for a zero divisor.
+// spec: spec/12-runtime.md §12.7.3 — div-i64 returns None for a zero divisor.
 #[test]
-fn checked_quot_zero_divisor_is_none() {
-    assert_eq!(take_option_int(checked_quot(1, 0)), None);
-    assert_eq!(take_option_int(checked_quot(0, 0)), None);
-    assert_eq!(take_option_int(checked_quot(i64::MIN, 0)), None);
+fn div_i64_zero_divisor_is_none() {
+    assert_eq!(take_option_int(div_i64(1, 0)), None);
+    assert_eq!(take_option_int(div_i64(0, 0)), None);
+    assert_eq!(take_option_int(div_i64(i64::MIN, 0)), None);
+    assert_eq!(take_option_int(div_i64(i64::MAX, 0)), None);
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-10: Int.MIN / -1 is None, not a wrapped Some(Int.MIN).
+// spec: spec/12-runtime.md §12.7.3 — Int.MIN / -1 is None, not a wrapped Some(Int.MIN).
 #[test]
-fn checked_quot_min_by_minus_one_is_none() {
-    assert_eq!(take_option_int(checked_quot(i64::MIN, -1)), None);
+fn div_i64_min_by_minus_one_is_none() {
+    assert_eq!(take_option_int(div_i64(i64::MIN, -1)), None);
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-10: Some quotient truncated toward zero, not floored.
+// spec: spec/12-runtime.md §12.7.3 — Some quotient truncated toward zero, not floored.
 #[test]
-fn checked_quot_truncates_toward_zero() {
-    assert_eq!(take_option_int(checked_quot(7, -2)), Some(-3));
-    assert_eq!(take_option_int(checked_quot(-7, 2)), Some(-3));
-    assert_eq!(take_option_int(checked_quot(-7, -2)), Some(3));
-    assert_eq!(take_option_int(checked_quot(10, 2)), Some(5));
+fn div_i64_truncates_toward_zero() {
+    assert_eq!(take_option_int(div_i64(7, -2)), Some(-3));
+    assert_eq!(take_option_int(div_i64(-7, 2)), Some(-3));
+    assert_eq!(take_option_int(div_i64(-7, -2)), Some(3));
+    assert_eq!(take_option_int(div_i64(10, 2)), Some(5));
+    assert_eq!(take_option_int(div_i64(0, -5)), Some(0));
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-10 boundary: the neighbours of the overflow case are ordinary quotients.
+// spec: spec/12-runtime.md §12.7.3 — the neighbours of both None cases are ordinary quotients.
 #[test]
-fn checked_quot_overflow_neighbours_are_some() {
-    assert_eq!(take_option_int(checked_quot(i64::MIN, 1)), Some(i64::MIN));
-    assert_eq!(
-        take_option_int(checked_quot(i64::MIN + 1, -1)),
-        Some(i64::MAX)
-    );
-    assert_eq!(take_option_int(checked_quot(i64::MAX, -1)), Some(-i64::MAX));
+fn div_i64_none_case_neighbours_are_some() {
+    assert_eq!(take_option_int(div_i64(i64::MIN, 1)), Some(i64::MIN));
+    assert_eq!(take_option_int(div_i64(i64::MIN + 1, -1)), Some(i64::MAX));
+    assert_eq!(take_option_int(div_i64(i64::MAX, -1)), Some(-i64::MAX));
+    assert_eq!(take_option_int(div_i64(i64::MIN, -2)), Some(i64::MIN / -2));
+    assert_eq!(take_option_int(div_i64(5, 1)), Some(5));
+    assert_eq!(take_option_int(div_i64(5, -1)), Some(-5));
 }
 
-// spec: spec/12-runtime.md §12.7.3 — P-10: a Some result is one fresh node, freed by one release; None allocates nothing.
+// spec: spec/12-runtime.md §12.7.3 — a Some result is one fresh node, freed by one release; None allocates nothing.
 #[test]
-fn checked_quot_allocation_balance() {
+fn div_i64_allocation_balance() {
     let allocs_before = cranelisp_intrinsics::alloc::alloc_count();
     let deallocs_before = cranelisp_intrinsics::alloc::dealloc_count();
-    assert_eq!(take_option_int(checked_quot(9, 3)), Some(3));
-    assert_eq!(take_option_int(checked_quot(9, 0)), None);
+    assert_eq!(take_option_int(div_i64(9, 3)), Some(3));
+    assert_eq!(take_option_int(div_i64(9, 0)), None);
+    assert_eq!(take_option_int(div_i64(i64::MIN, -1)), None);
     assert_eq!(
         cranelisp_intrinsics::alloc::alloc_count() - allocs_before,
         1
@@ -217,4 +231,32 @@ fn checked_quot_allocation_balance() {
         cranelisp_intrinsics::alloc::dealloc_count() - deallocs_before,
         1
     );
+}
+
+// spec: design/primitives/primitives.md §2.5 — the shared `Option Int`
+// builder's Some is a one-field node at intrinsics' `HeapAdt` layout, sized
+// for one field, with the tag the binary seeds for `primitives/Option`.
+#[test]
+fn option_int_some_is_a_one_field_heap_adt_node() {
+    let some = option_int(Some(-42));
+    let raw = some.raw_for_read();
+    // SAFETY: `some` owns this live node until the release below.
+    let (tag, value, size) = unsafe {
+        let (tag, value) = some_tag_and_value(raw);
+        (
+            tag,
+            value,
+            word_at(raw, cranelisp_types::HeapHeader::ALLOC_SIZE_OFFSET),
+        )
+    };
+    assert_eq!((tag, value), (1, -42), "Some is constructor index 1");
+    assert_eq!(
+        size as usize,
+        cranelisp_types::HeapHeader::SIZE + HeapAdt::payload_size(1)
+    );
+    cranelisp_intrinsics::rc::consume_shallow(some);
+
+    let none = option_int(None);
+    assert_eq!(none.raw_for_read(), 0, "None is the nullary tag 0");
+    cranelisp_intrinsics::rc::consume_shallow(none);
 }
