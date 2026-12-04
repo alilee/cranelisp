@@ -471,7 +471,7 @@ export positions; its evidence and status belong to that surface.
 ### 3.7 Own-module qualified names
 
 Status: **implemented (S126).** Own-module qualified names are canonical under
-the user's ruling (`sprints/SPRINT.md` §"Phase 3 gate decisions"). `arch`
+the user's ruling (`sprints/archive/sprint-126.md` §"Phase 3 gate decisions"). `arch`
 approved the outcome shape; no public API changes.
 
 **Requirement.**
