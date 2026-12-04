@@ -475,7 +475,7 @@ E-3 to E-6 are acceptance and `test`'s.
   an accepted no-op when no agent is active.
 - **A-5 — the agent-free configuration.** One lane, inverting
   `tests/scripts/run-agent-lane.sh`: `--no-default-features` in its own target
-  directory, so it never replaces `target/debug/cranelisp`. It runs the
+  directory, so it never replaces `target/debug/cranelisp`. It runs the <!-- doc-check: literal reason="Build output path named on purpose" -->
   feature-off `tests/agent.rs` cells, the `not built in` banner and `/ask`
   notice, the `--agent` and `--yes` errors (exit 1, usage hint, never
   `unknown flag`) and `--no-agent` accepted. *Required at:* the agent
@@ -489,7 +489,7 @@ E-3 to E-6 are acceptance and `test`'s.
 A-3 and A-4 are acceptance and `test`'s.
 
 **Acceptance of `test`'s W3 cells, 2026-11-16.** The source is
-`.local/s123-w3/test-evidence.md` (§W3 resumed). Every observed RED failed on
+`.local/s123-w3/test-evidence.md` (§W3 resumed). Every observed RED failed on <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 a clause assertion; none failed on setup.
 
 - *Accepted:* E-0's declaration cell and its two detected plants, and its
@@ -528,7 +528,7 @@ a clause assertion; none failed on setup.
 
 **W3 adequacy, 2026-11-16: adequate with named residuals.** The tree is
 `3bdf398e` plus the uncommitted W3 work, after review R1–R4 and P14. The full
-suite (`.local/s123-w3/qa-full-suite.log`) ran 6,993 tests: 6,960 passed,
+suite (`.local/s123-w3/qa-full-suite.log`) ran 6,993 tests: 6,960 passed, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 33 failed, 1 skipped.
 
 - *Met.* E-0's plants each fail their own export's legs, and the controls are
@@ -541,7 +541,7 @@ suite (`.local/s123-w3/qa-full-suite.log`) ran 6,993 tests: 6,960 passed,
   the new banner, which is C-6. E-7 and B-5 have their module rows.
 - *The three §0.8 readings of 2026-11-16.* The implementation conforms to all
   three, and each clause now has a discriminating `dev`(src) module row in
-  `src/env_files/tests.rs` (`.local/s123-w3/gaps-unit.log`, 27 passed;
+  `src/env_files/tests.rs` (`.local/s123-w3/gaps-unit.log`, 27 passed; <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `gaps-e2e.log`, `environment_supply` 32/32):
   - **Exactly `1`.** `no_env_values_other_than_exactly_one_leave_loading_enabled`
     keeps loading enabled for `true`, the empty string, ` 1`, `1 `, `01` and
@@ -693,15 +693,15 @@ suite (`.local/s123-w3/qa-full-suite.log`) ran 6,993 tests: 6,960 passed,
     asserts its exit status and output and prints stderr, and the two
     fixture-error guards hold. The RED is "GOT slot table exhausted" at
     cached `--link`, the third cache-enabled launch, after the `--no-cache`,
-    cold and cached `--run` legs passed (`.local/s123-w4/r5-red-final.log`).
-    The six R-4 fences pass (`.local/s123-w4/r5-fences.log`). The REPL and
+    cold and cached `--run` legs passed (`.local/s123-w4/r5-red-final.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+    The six R-4 fences pass (`.local/s123-w4/r5-fences.log`). The REPL and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
     final `--run` legs are not reached before the fix. They count only
     when they pass on the fixed build (§6). Before commit, `test` repairs the
     sizing comment's broken last sentence ("leaks are belong to").
 
 **W4 adequacy, 2026-11-16: adequate, with one RED to clear before the commit.**
 The tree is `bc57cbf1` plus the uncommitted W4 work, after every W4 review
-and the P15 comment fix. The full suite (`.local/s123-w4/qa-full-suite.log`,
+and the P15 comment fix. The full suite (`.local/s123-w4/qa-full-suite.log`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 133 s) ran 7,000 tests: 6,969 passed, 31 failed, 1 skipped.
 
 - *Met: R-1 to R-5, R-2a and the refusal cell.* Every cell and control
@@ -765,7 +765,7 @@ and the P15 comment fix. The full suite (`.local/s123-w4/qa-full-suite.log`,
   the owner from a control.
 - *Closed, 2026-11-16: ACT-1047, ACT-1020 and ACT-1035.* Each central claim
   was re-read against source on the W4 tree, and each stamped guard passes
-  (`.local/s123-w4/stamps2-guards.log`, 7 of 7).
+  (`.local/s123-w4/stamps2-guards.log`, 7 of 7). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - ACT-1047: `CompilerSession::backing_file_changed_unseen` keeps a file
     with no record, and `register_entry_module` records an absent REPL
     entry. The load ruling is in REPL §15.1 and §14.9, and in REPL
@@ -808,7 +808,7 @@ acceleration).
   executable and in the REPL after its developer edits a definition and
   reverts it. Only `--no-cache` or deleting the cache recovers it, and
   `--link` cannot take `--no-cache`.
-- *Observed* (HEAD `390201c3`, `target/debug/cranelisp`, 2026-11-16): SIGSEGV
+- *Observed* (HEAD `390201c3`, `target/debug/cranelisp`, 2026-11-16): SIGSEGV <!-- doc-check: literal reason="Build output path named on purpose" -->
   (exit 139) in `--run`, in the linked executable, and at the REPL call
   through a `/mod`-loaded module. Seam: the restored `lib.o`'s `g` loads
   `__cranelisp_got_user` at offset 0, which is slot 0. `user.meta.json`
@@ -860,7 +860,7 @@ acceleration).
 
 - **M-1 — ACT-1032.** No suite test writes under a checked-in path. The
   three identified writers copy their fixture to a fresh directory or pass
-  `--no-cache`; the in-tree `.cranelisp-cache/` directories under `tests/`,
+  `--no-cache`; the in-tree `.cranelisp-cache/` directories under `tests/`, <!-- doc-check: literal reason="Runtime working path named on purpose" -->
   `examples/` and `exemplar/` are purged before U-8, with the purge recorded.
   At the Phase 5 checkpoint `qa` runs `git status --ignored` after the suite
   and attributes any new cache. *Owner:* `test`. Required before U-8.
@@ -928,7 +928,7 @@ acceleration).
 
 Verified 2026-11-16 against `f5822487` plus the uncommitted U′ cutover
 (compiler `86402bc0…`), with the checkpoint compiler `ee8959c0…`
-(`.local/s123-w2/pre-uprime-control/`) as control. Every probe below ran
+(`.local/s123-w2/pre-uprime-control/`) as control. Every probe below ran <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `--run --no-cache` in a fresh directory with an empty `CRANELISP_LIB`, no
 prelude, `CRANELISP_RC_STATS` and `CRANELISP_RC_DEC_CHECK` armed. Allocs and
 deallocs are shown as `a/d`.
@@ -1085,7 +1085,7 @@ deallocs are shown as `a/d`.
   finds the fixing commit.
 
 **Acceptance of `test`'s W2 intake, 2026-11-16.** The source is
-`.local/s123-w2/test-evidence-2.md`. QA's own targeted run on compiler
+`.local/s123-w2/test-evidence-2.md`. QA's own targeted run on compiler <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `86402bc0…` gave 129 run, 122 pass and 7 RED. Each RED failed at
 `assert_balanced`: four at residual 1 (U-11), two at 100 and one at 200
 (U-12). No half stopped, and every guard passed.
@@ -1213,12 +1213,12 @@ change-set.
 ### 3.10 U′ cost and residue readings, and the W2 suite
 
 Measured 2026-11-16 by `qa`. Raw programs, scripts and results are in
-`.local/s123-w2/u8/`.
+`.local/s123-w2/u8/`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
-- **Binaries.** The control is `.local/s123-w2/pre-uprime-control/cranelisp`,
+- **Binaries.** The control is `.local/s123-w2/pre-uprime-control/cranelisp`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   sha256 `ee8959c02460c64dfc31393f5f2a7b4c955a644c69c0fe2046466238c0e7555b`.
   The subject is the build of `f5822487` plus the W2 tree, copied to
-  `.local/s123-w2/u8/subject/`, sha256
+  `.local/s123-w2/u8/subject/`, sha256 <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `77bb2dd98414ea0317d2256e2fbeb75c7bd33d04ee8bda7dc0aba6bc5a5dbe46`. Both
   `--link` bundles are `c86dd29d…0948`.
 - **Method.** The module caches under `examples/` and `exemplar/` were
@@ -1347,11 +1347,11 @@ environment, which is the wrong implementation B-2 rejects and W3 removes.
   per mode, polarity and payload depth, and six control tests.
 
 **Acceptance of the W2 `fixed=` stamps, 2026-11-16.** The source is
-`.local/s123-w3/test-evidence.md`. The tree diff over `tests/` changes
+`.local/s123-w3/test-evidence.md`. The tree diff over `tests/` changes <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 comments and `// defect:` metadata only.
 
 - *`fixed=S123/3bdf398e`, 38 lines.* 36 lines are W2 guards and 2 are U-18's.
-  Each was recorded failing on its clause before W2 in `.local/s123-w2/` logs,
+  Each was recorded failing on its clause before W2 in `.local/s123-w2/` logs, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   except two pinned-residual fences. Those two are U-13's W-M cell (pinned at
   1) and C-10c's return-copy fence (pinned at 200), and §3.9 records each
   leak measured on the control and gone on U′. The shadowed-binder guard's
@@ -1458,7 +1458,7 @@ is recorded with its conditions: W1 in the sprint plan, W2 in §3.9 and
 §3.10, W3 in §3.5 and W4 in §3.6.
 
 The tree is `b89cc7cc` on a fresh build. The source is `sprint`'s
-integrated gate, `.local/s123-w5/gate-summary.md` and the logs it names.
+integrated gate, `.local/s123-w5/gate-summary.md` and the logs it names. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 QA's targeted reruns used the same binary.
 
 ### 8.1 Acceptance evidence
@@ -1516,7 +1516,7 @@ QA's targeted reruns used the same binary.
   §8.5.
 - **M-1 holds.** After the suite, `git status --ignored` shows no new
   cache under `tests/` or `examples/`. The one cache written,
-  `exemplar/.cranelisp-cache/`, dates from 15:13:24. The suite ended at
+  `exemplar/.cranelisp-cache/`, dates from 15:13:24. The suite ended at <!-- doc-check: literal reason="Runtime working path named on purpose" -->
   15:12:43, so the cache came from the gate's exemplar runs.
 
 ### 8.3 Diagnostic observers
@@ -1626,7 +1626,7 @@ The user decides each of the three rows Phase 5 added to §5:
 
 QA accepted the following against §8.4 and §8.7 on 2026-11-16 (`f091a8f3`
 plus the uncommitted 6a change). `test`'s report and logs are under
-`.local/s123-6a/`; QA's focused runs are in `.local/s123-6a/qa/`.
+`.local/s123-6a/`; QA's focused runs are in `.local/s123-6a/qa/`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **Player early-exit check — accepted.** Maintenance check for
   `repl/demos/`. `repl/demos/test_demo_player.py` drives the real player
@@ -1658,7 +1658,7 @@ plus the uncommitted 6a change). `test`'s report and logs are under
     them a consumer.
 - **`optimization.demo` narration — 6b demo maintenance.** It is narration
   debt under intended U′, not a defect. The nine IR blocks equal W5's byte
-  for byte after ANSI stripping (`.local/s123-6a/test-demos-final/w5-ir-comparison.txt`).
+  for byte after ANSI stripping (`.local/s123-6a/test-demos-final/w5-ir-comparison.txt`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   The rewrite belongs in Phase 6b, with the owned demo guide's borrow-elision
   wording. `test` re-reads every narrated IR claim against `/clif` and does
   not pin block or function numbers.
@@ -1666,7 +1666,7 @@ plus the uncommitted 6a change). `test`'s report and logs are under
 ### 8.9 Phase 6b attributions of the archive replay
 
 QA attributed two archive-demo observations from `test`'s 6a replay on
-2026-11-16, probing `target/debug/cranelisp` at `640d2ec7` in scratch
+2026-11-16, probing `target/debug/cranelisp` at `640d2ec7` in scratch <!-- doc-check: literal reason="Build output path named on purpose" -->
 projects. Neither is a 6a change: both match the W5 logs.
 
 - **`ring4p`'s ownership-ABI refusal: spec-conformant; the demo is stale.**
@@ -1703,7 +1703,7 @@ projects. Neither is a 6a change: both match the W5 logs.
     unrun, inside `Option`, `Vec` and a closure capture, and as an unrun
     `bind` all compile in `--run` and `--link` and exit 57 with
     `CRANELISP_RC_DEC_CHECK` set. The seven S118 cells and the balance cell
-    pass in `.local/s123-w5/full-suite.log`.
+    pass in `.local/s123-w5/full-suite.log`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - *What would refute this:* any `IO T` release that reaches
     `ctor_shapes`, or a new seeded constructor with independent type
     variables.
@@ -1723,8 +1723,8 @@ projects. Neither is a 6a change: both match the W5 logs.
 ### 8.10 Phase 6b intake from docs
 
 QA classified three observations from `docs`'s modules and macros guides on
-2026-11-16 (`target/debug/cranelisp` at `640d2ec7`, scratch projects; the
-`docs` fixtures are in `.local/s123-6b/docs-scratch/`). All three are
+2026-11-16 (`target/debug/cranelisp` at `640d2ec7`, scratch projects; the <!-- doc-check: literal reason="Build output path named on purpose" -->
+`docs` fixtures are in `.local/s123-6b/docs-scratch/`). All three are <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 defects against unambiguous requirements. No spec question arises. None has
 a committed RED, so each gets a cell below, listed in §3.7. *Class:*
 acceptance (safety fence once fixed). *Owner:* `test` for the cells; `dev`
@@ -1841,8 +1841,8 @@ supports the Phase 6b → 7 checkpoint. No regression, no unclassified RED, and
 no guard turned green.
 
 The tree is `de20a40e` plus uncommitted coordination edits that touch no source
-or test. The binary is `target/debug/cranelisp`, sha256 `684cc1e2…`. The
-binary was unchanged across the sweep. QA's logs are under `.local/s123-6b/`:
+or test. The binary is `target/debug/cranelisp`, sha256 `684cc1e2…`. The <!-- doc-check: literal reason="Build output path named on purpose" -->
+binary was unchanged across the sweep. QA's logs are under `.local/s123-6b/`: <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `qa-full-suite.log`, `qa-user-samples.log`, `qa-demo-sweep.log` and
 `qa-demos/`.
 
@@ -1877,7 +1877,7 @@ setup message appears.
   mount parse refusal. Its bare-name clause becomes reachable only after the
   fix (§8.11.5).
 - **M-1 holds** (safety fence). No new cache exists under `tests/` or
-  `examples/`. `exemplar/.cranelisp-cache/` dates from the W5 gate. The
+  `examples/`. `exemplar/.cranelisp-cache/` dates from the W5 gate. The <!-- doc-check: literal reason="Runtime working path named on purpose" -->
   ignored root `user.cl` and `.cranelisp_history` date from September.
 
 #### 8.11.2 M-3, the `user/` sample harness (maintenance check)
@@ -1914,7 +1914,7 @@ setup message appears.
 - Every diagnostic line in the sweep is narrated as intended.
 - *Not re-run by QA:* the `optimization.demo` IR comparison. QA accepts
   `test`'s nine byte-identical blocks
-  (`.local/s123-6b/test-demos/optimization-ir-comparison.txt`).
+  (`.local/s123-6b/test-demos/optimization-ir-comparison.txt`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 #### 8.11.4 The `examples/` replay
 
@@ -1928,7 +1928,7 @@ setup message appears.
 #### 8.11.5 K-7, K-8 and K-9 (acceptance; safety fences once fixed)
 
 QA accepts `test`'s clause map against this record's §8.10, with no return.
-The map is in `.local/s123-6b/test2-report.md`.
+The map is in `.local/s123-6b/test2-report.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - *K-7.* Both REDs fail on `undefined variable: Blue` and `seven`. The three
   negatives and the `[Shade.*]` control pass. The negatives are vacuous until

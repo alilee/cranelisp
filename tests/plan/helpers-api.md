@@ -433,9 +433,9 @@ permutations; only `prelude.cl` if `prelude != None`.) For `--run` /
 
 For each cached permutation, the harness:
 
-1. Runs the fresh permutation first to populate `.cranelisp-cache/`.
+1. Runs the fresh permutation first to populate `.cranelisp-cache/`. <!-- doc-check: literal reason="Runtime working path named on purpose" -->
 2. Re-spawns the same mode invocation in the same TempDir,
-   transferring the on-disk state (`.cranelisp-cache/`, `user.cl`,
+   transferring the on-disk state (`.cranelisp-cache/`, `user.cl`, <!-- doc-check: literal reason="Runtime working path named on purpose" -->
    `prelude.cl`, link artefacts) from fresh-run to cached-run.
 3. Asserts the second run's observation equals the first.
 

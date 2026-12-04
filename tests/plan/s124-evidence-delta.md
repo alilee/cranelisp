@@ -845,7 +845,7 @@ document links it.
 
 ### 5.4 The S123 close set
 
-`.local/s123-close/reds.txt` equals the 44 filed guards of §1, name for
+`.local/s123-close/reds.txt` equals the 44 filed guards of §1, name for <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 name.
 
 ### 5.5 Leads from the Phase 3 designs (2026-11-17)
@@ -903,7 +903,7 @@ lead, not of the row.
 
 - One full `cargo nextest run --no-fail-fast`; two single module tests for
   §5.2; one 40-iteration stress run of one test under load for §4.6.
-- Scratch probes of `target/debug/cranelisp` for every other observation.
+- Scratch probes of `target/debug/cranelisp` for every other observation. <!-- doc-check: literal reason="Build output path named on purpose" -->
   Counts are single runs unless a row gives a rate; §3.2's times are the
   best of three.
 - `--link` was not probed for §3 or §4. The cells run every mode where the
@@ -1472,7 +1472,7 @@ S124-Q8, S124-Q9, row D12, and ACT-1063 and ACT-1065 in scope.
 ## 13. What the later passes ran
 
 No `cargo nextest` run and no build in any: no source changed since §1's
-run. All probes are of `target/debug/cranelisp` in scratch directories.
+run. All probes are of `target/debug/cranelisp` in scratch directories. <!-- doc-check: literal reason="Build output path named on purpose" -->
 
 - **Second pass, 2026-11-16.** Twelve programs for §8.1 with
   `CRANELISP_RC_STATS`, two linked and disassembled with `objdump`; nine for
@@ -1493,10 +1493,10 @@ run. All probes are of `target/debug/cranelisp` in scratch directories.
   growing and doubling shapes, and the function twins); six programs for
   the `main` refusals of §3.4, §9.6 and §10, one also linked; the ACT-1066
   subject under `CRANELISP_NO_STACK_ALLOC`, with `CRANELISP_CODEGEN_DUMP`
-  for the placement and once on `target/release/cranelisp` (built
+  for the placement and once on `target/release/cranelisp` (built <!-- doc-check: literal reason="Build output path named on purpose" -->
   2026-11-15; its commit was not checked).
 - **Closing pass, 2026-11-17.** Forty-three programs under `--run`, four
-  of them on `target/release/cranelisp`: the nesting-depth subjects and
+  of them on `target/release/cranelisp`: the nesting-depth subjects and <!-- doc-check: literal reason="Build output path named on purpose" -->
   controls of §3.11, one with `RUST_MIN_STACK`; fixture D by nested
   constructors at 1, 2, 3, 8, 16, 32 and 64 levels and by a `let` chain at
   1, 2, 64 and 65; one each for T-Q9-a and T-Q9-b.
@@ -1568,7 +1568,7 @@ Open, by filing, worst first:
 - ACT-1096, in `src/`: a project file at a library child's
   path is loaded and indexed. Nine cells RED.
 - ACT-1109 (2 cells): the `#closure` and `#io` markers.
-  [ACT-1110](../../sprints/actions/ACT-1110-an-unrecorded-trace-root-is-named-skipped-with-an-empty-result-intake.md): the unrecorded trace root, with no cell. Both
+  ACT-1110 (closed S126): the unrecorded trace root, with no cell. Both
   carried.
 - ACT-1100 (6 cells), ACT-1099 (1),
   ACT-1097 (3), ACT-1092 (2), ACT-1018
@@ -1723,7 +1723,7 @@ read from their filings' headers only.
 | `/type` given an expression that applies a parametric constructor makes the next evaluation end on signal 11 (a face of ACT-1089) | `src/` | **Memory-unsafe. Found and reproduced by `qa`,** with controls, with and without the standard-library prelude | T-TYPE-EXPR, allocated (§14.3) |
 | `primitives/pure` does not exist and `Pure` constructs and matches (ACT-1108) | `src/` (the bootstrap) | A nonconformance against the ruling of 2026-11-22. Carried to the next sprint by the user's decision | T-IO-OPAQUE, allocated (§14.3) |
 | Function and nested IO values display as `<closure>` and as their node (ACT-1109) | `src/` (display) | A nonconformance against the ruling of 2026-11-22. Carried | T-MARKERS, allocated (§14.3) |
-| An unrecorded trace root is `::skipped::` with an empty result ([ACT-1110](../../sprints/actions/ACT-1110-an-unrecorded-trace-root-is-named-skipped-with-an-empty-result-intake.md)) | intrinsics | Nonconforming by source; not observed. Carried | None: no fixture makes a form unrecorded. Module rows with the correction |
+| An unrecorded trace root is `::skipped::` with an empty result (ACT-1110 (closed S126)) | intrinsics | Nonconforming by source; not observed. Carried | None: no fixture makes a form unrecorded. Module rows with the correction |
 | `Effect`'s field is typed as the IO's value and holds a thunk: constructing it with a value, or binding it in a match, ends the process on a signal (ACT-1106) | The requirement (spec §10.1), as realised in `src/bootstrap.rs` | **A defect against the specification as written, memory-unsafe. Observed by `sprint`; reproduced by `qa`** in every mode with `Pure` controls | T-EFFECT-FIELD, allocated (§14.3) |
 | A match on `IO` with `Pure` and `Effect` arms is accepted and fails on a bind node (ACT-1107) | typecheck | **A defect against spec §6.5. Observed by `sprint`; reproduced by `qa`** in every mode with two controls. `adt.rs` leaves internal constructors out of the set to cover; read in source | T-IO-MATCH, allocated (§14.3) |
 | A qualified `primitives/Bind` constructs an IO node one word shorter than the runtime reads; the bare spelling is refused (ACT-1105) | `src/` for the seeded node; typecheck for the spelling, provisionally | **A defect under either answer to the user's open question. Observed by `qa`** in emitted code and by controls. Memory-unsafe and latent: a read past the allocation on every forced node; no wrong value observed | T-BIND-SPELLING, allocated (§14.3). The short node has no solution-level cell |
@@ -2810,7 +2810,7 @@ running at once, and once in the full suite.
 |---|---|---|---|---|
 | ACT-1108 | `IO` is not opaque: `primitives/pure` is absent and `Pure` constructs and matches | The requirement was ruled on 2026-11-22 | Nonconformance; its unsafe faces are ACT-1105, 1106 and 1107 | **Opened on 2026-11-22; carried to the next sprint by the user's decision.** Observed by hand; attributed to the bootstrap's seeding, read in source. No cell yet: T-IO-OPAQUE |
 | ACT-1109 | Function and nested IO values do not display as `#closure` and `#io` | The requirement was ruled on 2026-11-22; the `<unknown-tag:4>` row is older | Wrong display | **Opened on 2026-11-22; carried.** Observed by hand; attributed to the binary's display, not read. No cell yet: T-MARKERS |
-| [ACT-1110](../../sprints/actions/ACT-1110-an-unrecorded-trace-root-is-named-skipped-with-an-empty-result-intake.md) | An unrecorded trace root is `::skipped::` with an empty result | The requirement was ruled on 2026-11-22 | Wrong value, under concurrent tracing only | **Opened on 2026-11-22; carried.** Read in source and design; not observed. No cell: a named residual |
+| ACT-1110 (closed S126) | An unrecorded trace root is `::skipped::` with an empty result | The requirement was ruled on 2026-11-22 | Wrong value, under concurrent tracing only | **Opened on 2026-11-22; carried.** Read in source and design; not observed. No cell: a named residual |
 | ACT-1106 | `Effect`'s field is typed as the IO's value and treated as a thunk | The specification's declaration (§10.1); not dated | **Memory-unsafe:** signal 11 on constructing it with a value, forced or not; a thunk's address read at another type on a match | **Opened from `sprint`'s lead on 2026-11-22.** Reproduced in every mode with `Pure` controls; attributed to the requirement as realised in `src/bootstrap.rs`, read in source. No cell yet: T-EFFECT-FIELD (§14.3) |
 | ACT-1107 | A match on `IO` with `Pure` and `Effect` arms is accepted and fails on a bind node | Not established | An accepted program ends on `match failed` | **Opened from `sprint`'s lead on 2026-11-22.** Reproduced in every mode with two controls; attributed to typecheck's exhaustiveness check, read in source. No cell yet: T-IO-MATCH (§14.3) |
 | ACT-1105 | A qualified `primitives/Bind` constructs an IO node one word shorter than the runtime reads; the bare spelling is refused | Before S124: the two-field seed is S76's, the third word S121 to S122's | Memory-unsafe, latent: a read past the allocation; a call through the stray word on a path not reached | **Opened from `sprint`'s lead on 2026-11-22.** The node's size is observed in emitted code with the builtin as control; the reader is read in source. The ordinary path matches the builtin. No cell yet: T-BIND-SPELLING (§14.3) |

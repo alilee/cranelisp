@@ -216,7 +216,7 @@ follow the rule above: "unknown" means no count was recorded.
   carry defers the investigation; it does not accept the fault.
 - **Expected REDs at the checkpoint.** ACT-0976, ACT-1018, ACT-1026 D1-M and
   D1-L, and the ACT-1030 guard. The checkpoint suite ran 6,515: 6,510 pass,
-  5 fail and 1 is skipped (`.local/s122-checkpoint-suite/nextest.log`).
+  5 fail and 1 is skipped (`.local/s122-checkpoint-suite/nextest.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Not a carry.** The intrinsic ownership wording correction (safety
   register R22) is `arch`'s S122 work.
 
@@ -252,9 +252,9 @@ source at `88bbbd12` and ran no probe.
 
 #### Phase-6a intake: training and docs leads (2026-09-30)
 
-QA probed each lead with `target/debug/cranelisp`, built after `88bbbd12`
+QA probed each lead with `target/debug/cranelisp`, built after `88bbbd12` <!-- doc-check: literal reason="Build output path named on purpose" -->
 with no source edits since. Every probe ran in a fresh scratch directory under
-`.local/qa-s122-6a/`; no Cargo build was made. A release binary built on
+`.local/qa-s122-6a/`; no Cargo build was made. A release binary built on <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 2026-09-29 at 09:31, before `e4062202`, served as the regression control.
 
 - **F1 (training): confirmed defect, filed as
@@ -330,8 +330,8 @@ with no source edits since. Every probe ran in a fresh scratch directory under
 
 #### Phase-6a intake: audit and review leads (2026-09-30)
 
-QA probed with `target/debug/cranelisp`, built after `88bbbd12`, in fresh
-directories under `.local/qa-s122-6a/vs/`. The 2026-09-29 release binary was
+QA probed with `target/debug/cranelisp`, built after `88bbbd12`, in fresh <!-- doc-check: literal reason="Build output path named on purpose" -->
+directories under `.local/qa-s122-6a/vs/`. The 2026-09-29 release binary was <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 the regression control; all three defects below are present in it.
 
 - **Audit F2, `vec-set` bounds: confirmed memory-unsafe defect, filed as
@@ -371,9 +371,9 @@ the regression control; all three defects below are present in it.
 
 #### Phase-6b intake: the panic sentinel and test's RED questions (2026-09-30)
 
-QA probed with a copy of `target/debug/cranelisp` built after `88bbbd12`, while
+QA probed with a copy of `target/debug/cranelisp` built after `88bbbd12`, while <!-- doc-check: literal reason="Build output path named on purpose" -->
 `dev`(backend) worked on ACT-1037. Each session ran in a fresh directory under
-`.local/qa-s122-6b/sentinel/`. The 2026-09-29 release binary was the
+`.local/qa-s122-6b/sentinel/`. The 2026-09-29 release binary was the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 regression control. QA ran no Cargo command.
 
 - **`design`(backend) lead, panic sentinel: confirmed memory-unsafe defect,
@@ -451,7 +451,7 @@ Each item was verified against its source before disposition.
   `repl/spec/03-slash-commands.md` §3.7 is gone, and `test` rewrote the demo's
   closing note. QA restored that requirement's band to the Q6 cell.
 - **Retired: 0815** (deleted 2026-09-30). `dev`(stdlib) removed the ceiling
-  commentary (`.local/s122-k3-stdlib-dev-result.md`), including the
+  commentary (`.local/s122-k3-stdlib-dev-result.md`), including the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `plan-stdlib.md` §3.3 and §6.3 mirrors. `sprint` delinked the inventory, and
   no link to the filing remains.
 - **Retired: ACT-0958** (deleted 2026-09-30).
@@ -482,7 +482,7 @@ Each item was verified against its source before disposition.
 `test` ran the pairs on source `f0d1006f…` with `CRANELISP_RC_DEC_CHECK`
 armed. The harness capability fence passed 3/3. QA attributed ACT-0974 with
 diagnostic probes on the same-source debug binary
-(`.local/s122-k2-attribution-qa/`), which are not committed evidence. Each
+(`.local/s122-k2-attribution-qa/`), which are not committed evidence. Each <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 dated record is in its filing.
 
 | Item | Result | Disposition |
@@ -504,7 +504,7 @@ holds the current expected-RED set. It supersedes the earlier records here.
 
 #### K1 — bounded adequacy (2026-09-30)
 
-**Adequate.** `review`(src) (`.local/s122-k1-review-result.md`, source
+**Adequate.** `review`(src) (`.local/s122-k1-review-result.md`, source <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `fefd41e8…`) found no blocking or required item and reproduced 7/7 module and
 7/7 e2e cells. ACT-1004 is deleted at commit.
 
@@ -558,17 +558,17 @@ Review dispositions:
 
 **Basis.** HEAD `e4062202` plus the uncommitted backend diff `54457188…` and
 its untracked test modules, binary `6c5001c2…`. The executed evidence is:
-- `test`'s V2 (`.local/s122-backend-v2-test-result.md`, logs under
-  `.local/s122-backend-v2-test/`): 178 of 180 pass, and the only REDs are the
+- `test`'s V2 (`.local/s122-backend-v2-test-result.md`, logs under <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-backend-v2-test/`): 178 of 180 pass, and the only REDs are the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   carried D1-M and D1-L;
-- `dev`'s RED-first log (`.local/s122-1024-dev/red-first.log`);
+- `dev`'s RED-first log (`.local/s122-1024-dev/red-first.log`); <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - the primitives review and ACT-0974 adequacy recorded
   [below](#act-0974-extern-entry-convention--prepared-evidence-delta-2026-09-30).
 
 Other inputs:
-- the combined `review`(backend) (`.local/s122-backend-combined-review-result.md`),
+- the combined `review`(backend) (`.local/s122-backend-combined-review-result.md`), <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   with no blocking finding;
-- `design`(backend)'s reconciliation (`.local/s122-backend-final-design-result.md`).
+- `design`(backend)'s reconciliation (`.local/s122-backend-final-design-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 QA read source and ran nothing. Since V2, the backend has received only `dev`'s
 comment and guidance repairs, which claim no runtime change; K4 re-measures it.
@@ -701,7 +701,7 @@ recording the listing before and after.
 | 1 | `cargo nextest run --no-fail-fast` | The only REDs are ACT-0976's cell, ACT-1018's exemplar exact-balance cell, and D1-M and D1-L at marginal 1 (ACT-1026). A worker RED may recur (ACT-1025), and so may a 0694 member (K10). Everything else is GREEN, and in particular: `string_primitive_value_discharge` and `stdlib_conformance` (ACT-0974 composition); the tail file; the ACT-1024 cells, with W-M at exactly 1; D2-C and D2-R; A-T and A-V; the ownership families; both golden lanes, whose files also match `checkpoint-A.sha256`; `public_api_relocations` (+0/−0); `mode_gating_guard`; the ACT-1004 cells; `citation_drift`; `role_wiring`; the backend lib tier | Acceptance gate |
 | 2 | `bash tests/scripts/run-agent-lane.sh` | All pass | Acceptance gate |
 | 3 | `python3 tests/plan/spec_link_check.py`; `python3 tests/plan/spec_coverage_reconcile.py --mode check`; `python3 .agents/tools/check_documents.py --root . --config standing-documents.toml` | 0 mis-cited; 0 unresolved and 0 cleared; 0 findings | Maintenance |
-| 4 | REPL §16.5 replay, in a bare REPL from `test`'s own scratch directory. It follows the current [REPL programmatic-use](../../repl/spec/16-test-discovery.md#165-programmatic-use) example and the transcript in section 3 of `.local/s122-0974-test-result.md`: the definitions, `(run-all)`, `(run-matching "pa")`, the redefinition, a second `(run-all)` and `safe-div`. Run it once with `CRANELISP_RC_DEC_CHECK=1` and once unarmed | Both runs give the example's documented outputs with no allocator report and a clean exit | Safety fence (ACT-1021's abort) |
+| 4 | REPL §16.5 replay, in a bare REPL from `test`'s own scratch directory. It follows the current [REPL programmatic-use](../../repl/spec/16-test-discovery.md#165-programmatic-use) example and the transcript in section 3 of `.local/s122-0974-test-result.md`: the definitions, `(run-all)`, `(run-matching "pa")`, the redefinition, a second `(run-all)` and `safe-div`. Run it once with `CRANELISP_RC_DEC_CHECK=1` and once unarmed | Both runs give the example's documented outputs with no allocator report and a clean exit | Safety fence (ACT-1021's abort) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | 5 | `DEMO_FAST=1 ./repl/showcase memory-lifecycle` | A clean replay whose closing note matches `live +0` | Acceptance for 0914's mirror |
 
 - **Step 4's limits.** The redefinition and `safe-div` legs are observed for
@@ -744,19 +744,19 @@ what ships and does not advance the phase. Both are the user's decisions.
 - **Goldens.** `1e461dac…`, equal to checkpoint A.
 - **Tools.** rustc 1.99.0-nightly `0e29c21d9`, cargo-nextest 0.9.140 and
   cargo-public-api 0.52.0.
-- **Records.** The logs are in `.local/s122-final-k4-test/`. The reports are
-  `.local/s122-final-k4-test-result.md` for steps 1, 3 and 4, and
-  `.local/s122-final-k4-local-completion.md` for steps 2 and 5.
+- **Records.** The logs are in `.local/s122-final-k4-test/`. The reports are <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-final-k4-test-result.md` for steps 1, 3 and 4, and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-final-k4-local-completion.md` for steps 2 and 5. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **QA's part.** QA read the logs and ran no Cargo command, replay or probe.
 
 | Step | Executor and binary | Observed | Class | Result |
 |---|---|---|---|---|
 | Purge | `test`, with the V2 helper | The seven targets were already absent. Step 1 then rewrote all seven, 269 files in total, all git-ignored | Maintenance | Condition met |
-| 1 Full suite | `test`; `target/debug/cranelisp` `25f57cbe…` | 6514 run: 6510 pass, 4 fail and 1 skipped (the `#[ignore]` perf benchmark). 123.6 s after a 24 s build | Acceptance | Pass |
-| 2 Agent lane | The coordinator, because the delegated host refused the command. The launcher rebuilt `target/agent/debug/cranelisp` as `d2df00fb…` | 81/81 | Acceptance | Pass |
+| 1 Full suite | `test`; `target/debug/cranelisp` `25f57cbe…` | 6514 run: 6510 pass, 4 fail and 1 skipped (the `#[ignore]` perf benchmark). 123.6 s after a 24 s build | Acceptance | Pass | <!-- doc-check: literal reason="Build output path named on purpose" -->
+| 2 Agent lane | The coordinator, because the delegated host refused the command. The launcher rebuilt `target/agent/debug/cranelisp` as `d2df00fb…` | 81/81 | Acceptance | Pass | <!-- doc-check: literal reason="Build output path named on purpose" -->
 | 3 Checkers | `test` | `spec_link_check`: 2705 OK, 0 mis-cited, 13 skipped. `spec_coverage_reconcile`: 0 dead, 0 unresolved, 0 cleared. `check_documents`: 516 documents, 0 findings | Maintenance | Pass; superseded by the record edits (below) |
 | 4 §16.5 replay | `test`; `25f57cbe…`, from new scratch directories with every inherited `CRANELISP_*` variable cleared | Armed and unarmed: the documented outputs, including the first observation of the redefinition and `safe-div` legs. Empty stderr, exit 0 | Safety fence | Pass |
-| 5 Memory demo | The coordinator. The showcase's `cargo build` rebuilt `target/debug/cranelisp` as `cae398e0…` from the same tree | Replay complete, with no fault text in the log. The closing `/mem (Box "boxed")` reads `allocs +2 deallocs +2 bytes +0 live +0` | Acceptance for 0914's mirror | Pass |
+| 5 Memory demo | The coordinator. The showcase's `cargo build` rebuilt `target/debug/cranelisp` as `cae398e0…` from the same tree | Replay complete, with no fault text in the log. The closing `/mem (Box "boxed")` reads `allocs +2 deallocs +2 bytes +0 live +0` | Acceptance for 0914's mirror | Pass | <!-- doc-check: literal reason="Build output path named on purpose" -->
 
 **Step 1's REDs.** Each traces to an open filing, and each value is unchanged:
 - ACT-1018, the exemplar's exact-balance cell: 51 retained.
@@ -945,8 +945,8 @@ only in the working tree; Git keeps their committed text. The durable facts:
 **Authority.** The user approved one probe of ACT-1029 before S122 close. It
 is investigation only: no fix, carry, commit, phase or API decision.
 
-**T0 (`test`, `.local/s122-1029-probe-test-result.md`; raw log
-`.local/s122-1029-probe-t0/nextest-run.log`).** The first pair nested an
+**T0 (`test`, `.local/s122-1029-probe-test-result.md`; raw log <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-1029-probe-t0/nextest-run.log`).** The first pair nested an <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 inner `(match p [X X])` in the tail argument `(let [t …] alias)`.
 - **Control** (`X` = `b`): stopped armed with `USE-AFTER-FREE` in
   `vec_push_copy(src)` on a buffer `vec_drop` had freed. No counters.
@@ -1051,7 +1051,7 @@ evidence for this delta.
 
 **Status: binding.** On 2026-09-30 the user approved the semantic contract in
 sections 2 and 4 of
-`.local/s122-0974-prevention-arch-result.md`:
+`.local/s122-0974-prevention-arch-result.md`: <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - every `ExternShim` primary entry takes ownership of every heap argument;
 - a heap result is transferred owned.
@@ -1059,7 +1059,7 @@ sections 2 and 4 of
 Intake and attribution are retained in the
 [K4 record](#retained-records-of-the-deleted-filings).
 
-**Committed and confirmed** (section 1 of `.local/s122-0974-test-result.md`, before any
+**Committed and confirmed** (section 1 of `.local/s122-0974-test-result.md`, before any <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 behaviour change):
 - SI-1 to SI-4 are RED with residual +1, and each pair has matching exits;
 - SI-5 and SI-6 are GREEN;
@@ -1138,10 +1138,10 @@ covers composition.
 tree, uncommitted. QA re-ran nothing; the results are the `dev` and `test` logs
 named here.
 
-- **Backend half** (`.local/s122-0974-backend-dev-result.md`): 25 module rows,
+- **Backend half** (`.local/s122-0974-backend-dev-result.md`): 25 module rows, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   five planted faults each detected and restored, the crate gate 609/609, no
   new clippy warnings, and `CACHE_SCHEMA_VERSION` 30 → 31 (value-only).
-- **Primitives half** (`.local/s122-0974-primitives-dev-result.md`, patch
+- **Primitives half** (`.local/s122-0974-primitives-dev-result.md`, patch <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   sha256 `d22a316e…9b762`): 102/102, red first for the intended reason
   (`red-staged.log`), five planted faults detected in both directions
   (`plants.log`), no new clippy warnings.
@@ -1150,7 +1150,7 @@ named here.
   - `string_primitive_value_discharge` 10/10: SI-1 to SI-4 and the two F1
     cells flipped GREEN; SI-5, SI-6 and both controls stayed GREEN.
     `test` re-observed 10/10 on a later build of the same source
-    (`.local/s122-tail-test/pre-fix-final.log`).
+    (`.local/s122-tail-test/pre-fix-final.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - `s117_ownership_witnesses` 8/8, `cache` 72/72 under schema 31, and the
     adjacent ownership and builtin binaries 357/357.
   - **Goldens:** both lanes pass with no changed frame, so the backend's
@@ -1159,11 +1159,11 @@ named here.
   - **Public API:** +0/−0 on all seven crates, recorded as verification
     evidence.
 - **Review.** `review`(primitives) released the half to QA adequacy with no
-  blocking finding (`.local/s122-0974-primitives-review-result.md`).
+  blocking finding (`.local/s122-0974-primitives-review-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - **R1 (required): done.** `design`(primitives) removed the two false
     "pending implementation" notes from `design/primitives/primitives.md` and
     `design/runtime/s119-typed-consume-funnel.md` after checking source
-    (`.local/s122-0974-primitives-currentness-result.md`). The removal belongs
+    (`.local/s122-0974-primitives-currentness-result.md`). The removal belongs <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
     in the ACT-0974 change-set.
   - **A1, classification.** The structural grade rests on the representation:
     `AbiHandle` is implemented for `i64` and `Owned` only, and the declaration
@@ -1298,8 +1298,8 @@ binary, before any ACT-1021 `dev` change. Commit every cell.
 
 **Passed; the attribution is confirmed.** `test` ran every cell as an armed
 `MarginalPair` on one working-tree binary carrying both ACT-0974 halves, twice,
-with every verdict the same in both runs (`.local/s122-tail-test-result.md`;
-final log `.local/s122-tail-test/pre-fix-final.log`, 24 run, 18 passed,
+with every verdict the same in both runs (`.local/s122-tail-test-result.md`; <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+final log `.local/s122-tail-test/pre-fix-final.log`, 24 run, 18 passed, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 6 failed). Each half's exit is asserted separately.
 
 | Cell | Predicted | Observed | Class |
@@ -1320,7 +1320,7 @@ final log `.local/s122-tail-test/pre-fix-final.log`, 24 run, 18 passed,
   mechanism; C-PT RED with C-LT GREEN confirms the slot-ownership key.
 - **C-M.** The gate's GREEN was vacuous: the fixture did not parse, and both
   halves exited 1, the expected value. `test` repaired it
-  (section 1 of `.local/s122-tail-cm-baseline-test-result.md`): it expects 3 and 2,
+  (section 1 of `.local/s122-tail-cm-baseline-test-result.md`): it expects 3 and 2, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   fails on a planted parse error, is RED at HEAD and GREEN on the ACT-1021
   tree. It is an acceptance cell, not a fence.
 - **C-C2.** The allocated `Consumed` fence balances as predicted. Its
@@ -1377,7 +1377,7 @@ Where the pre-fix code differs, the cells are written failing first.
 - **Final §16.5 replay (safety fence for the observed abort).**
   - **When:** after both corrections.
   - **What:** `sprint` replays the transcript run in section 3 of
-    `.local/s122-0974-test-result.md` in a bare REPL, once armed with
+    `.local/s122-0974-test-result.md` in a bare REPL, once armed with <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
     `CRANELISP_RC_DEC_CHECK` and once unarmed. The replay runs through
     `(run-all)`, `(run-matching "pa")`, the redefinition and second
     `(run-all)`, and `safe-div`.
@@ -1391,13 +1391,13 @@ Where the pre-fix code differs, the cells are written failing first.
 ##### Amendment — the consuming COW argument (2026-09-30)
 
 **Governs:** `ownership-codegen.md` §13.3, "The consuming in-place COW
-argument", and section 3 of `.local/s122-tail-cow-design-result.md`. It corrects
+argument", and section 3 of `.local/s122-tail-cow-design-result.md`. It corrects <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 the reading of row 3 of
 [transitive-drop-glue §6](../../design/backend/transitive-drop-glue.md#6-tco-replacementtransfer-predicate); the verdict table, the public API and the cache schema
 are unchanged.
 
 **Mechanism: confirmed at CLIF.** `test`'s seam view of C-C2 on the ACT-1021
-tree (`.local/s122-tail-cm-baseline/seam/clif/cur-c2_consumed.go.clif`) shows:
+tree (`.local/s122-tail-cm-baseline/seam/clif/cur-c2_consumed.go.clif`) shows: <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - the step block's `(vec-push p 1)` is the out-of-line copy call, not the
   in-place core;
@@ -1418,7 +1418,7 @@ in-place core's fallback and by the computed values, not from a symbol map.
 
 - **Pre-amendment visit (2026-09-30).** `test` ran both cells three times on
   the ACT-1021 tree (`62c2cb79…`), with identical verdicts
-  (`.local/s122-tail-cow-red-test-result.md`). Neither stop fired.
+  (`.local/s122-tail-cow-red-test-result.md`). Neither stop fired. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Metadata confirmed (QA).** C-C1c's `// defect:` line (`class=uaf`, the
   historical locus `tail_flush_will_dec`) stands, although it was not
   allocated: its subject reproduces C-C1's use-after-free at HEAD, and its
@@ -1529,7 +1529,7 @@ typecheck-published escape fact of its `Apply` (`cow_retains_reused_gate`:
   - Measured nearby: returning `p`, and nesting `p` into a new vector, both
     balance; base cases that only read leave `p` `Borrowed` and balance.
 - **ACT-1023.** In the `Consumed` twin the step push copies: `reuse_hit` is 2
-  against the control's 8 (`.local/s122-tail-test/probe-c-c2-bases.log`).
+  against the control's 8 (`.local/s122-tail-test/probe-c-c2-bases.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   Hypothesis: with `IntoResult` flow the step push reuses `p`'s box in place
   although the sibling argument `(if c p q)` still forwards `p`. The branch
   forward then hands the same box to a second slot without an increment,
@@ -1573,9 +1573,9 @@ attribution and one of these recommendations:
 
 ##### Attribution (2026-09-30)
 
-The bounded evidence ran (sections 2–3 of `.local/s122-tail-cm-baseline-test-result.md`).
+The bounded evidence ran (sections 2–3 of `.local/s122-tail-cm-baseline-test-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 QA added armed siblings on the ACT-1021 binary and on the HEAD `e4062202`
-export (`.local/s122-tail-cow-qa/`). Neither fault is a regression.
+export (`.local/s122-tail-cow-qa/`). Neither fault is a regression. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **ACT-1023 (C-C2′) is ACT-1021's mechanism.**
   - QA's in-place hypothesis is refuted. Both twins emit the same copying step
@@ -1630,8 +1630,8 @@ export (`.local/s122-tail-cow-qa/`). Neither fault is a regression.
 **Status: binding for the approved fix (user, 2026-09-30), as amended by the
 [approved R3 delta](#act-1024-with-the-r3-retirement--approved-evidence-delta-2026-09-30).**
 The rule is `ownership-codegen.md` §13.7 and its §13.5 COW-cores row; the
-exact change is section 3 of `.local/s122-1024-design-result.md`, with item 4
-replaced by section 4 of `.local/s122-1024-r3-design-result.md`. It lands after the ACT-1021 amendment
+exact change is section 3 of `.local/s122-1024-design-result.md`, with item 4 <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+replaced by section 4 of `.local/s122-1024-r3-design-result.md`. It lands after the ACT-1021 amendment <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 and reuses its consuming claim. No public-API, cache-schema or typecheck
 contract change is expected.
 
@@ -1745,9 +1745,9 @@ this section is the measured record it rests on.** V1 passed apart from W-M,
 and W-M's contradiction exposes two existing defects at the R3 match seam. As designed,
 the ACT-1024 fix would turn one of them from a leak into a use-after-free
 across a wider set of shapes. `design`(backend) must rule on the R3 seam
-before `dev`(backend) starts. The record is `.local/s122-backend-v1-test-result.md`
-(logs under `.local/s122-backend-v1-test/`), and QA's probes are in
-`.local/s122-1024-v1-qa/`: `probe.py`, the `probe-run*.txt` summaries, the
+before `dev`(backend) starts. The record is `.local/s122-backend-v1-test-result.md` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+(logs under `.local/s122-backend-v1-test/`), and QA's probes are in <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-1024-v1-qa/`: `probe.py`, the `probe-run*.txt` summaries, the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 per-probe logs, and `dumps/` holding CLIF for `main::f`.
 
 **Part 1 — ACT-1021 amendment after-fix run: passed.**
@@ -1763,7 +1763,7 @@ per-probe logs, and `dumps/` holding CLIF for `main::f`.
   classification is identical to QA's final intake, and two captures were
   byte-identical. The six were re-baselined, and the lanes plus
   `ownership_fences` read 44/44 (`part1-postbaseline.log`, `70a24ece…`).
-- **Checkpoint A** is `.local/s122-backend-v1-test/checkpoint-A.sha256`
+- **Checkpoint A** is `.local/s122-backend-v1-test/checkpoint-A.sha256` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   (`1e461dac…`). It holds all 14 L-B1 and 5 W0.b files on source
   `872b59a9…`.
 - **ACT-1023's deletion condition is met:** C-C2′ is GREEN on this tree. QA
@@ -1887,7 +1887,7 @@ Each cell is an armed `MarginalPair` asserting both exits:
   - any control not balanced.
 
 **Records.** V1b committed the four cells: each subject RED as stated and
-each control balanced (`.local/s122-backend-v1b-test-result.md`). The
+each control balanced (`.local/s122-backend-v1b-test-result.md`). The <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 dispositions are in the approved R3 delta below.
 
 ##### ACT-1024 with the R3 retirement — approved evidence delta (2026-09-30)
@@ -1895,7 +1895,7 @@ dispositions are in the approved R3 delta below.
 **Status: binding (user, 2026-09-30).**
 
 - **Scope.** ACT-1024's correction plus option A, the retirement of the match
-  seam's COW exception (section 4 of `.local/s122-1024-r3-design-result.md`; rule
+  seam's COW exception (section 4 of `.local/s122-1024-r3-design-result.md`; rule <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `ownership-codegen.md` §13.7). They land in one change-set.
 - **ACT-1027** is fixed by that change-set. It closes only on the conditions
   below.
@@ -2010,7 +2010,7 @@ replaces design §3 item 6's R3 bullet. Design §3 item 6's other cells stand.
 ##### ACT-1024 — V1c record and the L-CC disposition (2026-09-30)
 
 **Status: V1c done; `dev`(backend) READY.** Source:
-`.local/s122-backend-v1c-test-result.md`. HEAD `e4062202`; source digest
+`.local/s122-backend-v1c-test-result.md`. HEAD `e4062202`; source digest <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `872b59a9…`; binary `a423324d…`, the binary V1b used. Log
 `v1c-final.log` `975fa595…`; halves `halves.txt` `457cda79…`.
 
@@ -2048,7 +2048,7 @@ remains ACT-1028's.
 - **D2-C at marginal −1 stops.** The fix repaired the leak only in the
   `match` form, and QA re-attributes.
 - **ACT-1028's shapes** (diagnostic observer, one run, not committed):
-  `test` re-runs `.local/s122-backend-v1c-test/halves.py` on the fixed
+  `test` re-runs `.local/s122-backend-v1c-test/halves.py` on the fixed <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   binary and records each half's counts.
   - A fault in either `let`-bound half stops V2, because it would be a new
     release on those shapes.
@@ -2061,14 +2061,14 @@ names ACT-1028 as the owner of the control's leak. This does not block `dev`.
 ##### ACT-1021 amendment — final intake (2026-09-30)
 
 These are the consequences of the amendment's `dev` visit
-(sections 4–5 of `.local/s122-tail-cow-dev-result.md`) and of the alias design
-(`.local/s122-tail-alias-design-result.md`). The ACT-1021 no-regression
+(sections 4–5 of `.local/s122-tail-cow-dev-result.md`) and of the alias design <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+(`.local/s122-tail-alias-design-result.md`). The ACT-1021 no-regression <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 condition and the ACT-1024 scope are unchanged. The QA report is
-`.local/s122-tail-final-intake-qa-result.md`.
+`.local/s122-tail-final-intake-qa-result.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Golden drift: all conforming (maintenance check).** QA mirrored
 `clif_golden.sh`'s capture without its 40-line truncation
-(`.local/s122-tail-final-intake-qa/golden_fulldiff.py`), on the `dev` binary
+(`.local/s122-tail-final-intake-qa/golden_fulldiff.py`), on the `dev` binary <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `225bce8e…` from source `ab8004af…`.
 
 - **Scope.** 10 of 14 L-B1 entries are byte-identical. Each drifted entry
@@ -2129,7 +2129,7 @@ condition and the ACT-1024 scope are unchanged. The QA report is
   - every armed cell and both golden lanes run `--no-cache`;
   - the unit tier has no module cache;
   - other e2e cells use per-test temporary directories.
-- **The exposure is in-place runs** against git-ignored `.cranelisp-cache/`
+- **The exposure is in-place runs** against git-ignored `.cranelisp-cache/` <!-- doc-check: literal reason="Runtime working path named on purpose" -->
   directories. Their restored objects carry the base `BUILD_ID`.
   - During `dev`'s full run at 12:54, caches were written under
     `tests/fixtures/web_fanout/`, `examples/`, `examples/16-modules/`,
@@ -2173,9 +2173,9 @@ ACT-1025 (resolved S123).
 ### Acceptance verification T1–T4 (2026-09-27)
 
 The user authorised T1–T4 on 2026-09-27 and did not select T5. `test` ran it as
-sole Cargo owner (`.local/s122-acceptance-t1-t4-test-result.md`, logs
+sole Cargo owner (`.local/s122-acceptance-t1-t4-test-result.md`, logs <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 alongside). QA added seam probes on the same-source debug binary `ce266062…`
-(`.local/s122-acceptance-t1-t4-qa/`). Those probes are diagnostic observers,
+(`.local/s122-acceptance-t1-t4-qa/`). Those probes are diagnostic observers, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 not committed evidence. Each subject failed in `focused-1.log` for its intended
 reason, and each control passed. This establishes the pre-fix RED for every
 subject.
@@ -2321,7 +2321,7 @@ test-process `CARGO_TARGET_DIR` through Cargo `--config env.…`.
 
 - **Coordinator, mechanical.**
   - The defect-comment corrections, and the design citation replacement in the
-    QA result `.local/s122-acceptance-t1-t4-qa-result.md`.
+    QA result `.local/s122-acceptance-t1-t4-qa-result.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - Commit them in the same change-set as the cells, so the citation gate
     returns GREEN.
 - **User, in risk order.** G-4, G-2, G-7, G-3; then G-5 and G-6.
@@ -2413,7 +2413,7 @@ decision.
 5. QA adequacy.
 
 **PC-6 result.** The full run on the corrected tree had 6222 tests: 6218
-passed, 4 failed and 1 was skipped (`.local/s122-persistence-test/visit2/full-suite.log`).
+passed, 4 failed and 1 was skipped (`.local/s122-persistence-test/visit2/full-suite.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - Three failures are recorded defects: G-3, G-7 and DT-1.
 - The fourth is this document's stale rehydrator citation, now reconciled.
@@ -2422,12 +2422,12 @@ passed, 4 failed and 1 was skipped (`.local/s122-persistence-test/visit2/full-su
 
 #### Review findings F1–F3 and A1 — classification (2026-09-27)
 
-The source is `.local/s122-persistence-review-result.md`.
+The source is `.local/s122-persistence-review-result.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **Observer.** The coordinator ran QA's basket
-  (`.local/s122-persistence-review-qa/basket.sh`) on the frozen pre-fix binary
+  (`.local/s122-persistence-review-qa/basket.sh`) on the frozen pre-fix binary <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `ce266062…` and post-fix binary `e6076b17…`. The log is
-  `.local/s122-persistence-review-qa/basket-coordinator.log`, with both
+  `.local/s122-persistence-review-qa/basket-coordinator.log`, with both <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   hashes verified.
 - **One deviation.** The child `HOME` assignment was omitted; nothing else
   changed.
@@ -2542,7 +2542,7 @@ The outcome is [F2 correction — adequacy](#f2-correction--adequacy-2026-09-27)
 ### Persistence correction — adequacy (2026-09-27)
 
 - **Basis.** The uncommitted tree. Its executable inputs match
-  `.local/s122-persistence-test/visit2/tree-at-full-run.sha256`, except:
+  `.local/s122-persistence-test/visit2/tree-at-full-run.sha256`, except: <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - `tests/repl_persist.rs`, which changed only by comment stamps and now
     hashes `ce778c85…`, the value `test` reported;
   - this document.
@@ -2558,7 +2558,7 @@ The outcome is [F2 correction — adequacy](#f2-correction--adequacy-2026-09-27)
 | PC-1 | RED on the retained compiler at `:1888`, for the intended reason: 0 of each declaration, while `keep` and `added` are present. The 0220 control passes in the same run. GREEN in the focused and full runs | Adequate |
 | PC-2 to PC-5 | `dev` module cells: 13 RED before, 19 of 19 after. The PC-5 writer cells include `expanded` | Adequate |
 | PC-6 | Full run: 6222 tests, 6218 passed. The 4 failures are G-3, G-7, DT-1 and this document's stale citation, since repaired. No regeneration cell flipped | Adequate for the shapes the suite writes |
-| Agent regeneration callers under the refusal | Offline lane 81 of 81 (`.local/s122-persistence-test/visit2/agent-lane-coordinator.log`) | Adequate |
+| Agent regeneration callers under the refusal | Offline lane 81 of 81 (`.local/s122-persistence-test/visit2/agent-lane-coordinator.log`) | Adequate | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | Review F1–F3, A1 | Classified above; none blocks | — |
 
 - **Judgment.** The correction is adequate for G-2 and G-4.
@@ -2593,16 +2593,16 @@ F2, formerly in this table, is corrected.
   across sections 5–8 (design §1.4 stands). The change is int-private and
   confined to `src/save.rs`: one `SectionLedger` spans the four sections.
 - **Basis.** The uncommitted tree on `0272a5d9`. QA re-checked all 815 hashes
-  in `.local/s122-f2-dev/suite-inputs.sha256` against the current tree, and
+  in `.local/s122-f2-dev/suite-inputs.sha256` against the current tree, and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   all match (`src/save.rs` `09e3be34…`, `tests/repl_persist.rs` `c835ef33…`).
   The binary under test is `d30b57cc…`.
 
 | Condition | Evidence | Class | Verdict |
 |---|---|---|---|
-| PC-8, REPL and seeded-file legs | RED on the pre-F2 binary `e6076b17…` at the count discriminator, (2, 2) against (1, 1). The regeneration control, the single-section control and the file leg's load precondition passed first; both sibling controls passed (`.local/s122-f2-test/prefix-pc8.log`). GREEN 4 of 4 with the cold-restart anti-drop leg running (`.local/s122-f2-dev/postfix-pc8.log`); `repl_persist` 43 of 43 | Acceptance: design §1.4; §15.4 rules 1 and 7 | Adequate |
+| PC-8, REPL and seeded-file legs | RED on the pre-F2 binary `e6076b17…` at the count discriminator, (2, 2) against (1, 1). The regeneration control, the single-section control and the file leg's load precondition passed first; both sibling controls passed (`.local/s122-f2-test/prefix-pc8.log`). GREEN 4 of 4 with the cold-restart anti-drop leg running (`.local/s122-f2-dev/postfix-pc8.log`); `repl_persist` 43 of 43 | Acceptance: design §1.4; §15.4 rules 1 and 7 | Adequate | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | Three-section and REPL record shapes | `dev` cells `rehydrated_module_regenerates_every_definition` (extended) and `regen_repl_begin_spanning_sections_emits_once` RED at 3 copies against 1; `regen_repl_begin_after_leading_whitespace_emits_once` RED at 2 against 1 without the unknown-position rule; `save::tests` 60 of 60 after | Module evidence (`dev`) | Adequate |
 | No silent omission (§2.4.3) | The ledger filters only rendered items (review, from source); `regen_refuses_when_a_rehydrated_record_is_removed` passes | Safety fence | Adequate |
-| Regeneration shapes the suite writes | Full run: 6226 run, 6223 passed, 1 skipped. The three failures are G-3, G-7 and DT-1 (`.local/s122-f2-dev/full-suite.log`) | Measurement, as PC-6 | Adequate |
+| Regeneration shapes the suite writes | Full run: 6226 run, 6223 passed, 1 skipped. The three failures are G-3, G-7 and DT-1 (`.local/s122-f2-dev/full-suite.log`) | Measurement, as PC-6 | Adequate | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **Judgment.** F2 is corrected and its evidence is adequate. Independent
   review `0c3706fa…` found no blocking or required finding. The
@@ -2614,9 +2614,9 @@ F2, formerly in this table, is corrected.
   and module-pinned. It gets no separate row, for the reason under R-A1.
 
 **Review observations — diagnostic outcomes.** The coordinator executed QA's
-prepared `.local/s122-f2-qa/basket.sh` once against retained pre-F2 binary
+prepared `.local/s122-f2-qa/basket.sh` once against retained pre-F2 binary <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `e6076b17…` and frozen corrected binary `d30b57cc…`.
-`.local/s122-f2-qa/basket.log` records all 28 sessions exiting successfully.
+`.local/s122-f2-qa/basket.log` records all 28 sessions exiting successfully. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 These are diagnostic observations, not additional committed acceptance tests.
 
 | Lead | Observation | Disposition under QA's outcome rules |
@@ -2637,8 +2637,8 @@ residuals above are unchanged.
   canonical declaration before one shared dispatch body derives the method
   name from the canonical key.
 - **Basis.** The uncommitted tree on `0272a5d9`. The 815 hashes in
-  `.local/s122-traits-test/suite-inputs.sha256` and the six crate hashes in
-  `.local/s122-traits-dev/post-fix-source-hashes.txt` match the tree. The
+  `.local/s122-traits-test/suite-inputs.sha256` and the six crate hashes in <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-traits-dev/post-fix-source-hashes.txt` match the tree. The <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   binary under test is `21cdd2ce…`. The design repairs for review R1 precede
   the full run, and the document checker reports 511 documents with 0
   findings.
@@ -2650,7 +2650,7 @@ residuals above are unchanged.
 | Registration and selection at the seam | Four rewritten `adt/tests.rs` cells RED at the gate before the fix, GREEN after. They assert the impl, its mangle, a callable `Box.v` and the two-candidate ambiguity. `contested_accessor_and_trait_method_selects_trait_and_records_dispatch` covers selection by argument type | Module evidence (`dev`) | Adequate |
 | G-7 §7.4.2a REPL subject and control | RED before the fix in the T1–T4 run; GREEN in the focused and full runs | Acceptance | Adequate |
 | G-7 seam, including `Num.+` | Three `dispatch/tests.rs` cells RED before the fix, with `callee_name` the written spelling, so the falsifier did not fire; GREEN after. The builtin-collapse cell covers the branch a user-trait-only fix could miss | Module evidence (`dev`) | Adequate |
-| No other regression | Full run 6229, 6228 passed, 1 skipped. The one failure is DT-1 (`.local/s122-traits-test/full-suite.log`) | Measurement | Adequate |
+| No other regression | Full run 6229, 6228 passed, 1 skipped. The one failure is DT-1 (`.local/s122-traits-test/full-suite.log`) | Measurement | Adequate | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **Judgment.** G-3 is corrected and its evidence is adequate, so QA retires
   ACT-0983. G-7 is corrected at the REPL and module layers. The corrected
@@ -2664,15 +2664,15 @@ residuals above are unchanged.
   optional advisories, and neither bears on evidence.
 
 **Diagnostic basket — executed by the coordinator.** The host refused QA's
-binary runs. The coordinator ran `.local/s122-traits-qa/basket.sh` against
+binary runs. The coordinator ran `.local/s122-traits-qa/basket.sh` against <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 binary `21cdd2ce…`, with isolated output in
-`.local/s122-traits-qa-coordinator/basket.log`. Fixture sanity exits 3.
+`.local/s122-traits-qa-coordinator/basket.log`. Fixture sanity exits 3. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 These are diagnostic observations, not committed acceptance evidence.
 A2-R's user-trait leg exits 8; its stdlib leg fails an unavailable `println`
 fixture precondition. `test` replaced it with a test-standard-prelude
 fixture exercising qualified `Num.+` and the constrained caller; its batch
 exit is 10 (198 + 3 − 191), as expected. The targeted diagnostic log is
-`.local/s122-traits-followup-test/nextest-r2-and-probe.log`.
+`.local/s122-traits-followup-test/nextest-r2-and-probe.log`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 All A2-M legs exit 9, closing that lead. The separate imported-trait dotted
 reference observation became ACT-1000, since corrected and retired
 ([ACT-1000 adequacy](#act-1000-correction--adequacy-2026-09-27)).
@@ -2698,7 +2698,7 @@ regression; qualified calls failed before the G-7 fix.
   callee's recorded `var_refs` carrier and its canonical trait-method
   declaration, not the written spelling. No public-API or schema change.
 - **Basis.** The uncommitted tree on `0272a5d9`. The six hashes in
-  `.local/s122-act0999-dev/post-fix-hashes.txt` match the tree; of the 39 suite
+  `.local/s122-act0999-dev/post-fix-hashes.txt` match the tree; of the 39 suite <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   inputs, only `design/typecheck/traits.md` (review R-1) and `sprints/archive/sprint-122.md`
   changed after the full run. `tests/spec_07_traits.rs` is byte-identical to
   the file that recorded the RED.
@@ -2769,7 +2769,7 @@ regression; qualified calls failed before the G-7 fix.
 - **Completion criteria.**
   - The RED is observed on the current binary.
   - Both subjects fail with `undefined variable: T.m`, and the control exits 5.
-  - The log is kept under `.local/`.
+  - The log is kept under `.local/`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - The spec link check passes.
   - There is no `#[ignore]` and no commit.
 - **If the control fails.** Stop and return to QA. The member itself would be
@@ -2785,7 +2785,7 @@ regression; qualified calls failed before the G-7 fix.
   `undefined variable: T.m`. Both subjects were captured before assertion.
   The neighboring imported type-member control passes. The focused run is
   1 pass, 1 intended failure; scoped spec-link check 125/125 OK.
-  Logs: `.local/s122-act1000-test/nextest-focused-final.log`.
+  Logs: `.local/s122-act1000-test/nextest-focused-final.log`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Band.** QA's conditional handoff is applied: §8.5.2 and §7.4.2a are
   partial and name the open RED. No semantics changed.
 - **Disposition.** Assessment and reproduction complete. The user chose the
@@ -2854,7 +2854,7 @@ regression; qualified calls failed before the G-7 fix.
 
 ### ACT-1001 basket — classification (2026-09-27)
 
-- **Basis.** The coordinator ran `.local/s122-act1000-final-qa/run-probes.sh`
+- **Basis.** The coordinator ran `.local/s122-act1000-final-qa/run-probes.sh` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   on binary `e8c43e58…29bbf3`; the output is `probes.log`, beside the script.
   The observations are diagnostic, not acceptance cells.
 - **Validity.** Judge each fixture against its own controls. One invalid leg
@@ -2957,7 +2957,7 @@ The test author copies the exact primitive/import syntax from the source witness
 
 ### Launch and observation
 
-- Build/select `target/agent/debug/cranelisp` using the established isolated target convention. Do not overwrite the default-suite executable. Record absolute executable path and hash, repository revision plus dirty diff hash, feature set, platform/build/configuration hashes, copied stdlib/prelude fixture hash and cache policy.
+- Build/select `target/agent/debug/cranelisp` using the established isolated target convention. Do not overwrite the default-suite executable. Record absolute executable path and hash, repository revision plus dirty diff hash, feature set, platform/build/configuration hashes, copied stdlib/prelude fixture hash and cache policy. <!-- doc-check: literal reason="Build output path named on purpose" -->
 - One fresh project, cache and process per task/repeat; use `--no-cache`, explicit no-color output and declared agent/autonomy flags. Do not copy user project state or provider credentials into task artifacts. Pass secrets only through the existing provider environment and omit their values from reports.
 - Send setup forms, explicit `/ask` prompt, post-turn probes and EOF through ordinary REPL stdin. The prompt turn is synchronous. `--yes` may be used only when selected in the live-run consent policy; uncontrolled consent reads must not consume grader input. Otherwise the runner needs an explicitly scripted consent policy, not a guessed number of `y` lines.
 - Frame each grader region with harness-issued fresh scalar sentinels and parse only exact ordinary typed result lines in that region, excluding agent-gutter prose. Require the expected number/order of result lines, successful process completion and completed grading region. Duplicate, malformed, absent or ambiguous regions are inconclusive/harness failure, never a pass. A stub that claims success without defining the function must fail grading.
@@ -4209,9 +4209,9 @@ helper removal above.
   form. The bare control is
   `bare_primitive_parallel_paths_converge_on_same_attribution`.
 - **Observed.** RED at the `<closure>` assertion with the control leg passing
-  (`.local/s122-display-red-followup.log`), so qualified introspection was not
+  (`.local/s122-display-red-followup.log`), so qualified introspection was not <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   broken generally; GREEN after the correction
-  (`.local/s122-display-final-green.log`).
+  (`.local/s122-display-final-green.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Mechanism.** Not observed at its seam. The control localises the fault to
   the re-exporting qualifier; `design` (int) reads it as the same cause as the
   listing defects below — several resolvers for one displayed identity — and
@@ -4236,7 +4236,7 @@ policy and no generic-equality cell exists for it. Conflicting imports stay
 legal; the user defers that language question.
 
 **Defect intake.** Root's corrected probe
-(`.local/s122-b2-collision-observation.json`): with a prelude `foo` on `Int`
+(`.local/s122-b2-collision-observation.json`): with a prelude `foo` on `Int` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 and a local `foo` on `Bool`, bare `foo` and `/sig foo` print only the local
 declaration, while `(foo 1)` selects the prelude's. Under the ruling that omission is a
 defect of the binary surface (`owner=/dev`, class `resolver-mirror`). Observed
@@ -4260,12 +4260,12 @@ unordered line sets. CD-4 and CD-7 are retired with the type-equality policy.
 
 | Run | Log | Result |
 |---|---|---|
-| First eight cells | `.local/s122-display-red.log` | 2 pass, 6 fail; reused guards 142 pass (`.local/s122-display-controls-before.log`) |
-| Ten cells, lead control first, one cell per command | `.local/s122-display-red-followup.log` | 2 pass (CD-5, CD-3 use), 8 fail, each for its allocated reason |
-| CD-8 and its control | `.local/s122-display-edge-red.log` | 1 fail for the allocated reason, control pass |
-| After the correction: module tier, [introspection](../repl_introspection.rs), facade rows, `spec_08_*` | `.local/s122-display-final-green.log` | 1131 of 1131; all eleven cells, the reused control and the `dev` seam units pass |
-| Full suite | `.local/s122-display-final-default.log` | 5983 of 5984; the one RED is the document gate below |
-| Agent lane, isolated target | `.local/s122-display-final-agent.log` | 81 of 81 |
+| First eight cells | `.local/s122-display-red.log` | 2 pass, 6 fail; reused guards 142 pass (`.local/s122-display-controls-before.log`) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| Ten cells, lead control first, one cell per command | `.local/s122-display-red-followup.log` | 2 pass (CD-5, CD-3 use), 8 fail, each for its allocated reason | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| CD-8 and its control | `.local/s122-display-edge-red.log` | 1 fail for the allocated reason, control pass | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| After the correction: module tier, [introspection](../repl_introspection.rs), facade rows, `spec_08_*` | `.local/s122-display-final-green.log` | 1131 of 1131; all eleven cells, the reused control and the `dev` seam units pass | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| Full suite | `.local/s122-display-final-default.log` | 5983 of 5984; the one RED is the document gate below | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| Agent lane, isolated target | `.local/s122-display-final-agent.log` | 81 of 81 | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - Every RED was a §4.1.11 or §3.8 violation on a fixture its control proves
   sound; none was a fixture or harness failure. All faces fell inside the one
@@ -4372,9 +4372,9 @@ independent finding-scoped review with no surviving blocking or required
 finding (R1–R3, A1–A4 closed). Format shows no drift in changed hunks.
 The remaining lanes are observed, not assumed: the agent lane through its
 launcher, because `src/agent/harvest.rs` reads the same lookup, 81 of 81
-(`.local/s122-display-final-agent.log`); clippy on the binary surface with no
+(`.local/s122-display-final-agent.log`); clippy on the binary surface with no <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 error, no dead-code or unused lint after the deletion and no lint inside a
-changed hunk (`.local/s122-display-final-clippy.log`; no pre-change count was
+changed hunk (`.local/s122-display-final-clippy.log`; no pre-change count was <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 recorded, so the comparison is by location); and the `public-api.txt` set
 unchanged, its drift guard green in the full run. Evidence is adequate for the
 listing rule and the qualified lead.
@@ -4398,8 +4398,8 @@ This section supersedes the expected-error observable of cell 1 in the
 [S121 shared-`Pure` allocation](s121-test-plan.md#31-r1--shared-pure-double-force).
 
 **Observed.** Root's single `--run` observations
-(`.local/s122-r1-root-observation-result.md`) and the authored pair, red and
-green for the allocated reason (`.local/s122-io-reuse-test-log.txt`):
+(`.local/s122-r1-root-observation-result.md`) and the authored pair, red and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+green for the allocated reason (`.local/s122-io-reuse-test-log.txt`): <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 | Source | Differs from control by | Observed |
 |---|---|---|
@@ -4493,7 +4493,7 @@ test-module fixtures and the `alloc` ledger:
 T1–T4 and a scalar T3 twin are landed in
 `crates/cranelisp-intrinsics/src/io/tests.rs`, where the private force seam is
 reachable; each was observed RED on the seam without the retain
-(`.local/s122-io-reuse-dev-red-log.txt`).
+(`.local/s122-io-reuse-dev-red-log.txt`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 Completion: IOR-1 flips and IOR-2's exit legs pass in the change-set carrying
 the correction; IOR-C and the unchanged set stay green; the retirements above
@@ -4572,7 +4572,7 @@ failing, unignored, spec-traced repro with its control (IOR-4 for `Effect`), and
 `arch` scopes the correction, including any public-API proposal to the user.
 `EffectPoll` stays unprobed until `arch` asks.
 
-**Results** (`.local/s122-io-reuse-test-heap-probes.txt`, HEAD `48d6e713` plus
+**Results** (`.local/s122-io-reuse-test-heap-probes.txt`, HEAD `48d6e713` plus <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 the working tree, one run each). P-L was not constructed: no `concurrency_*`
 source `let`-binds its launching value.
 
@@ -4728,7 +4728,7 @@ by node teardown under both dispositions, ABI 11. One owner, one discharge.
 #### Scope-result `bind` leak — intake
 
 Accepted as a defect: a legal program strands its IO tree. Measured by `dev`
-(`.local/s122-io-reuse-dev-scratch/`, one `--run` each, allocation counts from
+(`.local/s122-io-reuse-dev-scratch/`, one `--run` each, allocation counts from <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `CRANELISP_RC_STATS`), all on the `platform_pure_program` preamble:
 
 | `main` body | allocs / deallocs |
@@ -4796,7 +4796,7 @@ ABI or schema change. `design` confirmed the structure at source
 
 | # | Condition | Plausible wrong outcome | Layer, owner |
 |---|---|---|---|
-| C0 | Before any edit, the pre-fix CLIF of `let1.cl`'s `main` shows an `atomic_rmw add` on the new Bind node's RC word that no release balances; `sib.cl`'s shows none. | the counts fit a different mechanism and the correction cures nothing or something else | `dev` (backend), one `CRANELISP_CODEGEN_DUMP` run per source from `.local/s122-io-reuse-dev-scratch/`, stderr kept. No such retain: stop, return to `qa`. This observation retires "provisional" on the locus |
+| C0 | Before any edit, the pre-fix CLIF of `let1.cl`'s `main` shows an `atomic_rmw add` on the new Bind node's RC word that no release balances; `sib.cl`'s shows none. | the counts fit a different mechanism and the correction cures nothing or something else | `dev` (backend), one `CRANELISP_CODEGEN_DUMP` run per source from `.local/s122-io-reuse-dev-scratch/`, stderr kept. No such retain: stop, return to `qa`. This observation retires "provisional" on the locus | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | C1 | Each of the four carriers, as a scope result, classifies `Fresh`; the IOR-5 shape's CLIF carries no retain on the Bind node's RC word. | one carrier omitted; the classification lands but a second reader still names the spelling | module, `dev`: `compiler/apply/io_combinator_freshness_tests.rs`, pure tier and CLIF tier, both observed RED before the fix |
 | C2 | Narrowing holds: `(let [p io] (if c (bind p k) p))` stays `NotOwnedHere`; a `vec-get` builtin stays `OwnedTemporary`; a `bind`-spelled `Apply` without the carrier is not `Fresh`. | `Fresh` granted to a join, to every builtin, or by spelling — the binding arm's node is freed at scope exit and then forced | module, `dev`, same file, pure tier. Green before and after; this is the control that makes C1's red discriminating |
 | C3 | The two IOR-5 cells and IOR-2's balance leg read zero on the corrected build; `sib`, `nested` and every IO balance cell stay green; no `CRANELISP_RC_DEC_CHECK` trip, double release or exit change. | the elision fires on the module fixture and not on the public shape; or it over-releases | existing e2e cells, unchanged. IOR-2 is a prediction: if it stays RED after the IOR-5 cells flip, its −2 has a second cause and returns to `qa` as new intake |
@@ -4989,15 +4989,15 @@ to §15.2.3, in its next `src/` visit.
 Provenance. Discovery binary: HEAD `7b1220c7` plus a working tree whose `src/`
 and `crates/` edits were comment-only citation retargets (diff inspected line
 by line), so its production logic was HEAD's. Focused run `7da18da1` — 3 run,
-2 passed, 1 failed (`.local/s122-persistence-run1.log`); both persistence
+2 passed, 1 failed (`.local/s122-persistence-run1.log`); both persistence <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 binaries — 43 run (`repl_persist` 37 = 34 pre-existing + 3 new;
 `repl_persist_redefine` 6), 42 passed, 1 failed
-(`.local/s122-persistence-run2.log`). Corrected binary: the same tree plus the
+(`.local/s122-persistence-run2.log`). Corrected binary: the same tree plus the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 two-file Binary/int change in `src/repl/mod.rs` (`Reset` arm) and
-`src/session_v4/persistent_worker_tests.rs`; `.local/s122-reset-dev-result.md`.
+`src/session_v4/persistent_worker_tests.rs`; `.local/s122-reset-dev-result.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 No full-suite run in either state; the full run belongs to the integration
 gate. The independent fresh-context review of the change
-(`.local/s122-reset-review-result.md`) reports no blocking or required
+(`.local/s122-reset-review-result.md`) reports no blocking or required <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 finding against the correction; its two required items are the `test`
 comment handoff and a citation repair made in this record.
 
@@ -5005,7 +5005,7 @@ comment handoff and a citation repair made in this record.
 |---|---|---|---|
 | A `persist_startup_load_failure_reaches_prompt_blocks_then_repairs` | R1, R2, R3 | GREEN on first execution; GREEN after the correction | Acceptance. Discriminates by construction: ≥5 prompt-split segments, refusal and no `:primitives/Int` envelope on turn 1, exact envelopes on turns 3–4, no refusal on turns 2–4. No RED leg exists — the behaviour predates the cell (S102 CS-0489) — and none is fabricated; detection of each wrong outcome is argued from the assertion, not observed. |
 | B `persist_startup_failed_source_retained_until_same_name_repair_neg` | R4, R5 | GREEN on first execution; GREEN after the correction | Acceptance. The R4 assertion form (`matches(STARTUP_BROKEN).count() == 1` over the same seed) is **observed** to detect dropped failed source: cell C fired it on the discovery binary (`left: 0, right: 1`). R5's release, no-duplicate and clean-restart assertions have no observed RED leg. |
-| C `persist_startup_failed_source_survives_reset_then_other_definition` | §15.2.3 "every later regeneration", across `/reset` | **RED → GREEN**: RED on the discovery binary (runs above), GREEN unchanged on the corrected binary (`.local/s122-reset-dev-green-e2e.log`, 43/43) | Acceptance of the retention clause and the repro of the defect below. Observed failure, not setup: exit 0, file regenerated (`defn other` present), seeded broken text absent. The cell was not edited between the two runs. |
+| C `persist_startup_failed_source_survives_reset_then_other_definition` | §15.2.3 "every later regeneration", across `/reset` | **RED → GREEN**: RED on the discovery binary (runs above), GREEN unchanged on the corrected binary (`.local/s122-reset-dev-green-e2e.log`, 43/43) | Acceptance of the retention clause and the repro of the defect below. Observed failure, not setup: exit 0, file regenerated (`defn other` present), seeded broken text absent. The cell was not edited between the two runs. | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 Cell C defect, attribution and correction. Trigger confirmed by control: cell
 B session 1 has the same seed, prelude, defining turn and EOF without the
@@ -5023,11 +5023,11 @@ correction removes only that clear and narrows `error_modules.clear()` to
 edit. Owner Binary/int (`dev`, `src/`). Module evidence: the replacement unit
 `reset_command_retains_failed_forms_and_their_error_block` observed RED for the
 intended reason on the pre-correction arm (`left: []`, `right:
-["(defn broken [] nope)"]`, `.local/s122-reset-dev-red.log`) and GREEN after
-(`.local/s122-reset-dev-green-unit.log`, 7/7 with the reload/carve-out/append
+["(defn broken [] nope)"]`, `.local/s122-reset-dev-red.log`) and GREEN after <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+(`.local/s122-reset-dev-green-unit.log`, 7/7 with the reload/carve-out/append <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 siblings). Regression observation: `repl_watch`, `repl_redefinition`,
 `repl_introspection`, `cache` 285/285 and the `repl::`/`persistent_worker`/
-`lifecycle` units 107/107 (`.local/s122-reset-dev-regression.log`,
+`lifecycle` units 107/107 (`.local/s122-reset-dev-regression.log`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `…-unit-modules.log`). Detection credit for cell C rests on this recorded
 RED→GREEN pair; no post-green mutation is allocated.
 
@@ -5054,7 +5054,7 @@ dispatching.
 `// defect:` class. `release-path-bypass` is added to the controlled
 vocabulary in `tests/AGENTS.md`: retained state whose release the spec ties to
 one named condition, discarded by an unrelated lifecycle action. The exact
-test-side line for cell C is in `.local/s122-reset-qa-close-result.md`;
+test-side line for cell C is in `.local/s122-reset-qa-close-result.md`; <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `test` applies it and re-words the cell's comment to past tense.
 
 Limits and dispositions:
@@ -5106,14 +5106,14 @@ a `flags_of` helper and three units) and cells in `tests/spec_10_io.rs` and
 or harness line changed. Authorities: [CLI](../../repl/spec/00-cli-invocation.md)
 §0.2, §0.2.1.1, §0.3, §0.5, §0.5.3; [IO](../../spec/10-io.md) §10.6.1;
 [runtime](../../spec/12-runtime.md) §12.6. The independent review of this
-delta (`.local/s122-cli-review-result.md`) passed it with no blocking finding.
+delta (`.local/s122-cli-review-result.md`) passed it with no blocking finding. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 Its advisories: the stale link-cell name is already current below; the `--run`
 half of `main_returning_io_bool_exits_zero_run_and_linked` duplicates
 `spec_12_runtime::main_returning_non_int_produces_zero_exit_code` — accepted
 redundancy, the allocation asked for the paired mode observation in one cell;
 the `link_then_run` harness residual is allocated in its own section below.
 
-Executed runs (logs under `.local/`). Binary units:
+Executed runs (logs under `.local/`). Binary units: <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `cargo nextest run -p cranelisp --bin cranelisp` 14 run, 14 passed
 (`s122-cli-unit-dev-nextest.log`). Detection proof: the same command with two
 faults planted in `parse_arg_flags` — the `"-o" | "--output"` arm split so
@@ -5173,7 +5173,7 @@ cell and the restored tags: none require a change.
 
 ## `link_then_run` harness observation — maintenance-check allocation (2026-09-22)
 
-Source of the observation: `.local/s122-cli-review-result.md` advisory 3.
+Source of the observation: `.local/s122-cli-review-result.md` advisory 3. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 Read against `tests/helpers/e2e.rs::materialise` and
 `tests/helpers/e2e.rs::spawn_and_capture`, the 104 `link_then_run` call sites
 across 43 test files, [CLI](../../repl/spec/00-cli-invocation.md) §0.2.1.1 and
@@ -5229,7 +5229,7 @@ action, no `dev` or `spec` work, no compiler defect intake.
 ### Closure (2026-09-24)
 
 Delivered by `test` at checkpoint `2fee9bb2` plus working tree, no commit
-(`.local/s122-harness-artifact-test-result.md`): `tests/helpers/e2e.rs`
+(`.local/s122-harness-artifact-test-result.md`): `tests/helpers/e2e.rs` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 derives the artifact as `tmpdir.join(file).with_file_name(stem + EXE_SUFFIX)`,
 returns the new `CrError::LinkedExecutableMissing(PathBuf)` on compiler
 success with that path absent, and still returns the compiler's `CrOutput` on
@@ -5244,9 +5244,9 @@ diff and the three logs; no build or run by QA.
 
 | Leg | Command | Observed | Reads as |
 |---|---|---|---|
-| RED, cells present, helper unchanged | `cargo nextest run --no-fail-fast --test link -E 'test(…nested_source) \| test(…harness_error)'` — `.local/s122-harness-artifact-before.log` | 2 run, 0 passed, 2 failed. H1: `tmp_exists("sub/hello")` passed, then `tests/link.rs:172` `left: Some(0) right: Some(23)`, stderr only `; Linking: cc -o hello …`. H2: `got Ok: exit Some(0), linked_execution_elapsed None` | Both RED for the stated reasons: the compiler wrote the artifact, the harness looked at `<tmpdir>/hello` and handed back the compiler's status; nothing ran |
-| GREEN, helper changed, cells unedited | `cargo nextest run --no-fail-fast --test link` — `.local/s122-harness-artifact-after.log` | 25 run, 25 passed: H1, H2, the H2 control `link_module_referencing_discover_tests_extern_fails_with_friendly_message`, and the nine-cell members `link_main_returning_zero_exits_zero`, `…_io_pure_zero_with_prelude_exits_zero`, `…_repeated_platform_adt_marshal_does_not_corrupt_heap` | Detection proven at the harness seam; compile-failure `CrOutput` preserved; root-level callers in this binary unchanged |
-| Further nine-cell binary | `cargo nextest run --no-fail-fast --test spec_12_runtime` — `.local/s122-harness-artifact-spec12.log` | 98 run, 98 passed, including `catch_runtime_error_err_arm_link` and `apply_arg_panic_ferried_caught_link` | Those two exit-0 cells now certify an executed program |
+| RED, cells present, helper unchanged | `cargo nextest run --no-fail-fast --test link -E 'test(…nested_source) \| test(…harness_error)'` — `.local/s122-harness-artifact-before.log` | 2 run, 0 passed, 2 failed. H1: `tmp_exists("sub/hello")` passed, then `tests/link.rs:172` `left: Some(0) right: Some(23)`, stderr only `; Linking: cc -o hello …`. H2: `got Ok: exit Some(0), linked_execution_elapsed None` | Both RED for the stated reasons: the compiler wrote the artifact, the harness looked at `<tmpdir>/hello` and handed back the compiler's status; nothing ran | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| GREEN, helper changed, cells unedited | `cargo nextest run --no-fail-fast --test link` — `.local/s122-harness-artifact-after.log` | 25 run, 25 passed: H1, H2, the H2 control `link_module_referencing_discover_tests_extern_fails_with_friendly_message`, and the nine-cell members `link_main_returning_zero_exits_zero`, `…_io_pure_zero_with_prelude_exits_zero`, `…_repeated_platform_adt_marshal_does_not_corrupt_heap` | Detection proven at the harness seam; compile-failure `CrOutput` preserved; root-level callers in this binary unchanged | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| Further nine-cell binary | `cargo nextest run --no-fail-fast --test spec_12_runtime` — `.local/s122-harness-artifact-spec12.log` | 98 run, 98 passed, including `catch_runtime_error_err_arm_link` and `apply_arg_panic_ferried_caught_link` | Those two exit-0 cells now certify an executed program | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 Adequacy: sufficient for this maintenance check. The pre-fix RED is observed,
 not inferred; the H2 control discriminates fail-closed from fail-everywhere;
@@ -5273,14 +5273,14 @@ Limits, explicit:
   `derive_link_output_path` on a suffixed platform is by reading, not by run.
 - Stdout-only `link_then_run` cells were not individually classified; they
   already discriminated by construction and are unchanged.
-- QA's advisory record (`.local/s122-harness-artifact-qa-result.md`) placed
+- QA's advisory record (`.local/s122-harness-artifact-qa-result.md`) placed <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `; Linking:` on stdout; the log shows stderr. Corrected above; no assertion
   depended on it.
 
 ## Backend cleanup QA triage — cache-seam lifecycle discard and R4 sanitize (2026-09-24)
 
 Source: the two inspection-only intake questions in the S115 backend design
-consolidation (`.local/s122-s115-backend-design-result.md`). Read-only source
+consolidation (`.local/s122-s115-backend-design-result.md`). Read-only source <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 triage; no build, run or test edit. A scratch-directory probe with the built
 binary was attempted and refused by the sandbox, so neither lead carries an
 executed observation here — every claim below is source-derived and says so.
@@ -5357,8 +5357,8 @@ QA inspected the recorded runs; no QA rerun, build or source edit.
 Executed evidence at `6c1fe761` plus the S122 working tree:
 
 - **e2e RED before correction.** `tests/inner_fn_sanitized_name_collision.rs::generic_capturing_lambda_at_hyphen_and_underscore_type_names_runs_in_all_modes`
-  fails in all six permutations (run `a7297f9b`, `.local/s122-cb-test-run-final.log`;
-  untruncated output `.local/s122-cb-diag.log`). `--run`/`--link`, fresh and
+  fails in all six permutations (run `a7297f9b`, `.local/s122-cb-test-run-final.log`; <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  untruncated output `.local/s122-cb-diag.log`). `--run`/`--link`, fresh and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   cached, exit 1 with `Duplicate definition of identifier:
   __lambda__user_f__user_A_B__user_A_B___114_123__`. REPL, fresh and cached,
   exits 0: the `main` turn is rejected with the same identifier at span
@@ -5367,7 +5367,7 @@ Executed evidence at `6c1fe761` plus the S122 working tree:
   all six.
 - **Unit RED before correction.** `compiler::resolution::tests::inner_fn_discriminator_separates_names_differing_only_in_escaped_chars`
   fails on the QA pair with both sides `_user_f__user_A_B__primitives_Int___`
-  (run `3edaea23`, `.local/s122-cb-dev-red.log`); the existing alphanumeric
+  (run `3edaea23`, `.local/s122-cb-dev-red.log`); the existing alphanumeric <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   cell and four sibling naming cells pass in the same run.
 - **GREEN after correction.** Focused resolution units 6/6 (run `5f687fb4`);
   both e2e cells across six permutations 2/2 (run `bbc8b20b`);
@@ -5455,8 +5455,8 @@ owner. This was an instrument failure, not a compiler regression.
 Final evidence: `cargo nextest run --no-fail-fast --test s68_primitives_uniform`
 passes 8/8. The earlier `cargo check --tests` passed with only the known nix
 future-incompatibility warning; no imports changed afterward. No full-suite
-claim. Logs: `.local/s122-act0984-probe.log`, `.local/s122-act0984-check.log`,
-and `.local/s122-s68-source-test-run.log`; source checkpoint `f84a6d69` plus
+claim. Logs: `.local/s122-act0984-probe.log`, `.local/s122-act0984-check.log`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+and `.local/s122-s68-source-test-run.log`; source checkpoint `f84a6d69` plus <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 the deletions. QA's allocated conditions are satisfied.
 
 Retained observations: the remaining source-grep assertions are comment-blind;
@@ -5500,7 +5500,7 @@ Open handoffs from this intake are listed under
 ### CD-1 reconciliation — observed defect (2026-09-24)
 
 QA read the committed cells and the recorded runs (`5b1a843b`,
-`.local/s122-cd1-cache-repro-result.md`); no QA build, run or test edit.
+`.local/s122-cd1-cache-repro-result.md`); no QA build, run or test edit. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 Observed, in two consecutive targeted runs: the four cells in the
 `tests/cache.rs` section "Dependency change under an unchanged,
@@ -5714,7 +5714,7 @@ Neither lead has an executed observation. Neither gates S122.
   panicking callee; if not, one `PreludeVariant::None` probe in `--run` and
   the REPL. A RED becomes defect intake; a GREEN lets `design`(backend) cite
   it as a witness, not a proof for every consumer shape.
-- **M3 ledger and DLL-side frees** (`.local/s122-platform-capture-doc-result.md`
+- **M3 ledger and DLL-side frees** (`.local/s122-platform-capture-doc-result.md` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   finding 3). An instrument-capability question, not a product defect.
   Source supports the concern: `design/intrinsics/diagnostic-modes.md` §3
   names intrinsics `alloc::dealloc` as the only free funnel, but platform
@@ -5766,7 +5766,7 @@ Test's two F1 guards are RED in two complete cache-target runs (56run,
 returns99 where no-cache returns11 after a compatible insertion in b. With
 main's import removed, the unchanged warm run fails resolving b's GOT; its
 cold run succeeds. The six earlier CD-1 guards remain GREEN. The `arch`
-reassessment (`.local/s122-callee-cache-reassessment-result.md`) attributes
+reassessment (`.local/s122-callee-cache-reassessment-result.md`) attributes <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 both faces to missing consumption of the persisted `callees`, not to missing
 information, and withdraws the `int.md` §7.6.1 carrier. Cell 2's
 `enumeration-miss` class is ratified under
@@ -5956,7 +5956,7 @@ so a callable reference that typecheck does not record is served stale.
 
 | ID | Class | Evidence | Expected and limits |
 |---|---|---|---|
-| FN-1: an alias-only import target reached by a qualified call restores | Safety fence for the §7.6.1 null-import rule. **Armed** | `test`'s cell `cache_alias_only_import_target_reached_by_qualified_call_restores_and_matches_uncached_run` in the F1 section of `tests/cache.rs`. It is F1 cell 2 with `a` replaced by `(import [(b bb) []])` and `(defn g [] (bb/f))`. Legs as cell 2: cold 11; warm arming hits `a` (trace-asserted) and behaves as cold, which is the discriminating leg; the `--no-cache` control gives 11 after the edit; the cached run matches the control | GREEN on every leg since the alias-only correction, in `dev`'s focused run and in the full run (`.local/s122-io-notice-dev-full.log`). A warm `unresolved symbol: __cranelisp_got_b` is F1 defect intake and reopens this acceptance. No planted-fault proof is owed: the warm leg's detection is its asserted restore of `a` plus an exit comparison with the cold run, and F1 cell 2 observed exactly that failure face RED before the F1 fix. Limit: FN-1's own warm failure face is predicted, not observed |
+| FN-1: an alias-only import target reached by a qualified call restores | Safety fence for the §7.6.1 null-import rule. **Armed** | `test`'s cell `cache_alias_only_import_target_reached_by_qualified_call_restores_and_matches_uncached_run` in the F1 section of `tests/cache.rs`. It is F1 cell 2 with `a` replaced by `(import [(b bb) []])` and `(defn g [] (bb/f))`. Legs as cell 2: cold 11; warm arming hits `a` (trace-asserted) and behaves as cold, which is the discriminating leg; the `--no-cache` control gives 11 after the edit; the cached run matches the control | GREEN on every leg since the alias-only correction, in `dev`'s focused run and in the full run (`.local/s122-io-notice-dev-full.log`). A warm `unresolved symbol: __cranelisp_got_b` is F1 defect intake and reopens this acceptance. No planted-fault proof is owed: the warm leg's detection is its asserted restore of `a` plus an exit comparison with the cold run, and F1 cell 2 observed exactly that failure face RED before the F1 fix. Limit: FN-1's own warm failure face is predicted, not observed | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 FN-1 does not gate F1 acceptance. Source establishes present conformance, and
 the fence protects later change.
@@ -6022,7 +6022,7 @@ routes; the name-less arm registers the alias and still loads nothing.
 | No regression | Safety fence | Full run over the committed Rust sources (all mtimes precede the run's end): 6079 run, 6071 passed, 8 failed. The failures are the five QR cells, the two fresh type-only cells and the since-repaired `citation_drift` citations | Adequate |
 
 Independent `review`(src) passed the source with no blocking or required
-source finding (`.local/s122-alias-review-result.md`).
+source finding (`.local/s122-alias-review-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Verdict: adequate.** Limits, none gating:
 
@@ -6079,14 +6079,14 @@ makes a missing file a located error. Design guard: the public
 `ResolutionGap::Type` contract, which int already consumes
 (`process_form::tests::gap_target_module_type_names_module`). The approved
 correction is a private typecheck producer; no API or schema change
-(`.local/s122-remaining-arch-result.md` A2).
+(`.local/s122-remaining-arch-result.md` A2). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Attribution: the typecheck producer, `wrong-reject`.** `test`'s executed
 controls show that loading `b` by an import or by any value reference makes
 the same annotation resolve, and the face is the `QualifiedModuleUnknown`
 display raised as a type error. `design`(typecheck) confirmed from source that
 only the value path records the pending gap that `lift_error` promotes
-(`.local/s122-fq-type-design-result.md`). The seam observation is unit row 1's
+(`.local/s122-fq-type-design-result.md`). The seam observation is unit row 1's <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 pre-fix RED. Falsifier: if that row shows the checker already returns the
 `Type` gap, the loss is in int's lift or consumer and the locus moves to
 `src/`.
@@ -6104,7 +6104,7 @@ trigger.
 | FT-3 | Through an alias-only import, `:bb/T` loads the alias target; wrong: the gap carries the spelled `bb` (`module 'bb' … not found`) | Acceptance | `spec_08_modules::fq_type_annotation_through_alias_only_import_loads_its_target`: control `(import [(b bb) [mk]])`, subject `(import [(b bb) []])`, each exit 7 | Subject RED before the fix, control GREEN; both GREEN in the integrated full run |
 | FT-4 | An annotation in the entry module naming a module with no file is rejected at the reference site (§8.5.4 edge 3), naming the module, and terminates; wrong: silent acceptance of an unused function's annotation, a retry loop, or an unlocated (`at 0..0`) rejection | Safety fence | `spec_08_modules::fq_type_annotation_to_missing_module_errors_at_reference_site_neg`: `(defn h [:zz/T t] :Int 7)`, `:Int` control exit 7; subject non-zero, names `zz`, no `at 0..0`, within the default timeout | Location leg RED after the typecheck fix alone (`at 0..0`), as predicted; GREEN on every leg with the int reference-site repair, in the integrated full run |
 | FT-U | The producer reports the gap only for an absent module, through the one projection | Acceptance (module) | `dev` unit rows below | Rows 1–3 and 6 RED before, all GREEN after; the negative legs failed under a planted record-every-failure fault. Observed in session, no log file |
-| FT-L | The reference-site walk locates a gap under either spelling of its module: the written qualifier (a member-absent gap) and its alias substitution (an absent-module or `Type` gap); wrong: an alias-spelled member-absent reference reported `at 0..0` (review R1) | Acceptance (module) | `dev`(src) rows in `src/process_form/tests.rs`: `gap_reference_span_locates_alias_spelled_member_absent_value_gap` (the written leg), `gap_reference_span_resolves_alias_qualifier_for_type_and_value` (the substituted leg), and the two `…_neg_…` rows | R1 row RED before its fix (`left: ""`), GREEN after; planted faults detected by the impl-method-body, `Fn`-carrier and trait-reference rows. Logs in `.local/s122-fq-span-r1-dev-evidence/`; finding-scoped review passed |
+| FT-L | The reference-site walk locates a gap under either spelling of its module: the written qualifier (a member-absent gap) and its alias substitution (an absent-module or `Type` gap); wrong: an alias-spelled member-absent reference reported `at 0..0` (review R1) | Acceptance (module) | `dev`(src) rows in `src/process_form/tests.rs`: `gap_reference_span_locates_alias_spelled_member_absent_value_gap` (the written leg), `gap_reference_span_resolves_alias_qualifier_for_type_and_value` (the substituted leg), and the two `…_neg_…` rows | R1 row RED before its fix (`left: ""`), GREEN after; planted faults detected by the impl-method-body, `Fn`-carrier and trait-reference rows. Logs in `.local/s122-fq-span-r1-dev-evidence/`; finding-scoped review passed | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **FT-4 location.** A `Type` gap reaches int with no span, so FT-4's location
 depends on int's reference-site walk
@@ -6229,9 +6229,9 @@ No public API, `ResolutionGap` or schema changed.
 
 | ID | Condition; plausible wrong outcome | Class | Evidence | State |
 |---|---|---|---|---|
-| FA-1 | A value annotation `:zz/T t`, with no `zz.cl`, is rejected, names `zz` and is located (§8.5.4 edges 1 and 3; §8.6.6 step 5); a value annotation `:b/Tr t` naming a trait in an unloaded, present `b` is accepted (§3.9.3). Wrong: the first is accepted (F-a); a fix rejects the second or forces the type reading | Acceptance; defect repro `class=wrong-accept locus=crates/cranelisp-typecheck/src/infer.rs::infer_annotate found=S122 owner=/dev` | `spec_08_modules::fq_value_annotation_neg_missing_module_rejected_unloaded_trait_accepted`: control `:Int`, exit 7; subject A `:zz/T`, non-zero, names `zz`, no `at 0..0`; subject B `:b/Tr` with `b` not imported, exit 7 | Subject A RED before the fix (accepted, exit 7), control and subject B GREEN (`.local/s122-annotation-fallback-test-run1.log`); every leg GREEN in the integrated full run. The location leg discriminates only once subject A is rejected |
+| FA-1 | A value annotation `:zz/T t`, with no `zz.cl`, is rejected, names `zz` and is located (§8.5.4 edges 1 and 3; §8.6.6 step 5); a value annotation `:b/Tr t` naming a trait in an unloaded, present `b` is accepted (§3.9.3). Wrong: the first is accepted (F-a); a fix rejects the second or forces the type reading | Acceptance; defect repro `class=wrong-accept locus=crates/cranelisp-typecheck/src/infer.rs::infer_annotate found=S122 owner=/dev` | `spec_08_modules::fq_value_annotation_neg_missing_module_rejected_unloaded_trait_accepted`: control `:Int`, exit 7; subject A `:zz/T`, non-zero, names `zz`, no `at 0..0`; subject B `:b/Tr` with `b` not imported, exit 7 | Subject A RED before the fix (accepted, exit 7), control and subject B GREEN (`.local/s122-annotation-fallback-test-run1.log`); every leg GREEN in the integrated full run. The location leg discriminates only once subject A is rejected | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | FB-1 | A parameter annotation's qualified trait resolves in the named module (§8.6.1, §3.9.3). Wrong: a same-spelled bare trait captures `:zz/Tr` so a missing module is accepted, or a trait reachable only by qualification is rejected | Acceptance; defect repro `class=wrong-scope-lookup locus=crates/cranelisp-typecheck/src/program/register.rs::register_defn_signature found=S122 owner=/dev` | `spec_08_modules::fq_param_trait_annotation_resolves_in_named_module_neg_not_captured_by_bare_trait`: subject 1 adds a local `Tr` to control 1 (`:zz/Tr`, no `zz.cl`), both rejected naming `zz`; subject 2 omits control 2's `(import [b [Tr]])` from `:b/Tr`, both exit 7 | Subject 1 RED (accepted) and subject 2 RED (``unknown type `Tr` (from module `b`)``) before the fix, both controls GREEN, as predicted (same log); every leg GREEN in the integrated full run |
-| FU | The shared step takes the trait reading only when the reference resolves as a trait, at its canonical home; otherwise the type failure is the form's failure | Acceptance (module) | `dev` cells U1–U6 in `crates/cranelisp-typecheck/src/form/tests.rs` (`type_or_trait_*`; table in `typecheck.md` §7.3.2): absent module gaps on both routes (U1, U2), qualified and alias-spelled traits resolve at the target home (U3–U5), a present module without the member is a type error, neither a gap nor an acceptance (U6) | All six RED before the fix (`.local/s122-annotation-fallback-dev-prefix-units.log`), GREEN after (`…-postfix-units.log`). U6 was predicted GREEN; it was RED because the unresolved-home fallback also accepted `:b/X` for a present `b` without `X`. The same correction repairs it, and U6 is its discriminating cell |
+| FU | The shared step takes the trait reading only when the reference resolves as a trait, at its canonical home; otherwise the type failure is the form's failure | Acceptance (module) | `dev` cells U1–U6 in `crates/cranelisp-typecheck/src/form/tests.rs` (`type_or_trait_*`; table in `typecheck.md` §7.3.2): absent module gaps on both routes (U1, U2), qualified and alias-spelled traits resolve at the target home (U3–U5), a present module without the member is a type error, neither a gap nor an acceptance (U6) | All six RED before the fix (`.local/s122-annotation-fallback-dev-prefix-units.log`), GREEN after (`…-postfix-units.log`). U6 was predicted GREEN; it was RED because the unresolved-home fallback also accepted `:b/X` for a present `b` without `X`. The same correction repairs it, and U6 is its discriminating cell | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **Layer.** FA-1 and FB-1 are the permanent e2e guards, because the defects
   are observable end to end on the edge-1 contract FT-4 fences; FU pins the
@@ -6301,7 +6301,7 @@ a failing cell of its shape exists; scheduling a cell is `sprint`'s.
 #### Adequacy (2026-09-25)
 
 Evidence is judged on the uncommitted tree. The integrated full run
-(`.local/s122-annotation-fallback-dev-full.log`, started after the last source
+(`.local/s122-annotation-fallback-dev-full.log`, started after the last source <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 change) ran 6103 tests: 6098 passed and 5 failed, the five QR cells only.
 `public_api_relocations` passed and no `public-api.txt` changed.
 
@@ -6357,11 +6357,11 @@ unstripped batch legs give IOT-B its authority.
 **Adequacy (2026-09-25): adequate.**
 
 - **Detection.** IOT-1 to IOT-5 were RED before the correction, each at its
-  notice-count assertion (`.local/s122-io-notice-test-run1.log`: 278 run, 5
+  notice-count assertion (`.local/s122-io-notice-test-run1.log`: 278 run, 5 <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   failed). They are GREEN on the delivered source
-  (`.local/s122-io-notice-dev-targets.log`: 278/278, including all 12
+  (`.local/s122-io-notice-dev-targets.log`: 278/278, including all 12 <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `output_equivalence` cells).
-- **Full suite.** `.local/s122-io-notice-dev-full.log`: 6079 run, 6071
+- **Full suite.** `.local/s122-io-notice-dev-full.log`: 6079 run, 6071 <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   passed, 8 failed, 1 skipped. The three module tests pass.
   - Seven failures are defect guards outside this change: the five
     [QR cells](#f1-acceptance-and-qr-classification-2026-09-25) in
@@ -6418,7 +6418,7 @@ rewritten-restored-module rule in
 rewritten entry is deferred, then dropped, and the earlier entry remains.
 Every condition below also holds under the rejected own-record alternative.
 
-**Baseline.** In `.local/s122-annotation-fallback-dev-full.log`, 6103 tests
+**Baseline.** In `.local/s122-annotation-fallback-dev-full.log`, 6103 tests <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 ran: 6098 passed, 1 was skipped, and 5 failed. The failures are QR-1 to QR-5.
 Their pre-fix REDs are recorded under
 [F1 acceptance](#f1-acceptance-and-qr-classification-2026-09-25).
@@ -6433,10 +6433,10 @@ Their pre-fix REDs are recorded under
 | LD-6 | A macro head's module stays recorded when a later form gaps after expansion. Wrong: a continuation holder drops the attempt's set | Acceptance | QR-5 extended with a later reference to an unloaded `e` (`test`). Armed once by `dev`(src): with the resumed set seeded empty, QR-5 is RED and LD-7 GREEN | Subject cold and warm legs GREEN; edit leg RED: cached 11, uncached 99. Sibling GREEN. The carry itself has no pre-fix state; the arming control observes it |
 | LD-7 | A qualified reference in a macro clause body keys the defining module. Wrong: the checkpoint publishes without `clause_staging`'s lookup dependencies | Acceptance | New e2e cell (`test`), with a re-export hop in the clause body; module row I7 | Subject warm leg hits `a`, so the cell is armable; edit leg RED: cached 11, uncached 99. Sibling GREEN |
 | LD-8 | An expression turn and the `/quit` persist of a restored module keep a sound warm hit, and a later lookup edit is not served stale. Wrong: a perpetual miss, a retained entry that serves a broken rewritten artefact, or a rewrite that loses the restored set | Acceptance | New e2e cell (`test`); legs in §"LD-8 legs". Armed once post-fix by the session's `manifest entry for a deferred: r unsettled` trace line | Legs 1–3 GREEN, with `a.cl` byte-identical after the session; leg 4 RED: cached 11, uncached 99; leg 5 unreached |
-| LD-T | Types carrier rows, listed below | Acceptance (module); T4 is a safety fence | `dev`(types) | T1–T5 GREEN; each planted fault turned one witness RED (`.local/s122-lookup-types-dev-faults.log`). The T5 fallback row went RED under the planted `lookup_module: None`, with the canonical module unchanged, and GREEN restored (`.local/s122-lookup-types-r1-fault.log`, `.local/s122-lookup-types-r1-green.log`) |
-| LD-C | Typecheck producer rows, listed below | Acceptance (module) | `dev`(typecheck) | All 16 census rows recorded `[]` before the producer (`.local/s122-lookup-typecheck-dev-mid.log`); GREEN after (`.local/s122-lookup-typecheck-dev-unit.log`) |
-| LD-I | Int consumer and macro-producer rows, listed below | Acceptance (module) | `dev`(src) | I1 (both rows), I2, I3, I4 (alias), I5 (unsettled), I6 and I7 RED before wiring; the bare-head, restored-member, I8 and I9 rows GREEN (`.local/s122-lookup-int-dev-red.log`) |
-| LD-M | `CACHE_SCHEMA_VERSION` moves from 29 to 30, and the existing schema-refusal cells stay GREEN. `public_api_relocations` passes against the regenerated types baseline, whose diff is exactly the three approved lines | Maintenance | `dev`(backend) and `dev`(types). The user confirms the baseline under the existing gate | The bump turned `schema28_identity_cache_refused_rebuilt_and_reused_warm` RED on its epoch pin, not its refusal logic (`.local/s122-lookup-backend-dev-schema.log`). `test` now reads the stamped schema from the binary (`.local/s122-lookup-oracles-test.log`). The version gate already refuses a schema-29 sidecar, so no schema-29 leg is allocated |
+| LD-T | Types carrier rows, listed below | Acceptance (module); T4 is a safety fence | `dev`(types) | T1–T5 GREEN; each planted fault turned one witness RED (`.local/s122-lookup-types-dev-faults.log`). The T5 fallback row went RED under the planted `lookup_module: None`, with the canonical module unchanged, and GREEN restored (`.local/s122-lookup-types-r1-fault.log`, `.local/s122-lookup-types-r1-green.log`) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| LD-C | Typecheck producer rows, listed below | Acceptance (module) | `dev`(typecheck) | All 16 census rows recorded `[]` before the producer (`.local/s122-lookup-typecheck-dev-mid.log`); GREEN after (`.local/s122-lookup-typecheck-dev-unit.log`) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| LD-I | Int consumer and macro-producer rows, listed below | Acceptance (module) | `dev`(src) | I1 (both rows), I2, I3, I4 (alias), I5 (unsettled), I6 and I7 RED before wiring; the bare-head, restored-member, I8 and I9 rows GREEN (`.local/s122-lookup-int-dev-red.log`) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| LD-M | `CACHE_SCHEMA_VERSION` moves from 29 to 30, and the existing schema-refusal cells stay GREEN. `public_api_relocations` passes against the regenerated types baseline, whose diff is exactly the three approved lines | Maintenance | `dev`(backend) and `dev`(types). The user confirms the baseline under the existing gate | The bump turned `schema28_identity_cache_refused_rebuilt_and_reused_warm` RED on its epoch pin, not its refusal logic (`.local/s122-lookup-backend-dev-schema.log`). `test` now reads the stamped schema from the binary (`.local/s122-lookup-oracles-test.log`). The version gate already refuses a schema-29 sidecar, so no schema-29 leg is allocated | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **LD-3 legs.**
 
@@ -6548,9 +6548,9 @@ trace once; it is not a permanent implementation-specific assertion.
 - `test` logs the pre-fix results before any consumer lands. Met:
   - LD-2 and the LD-3 subject are RED for the predicted reason, with their
     siblings GREEN, and LD-4 and LD-5 are GREEN
-    (`.local/s122-lookup-test-cache-target.log`);
+    (`.local/s122-lookup-test-cache-target.log`); <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - LD-6 and LD-7 subjects are RED with siblings GREEN, and LD-8 is RED at
-    leg 4 only (`.local/s122-lookup-int-test-cache.log`).
+    leg 4 only (`.local/s122-lookup-int-test-cache.log`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - After implementation:
   - LD-1 to LD-8 pass on every leg;
   - the LD-6 arming control is observed and the LD-8 deferral trace quoted;
@@ -6599,7 +6599,7 @@ conditions. Every surface review reports no blocking finding; `review`(src)
 reports no required finding either. This is not phase acceptance. The user confirmed the generated baseline on
 2026-09-26; the change remains uncommitted.
 
-**Tree.** The full run is `.local/s122-lookup-int-dev-full.log`
+**Tree.** The full run is `.local/s122-lookup-int-dev-full.log` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 (sha256 `8f20d11a…6c72`): 6144 run, 6144 passed and 1 skipped, in 213.5 s. No
 source file changed after it except comment corrections. The root then applied:
 
@@ -6613,7 +6613,7 @@ The LB-1 comment citation was subsequently repaired without changing executable 
 
 | Condition | Evidence |
 |---|---|
-| LD-1 to LD-8 | All `tests/cache.rs` cells GREEN in the full run. LD-4 is inside QR-1. The LD-6 arming control ran with the resumed set seeded empty: QR-5 was RED (cached 11, uncached 99), LD-7 GREEN and I6 RED. The fault was then reverted (`.local/s122-lookup-int-dev-ld6-fault.log`). The LD-8 subject session printed `manifest entry for a deferred: r unsettled`, and legs 3–5 exited 11, 99 and 99 (`.local/s122-lookup-int-dev-ld8-trace.log`) |
+| LD-1 to LD-8 | All `tests/cache.rs` cells GREEN in the full run. LD-4 is inside QR-1. The LD-6 arming control ran with the resumed set seeded empty: QR-5 was RED (cached 11, uncached 99), LD-7 GREEN and I6 RED. The fault was then reverted (`.local/s122-lookup-int-dev-ld6-fault.log`). The LD-8 subject session printed `manifest entry for a deferred: r unsettled`, and legs 3–5 exited 11, 99 and 99 (`.local/s122-lookup-int-dev-ld8-trace.log`) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | LD-T | T1–T5 and the fallback row GREEN; the planted faults are recorded in the LD-T row |
 | LD-C | Census and negative rows GREEN. The R-2 criterion is met |
 | LD-I | I1–I9 GREEN. I7 asserts membership, because clause bodies also record the compiler-owned `macros`, which the consumer filters. It was `[]` before wiring, so it still discriminates |
@@ -6643,7 +6643,7 @@ The LB-1 comment citation was subsequently repaired without changing executable 
   fixing there are in a test helper and a parameter allow. The LD-6 planted
   site is unchanged. The full run on the final bytes passes QR-5, LD-7 and
   every LD-8 leg. Root subsequently re-observed the deferral on the final
-  binary, with all LD-8 legs passing; `.local/s122-lookup-ld8-final-trace.log`
+  binary, with all LD-8 legs passing; `.local/s122-lookup-ld8-final-trace.log` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   records the binary hash, unchanged cache hit, edited re-export rebuild and
   subsequent warm hit. This resolves the trace timing limit.
 
@@ -6696,7 +6696,7 @@ lead, class `artifact-underkey`, mechanism a hypothesis.**
 Source: [typecheck design §11](../../design/typecheck/typecheck.md#11-open-design-items)
 and its §3.4 census. All five leads are **confirmed conformance defects**.
 Each subject is RED for the predicted mechanism and its control GREEN
-(`.local/s122-lookup-leads-test.log`, `tests/spec_08_modules.rs`). None is an
+(`.local/s122-lookup-leads-test.log`, `tests/spec_08_modules.rs`). None is an <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 accepted residual. `design`(typecheck) is settling the correction.
 
 **Effect on the lookup-dependency claim.** Neither route obstructs it, and no
@@ -6995,11 +6995,11 @@ cross-cluster route:
 ## Post-checkpoint QA batch — DB-1, R1-V, LD-9 and citation-pass H1–H4 (2026-09-26)
 
 **Basis.** Checkpoint `56e4d2e1`: 6144 passed and 1 skipped
-(`.local/s122-lookup-int-dev-full.log`), with independent reviews clear and the
+(`.local/s122-lookup-int-dev-full.log`), with independent reviews clear and the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 generated types API delta user-confirmed. This batch reopens none of that
 evidence. The limits recorded under
 [lookup adequacy](#adequacy-2026-09-26) stand unchanged. H1–H4 come from the
-`test` citation pass (`.local/s122-citation-cleanup-test-result.md`), which
+`test` citation pass (`.local/s122-citation-cleanup-test-result.md`), which <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 changed comments only.
 
 **The three leads.** No cell exists for any of them at `56e4d2e1`, and no new
@@ -7189,10 +7189,10 @@ The notation then misreports them as open. `sprint` may fold them into T5 if
 
 ## Batch intake — completed evidence, DB-1 refinement and new leads (2026-09-26)
 
-**Basis.** The reports are `.local/s122-post-checkpoint-test-result.md`,
-`.local/s122-batch-platform-dev-result.md` and its review,
-`.local/s122-batch-int-dev-result.md` and its review, and
-`.local/s122-batch-typecheck-design-result.md`, with the logs they cite. The
+**Basis.** The reports are `.local/s122-post-checkpoint-test-result.md`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-platform-dev-result.md` and its review, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-int-dev-result.md` and its review, and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-typecheck-design-result.md`, with the logs they cite. The <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 DB-1 and R1-V implementation is in progress and is not judged here.
 
 ### Completed evidence
@@ -7261,8 +7261,8 @@ reached only through the callee walk.**
 
   | Build | Rewrite cell | Expression-turn cell |
   |---|---|---|
-  | Fix (`.local/s122-batch-int-dev-fix-stress30.log`) | 10 of 30 | 2 of 30 |
-  | Control (`.local/s122-batch-int-dev-control-stress30.log`) | 9 of 30 | 4 of 30 |
+  | Fix (`.local/s122-batch-int-dev-fix-stress30.log`) | 10 of 30 | 2 of 30 | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  | Control (`.local/s122-batch-int-dev-control-stress30.log`) | 9 of 30 | 4 of 30 | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **Faces.**
   - (i) One expression-turn failure prints `module 'a' failed: codegen error
@@ -7448,11 +7448,11 @@ reached only through the callee walk.**
 
 ## Correction basket — closing QA judgment (2026-09-26)
 
-**Basis.** `.local/s122-batch-typecheck-dev-result.md` and its review,
-`.local/s122-batch-typecheck-rq1-dev-result.md`,
-`.local/s122-batch-followup-test-result.md`,
-`.local/s122-batch-int-r1-review-result.md`,
-`.local/s122-batch-typecheck-rq-review-result.md`, and the logs they cite.
+**Basis.** `.local/s122-batch-typecheck-dev-result.md` and its review, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-typecheck-rq1-dev-result.md`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-followup-test-result.md`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-int-r1-review-result.md`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`.local/s122-batch-typecheck-rq-review-result.md`, and the logs they cite. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 This is correction-basket adequacy, not sprint acceptance. The
 finding-scoped re-review resolved RQ-1 and RQ-2, accepted the HKT stop rule,
 and left advisories AD-6 (below, allocated) and AD-7 (`test`).
@@ -7483,7 +7483,7 @@ and left advisories AD-6 (below, allocated) and AD-7 (`test`).
   require a particular clause span (§9.2.1 does not state one).
 - Detection is already recorded: that program was accepted under the
   discard mutant and rejected on the real source
-  (`.local/s122-batch-typecheck-rq1-dev-mutant.log`). No new mutant run is
+  (`.local/s122-batch-typecheck-rq1-dev-mutant.log`). No new mutant run is <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   required.
 
 **HKT stop rule — accepted; the allocated cell is retired.** A declared
@@ -7570,7 +7570,7 @@ the [face (ii) decision](#defects-and-questions-for-the-user) sequences after
 it. No residual is accepted here.
 
 **Pre-fix baseline (reused, not re-run).** Recorded in
-section RR-1 of `.local/s122-batch-followup-test-result.md`, on the same fixture and
+section RR-1 of `.local/s122-batch-followup-test-result.md`, on the same fixture and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 harness: committed cell RED in 10 of 10 runs; subject sessions alone 97 of
 400 failed (a classified 200: 20 face (i), 21 face (ii)); `c`-first control
 9 of 400, all face (ii); under whole-binary load 27 of 200 face (i); rewrite
@@ -7819,13 +7819,13 @@ sources confirmed every hash and count that `test` and `dev` reported.
 
 | ID | Class | Result | Evidence |
 |---|---|---|---|
-| A-RC | Acceptance, face (ii) | Met. Zero sessions of any face across 1000 subject and 1000 `c`-first sessions. The expression-turn and rewrite cells passed 30 of 30. Pre-correction: 15, 56, 36 and 62 face (ii) sessions in the same four populations | `.local/s122-rr1-final-e1.log` (20 of 20 iterations), `.local/s122-rr1-final-e2.log` (30 of 30, 72 cache tests each) |
+| A-RC | Acceptance, face (ii) | Met. Zero sessions of any face across 1000 subject and 1000 `c`-first sessions. The expression-turn and rewrite cells passed 30 of 30. Pre-correction: 15, 56, 36 and 62 face (ii) sessions in the same four populations | `.local/s122-rr1-final-e1.log` (20 of 20 iterations), `.local/s122-rr1-final-e2.log` (30 of 30, 72 cache tests each) | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | F-1 | Safety fence | Met. Zero hangs. Production claim liveness is observed through these sessions, the expression-turn cell and the full suite's warm-cache REPL cells | Same logs |
 | U-RC, U-R1 | Acceptance, safety fence | Met. Plants 1–3 turned the predicted rows RED with the negative rows GREEN; all rows pass on the final source | `dev` plant logs; library tier 854 of 854 |
 | R-2, readiness | Structural | Met. The claim and readiness values have no constructor outside the scheduler. The recorded compile errors are plants 4a and 4b (`E0061`), and 4a′ and 4b′ (`E0451`) | Review; plant logs |
 | S-2 | Safety fence | Delivered. `tests/cache.rs::cache_repl_import_of_callee_module_then_restored_caller_evaluates` | See below |
 | M-2 | Maintenance | Delivered. The stamps have no sha until the commit | See below |
-| Before commit | — | Met. The full suite ran 6185 tests: 6183 passed, and only BN-1 and IR-1 failed. The RR-1 cell, S-2, the expression-turn cell and the rewrite cell passed | `.local/s122-rr1-final-full.log` |
+| Before commit | — | Met. The full suite ran 6185 tests: 6183 passed, and only BN-1 and IR-1 failed. The RR-1 cell, S-2, the expression-turn cell and the rewrite cell passed | `.local/s122-rr1-final-full.log` | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **S-2 and its reused red.**
 - The subject and sibling share one helper,
@@ -7862,7 +7862,7 @@ the subject. Observed, the subject was RED in 7 of 20 runs alone and 24 of
 
 | Finding | Classification |
 |---|---|
-| FR-1, FR-2 | Record repairs. The mechanical handoffs are applied (`.local/s122-rr1-mechanical-repairs.md`). No evidence changes |
+| FR-1, FR-2 | Record repairs. The mechanical handoffs are applied (`.local/s122-rr1-mechanical-repairs.md`). No evidence changes | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | FA-1: a claim is not bound to its registration | QA intake, a candidate residual. It is not RR-1 work. Checked at source: `re_register_module` resets a `TypecheckDone` module that may still be claimed. The loaded completion is unguarded and sets `inmem_done` on the fresh registration, which satisfies the named-module and all-module in-memory waits. The unguarded completion predates RR-1, which does not introduce this path, and A-RC includes no watcher edit. Unobserved. It is recorded as the fifth §7.1 exclusion, with its falsifier. Lowest discriminating layer when scheduled: a `dev`(src) scheduler row that re-registers a claimed module and then completes the stale claim as loaded. The row pins the state transition, but it cannot show harm; harm needs the watcher e2e in the falsifier. Allocate neither row until `design`(int) decides whether completions are bound to the registration |
 | FA-2: a parked waiter is inferred from 100 ms | Advisory. No evidence allocated. A lost wake alone escapes detection only when the waiter fails to park within 100 ms. `dev` may acknowledge it |
 
@@ -7872,13 +7872,13 @@ the subject. Observed, the subject was RED in 7 of 20 runs alone and 24 of
 ## Final basket — BN-1, IR-1, AD-6 and cleared coverage (2026-09-27)
 
 Governs the user-approved batch after checkpoint `236aa44d`. Basis:
-`.local/s122-rr1-final-full.log` (6185 run, 6183 passed, 1 skipped; only the
+`.local/s122-rr1-final-full.log` (6185 run, 6183 passed, 1 skipped; only the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 BN-1 and IR-1 cells fail) and the RED records in
-`.local/s122-batch-followup-test-result.md`. Designs:
+`.local/s122-batch-followup-test-result.md`. Designs: <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 [typecheck §9.1.1](../../design/typecheck/typecheck.md#911-impl-existence-is-keyed-by-the-receivers-identity)
-(`.local/s122-bn1-design-result.md`) and
+(`.local/s122-bn1-design-result.md`) and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 [int §6.9](../../design/int/int.md#69-bare-module-names-in-import-and-export)
-(`.local/s122-ir1-design-result.md`). Neither changes a public API, schema or
+(`.local/s122-ir1-design-result.md`). Neither changes a public API, schema or <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 ABI. No residual is accepted here.
 
 **RED-first and plants.** A module row that runs on the pre-fix source is
@@ -7897,7 +7897,7 @@ holds on every satisfaction route and for dispatch's impl home.
 | BN-a | Acceptance | The committed cell `spec_07_traits::impl_for_same_named_type_in_another_module_does_not_satisfy_trait_neg`: the subject is rejected as a type error naming `Tr` and `main/U`; control `V` stays a type error | `m`'s impl satisfies `main/U` (today accepted, then a codegen entry-miss) | Existing e2e; red recorded |
 | BN-u | Acceptance (mechanism) | §9.1.1's module cells: the step twin, scalar and ADT twins both ways, the located no-impl dispatch error, the home-local `Int` lock-step cell, and route twins for candidate trials and value-position annotations | A route still compares bare names; the scalar identity diverges from registration | `dev`(typecheck); RED before the fix where the program runs on the pre-fix source |
 | BN-s | Structural | The keyed probe accepts only an `FQTypeName`, so a bare-name caller does not compile. The scan and the bare-name `impl_module` fallback are deleted | A future caller reintroduces a bare comparison | `review` confirms the signature and the deletions; no committed compile-fail test |
-| AD-6 | Acceptance (unchanged, [allocation](#correction-basket--closing-qa-judgment-2026-09-26)) | The clause-arm rejection cell, in the same visit: rejected, naming `Ts`, `U`, `x` and `f`, not `f__v1`; no clause span pinned | The settlement check stops visiting clause registrations | `dev`(typecheck). Detection is the recorded variant, accepted under the discard mutant and rejected on the real source (`.local/s122-batch-typecheck-rq1-dev-mutant.log`); no rerun |
+| AD-6 | Acceptance (unchanged, [allocation](#correction-basket--closing-qa-judgment-2026-09-26)) | The clause-arm rejection cell, in the same visit: rejected, naming `Ts`, `U`, `x` and `f`, not `f__v1`; no clause span pinned | The settlement check stops visiting clause registrations | `dev`(typecheck). Detection is the recorded variant, accepted under the discard mutant and rejected on the real source (`.local/s122-batch-typecheck-rq1-dev-mutant.log`); no rerun | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **No new e2e.** Every route converges on the one probe (BN-s), and a
   rejected program never reaches codegen, so a declared-bound or value e2e leg
@@ -8000,7 +8000,7 @@ One visit after both `dev` visits release the tree:
 
 ### Final basket — adequacy (2026-09-27)
 
-Basis: `.local/s122-final-test-result.md` and its logs (`full.log`
+Basis: `.local/s122-final-test-result.md` and its logs (`full.log` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `8e572320…`, `e1.log` `43f1f99e…`); the dev and review results for BN-1 and
 IR-1. The tree hashed before the full run matches the reviewed sources.
 
@@ -8159,7 +8159,7 @@ adequately evidenced. One condition remains: the narrow core cell below.
   passed, 1 skipped.
   - The two failures are DT-1 (ACT-0986) and F1-b, the ACT-1002 guard.
     Both fail for their recorded reasons.
-  - The log is `.local/s122-act1001-final-qa-fullsuite.log`.
+  - The log is `.local/s122-act1001-final-qa-fullsuite.log`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **F1-b is separate intake, ACT-1002** (fixed in `63605970`; retired
   2026-09-30).
   - `instantiate_ctor` re-resolves the type by its bare spelling, and no
@@ -8202,7 +8202,7 @@ own pattern meaning.
 
 - Measured: the rejection is raised in `infer.rs::instantiate_ctor`, the only
   producer of `unknown type in constructor`. The dotted guard and the bare
-  probe (`.local/s122-act1001-f1-dev/probe-bare-pattern.log`) both hit it. The
+  probe (`.local/s122-act1001-f1-dev/probe-bare-pattern.log`) both hit it. The <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   guard's control shows `Qtok` has the candidates `test/Qtok` and
   `test/Qwrap.Qtok`. The call `(Qa 1)` typechecks as `test/Qtok`; it has not
   been executed.
@@ -8284,13 +8284,13 @@ wildcard arm short-circuits exhaustiveness, and it observes typecheck only.
 
 **Verdict: adequate.** Every allocated condition was observed RED for the
 intended reason and then GREEN. The finding-scoped `review`
-(`.local/s122-act1002-review-result.md`) found no blocking or required
+(`.local/s122-act1002-review-result.md`) found no blocking or required <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 finding. Its three advisory findings are classified below; none changes an
 observable or reopens a condition.
 
 | Condition | Evidence | Class | Judgment |
 |---|---|---|---|
-| M0: the mechanism at its seam | `.local/s122-act1002-dev/m0-seam-probe.log`. In the contested world, `scope_resolve_in(test, Qtok)` is `Ambiguous` over `test/Qtok` and `test/Qwrap.Qtok`, and `lookup_type_def_in_module` is `None`, while the keyed probe returns `[Qa, Qb]`. The sibling world returns the type both ways. The falsifier was not observed | Diagnostic (attribution) | Attribution confirmed; no longer provisional |
+| M0: the mechanism at its seam | `.local/s122-act1002-dev/m0-seam-probe.log`. In the contested world, `scope_resolve_in(test, Qtok)` is `Ambiguous` over `test/Qtok` and `test/Qwrap.Qtok`, and `lookup_type_def_in_module` is `None`, while the keyed probe returns `[Qa, Qb]`. The sibling world returns the type both ways. The falsifier was not observed | Diagnostic (attribution) | Attribution confirmed; no longer provisional | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | M1: the dotted data head | The guard `crates/cranelisp-typecheck/src/infer/tests.rs::dotted_pattern_under_type_parent_contested_by_constructor_resolves` is unchanged apart from its stamp. It was RED with `unknown type in constructor: test/Qtok`, then GREEN | Acceptance (module) | Adequate |
 | M2: the bare data head | `crates/cranelisp-typecheck/src/infer/tests.rs::bare_pattern_under_type_contested_by_constructor_resolves`: RED with the same message, then GREEN | Acceptance (module) | Adequate |
 | M3: exhaustiveness without a wildcard, both legs | `crates/cranelisp-typecheck/src/infer/tests.rs::exhaustiveness_under_type_contested_by_constructor_reads_the_type`. The staged fix discriminates each reader: with `instantiate_ctor` alone the cell stays RED with `unknown type in match: Qtok`; with exhaustiveness added it stays RED with `missing constructor(s) Qa, Qb`, because the projection is unfixed. The negative asserts `ends_with("missing constructor(s) Qb")` | Acceptance (module) | Adequate |
@@ -8308,10 +8308,10 @@ observable or reopens a condition.
   not touch. This does not change the judgment.
 - **Full suite (one run).** The count is 6256 run, 6255 passed, and one
   failure: DT-1 (ACT-0986 carry), as expected. The one skip is the ignored
-  benchmark. Log: `.local/s122-act1002-dev/full-suite.log`.
+  benchmark. Log: `.local/s122-act1002-dev/full-suite.log`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Count reconciliation.** 6251 + 5 = 6256:
   - The 6251-test run predates the ACT-1001 H1 core cell. Its focused log
-    (`.local/s122-act1001-final-h1.log`) shows 969 crate tests.
+    (`.local/s122-act1001-final-h1.log`) shows 969 crate tests. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - `dev`'s crate gate shows 972 = 969 + M2 + M3 + the reader cell.
   - T1 is the fifth test.
 - **Not allocated.**
@@ -8344,7 +8344,7 @@ and a trigger.
 | A2: stale commentary at `infer.rs` (Principle 17 narration), the `check_exhaustiveness_in_module` rustdoc and `ModuleReadView::lookup_type_def` | Commentary. It does not bear on evidence | `dev`, comment-only, before commit. Gate: `cargo fmt --check` and `cargo check -p cranelisp-typecheck` |
 | A2, pre-existing: the rustdocs of `resolve_entry_in_module`, `resolve_terminal_entry_and_home` and `_scoped` describe a raw chain-follow over a body that is `scope_resolve_in` | Maintenance: a stale record that made the ACT-1002 path read as keyed. It is not a product defect and not ACT-1002 evidence | `dev` (`cranelisp-typecheck`), comment-only. Take it in the A2 pass if `sprint` admits it; otherwise `sprint` files an action to `dev` |
 | A3: the §3.3 rule "a reader holding an `FQTypeName` reads by key" is graded by inspection only | Assurance grade | `design` states it as asserted-with-a-named-falsifier: a production caller passes an `FQTypeName`'s halves to `lookup_type_def_in_module` or a scope reader. Review's census found none. Once the §11 internal-constructor convergence retires the last production caller, restricting that reader to tests makes the rule structural |
-| Outstanding dev-report items 1–5 | Evidence currency | Discharged by `.local/s122-act1002-dev-result.md` and the count reconciliation above. The only limit is the clippy baseline, as stated |
+| Outstanding dev-report items 1–5 | Evidence currency | Discharged by `.local/s122-act1002-dev-result.md` and the count reconciliation above. The only limit is the clippy baseline, as stated | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **If a correction follows.** Converging A1 is the only candidate that changes
 production code, and its re-check is stated in its row. `qa` reassesses only
@@ -8494,7 +8494,7 @@ constructible with the existing harness (`lib_dir`, `prelude.cl`, `run_again`,
 
 - Source: `0272a5d9` plus the dirty tree.
 - Full run: 6298 run, 6298 passed, 1 skipped (the ignored `concurrency_spark`
-  benchmark), in `.local/s122-r1-dev-full.log`.
+  benchmark), in `.local/s122-r1-dev-full.log`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - Currency: no file under `src/`, `crates/`, `tests/` or `stdlib/` is newer
   than that log.
 - Documents: the checker reports 514 documents and 0 findings.
@@ -8509,7 +8509,7 @@ user's, together with the pending public-diff confirmation.
 | `/tests-for` uses the shared predicate (review R-1) | `src/repl/commands.rs::tests_for_filter_tests::tests_for_lists_only_referers_with_the_test_signature` was observed RED (it listed the mistyped `test-bad`) and then GREEN. Its siblings differ only in scheme. The e2e fixture `tests/agent.rs::tests_for_filters_to_test_functions` is exact-typed and asserts its own premise. The scoped re-review resolved R-1 | Acceptance (module) | Adequate. The "one scan" claim is again asserted with its design §9 falsifier, which a grep confirms is not tripped |
 | Design §10 module rows and the parse-parity cell | Present (review §3). Run row 2 was observed RED at 4 allocated and 2 released | Acceptance (module) | Adequate |
 | SG-1 | Both named modules were observed exiting 1 with the §16.6 text | Safety fence | Adequate |
-| Documentation example | `.local/s122-test-runner-acceptance.log`. The `user/cli-reference.md` `test-add` example under the stdlib prelude exits 0 when passing, 1 when failing and 0 when empty. The smoke binary's sha matches the current `target/debug/cranelisp` | Maintenance check (documentation currency) | Current |
+| Documentation example | `.local/s122-test-runner-acceptance.log`. The `user/cli-reference.md` `test-add` example under the stdlib prelude exits 0 when passing, 1 when failing and 0 when empty. The smoke binary's sha matches the current `target/debug/cranelisp` | Maintenance check (documentation currency) | Current | <!-- doc-check: literal reason="Session-local log and build output paths named on purpose; not retained" -->
 
 **Bands restored:**
 
@@ -8569,7 +8569,7 @@ crate-wide policy.
 **Basis.** `0272a5d9` plus the working tree. `test` added seven cells to
 `tests/repl_persist.rs` (sha256 `8afa25e8…6c5b`): four RED and three GREEN.
 The persistence binary gave 46 passed and 4 failed; the 43 earlier cells pass
-(`.local/s122-persistence-residual-test-result.md`, logs alongside). The
+(`.local/s122-persistence-residual-test-result.md`, logs alongside). The <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 6298-pass full run predates these cells. QA read the cited source and ran
 nothing. The user deferred ACT-1005 and directed fixing these failures now.
 Every RED, control and new condition below is acceptance evidence for its
@@ -8664,8 +8664,8 @@ Replace each cell's `// defect:` line:
 **Basis.**
 
 - Source: `0272a5d9` plus the working tree after `dev`(src) visit `df5a3760`
-  (`.local/s122-persistence-records-dev-result.md`, logs in
-  `.local/s122-persistence-records-dev-scratch/`).
+  (`.local/s122-persistence-records-dev-result.md`, logs in <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-persistence-records-dev-scratch/`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - Currency: the final module run (`gate3-lib-final.log`, 914/914) is newer than
   every file under `src/`, `crates/`, `tests/` and `stdlib/`. The final focused
   e2e run (`final-focused-e2e.log`, 233/237) is newer than every changed
@@ -8678,7 +8678,7 @@ Replace each cell's `// defect:` line:
 
 **Judgment: adequate for P3, P4 and P5 within this basis, subject to two
 `dev` repairs before commit** (review F1 and F3 below). `review`
-(`.local/s122-persistence-records-review-result.md`) found no blocking finding
+(`.local/s122-persistence-records-review-result.md`) found no blocking finding <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 and independently confirmed:
 
 - publication atomicity;
@@ -8763,9 +8763,9 @@ cell and both PR-3 field-type cells. State each defect in the past tense.
 ### Diagnostic observers after the correction
 
 **P2, rerun.** `sprint` ran the archived P2 section unchanged against the
-fixed binary. Output: `.local/s122-persistence-records-dev-scratch/p2-observed.log`,
+fixed binary. Output: `.local/s122-persistence-records-dev-scratch/p2-observed.log`, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 binary `d9a1ebd4…2ec1`. The inputs match the pre-fix cells
-(`.local/s122-persistence-residual-test-scratch/probe-run1.log`):
+(`.local/s122-persistence-residual-test-scratch/probe-run1.log`): <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 | Failed reload, no earlier turn | Edit after the next definition turn: before | After |
 |---|---|---|
@@ -8782,7 +8782,7 @@ decision (P3) and from declarations that had no record (P5). ACT-0998 face 2
 records the classification. The observation selects no policy.
 
 **D1–D7, run.** `sprint` ran the unchanged design script
-(`.local/s122-persistence-four-design-scratch/probe-observed.log`, 20:35)
+(`.local/s122-persistence-four-design-scratch/probe-observed.log`, 20:35) <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 against the binary built before the P3/P4 change; the log records no digest.
 The reload change (`reload_module` replacing the typecheck product) lies on the
 D1–D5 path, so those rows are pre-correction observations. Each needs a
@@ -8806,7 +8806,7 @@ and ran nothing; today's behaviour comes from the recorded runs cited above.
 - REPL [§14.8](../../repl/spec/14-file-watching.md#148-structural-type-changes-require-restart),
   with its mirrors in §15.1, §15.3 and §18.5, under the user's ruling "restart
   is a good resting point for now".
-- The route is `arch`'s (`.local/s122-restart-boundary-arch-result.md`). It
+- The route is `arch`'s (`.local/s122-restart-boundary-arch-result.md`). It <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   has no public API delta. The conditions below do not depend on its
   mechanism.
 
@@ -8985,9 +8985,9 @@ Production hashes (sha256):
 - `crates/cranelisp-types/src/module.rs` `578344bd…`.
 
 `dev` ran the full suite and the stress gates on the same sources:
-`.local/s122-restart-boundary-src-dev-scratch/`. QA re-ran the `repl_persist`
+`.local/s122-restart-boundary-src-dev-scratch/`. QA re-ran the `repl_persist` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 and `repl_watch` binaries (71 run, 68 passed) and the focused units (23/23),
-logged in `.local/s122-restart-boundary-final-qa-scratch/`.
+logged in `.local/s122-restart-boundary-final-qa-scratch/`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Closure basis.** `0272a5d9` plus the working tree after the E1/E2 and R-1
 corrections (sha256):
@@ -9001,10 +9001,10 @@ corrections (sha256):
 Gates:
 
 - after E1/E2: both binaries 71/71 and RB-5 15/15
-  (`.local/s122-restart-boundary-repaired-binaries.log` and
-  `.local/s122-restart-boundary-repaired-stress.log`);
+  (`.local/s122-restart-boundary-repaired-binaries.log` and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-restart-boundary-repaired-stress.log`); <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - after R-1 and after the last test-source edit, in
-  `.local/s122-restart-boundary-r1-dev-scratch/`: both binaries 71/71, RB-5
+  `.local/s122-restart-boundary-r1-dev-scratch/`: both binaries 71/71, RB-5 <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   15/15, `persistence_tests` 17/17, and RB-7 with U2 10/10;
 - the full suite, 6336 passed, 1 skipped, 0 failed (118.9 s). The captured
   log is stdout-only and empty, so the summary line is taken from the `dev`
@@ -9027,7 +9027,7 @@ full suite has no RED. Nothing remains open for this correction
 | U2 | `dev` module evidence, §14.8 release beside a standing failure | `reload_beside_a_failed_module_succeeds_and_lifts_its_restart_marker`: RED before the fix deterministically (a successful reload returned another module's error). GREEN after, 10 of 10 | Adopted as RB-7's deterministic discriminator. It needs no `test` condition |
 
 **Evidence defects**, both corrected by `test` and GREEN, are in
-`.local/s122-restart-boundary-test-classification.md`.
+`.local/s122-restart-boundary-test-classification.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 - **E1.** §14.8 requires the refusal to identify the type, and the REPL
   names types fully qualified. So "no echo" is matched as the absence of
@@ -9088,7 +9088,7 @@ allocated.
   `tests/repl_persist.rs::persist_live_deftype_changing_field_type_rejected_and_not_written_neg`
   (RB-6).
 - **Memory-unsafe face, observed.** In `test`'s pre-fix RED run
-  (`.local/s122-restart-boundary-test-scratch/red-run2.log:36–43`), after
+  (`.local/s122-restart-boundary-test-scratch/red-run2.log:36–43`), after <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `(defn x [] (T 7))` the `String` redefinition echoed `; deftype`, and
   `(T.v (x))` ended the process with SIGSEGV: the `Int` payload was read as a
   heap pointer. `user.cl` held the rejected declaration, so the cold restart
@@ -9269,8 +9269,8 @@ and ran nothing. The session could not execute the binary, so no probe ran.
 - The user's 2026-09-29 ruling
   ([SPRINT](../../sprints/archive/sprint-122.md#general-failed-file-policy--2026-09-29)),
   as `spec` recorded it in the working tree. Its reports are
-  `.local/s122-failed-reload-policy-spec-result.md` and
-  `.local/s122-failed-reload-restart-spec-result.md`; the second adds the
+  `.local/s122-failed-reload-policy-spec-result.md` and <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-failed-reload-restart-spec-result.md`; the second adds the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   startup parse-failure lock.
 - [ACT-1009](../../sprints/actions/ACT-1009-repl-restore-last-known-good.md)'s
   recovery command is out of scope. No condition anticipates it.
@@ -9431,13 +9431,13 @@ These are routed through `sprint`. QA makes no condition of them.
 `tests/repl_persist.rs` `f740ac6d…aa7ae8`. The binary the fresh runs and
 probes exercised is not established. The hash QA recorded, `b6f373e9…04b6`
 (09:37:56), is its `cargo build` artifact
-(`target/debug/deps/cranelisp-7014148730ec400b`). The nextest run then
-re-pointed `target/debug/cranelisp` to its own build, `a03189dd…d761`
+(`target/debug/deps/cranelisp-7014148730ec400b`). The nextest run then <!-- doc-check: literal reason="Build output path named on purpose" -->
+re-pointed `target/debug/cranelisp` to its own build, `a03189dd…d761` <!-- doc-check: literal reason="Build output path named on purpose" -->
 (09:32:20), as `test` observed. Both were built from the same source, and no
 `src/` edit followed 09:31:59, so the results stand; only the attribution is
 corrected. Inputs: the test,
 design, arch, dev and design-close results, and the review
-(`.local/s122-reload-cleanup-review-result.md`).
+(`.local/s122-reload-cleanup-review-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Judgment.**
 
@@ -9460,7 +9460,7 @@ design, arch, dev and design-close results, and the review
 | Lock and removal units | RED first, then GREEN. Planted faults on the origin filter, the referer scan and the refusal each detected (dev) | Module evidence |
 | Full suite (dev) | 6354 run: 6353 passed, 1 skipped, 1 failed. The failure was the `citation_drift` anchor, now repaired; `citation_drift` 3 of 3 | Maintenance check |
 | Agent units | 138 of 138 (dev). The agent e2e lane was not run: its launcher needs an approval this session lacks | Residual |
-| QA probes, `.local/s122-reload-cleanup-final-qa-scratch/` | Same-module `g` calling an omitted `h`: `[errors:]` located at `g`, module locked, file kept. A dependency that failed a watcher reload refuses a `/mod` definition. G1, G2, M1 and M2 are in the actions | Diagnostic observers |
+| QA probes, `.local/s122-reload-cleanup-final-qa-scratch/` | Same-module `g` calling an omitted `h`: `[errors:]` located at `g`, module locked, file kept. A dependency that failed a watcher reload refuses a `/mod` definition. G1, G2, M1 and M2 are in the actions | Diagnostic observers | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 ### Review findings
 
@@ -9532,12 +9532,12 @@ retired no omitted key; `reload_module` only drove it. Rewrite the "DEFECT
   sha256 `869ecd60…48be32`. This matches dev's report, and review and QA each
   re-derived it. `crates/` is unchanged.
 - `tests/repl_persist.rs` is `ada52e7b…f475dc`.
-- QA hashed the binary after its own run. `target/debug/cranelisp` is a
-  hardlink to `target/debug/deps/cranelisp-edacda00632be5a0`, sha256
+- QA hashed the binary after its own run. `target/debug/cranelisp` is a <!-- doc-check: literal reason="Build output path named on purpose" -->
+  hardlink to `target/debug/deps/cranelisp-edacda00632be5a0`, sha256 <!-- doc-check: literal reason="Build output path named on purpose" -->
   `2408e889…acb510`, built at 10:54:52. The run rebuilt nothing, and no
   source file is newer than the binary.
 - Inputs are the correction reports from `design`, `test` and `dev`, plus the
-  review (`.local/s122-reload-cleanup-correction-review-result.md`). Review
+  review (`.local/s122-reload-cleanup-correction-review-result.md`). Review <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   found that no finding survives.
 
 **Judgment (this correction only, not the sprint).**
@@ -9564,7 +9564,7 @@ retired no omitted key; `reload_module` only drove it. Rewrite the "DEFECT
 | RB-5 under `--stress-count 15` | 15 of 15 (dev) | Safety fence |
 | Full suite (dev) | 6361 run: 6359 passed, 1 skipped, and 2 failed (RM-3 and RM-4). No source changed after it, so QA reused it | Release evidence |
 | `cranelisp` lib units | 943 of 943, and 1083 of 1083 with `--features agent`, including 138 agent units (dev) | Module evidence |
-| QA probes, `.local/s122-reload-cleanup-correction-qa-scratch/` | ACT-1011, below | Diagnostic observer |
+| QA probes, `.local/s122-reload-cleanup-correction-qa-scratch/` | ACT-1011, below | Diagnostic observer | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 The gate for the correction visit is met. Each RED traces to ACT-1007.
 
@@ -9624,7 +9624,7 @@ explicitly deferred.
 **Basis.** `63605970` plus the working tree.
 
 - `git diff -- src` has sha256 `f274465e…df51836`. It is byte-identical to
-  dev's post-fix snapshot, `.local/s122-quiescent-rebuild-src-post-diff.patch`.
+  dev's post-fix snapshot, `.local/s122-quiescent-rebuild-src-post-diff.patch`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - `git diff -- crates` has sha256 `4d71dc47…576746`. It is comment-only, in
   four `cranelisp-typecheck` files. `cranelisp-types` equals HEAD.
 - The test blobs are `tests/repl_persist.rs` `d10009b6…` and
@@ -9632,13 +9632,13 @@ explicitly deferred.
   `repl_persist.rs` is the blob on which `test` observed the FQR REDs.
 - QA built with the debug profile and default features (no `agent`), with no
   `CRANELISP_*` variables set. Nextest's link-prerequisite setup script
-  relinked `target/debug/cranelisp`, so the binary QA's run exercised is
+  relinked `target/debug/cranelisp`, so the binary QA's run exercised is <!-- doc-check: literal reason="Build output path named on purpose" -->
   `b68a0e8a…db4560`. The same sources were unchanged after the run.
 
 **Judgment (this correction).**
 
 - **Adequate.** `review`(src) found no blocking finding
-  (`.local/s122-quiescent-rebuild-review-result.md`). Its dispositions are
+  (`.local/s122-quiescent-rebuild-review-result.md`). Its dispositions are <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   [below](#review-src-dispositions). No source change follows from them in
   this wave.
 - **Two items go to the user and do not block this correction:**
@@ -9664,10 +9664,10 @@ explicitly deferred.
 | QA fresh run: `repl_persist`, `repl_watch`, `repl_persist_redefine`, `repl_mod_devloop` | 101 of 101 passed. The run includes FL-1 to FL-3, M1, the §14.8 cells with RB-5, the `repl_watch` generic-demand pair, and the T1 and `/mod` fences | Acceptance for the cells above; safety fences for the rest |
 | Dev's e2e set: the four binaries above plus `repl_watch`, `repl_persist_race`, `cache`, `repl_redefinition`, `repl_lifecycle` and `impl_redefinition_dispatch` | 260 of 260 | Safety fences. `cache` covers the QR, LD and restored-rewrite cells |
 | RB-5 under `--stress-count 15` | 15 of 15 (dev) | Safety fence: scheduler code changed |
-| Full suite (dev), `.local/s122-src-full-nextest.txt` | 6371 run: 6370 passed, 1 skipped, 1 failed. The failure is the document gate. The source is byte-identical since that run, so QA reused it | Release evidence |
+| Full suite (dev), `.local/s122-src-full-nextest.txt` | 6371 run: 6370 passed, 1 skipped, 1 failed. The failure is the document gate. The source is byte-identical since that run, so QA reused it | Release evidence | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | `public_api_relocations` | 3 of 3 (dev). The canonical generator ran: all seven baselines +0/−0 | Maintenance check |
 | Module rows (dev), listed below | Two plan rows went RED on the pre-fix source, then GREEN. Rows with no pre-fix seam were each proven by a planted fault (M1–M7), then reverted | Module evidence |
-| QA probe, `.local/s122-quiescent-rebuild-final-qa-scratch/p1/` | §14.5 item 2, below | Diagnostic observer |
+| QA probe, `.local/s122-quiescent-rebuild-final-qa-scratch/p1/` | §14.5 item 2, below | Diagnostic observer | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Module rows.**
 
@@ -9727,7 +9727,7 @@ table, so they get no rows:
 
 ### Review (src) dispositions
 
-The probes are in `.local/s122-quiescent-rebuild-final-qa-scratch/`, on
+The probes are in `.local/s122-quiescent-rebuild-final-qa-scratch/`, on <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 binary `b68a0e8a…db4560`.
 
 - **R1 — a dependency's rebuild locks a startup-degraded entry: a spec
@@ -9857,7 +9857,7 @@ token names what to read today.
   - **G2:** a save omitting a generic caller together with its callee was
     refused and locked.
 
-  Probes are in `.local/s122-reload-cleanup-final-qa-scratch/`.
+  Probes are in `.local/s122-reload-cleanup-final-qa-scratch/`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Mechanism.** A reload merged into the module's live table, so an omitted
   definition stayed unless an enumerated removal retired it. The interim
   removal list could not retire a template, because `plan_staged_publication`
@@ -9929,11 +9929,11 @@ token names what to read today.
     `spec_08_modules.rs` `33857992`;
   - `repl_introspection.rs` `970dc63a`, `search.rs` `73f5510f`;
   - `repl_watch.rs` `f97f67d2`, `repl_mod_devloop.rs` `f6aa2f78`.
-- **Binary.** QA's basket relinked `target/debug/cranelisp` to `8f61aa88…2b3d`.
+- **Binary.** QA's basket relinked `target/debug/cranelisp` to `8f61aa88…2b3d`. <!-- doc-check: literal reason="Build output path named on purpose" -->
   It is a debug build with default features. No `CRANELISP_*` variable was
   set.
 - **Pre-fix build.** `git archive e4062202` was built in
-  `.local/s122-reload-basket-final-qa-scratch/prefix-e4062202/`, giving binary
+  `.local/s122-reload-basket-final-qa-scratch/prefix-e4062202/`, giving binary <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   `893bc444…83c1`. It serves the probes below and the RED observation of the
   two corrected-face cells.
 
@@ -9942,9 +9942,9 @@ token names what to read today.
 - **Adequate for the delivered change set. QA recommends release as a
   checkpoint.**
   - `review`(src) found no blocking finding
-    (`.local/s122-reload-basket-review-result.md`). Its one required item was
+    (`.local/s122-reload-basket-review-result.md`). Its one required item was <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
     the prelude-fallback deviation, which `design`(int) ratified
-    (`.local/s122-reload-basket-design-final-result.md`).
+    (`.local/s122-reload-basket-design-final-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - Public API is +0/−0 on all eight baselines.
   - No regression was found by this basket. Corrected on 2026-09-30: the
     change breaks the reload of a prelude helper that carries the null-import
@@ -9968,7 +9968,7 @@ token names what to read today.
 | NAV-3 (six repaired `/mod` fixtures) and the R1 pair | GREEN before and after | Maintenance checks; R1 is acceptance for §15.2.3 |
 | `repl_watch` prelude-dependency cells (4, including `watch_recompiles_changed_module_eagerly`) | Failed on the literal design (dev `full-nextest.log`); GREEN on the ratified rule | Acceptance for the prelude reach rule. They supply its detection proof, so no extra cell is allocated |
 | Full suite (dev, `full-nextest-2.log`) | 6407 passed, 1 skipped, on the final source hash | Release evidence |
-| QA basket: `cranelisp` unit tier plus `repl_watch`, `repl_lifecycle`, `repl_persist`, `spec_08_modules`, `repl_mod_devloop`, `repl_introspection` and `search` | 536 of 536, run twice (`.local/s122-reload-basket-final-qa-scratch/basket.log`) | Acceptance, on the relinked binary |
+| QA basket: `cranelisp` unit tier plus `repl_watch`, `repl_lifecycle`, `repl_persist`, `spec_08_modules`, `repl_mod_devloop`, `repl_introspection` and `search` | 536 of 536, run twice (`.local/s122-reload-basket-final-qa-scratch/basket.log`) | Acceptance, on the relinked binary | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | Module rows (dev) | Each proven by a planted fault that turned it RED (`plants*.log`). The first `cycle-check-absent` plant did not apply; its rerun (`plants-cycle.log`) turned both rows RED | Module evidence |
 | Public API (dev), `public_api_relocations` | +0/−0 on eight baselines | Maintenance check |
 | QA probes: pre-fix build versus delivered binary | Below | Diagnostic observer |
@@ -9997,7 +9997,7 @@ token names what to read today.
 
 ### Probes of the named residuals and the new faces
 
-All probes are in `.local/s122-reload-basket-final-qa-scratch/probe.py`.
+All probes are in `.local/s122-reload-basket-final-qa-scratch/probe.py`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 Each ran on both binaries.
 
 | Case | Pre-fix `893bc444` | Delivered `8f61aa88` | Disposition |
@@ -10038,7 +10038,7 @@ owner=/dev`.
   binary before recording it as a repro:
   - run the already-built test binary (`target/debug/deps/repl_persist-*
     --exact <cell>`) with `CARGO_TARGET_DIR` set to
-    `.local/s122-reload-basket-final-qa-scratch/prefix-e4062202/target`, which
+    `.local/s122-reload-basket-final-qa-scratch/prefix-e4062202/target`, which <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
     the harness's `binary_path` reads;
   - do not run nextest with that variable set, because it would rebuild there;
   - the RED must fail on the legs the probe shows, and the cell must pass on
@@ -10164,8 +10164,8 @@ Each is named with its falsifier. None is a blanket carry.
 **Authority.**
 
 - Spec §8.8.1, §8.8.2 and §8.10.1 as ruled on 2026-09-30 (reading A of
-  `.local/s122-prelude-spec-result.md`, recorded in
-  `.local/s122-prelude-ruling-spec-result.md`):
+  `.local/s122-prelude-spec-result.md`, recorded in <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/s122-prelude-ruling-spec-result.md`): <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - the implicit prelude import is a dependency on `prelude`;
   - a module the prelude reaches, directly or transitively, whose source does
     not reference `prelude` forms a cycle, rejected under §8.10.2;
@@ -10191,7 +10191,7 @@ below. The "Delivered today" column records the build before the correction.
 ### Recorded evidence
 
 - **T1 and T2 are proven repros.** The coordinator ran the built test binary
-  against the pre-fix target (`.local/s122-reload-tails-test-scratch/`):
+  against the pre-fix target (`.local/s122-reload-tails-test-scratch/`): <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   - `prefix-t1.log`: T1 fails exactly the two allocated legs; the transcript
     shows `a/h ; defn` accepted and `a.cl` holding `h`;
   - `prefix-t2.log`: T2 fails exactly the three allocated legs (only
@@ -10214,7 +10214,7 @@ below. The "Delivered today" column records the build before the correction.
 
 ### Prelude dependency conditions
 
-Probes on both binaries are in `.local/s122-prelude-ruling-qa-scratch/`
+Probes on both binaries are in `.local/s122-prelude-ruling-qa-scratch/` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 (`probe.py`, `delivered.log`, `prefix.log`). They are diagnostic observers.
 In every case `prelude.cl` is `(export [primitives [*]])` plus
 `(import [x [one]])`. The negative `x.cl` is `(defn one [] 3)`: it has no
@@ -10276,7 +10276,7 @@ prelude reference and uses no prelude name. The control adds only
 These are maintenance checks. Repair the setup with the null import; do not
 weaken an assertion. The census scanned `tests/*.rs` prelude literals, `.prelude`
 constants and helpers, and the checked-in preludes
-(`.local/s122-prelude-ruling-qa-scratch/reach.py` and `inline_preludes.py`).
+(`.local/s122-prelude-ruling-qa-scratch/reach.py` and `inline_preludes.py`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 A prelude assembled another way could be missed.
 
 | File | Cells | Helper sources to repair |
@@ -10463,18 +10463,18 @@ and [REPL lifecycle §1.2.1](../../design/int/repl-lifecycle.md#121-failure-depe
 - No regression: the one full-suite RED was this plan's stale citation, now
   repaired.
 - `review`(src) found no blocking finding
-  (`.local/s122-reload-tails-review-result.md`).
+  (`.local/s122-reload-tails-review-result.md`). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - Public API is +0/−0 (`public_api_relocations`); `crates/` is untouched.
 
 ### Executed evidence
 
 | Evidence | Result | Class |
 |---|---|---|
-| T3, T4 twins, T4-p0, T5, PD-1 to PD-5, PD-2c, PD-4c | RED on the pre-correction build `b3015064`, each on its allocated legs; GREEN now. The RED runs are in the `test` reports `s122-prelude-ruling-test-result.md` and `s122-reload-tails-extra-test-result.md` under `.local/` | Acceptance for the governing rules named in the authority above |
+| T3, T4 twins, T4-p0, T5, PD-1 to PD-5, PD-2c, PD-4c | RED on the pre-correction build `b3015064`, each on its allocated legs; GREEN now. The RED runs are in the `test` reports `s122-prelude-ruling-test-result.md` and `s122-reload-tails-extra-test-result.md` under `.local/` | Acceptance for the governing rules named in the authority above | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | Controls: PD-1c, PD-3c, the T3 control, the ACT-1011 filed cell and its in-session control, T1, T2, the §8.5.4 reload pair, the `--run` cycle cells | GREEN before and after | Acceptance controls; the `--run` cells are safety fences |
 | Repaired fixtures: 13 `repl_watch` cells, three `search` cells, two 0889 cells | GREEN, with preconditions pinned | Maintenance checks; the lost-wakeup cell is a safety fence |
-| Dev full suite (`.local/s122-reload-tails-dev-scratch/full.log`) | 6,441 run, 6,440 passed, 1 skipped. The only failure was `citation_drift` on this plan. Nextest took 113.8 s, the build included 134 s, and stdlib conformance took 43.4 s. The §6.11/§6.12 cost falsifier is not triggered | Release evidence |
-| QA acceptance (`.local/s122-reload-tails-final-qa-scratch/acceptance.log`) | `cranelisp` lib 987/987; `repl_persist` 90, `repl_watch` 15, `search` 42, 0889 2, `spec_08_modules` 129, all passing. `citation_drift` failed only on this section's then-missing anchor; it passes after this edit | Acceptance, fresh on the final source |
+| Dev full suite (`.local/s122-reload-tails-dev-scratch/full.log`) | 6,441 run, 6,440 passed, 1 skipped. The only failure was `citation_drift` on this plan. Nextest took 113.8 s, the build included 134 s, and stdlib conformance took 43.4 s. The §6.11/§6.12 cost falsifier is not triggered | Release evidence | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+| QA acceptance (`.local/s122-reload-tails-final-qa-scratch/acceptance.log`) | `cranelisp` lib 987/987; `repl_persist` 90, `repl_watch` 15, `search` 42, 0889 2, `spec_08_modules` 129, all passing. `citation_drift` failed only on this section's then-missing anchor; it passes after this edit | Acceptance, fresh on the final source | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | Module rows (dev) | Eight single-fault plants (`plant-*.log`). Each turned its rows RED. `exit-record` turned all eight stages of the per-stage row RED (`plant-exit-record2.log`) | Module evidence |
 
 ### Reload-tails review dispositions
@@ -10522,13 +10522,13 @@ and [REPL lifecycle §1.2.1](../../design/int/repl-lifecycle.md#121-failure-depe
 
 **Basis.**
 
-- Source `d056842f…` on `e4062202`, built to `target/debug/cranelisp`
+- Source `d056842f…` on `e4062202`, built to `target/debug/cranelisp` <!-- doc-check: literal reason="Build output path named on purpose" -->
   `b8ea2866…`.
 - The probes drove the REPL watcher as `repl_persist.rs` `save` does, then
   restarted with `--no-cache`. Probes and logs are in
-  `.local/s122-helper-followon-qa-scratch/`.
+  `.local/s122-helper-followon-qa-scratch/`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - The `dev` trace of the three passes is in
-  `.local/s122-reload-tails-followup-dev-result.md`.
+  `.local/s122-reload-tails-followup-dev-result.md`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 
 **Observations.** Each probe ran once. The `--run` probe ran three times.
 
@@ -10699,8 +10699,8 @@ Pass-0 fail-fast and §6.12's helper-end outcome.
 - **Currency.** No file under `src/`, `crates/`, `tests/` or `stdlib/` is
   newer than `dev`'s bounded run.
 - **Runs.** QA ran nothing. The judgment rests on `dev`'s logs in
-  `.local/s122-helper-followon-dev-scratch/`, which QA read.
-- **Review.** `.local/s122-helper-followon-review-result.md`, the single
+  `.local/s122-helper-followon-dev-scratch/`, which QA read. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+- **Review.** `.local/s122-helper-followon-review-result.md`, the single <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   finding-scoped re-review.
 
 **Judgment.**
@@ -10820,10 +10820,10 @@ index guard".
 
 - **Source.** `88bbbd12` plus the Phase-6 working tree; the ACT-1037 change is
   private to `crates/cranelisp-backend/src/compiler/`.
-- **Review.** `.local/s122-6a/review3-result.md`: no blocking finding. Both
+- **Review.** `.local/s122-6a/review3-result.md`: no blocking finding. Both <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   of `dev`'s deviations are accepted. Finding 1, the design record, is
   `design`'s; advisory 3 is consumed below.
-- **Pre-fix record.** `.local/s122-6b-test-focused.log` (2026-09-30 22:05).
+- **Pre-fix record.** `.local/s122-6b-test-focused.log` (2026-09-30 22:05). <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 - **Runs.** QA's focused runs on 2026-10-01 against the current build, with
   `/tmp` at 24 MB free: nextest `0e596ae5…` and `345164c1…`. `test`'s W3
   focused run `1283700a…` (367 of 379; the 12 failures are the intended
@@ -10894,7 +10894,8 @@ risk is allocated to it now.
   - `design`(backend)'s Q1 (a loop driven by a panicking helper's `Int`
     result hangs the REPL) and Q2 (a later panic replaces the first message).
   - The mechanism is ACT-1040's, reached through a result whose `0` is a
-    value. The overwrite is confirmed at `panic.rs::runtime_panic`, which,
+    value. The overwrite was confirmed at the language-panic entry in
+    `panic.rs` (removed by S126 row PN-1), which,
     unlike the ferry's `set_runtime_error`, does not keep the first error.
   - Not memory-unsafe. Option A0 does not close it; option A does.
   - The REDs are allocated now; the fix follows the user's ACT-1040 decision.
@@ -10984,7 +10985,7 @@ risk is allocated to it now.
 ## Phase-6b intake: `docs` transcript leads (2026-10-01)
 
 QA ran the debug binary built after `88bbbd12` with the Phase-6 working tree,
-in fresh directories under `.local/qa-s122-6b/`, with no stdlib. It ran no
+in fresh directories under `.local/qa-s122-6b/`, with no stdlib. It ran no <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 Cargo command.
 
 - **(1) Parse-failed reload: confirmed defect, filed as
@@ -11016,9 +11017,9 @@ Cargo command.
 ## Session lock, `/quit` status and `--test` environment — evidence delta (2026-10-01)
 
 **Basis.** Tree `88bbbd12` plus the Phase-6 working tree. QA ran no Cargo.
-Probes ran a copy of `target/debug/cranelisp` (sha256 `f4e0939b…6dd16`,
+Probes ran a copy of `target/debug/cranelisp` (sha256 `f4e0939b…6dd16`, <!-- doc-check: literal reason="Build output path named on purpose" -->
 built 2026-10-01 00:09, after `88bbbd12`) in fresh directories under
-`.local/qa-s122-6b-lock/`, with no stdlib; `probe.py` there reproduces
+`.local/qa-s122-6b-lock/`, with no stdlib; `probe.py` there reproduces <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 every observation below. The binary predates the uncommitted edits to
 `src/process_form.rs`, `src/save.rs` and `src/syntax.rs`. The lock seams
 (`src/repl/mod.rs::process_commands`, `src/session_v4/lifecycle.rs`,
@@ -11214,7 +11215,7 @@ record.
 - **A cached object compiled with lenient evaluation may be served to a
   `CRANELISP_NO_LENIENT=1` run.** The object-cache key showed no
   environment input in a search of `src/cache/`. This is unverified: the
-  probe `.local/qa-s122-6b-lock/lenient_cache.sh` was not run. It is a
+  probe `.local/qa-s122-6b-lock/lenient_cache.sh` was not run. It is a <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   lead for intake, not part of this change.
   - Falsifier: a cached `--run` under `CRANELISP_NO_LENIENT=1` prints no
     spark-stats line, as the `--no-cache` control does.
@@ -11246,16 +11247,16 @@ record.
 ### Review findings 1–3 — e2e allocation (2026-10-01)
 
 **Basis.** The source is review findings 1–3 (required) in
-`.local/s122-6a/review4-result.md`. The rulings are
+`.local/s122-6a/review4-result.md`. The rulings are <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 [int §6.12](../../design/int/int.md#612-the-implicit-prelude-dependency)
 "Refusal by a failed prelude", and
 [REPL lifecycle §1.2](../../design/int/repl-lifecycle.md#12-poll-and-reload)
 "Refused by a later member" together with
 [§1.3.1](../../design/int/repl-lifecycle.md#131-session-lock) Set sites and
 Invariants. QA reran the review's probes and added its own against one copy
-of `target/debug/cranelisp` (sha256 `5dddfaf4…`, built 2026-10-01 22:03,
+of `target/debug/cranelisp` (sha256 `5dddfaf4…`, built 2026-10-01 22:03, <!-- doc-check: literal reason="Build output path named on purpose" -->
 before the rulings were implemented). The scripts are in
-`.local/qa-s122-6b-lock2/`: `probe.py` (the review's cases), `restart_prelude.py`
+`.local/qa-s122-6b-lock2/`: `probe.py` (the review's cases), `restart_prelude.py` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 and `parse_faces.py`. Each run's output is in `observed*.txt` there. QA ran no
 Cargo.
 
@@ -11393,8 +11394,8 @@ The ruling states that, but no requirement does.
 **Basis.**
 
 - **Findings.** R1–R3 of the finding-scoped re-check,
-  `.local/s122-6a/review5-result.md`. The review's probes are
-  `.local/review-s122-lock/probe2.py`. They ran on the binary built
+  `.local/s122-6a/review5-result.md`. The review's probes are <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `.local/review-s122-lock/probe2.py`. They ran on the binary built <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   2026-10-01 22:50, which is not retained. Their outputs survive only as
   quoted in the result.
 - **Rulings.**
@@ -11402,7 +11403,7 @@ The ruling states that, but no requirement does.
     Content hash: R1 and R3.
   - [§1.3.1](../../design/int/repl-lifecycle.md#131-session-lock), PF-1
     Spans: R2.
-- **QA probes.** QA ran `.local/qa-s122-6b-lock3/probe.py` against a copy of
+- **QA probes.** QA ran `.local/qa-s122-6b-lock3/probe.py` against a copy of <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   the current binary (sha256 `cdd2ea42…`, built 2026-10-02 06:17). That build
   includes `dev`'s edits for R1–R3 in `src/watch.rs` and
   `src/process_form/dependency.rs`. The output is in `observed.txt` there.
@@ -11448,7 +11449,7 @@ file for the others.
 | RS-2 | `--run`, read failure (R2). `lib.cl` is `(defn inc1 [x] 1)\n\377\n`, and `user.cl` is as in RS-1. The run exits 1. The location prefix is `lib.cl:1:1:`, an empty span at the file's start, and stderr does not contain the import's span in `user.cl`, `23..33` | The loader's import span is carried into `lib.cl` (observed: "at 23..33") | Review probe `run-lib-utf8` (same fixture) |
 | RS-3 | `--run`, type failure. `lib.cl` is one comment line, then `(defn inc1 [x] (primitives/add-i64 x "a"))`. `user.cl` is as in RS-1. The location prefix is `lib.cl:2:` | A typecheck error carries no file, so it is reported in `user.cl` with `lib.cl`'s offsets (observed: `user.cl:1:16`) | Review probe `run-lib-type`, on an unpadded fixture. The file prefix discriminates either way |
 | RS-4 | A code turn that qualifies into an unparseable module (R2). `n.cl` is a comment line, then `(defn nx [] 1` unclosed, and `user.cl` is `(defn g [] 1)`. `(n/nx)` reports an error that names `n.cl` and is not located `at 0..0`. Then `(g)` gives 1, because a code turn's failure does not lock the session (§5.1 item 2; §14.5, triggers) | `parse error at 0..0`, with no file named (observed). Or an over-correction makes the code turn's failure lock the session | Review probe `qual-parse` (unpadded): the file leg and the span leg both discriminate. The `(g)` leg is a control, observed conforming by review choice 3 |
-| RF-4+ | Extend both RF-4 cells (`watch_save_newly_loading_failing_module_names_it_until_its_own_save_compiles` and `watch_save_newly_loading_unparseable_module_names_it_not_the_importer`), through `check_newly_loaded_failure_named`. The save that newly loads `n` prints `[errors: n.cl]`, and its block carries `n`'s own error: `undefined-name` in the type leg and `unclosed` in the parse leg (§14.3, "a save that newly loads a module whose file fails to compile"). Drop the comment sentence that says this is not asserted | The importer is reported instead, or nothing is reported (LQ-4) | QA pre-fix outputs on `5dddfaf4…`: `.local/qa-s122-6b-lock2/observed.txt` (`newly-loaded`) and `observed-parse-faces.txt` (`reload-newly-parse`) show `[errors: user.cl]` only |
+| RF-4+ | Extend both RF-4 cells (`watch_save_newly_loading_failing_module_names_it_until_its_own_save_compiles` and `watch_save_newly_loading_unparseable_module_names_it_not_the_importer`), through `check_newly_loaded_failure_named`. The save that newly loads `n` prints `[errors: n.cl]`, and its block carries `n`'s own error: `undefined-name` in the type leg and `unclosed` in the parse leg (§14.3, "a save that newly loads a module whose file fails to compile"). Drop the comment sentence that says this is not asserted | The importer is reported instead, or nothing is reported (LQ-4) | QA pre-fix outputs on `5dddfaf4…`: `.local/qa-s122-6b-lock2/observed.txt` (`newly-loaded`) and `observed-parse-faces.txt` (`reload-newly-parse`) show `[errors: user.cl]` only | <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 | LK-1 | `--link`, rule 4. `user.cl` is not valid UTF-8, and the run exits 1 with a located error naming the file (`names_unreadable_entry`; §0.5.5 rule 4) | `--link` reads the entry through its own path, which discards the read error | None before the fix: no `--link` pre-fix run exists. The `--run` twin was observed RED on `5dddfaf4…` with the same predicate. **Falsifier:** a read of the entry on the `--link` path that is not `register_entry_module`'s |
 
 #### Not allocated
@@ -11547,9 +11548,9 @@ file for the others.
 
 **Basis.**
 
-- **Finding.** N1 (required) in `.local/s122-6a/review6-result.md`. The
-  review's probe is `.local/review-s122-lock/probe3.py`.
-- **QA probe.** QA ran `.local/qa-s122-6b-lock4/probe.py` against a copy of
+- **Finding.** N1 (required) in `.local/s122-6a/review6-result.md`. The <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  review's probe is `.local/review-s122-lock/probe3.py`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+- **QA probe.** QA ran `.local/qa-s122-6b-lock4/probe.py` against a copy of <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   the current binary (sha256 `93f6ab4d…`, built 2026-10-02 07:17). That
   build predates the N1 correction. The output is in `observed.txt` there.
   Each case writes `user.cl` from outside the REPL about 1.5 s after a turn,
@@ -11691,7 +11692,7 @@ after the fix.
   - IS-1 and IS-2 record their REDs in their source comments: `test`
     observed each subject leg RED on `93f6ab4d…`, with its control GREEN.
   - Both cells and both controls pass in the W4 full suite
-    (`.local/s122-w4/nextest.log`, 6601/6628). That suite built the binary
+    (`.local/s122-w4/nextest.log`, 6601/6628). That suite built the binary <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
     the re-review used (07:43:40, sha256 `d205aad1…`). No `.rs` file under
     `src/`, `crates/` or `tests/` is newer.
 - **Module rows.** `regeneration_keeps_an_unseen_save` and
@@ -11702,7 +11703,7 @@ after the fix.
   - Their pre-fix REDs are `dev`'s report, relayed by `sprint`. QA has not
     seen that run's output.
 - **Review.** The finding-scoped re-review
-  (`.local/s122-6a/review7-result.md`) re-ran `probe3` and found every face
+  (`.local/s122-6a/review7-result.md`) re-ran `probe3` and found every face <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   conforming. It probed a save during a slow turn, both readable and
   unreadable, and a save to a cache-restored module. It found no other
   writer of a backing file in the REPL. Its advisories (a) and (b) are
@@ -11721,7 +11722,7 @@ after the fix.
 - **This is the falsifier named at the
   [ACT-1037 intake](#act-1037-vec-set-index-guard--adequacy-and-phase-6b-intake-2026-10-01),
   item (b), firing:** a miss without external load is intake.
-- **Measurement.** QA ran `.local/qa-s122-6b-pmr/probe.py` on the binary
+- **Measurement.** QA ran `.local/qa-s122-6b-pmr/probe.py` on the binary <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   copy above, on 13 cores at a load average of 0.8–1.6, alternating ON and
   OFF over 6 rounds.
   - The cell's program took 51–59 ms ON and 81–88 ms OFF, a ratio of
@@ -11771,10 +11772,10 @@ after the fix.
 
 **Basis.**
 
-- **Finding.** N2 (required) in `.local/s122-6a/review7-result.md`, with the
-  review's probe `.local/review-s122-lock/probe7.py`.
-- **QA probe.** QA ran `.local/qa-s122-6b-n2/probe.py` against
-  `target/debug/cranelisp` (sha256 `d205aad1…`, built 2026-10-02 07:43:40).
+- **Finding.** N2 (required) in `.local/s122-6a/review7-result.md`, with the <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  review's probe `.local/review-s122-lock/probe7.py`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+- **QA probe.** QA ran `.local/qa-s122-6b-n2/probe.py` against <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+  `target/debug/cranelisp` (sha256 `d205aad1…`, built 2026-10-02 07:43:40). <!-- doc-check: literal reason="Build output path named on purpose" -->
   That is the N1-corrected binary, and it predates any N2 correction. QA ran
   no Cargo.
   - **Fixture.** `user.cl` holds `(defn g [] 1)` and a `w` that returns a
@@ -11909,7 +11910,7 @@ these legs, each observed RED before the fix:
 
 ### W4 full suite — the two unfiled REDs (2026-10-02)
 
-**Basis.** `.local/s122-w4/nextest.log`: 6628 run, 6601 passed, 27 failed.
+**Basis.** `.local/s122-w4/nextest.log`: 6628 run, 6601 passed, 27 failed. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
 `sprint` relays that 25 of the failures trace to filed defect guards; QA did
 not re-trace them.
 
@@ -11973,7 +11974,7 @@ isolation.
 
 ### Basis
 
-- **Suite.** `.local/s122-w4b/nextest.log` (run `a6e47518…`): 6633 run,
+- **Suite.** `.local/s122-w4b/nextest.log` (run `a6e47518…`): 6633 run, <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   6608 passed, 25 failed, 1 skipped. The run compiled the tree it tested.
   No `.rs` file under `src/`, `crates/` or `tests/` is newer than the N2
   re-review's brief (08:41:34). The re-review tested a binary built at
@@ -11995,7 +11996,7 @@ isolation.
   `DEMO_FAST`; document checker, both spec verifiers, fmt and public-API
   baselines (+0/−0).
 - **Review.** N2's finding-scoped re-review,
-  `.local/s122-6a/review8-result.md`: N2 resolved; R1, R3 and N1 hold; one
+  `.local/s122-6a/review8-result.md`: N2 resolved; R1, R3 and N1 hold; one <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   new finding, N3 (below).
 
 ### ACT-1046 — startup save never reloaded (closed)
@@ -12091,9 +12092,9 @@ Each restoration cites cells that pass in the final W4:
 
 ### Review N3 — a never-recorded backing file (2026-10-02)
 
-**Basis.** Review N3 (required) with `.local/review-s122-lock/probe9.py`.
-QA ran `.local/qa-s122-6b-final/n3_probe.py` against a copy of
-`target/debug/cranelisp` (sha256 `e332dc6b…`, built 2026-10-02 08:51:57 from
+**Basis.** Review N3 (required) with `.local/review-s122-lock/probe9.py`. <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+QA ran `.local/qa-s122-6b-final/n3_probe.py` against a copy of <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
+`target/debug/cranelisp` (sha256 `e332dc6b…`, built 2026-10-02 08:51:57 from <!-- doc-check: literal reason="Build output path named on purpose" -->
 the final W4 sources), with no stdlib. The output is in `n3_observed.txt`
 there. QA ran no Cargo.
 

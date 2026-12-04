@@ -14,7 +14,7 @@ signatures.
 
 ## Design constraints
 
-1. **Subprocess only.** Every helper spawns `target/debug/cranelisp` as
+1. **Subprocess only.** Every helper spawns `target/debug/cranelisp` as <!-- doc-check: literal reason="Build output path named on purpose" -->
    a child process. No `cranelisp::session_v4::CompilerSession`, no
    `SharedState`, no internal-API construction, per the
    [current tier strategy](PLAN.md#strategy--two-tiers-no-middle).
@@ -40,8 +40,8 @@ signatures.
    cache lives at `{project_root}/.cranelisp-cache/`, so cache state
    is isolated to the per-test TempDir by construction. No
    checked-in path is mutated. Reads from `project_root()` are
-   limited to `target/debug/cranelisp`, `stdlib/`, the platform DLLs
-   under `target/debug/`, and `tests/fixtures/` — and require a
+   limited to `target/debug/cranelisp`, `stdlib/`, the platform DLLs <!-- doc-check: literal reason="Build output path named on purpose" -->
+   under `target/debug/`, and `tests/fixtures/` — and require a <!-- doc-check: literal reason="Build output path named on purpose" -->
    `// read-only` annotation per
    `tests/AGENTS.md §"Fresh Temp Directory per Test"`.
 
@@ -65,7 +65,7 @@ signatures.
    `compiler::alloc_addr()`, etc. The golden-file machinery
    (`assert_golden_masked`) takes a list of regex masks at the call
    site. Per-test isolation (fresh TempDir as project root, hence
-   fresh `.cranelisp-cache/`) handles cache-state determinism without
+   fresh `.cranelisp-cache/`) handles cache-state determinism without <!-- doc-check: literal reason="Runtime working path named on purpose" -->
    needing any binary knob.
 
 6. **Fail loudly on environmental drift.** If the binary is missing,
@@ -348,7 +348,7 @@ These were considered and explicitly rejected:
   slash commands; a `--dump-ast` CLI flag if one is added).
 - **Mock platform DLLs constructed in-test.** The
   `test-capture` DLL exists as a real artefact under
-  `target/debug/`; the harness loads it via
+  `target/debug/`; the harness loads it via <!-- doc-check: literal reason="Build output path named on purpose" -->
   `use_workspace_platforms()`. If a test needs a different mock,
   it goes in as a real DLL crate.
 - **Inline trait preludes pasted as `const &str`.** Use

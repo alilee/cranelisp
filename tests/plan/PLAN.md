@@ -22,6 +22,11 @@ designs. This plan allocates evidence, not language semantics or implementation.
   flag), or whether output arrived incrementally. Those observations are module
   evidence or a stated manual check; the process tier pins the non-terminal
   byte-identical path and the rendered result.
+- Rustdoc examples, `compile_fail` ones included, are documentation and are
+  not suite evidence: nextest does not run them. A visibility or signature
+  guarantee is fenced by the crate's `public-api.txt` baseline under
+  `public_api_relocations`. Owners keep `cargo test --doc` passing as
+  documentation hygiene ([S126 §28.6](s126-evidence-delta.md#286-addendum-the-phase-5-checkpoint-run-doctests-and-the-band-2026-12-03)).
 - Assign the cheapest observation that separates the required result from a
   plausible wrong result. Add another layer only for a distinct residual risk.
   Shared [QA responsibilities](../../.agents/skills/qa/SKILL.md) and
@@ -102,6 +107,36 @@ separates delivered wiring from unresolved document conformance.
   remains unproved publicly. “Unit-pinned” alone is insufficient. Reuse adequate
   existing evidence; do not manufacture public invalid-language triggers for
   internal failures.
+
+## Defect intake and severity
+
+The user's A–D scale and the focus-module rule are
+[method, *Severity* and *Focus module*](../../sprints/METHOD.md#delivery-principles).
+`qa` applies them:
+
+- **Every intake record states a grade, a module and a focus flag.** The
+  module is a crate or `src/`, from the attribution; a provisional attribution
+  says so. A defect attributed to the sprint's focus module is reported for
+  fixing in the sprint, never as a carry.
+- **Grade the defect, not the cell,** by its worst observed face. A face that
+  is asserted with a falsifier but not observed is named beside the grade and
+  does not set it.
+- **Mapping for this compiler:**
+  - **A:** the compiler or the program ends on a signal or abort; a wrong
+    value; data loss; a memory-safety fault, a read outside an allocation
+    included.
+  - **B:** a legal program or a whole feature refused with no recorded
+    workaround; a memory-safety or diagnostic instrument that misreports
+    correct programs.
+  - **C:** a refusal or a wrong introspection answer with a recorded
+    workaround; a correctly refused program given a misleading or
+    wrong-layer diagnostic; an illegal program accepted with nothing run
+    wrongly.
+  - **D:** presentation only, with every fact correct and in its role.
+- **Each gate reports carries** as defects and failing cells, by grade and by
+  module, as [S126 §28.3](s126-evidence-delta.md#283-the-carry-table) does.
+- **`qa` regrades only on a new observation or the user's ruling,** recorded
+  where the defect's record lives.
 
 ## Standing coverage audit — definition variants
 
@@ -274,8 +309,11 @@ the fine-grained forward/back trace; this plan does not duplicate every name.
 
 ## Active allocation and unresolved evidence
 
-[S125 evidence](s125-evidence-delta.md) owns the current sprint's opening
-reading, hygiene-band dispositions and allocation.
+[S126 evidence](s126-evidence-delta.md) owns the current sprint's opening
+reading, the attribution of defects 1018 and 1067, the risk-1 measurement,
+defect intake and the allocation for the robust-primitives band.
+[S125 evidence](s125-evidence-delta.md) owns S125's opening reading,
+hygiene-band dispositions and allocation.
 [S124 evidence](s124-evidence-delta.md) owns S124's allocation and the
 carried-defect register:
 the opening failing set, the ACT-1034 attribution, the reproductions for
@@ -325,9 +363,11 @@ active allocation cites them; they are not fresh source censuses.
   with `warm_cache_hit_control_carries_no_ambient_residual` in the same binary
   as the executed ambient-free premise. No allocator-balance threshold cell
   remains.
-  - The cell is RED, with a residual of 51 against a premise of 0 (2026-09-30).
-    It is carried as intake under
-    ACT-1018.
+  - The cell is RED and carried on defect 1018, which
+    [S126 §2](s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)
+    attributes to `cranelisp-platform`: the residual blocks are freed by the
+    platform crate outside the host's count, so the cell is stricter than its
+    authority until `arch` decides the ledger.
   - A nonzero residual is intake to `qa`, never a threshold.
   - Provenance: S119 §5.3, `git show a07823d8:tests/plan/s119-test-plan.md`.
 - **L-B1 corpus extension: QA disposition pending.** The retired S102

@@ -338,7 +338,7 @@ mitigations. **Rec** is my recommendation; the user decides.
 
 ## 5. Probe evidence (ACT-0973)
 
-- **Binary.** `target/debug/cranelisp`, sha256 prefix `aa01c46b52d520e0`,
+- **Binary.** `target/debug/cranelisp`, sha256 prefix `aa01c46b52d520e0`, <!-- doc-check: literal reason="Build output path named on purpose" -->
   built 2026-11-15. Source is unmodified against `f747990f`.
 - **Setup.** Fresh scratch directories, `--no-cache`,
   `CRANELISP_PLATFORM_PATH=target/debug`, and `(import [primitives [*]])` in
@@ -409,7 +409,7 @@ option-2 reading choice (§3.1). It authorizes no Phase 3 work.
 
 - **Checkpoint.** HEAD `f747990f`. Source, tests and specs are unmodified.
   The only working-tree changes are coordination documents.
-- **Binary.** `target/debug/cranelisp`, sha256 prefix `aa01c46b52d520e0`,
+- **Binary.** `target/debug/cranelisp`, sha256 prefix `aa01c46b52d520e0`, <!-- doc-check: literal reason="Build output path named on purpose" -->
   the same as §5. It was the binary before and after every probe. Both the
   nextest setup build and the probes used it.
 - **How the toggle reaches a child.** `cranelisp_types::ownership_analysis_off`
@@ -435,7 +435,7 @@ option-2 reading choice (§3.1). It authorizes no Phase 3 work.
   polarity. `user::*` bodies are stable run to run. The
   `user::(primitives/IO.Pure …` closure is not stable, and it is excluded.
   For ACT-1028, the allocation counts also change with polarity.
-- **Raw evidence.** `.local/s123-option2-precheck/`: `probe.py`
+- **Raw evidence.** `.local/s123-option2-precheck/`: `probe.py` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   (`f1d8fbdf…`), `probe.jsonl` (`99a70b66…`), `nextest-default.log` and the
   `go-1030-*.clif` seam dumps.
 
@@ -624,10 +624,10 @@ allocations/deallocations. "On" is current emission and "off" is
 ### 8.4 Method and provenance
 
 - **Checkpoint.** HEAD `f747990f`. Source, tests and specs are unmodified.
-- **Binary.** `target/debug/cranelisp`, sha256 prefix `aa01c46b52d520e0`, the
+- **Binary.** `target/debug/cranelisp`, sha256 prefix `aa01c46b52d520e0`, the <!-- doc-check: literal reason="Build output path named on purpose" -->
   same as §5 and §7, before and after every run.
 - **Exemplar runs.** Each polarity and lenience ran in a fresh temporary
-  directory holding a copy of `exemplar/*.cl`, with no `.cranelisp-cache/`
+  directory holding a copy of `exemplar/*.cl`, with no `.cranelisp-cache/` <!-- doc-check: literal reason="Runtime working path named on purpose" -->
   present (ACT-1032 controlled). The environment was cleared except `PATH`,
   `CRANELISP_LIB`, `CRANELISP_PLATFORM_PATH`, `CRANELISP_NO_LENIENT` for
   serial, and the polarity variable. The sequence was a cold run then a warm
@@ -640,7 +640,7 @@ allocations/deallocations. "On" is current emission and "off" is
 - **Microprobes.** Each ran in a fresh temporary directory with
   `--run user.cl --no-cache`, stdin null and a cleared environment. Only L2
   and L4 set `CRANELISP_LIB`.
-- **Raw evidence.** `.local/s123-option2-precheck/d2/`: `probe2.py`
+- **Raw evidence.** `.local/s123-option2-precheck/d2/`: `probe2.py` <!-- doc-check: literal reason="Session-local log named as provenance; not retained" -->
   (`21f9c561…`), `probe2.jsonl` (`df23ed2f…`), `probe3.py` (`823a8d18…`),
   `probe3.jsonl` (`57f69efe…`), `nextest-residue.log` (`e5fce2c6…`).
 

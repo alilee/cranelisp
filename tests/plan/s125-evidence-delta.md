@@ -25,7 +25,7 @@
 > Phase 3 edits of other roles in the tree (none under `src/`, `crates/` or
 > `stdlib/`).
 
-Every observation below was made by `qa` with `target/debug/cranelisp` built
+Every observation below was made by `qa` with `target/debug/cranelisp` built <!-- doc-check: literal reason="Build output path named on purpose" -->
 from the checkpoint, in scratch directories outside the repository.
 
 | § | Content |
@@ -747,7 +747,7 @@ change: **8,284 run, 8,098 passed, 186 failed, 1 skipped, 237 s.**
 ### 13.2 Remaining constructor uses outside `tests/` (at this tree)
 
 Counted over committed files (`git ls-files`); generated demo transcripts
-under `repl/demos/runs/` and the platform schemas are excluded. A use is a
+under `repl/demos/runs/` and the platform schemas are excluded. A use is a <!-- doc-check: literal reason="Runtime working path named on purpose" -->
 code occurrence: an application `(Pure …)`, `(Effect …)` or `(Bind …)`, a
 qualified or dotted spelling, or the name in an import or export list.
 
@@ -790,7 +790,7 @@ no failure.
 
 ### 14.2 Constructor uses that remain
 
-Over every committed and untracked file outside `repl/demos/runs/` and
+Over every committed and untracked file outside `repl/demos/runs/` and <!-- doc-check: literal reason="Runtime working path named on purpose" -->
 `sprints/archive/`, counting code occurrences as in §13.2:
 
 - **W5's own targets:** `src/` (10 files), `crates/` (15), `design/arch/`

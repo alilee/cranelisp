@@ -139,7 +139,7 @@ specification: §6.1.
 ### 2.2.1 Increment-I acceptance record (S102 — measured, reconciled harness)
 
 **Status:** ACCEPTED. `tests/perf/ig_gates.py` (release binary
-`target/release/cranelisp`, `--reps 7`) — all selected gates PASS on a
+`target/release/cranelisp`, `--reps 7`) — all selected gates PASS on a <!-- doc-check: literal reason="Build output path named on purpose" -->
 corrected, resolution-bearing harness. Full verdict line reproduced verbatim
 below. This subsection is the durable measured-acceptance artifact for
 increment I.
@@ -335,7 +335,7 @@ are the gains this reframe keeps.
 ### 2.3.1 Increment-II acceptance record (S103 — measured, release binary)
 
 **Status:** MEASURED, MIXED. `tests/perf/ig_gates.py` extended with the II-G
-runner (`--gates ii` / `iig1..iig5`); release binary `target/release/cranelisp`,
+runner (`--gates ii` / `iig1..iig5`); release binary `target/release/cranelisp`, <!-- doc-check: literal reason="Build output path named on purpose" -->
 median-of-7 (F4-hard distribution 7-rep), fresh same-HEAD toggle-off baseline,
 settled load, 2026-07-06. Differential oracle (`CRANELISP_NO_OWNERSHIP`)
 byte-identical-off throughout (suite L-B2 green; 4091/4090/1/1, only RED = the
@@ -1087,7 +1087,7 @@ spec as written, discovered at drafting:
 
 ## §7. Triage record — `(map vec-get …)` / vec-query-family value-use (spine §9 named item)
 
-**Verdict: (a) REAL DEFECT** — verified 2026-07-02 on `target/debug/cranelisp`
+**Verdict: (a) REAL DEFECT** — verified 2026-07-02 on `target/debug/cranelisp` <!-- doc-check: literal reason="Build output path named on purpose" -->
 (HEAD 78ac5dd).
 
 - **Hypothesis confirmed exactly.** `vec-get`/`vec-set`/`vec-push` value-use calls

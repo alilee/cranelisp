@@ -73,6 +73,29 @@ the current tree.
   header assertion at the marshal seam itself was not verified at source in
   the S122 read; the dealloc-time check is the located detector.
 
+## Unobserved release hosts (standing since S126)
+
+- **Credible failure.** Behaviour that depends on the host's operating
+  system, object format or instruction set differs on a shipped host where
+  no reading has been taken. Every execution reading behind the current
+  evidence is from aarch64 Linux.
+- **Register.** One row per host and evidence family. A row leaves the
+  register when its falsifier run is recorded green on that host, naming
+  the commit.
+
+  | Host | Not observed | What stands in for it here | Falsifier run, on that host |
+  |---|---|---|---|
+  | macOS, aarch64 (Mach-O) | The Mach-O loader path executed by a program; the Darwin `ucontext_t` reads of row SD-1; C-STACK; C-PROBE; the cached trace cells of condition 25; that the Darwin arm builds | The loader's Mach-O legs run on Linux at module tier ([S126 §14.2](s126-evidence-delta.md#142-the-mach-o-path-module-evidence-on-this-host)); `review` compared the `ucontext_t` layouts with Apple's headers by reading | `cargo build`, then `cargo nextest run -p cranelisp-backend --test trace --test spec_12_runtime --test process_resource_failures`. A red there that is green on aarch64 Linux refutes the stand-in |
+  | macOS, aarch64 | C-ALLOC | Nothing: its cells are `cfg(target_os = "linux")`, because they bound the child's address space | None exists. The grade stays asserted with process lifecycle §1.10's falsifier |
+  | x86-64 Linux | C-STACK and C-PROBE; the x86-64 probe sequence is written from Cranelift's and has never run | The aarch64 readings ([S126 §10.3](s126-evidence-delta.md#103-c-probe-gains-a-witness-clause)) | `cargo nextest run --test spec_12_runtime --test process_resource_failures`, and the backend probe rows |
+
+- **Current control.** None executes on these hosts. The module evidence
+  above discriminates loader parsing and relocation, not host faults.
+- **Residual.** Asserted, with the named falsifiers. `qa` recommends that
+  Phase H release provenance takes one falsifier run per shipped host as a
+  gate; `sprint` and the user schedule it, and `ops` owns release
+  provenance.
+
 ## Standing coverage lenses from risk (S118 origin)
 
 - **Eliminator/consumer axis.** For every construct that consumes a value it
