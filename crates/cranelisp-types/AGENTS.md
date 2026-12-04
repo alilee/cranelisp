@@ -26,6 +26,12 @@ the backend's `.meta.json` sidecars.
   it only through `record_lookup_dependency` into staging, which both publish
   funnels union into the live table
   ([qualified lookup dependencies](../../design/arch/interfaces.md#qualified-lookup-dependencies)).
+- `SymbolTable.written_origins` is not in that exempt class either: a defaulted
+  pre-carrier sidecar would locate a restored definition at its declaration
+  span, so absence is a decode error. Write it only through
+  `record_written_origin`, into staging for a cluster; both publish funnels
+  carry it into the live table, a later record replacing an earlier one
+  ([each definition's written origin](../../design/arch/interfaces.md#each-definitions-written-origin-row-wo-1)).
 - `#[serde(skip)]` runtime fields: `got`, `linker` and `Realization::Body.code`.
   Caches deserialise as `SymbolTable<(), ()>`; int rehydrates through
   `SymbolTable::into_concrete`, which leaves every `code` as `None`.
@@ -244,10 +250,12 @@ Use the read-throughs; never re-pattern the lifecycle set:
 ## Public-surface mechanics
 
 - Submodules are `pub(crate)`; the crate-root re-export list in `lib.rs` is the
-  sole surface. Any surface change regenerates `public-api.txt` with the
+  sole surface. A surface change takes the root
+  [inter-crate public-API gate](../../AGENTS.md#roles) before implementation;
+  `public-api.txt` is regenerated once per phase, at its checkpoint, with the
   [canonical command](../../design/arch/AGENTS.md#baseline-diff-discipline-sprint-67-close)
   and without `--features test-support`, which keeps the `test_support`
-  module off the frozen surface.
+  module off the frozen surface. The implementing role does not regenerate it.
 - Every public lifecycle item, constructor, enum variant and public field has
   its own `///` contract; a type-level summary does not substitute for
   variant and field documentation.

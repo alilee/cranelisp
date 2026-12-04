@@ -49,12 +49,19 @@ to hold — a macro's original form — lives on the symbol table.
   `MacroDeclaration.macro_sexp` for a macro without a record, such as one
   restored from the cache.
 - **Codegen byproducts follow their cost.**
-  - `code_size` is free: codegen returns it in every mode, and int retains it
-    only when the store exists.
+  - Codegen returns them per compiled function, never joined: each target
+    passed gets its own `FunctionArtifacts` (CLIF, code size and JIT address)
+    in `CompilationArtifacts::functions`, keyed by its `CallableTarget`
+    ([row PF-1](interfaces.md#per-function-compile-artifacts-row-pf-1)). Int
+    records each target's own artifacts, and only when the store exists.
+  - Code size and address are free: codegen returns them in every mode, the
+    address in JIT mode only.
   - CLIF text exists only for introspection: int asks backend to capture it
     only when the store exists (`capture_clif`).
   - Native disassembly is never stored; `cranelisp_backend::produce_disasm`
-    derives it on demand for `/disasm`.
+    derives it on demand for `/disasm` from the recorded `FunctionArtifacts`,
+    and refuses unless the target's live slot still holds that artifact's
+    address.
 
 ## 4. The run-mode carrier
 

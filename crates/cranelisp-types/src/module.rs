@@ -351,6 +351,15 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// decode error.
     lookup_dependencies: BTreeSet<ModuleFullPath>,
 
+    /// The written origin of each definition read from this module's file
+    /// (`design/arch/interfaces.md` §Each definition's written origin). Private
+    /// so it is written only through [`Self::record_written_origin`].
+    ///
+    /// **Deliberately no `#[serde(default)]`**: an empty default for a
+    /// pre-carrier sidecar would locate a restored definition's refusal at
+    /// its declaration span, so absence is a decode error.
+    written_origins: BTreeMap<Symbol, Span>,
+
     // --- Cache schema version (Sprint 58 Step 5b; Decision 34) ---
     /// Schema version of the serialised symbol table. Bumped on every
     /// shape-changing field addition / deletion / type change (additions of
@@ -688,6 +697,7 @@ impl SymbolTable<(), ()> {
             submodules: Vec::new(),
             written_trait_impls: Vec::new(),
             lookup_dependencies: BTreeSet::new(),
+            written_origins: BTreeMap::new(),
             schema_version: 0,
             linker: None,
             transactions: TableTransactions::default(),
@@ -731,6 +741,7 @@ impl SymbolTable<(), ()> {
             submodules: self.submodules,
             written_trait_impls: self.written_trait_impls,
             lookup_dependencies: self.lookup_dependencies,
+            written_origins: self.written_origins,
             schema_version: self.schema_version,
             linker: None,
             transactions: TableTransactions::default(),
@@ -960,6 +971,7 @@ impl<C: CodeStore> SymbolTable<C, ()> {
         let staged_next_seq = staging.next_seq;
         let staged_written_impls = staging.written_trait_impls;
         let staged_lookup_dependencies = staging.lookup_dependencies;
+        let staged_written_origins = staging.written_origins;
         let mut staged_entries: Vec<_> = staging.symbols.into_iter().collect();
         staged_entries.sort_by(|(left_name, left), (right_name, right)| {
             let left_slot = left.binding.as_ref().and_then(binding_first_claimed_slot);
@@ -1053,6 +1065,7 @@ impl<C: CodeStore> SymbolTable<C, ()> {
         candidate
             .lookup_dependencies
             .extend(staged_lookup_dependencies);
+        candidate.written_origins.extend(staged_written_origins);
         candidate.next_seq = candidate.next_seq.max(staged_next_seq);
         candidate.validate_lifecycle()?;
 
@@ -1075,6 +1088,7 @@ impl<C: CodeStore> SymbolTable<C, ()> {
         self.retired_slots = plan.candidate.retired_slots;
         self.written_trait_impls = plan.candidate.written_trait_impls;
         self.lookup_dependencies = plan.candidate.lookup_dependencies;
+        self.written_origins = plan.candidate.written_origins;
         self.next_seq = plan.candidate.next_seq;
         for name in plan.mutated {
             self.note_symbol_mutation(&name);
@@ -1485,6 +1499,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             submodules: Vec::new(),
             written_trait_impls: Vec::new(),
             lookup_dependencies: BTreeSet::new(),
+            written_origins: BTreeMap::new(),
             schema_version: 0,
             linker: None,
             transactions: TableTransactions::default(),
@@ -1508,6 +1523,28 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         if module != self.path {
             self.lookup_dependencies.insert(module);
         }
+    }
+
+    /// The byte range, in this module's file, of the written top-level form
+    /// that defined `name`; for a definition a macro produced, the macro call.
+    ///
+    /// `name` is a declaration's name or a written implementation's
+    /// [`crate::trait_impl_key`]. `None` means no form read from the file defined
+    /// it, such as a minted instance or a definition entered at the REPL.
+    pub fn written_origin(&self, name: &Symbol) -> Option<Span> {
+        self.written_origins.get(name).copied()
+    }
+
+    /// Record the written origin of `name`, replacing any earlier record.
+    ///
+    /// Record only a span of a form read from this module's file; an entered
+    /// form's span is not a position in the file. A cluster's producers record
+    /// into its staging table, and staged publication carries the records
+    /// into the live table with the declarations. There is no removal: a
+    /// reader keys from a live definition, and a whole-file rebuild starts a
+    /// new table.
+    pub fn record_written_origin(&mut self, name: Symbol, origin: Span) {
+        self.written_origins.insert(name, origin);
     }
 
     /// Allocate the next available module-local GOT slot.

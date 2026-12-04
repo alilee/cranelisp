@@ -1117,7 +1117,7 @@ The combinators and the inferred dispatch map directly onto host-runtime primiti
 | token-capacity pool | `Semaphore(capacity)` keyed by token |
 | backpressure | bounded channel / `Semaphore` |
 | blocking/CPU split | reactor (I/O effects) + rayon (CPU sparks) |
-| supervisor | `JoinSet`; a handler's panic ends the process (§10) |
+| supervisor | `JoinSet`; a runtime fault on a strand ends the process (§10) |
 
 So the work is not "build a fiber runtime"; it is **use the async runtime, provide the
 inference (§4), and map the descriptors (§5) onto runtime primitives.**
@@ -1402,9 +1402,9 @@ commits to these consequences of it:
   that returns `Some`, leaves the strands it launched running in the enclosing
   context. When the top-level effect completes normally the drive returns only after
   every outstanding strand has finished (§10.12.7 item 6). No drain deadline exists.
-- **Faults are a separate concern.** A detached strand's panic ends the process (§10).
-  The supervisor does not decide when a strand is cancelled, and a cancellation is not a
-  fault (`spec/12-runtime.md` §12.7.9).
+- **Faults are a separate concern.** A runtime fault on a detached strand ends the
+  process (§10). The supervisor does not decide when a strand is cancelled, and a
+  cancellation is not a fault (`spec/10-io.md` §10.12.9).
 - **No cancellation primitive is needed.** Every pattern in `spec/10-io.md` §10.12.10 is a `race` or
   `timeout` composition, so the rule adds no `cancel` function, handle, task group,
   global-cancel node or shutdown-specific runtime trigger.
@@ -1436,39 +1436,47 @@ limits). The seam divides the same way for both:
 - **Cancel-on-disconnect lacks its platform leaf.** `race` already cancels the losing
   handler; no platform supplies the disconnect-watch effect.
 - **Graceful shutdown is the `race` of the server's work against the platform's
-  shutdown-signal effect** (§10.12.10). It lacks that platform leaf, and it depends on
-  the ownership gap below for the handlers launched within the raced work. A strand
-  launched outside that `race` is not reached by it and drains on normal completion.
+  shutdown-signal effect** (§10.12.10). It lacks that platform leaf. Cancelling the
+  raced work reaches the handlers launched within it; a strand launched outside that
+  `race` is not reached by it and drains on normal completion.
 
 Both platform leaves are pending and unscheduled; nothing here promises them.
 
-**Implementation gap — detached strands are not owned by their context.** Every launch
-spawns into the one per-drive supervisor, with no link to the `race`/`select` branch
-it executes in. Cancelling a branch therefore drops the branch's inline and worker
-effects and leaves the strands it launched running to completion, contrary to
-§10.12.7 item 5. Drain on normal completion is what the drive loop already does; `qa`
-has not yet allocated evidence for it. The realization of per-context ownership is an
-intrinsics interior question for `design`, inside this rule and with no public-API,
-ABI, schema or language change; no mechanism is selected here.
+**Each context owns the strands launched in it.** Every executed `select` branch runs
+in a child cancellation context, and `race` and `timeout` reach the same branch path.
+A launch spawns into the context it executes in, and a losing branch's context, when
+dropped, cancels every strand launched within it and every context nested in those.
+The realization is intrinsics' interior
+([reactor §2.19](../intrinsics/reactor.md#219-cancellation-contexts-cancel-on-disconnect-and-graceful-shutdown))
+and changed no public API, ABI, schema or language rule. Its guards are
+`tests/concurrency_cancellation.rs::s124_0977_race`, `s124_0977_select` and
+`s124_0977_timeout`, with their controls. Drain on normal completion is the drive
+loop's; `qa` has allocated no evidence for it, and `spec/10-io.md` §10.12.7 item 6
+stays uncovered.
 
-## 10. Supervisor semantics — a detached strand's panic ends the process
+## 10. Supervisor semantics — a detached strand has no fault policy
 
-Launch-and-continue creates an un-joined effect: a fire-and-forget handler that panics
-has no join point to report to. The supervisor owns the launched strands of a drive; it
-has no fault policy. A detached strand's panic ends the process from the strand's thread,
-like any other panic (`spec/12-runtime.md` §12.7.9;
-[bounded contexts](bounded-contexts.md) §4b invariant 13). A Rust panic escaping a
-strand body is a runtime defect, and the supervisor's `catch_unwind` arm terminates
-rather than recovers.
+Launch-and-continue creates an un-joined effect with no join point to report to. A
+detached strand uses the same error model as any other execution: a handler represents
+expected operation failure through values, and the language has no detached-strand
+failure outcome (`spec/12-runtime.md` §12.7.9). The supervisor owns the launched strands
+of a drive and has no fault policy.
 
-- **No per-request containment.** A server that must survive one bad request avoids the
-  panic with checked operations returning `Option`, such as `checked-quot`; nothing
-  catches it. Reintroducing containment needs unwind tables for JIT frames and reopens
-  the user's S123 panic ruling.
+- **A runtime fault on a strand ends the process.** The fault kinds are runtime-owned,
+  not language-level: a platform dispatch fault, or a Rust panic escaping a strand body,
+  which is a runtime defect. Each ends the process from the strand's thread through the
+  one terminator, and the supervisor's `catch_unwind` arm terminates rather than
+  recovers ([bounded contexts](bounded-contexts.md) §4b invariant 13).
+- **No per-request containment.** A server that must survive one bad request uses
+  operations that report failure in their result, such as `div-i64`, which returns
+  `Option`. A platform's result type carries its own failure policy
+  (`spec/12-runtime.md` §12.7.6); a dispatch fault is not contained. Containment would
+  need unwind tables for JIT frames and would reopen the S123 termination ruling.
 - **Cancellation is not a fault.** A strand's cancellation is decided by its cancellation
   context (§9), not by the supervisor (`spec/10-io.md` §10.12.9).
-- **One report.** Concurrent panics across `Par` branches, workers and strands produce
-  one report; which panic it names is unspecified (`spec/12-runtime.md` §12.4.3).
+- **One report.** Concurrent faults across `Par` branches, workers and strands produce one
+  report; which fault it names is unspecified ([bounded contexts](bounded-contexts.md)
+  §4b invariant 13).
 
 ## 11. Observability — instrumenting concurrency written by nobody
 
@@ -1873,9 +1881,9 @@ list states only what exists.
 | Two-pool routing: blocking branches on rayon, poll-shape branches on the reactor (§7) | `io.rs` `Par` arm |
 | Backpressure: the program `degree` throttle, which also sizes the global admission budget for detached strands (§5) | `reactor.rs` (`CRANELISP_DEGREE`) |
 | Launch-and-continue with the supervisor (§10) | `reactor.rs`; `spec/10-io.md` §10.12.7 |
-| The `race`/`select`/`timeout` combinators and cancellation of a branch's own inline and worker effects; launched strands are the limit below ([cancellation policy](effect-concurrency.md#9-the-control-half-the-combinators)) | `spec/10-io.md` §10.12.8–§10.12.9; `tests/concurrency_v9_select.rs` |
+| The `race`/`select`/`timeout` combinators and cancellation of a branch's inline and worker effects and of the strands launched within it ([cancellation policy](effect-concurrency.md#9-the-control-half-the-combinators)) | `spec/10-io.md` §10.12.7–§10.12.9; `reactor.rs` `ContextOwner`; `tests/concurrency_v9_select.rs`, `tests/concurrency_cancellation.rs` |
 | Strand identity and the strand event stream ([strand identity](effect-concurrency.md#11-observability-instrumenting-concurrency-written-by-nobody)) | `cranelisp-intrinsics` `strand.rs` |
-| Process-ending panics — a panic on a worker, `Par` branch or detached strand ends the process from that thread (§10) | `cranelisp-intrinsics` `panic.rs`; [bounded contexts](bounded-contexts.md) §4b invariant 13 |
+| Process-ending runtime faults — a fault on a worker, `Par` branch or detached strand ends the process from that thread through the one terminator (§10) | `cranelisp-intrinsics` `panic.rs`; [bounded contexts](bounded-contexts.md) §4b invariant 13 |
 | Scheduling state on the trampoline-owned `ctx` vtable, never on values (§4.1.1) | `platform-interface.md` §6.8.0b |
 | Platform-effect boundary closed at poll-in / wake-out ([platform-effect boundary](effect-concurrency.md#121-the-boundary-is-complete-poll-in-wake-out-only-no-closure-callback-into-cranelisp-s98-ruling)) | `bounded-contexts.md` §5 invariant 3 |
 
@@ -1886,9 +1894,6 @@ list states only what exists.
   Graceful shutdown is a `race` against a shutdown-signal effect that no platform
   supplies; `CancelReason::Shutdown` has no producer. Per-request timeout is delivered
   for the wrapped effect itself.
-- **Detached strands escape their cancellation context** (§9 implementation gap).
-  Cancelling a `race`/`select` branch or a `timeout`-wrapped effect does not cancel the
-  strands launched within it, contrary to `spec/10-io.md` §10.12.7 item 5.
 - **No developer-facing strand inspector.** The strand sink is an in-memory buffer
   read by intrinsics unit tests. A `/strand` REPL surface is unscheduled.
 - **`ConcurrencyDescriptor.global_budget` is reserved and unread.** The admission
@@ -1945,8 +1950,11 @@ it) and intrinsics (which drives it). Rationale for each decision: §13 "S94 R1"
    closure-construction codegen. There is no `make_state` platform export and no eager
    call into platform code at the effect site. The trampoline supplies
    `HostCtx`/`Waker` at poll time.
-3. **Result = generic offset read.** The poll-fn writes its i64 result into the env
-   result slot; `EffectPoll` reads it at a host-known location on `Poll::Ready`.
+3. **Result = generic offset read.** The poll-fn writes its i64 result into the
+   result slot of the state it is given; `EffectPoll` reads it at a host-known
+   location on `Poll::Ready`. That state is the force's own copy of the closure's
+   env, so a force starts from the constructed state and the node's closure is
+   never written ([bounded contexts](bounded-contexts.md) §4b invariant 15).
 4. **`drop_state` is the platform's optional teardown hook** for leaf-private heap
    (`Option<unsafe extern "C" fn(*mut c_void)>` on the manifest entry). The primary
    drop is the closure's `drop_glue_ptr`, run by `consume_io_tree`.

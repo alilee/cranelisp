@@ -16,7 +16,7 @@ certify implementation. Exact Rust APIs live in source rustdoc, not this index.
 | Document | Purpose |
 |---|---|
 | [Architecture overview](overview.md) | System vocabulary and orientation. |
-| [Bounded contexts](bounded-contexts.md) | Responsibilities, dependency direction and shared guarantees, including process-ending panics, the environment supply and baked link-time switches. |
+| [Bounded contexts](bounded-contexts.md) | Responsibilities, dependency direction and shared guarantees, including process-ending faults, the environment supply and baked link-time switches. |
 | [Boundary types](interfaces.md) | Narrative companion to the types crate and its rustdoc; its last section is the public-API batch record. |
 | [Architectural principles](principles.md) | Sole membership index for principle bodies. |
 | [Symbol-table lifecycle](symbol-table-lifecycle.md) | Declaration ownership, slot conservation and atomic publication. |
@@ -40,7 +40,7 @@ certify implementation. Exact Rust APIs live in source rustdoc, not this index.
 | [REPL styling](repl-styling-seam.md) | Shared formatter and styling contract. |
 | [Display protocol](display-protocol.md) | Type-directed rendering design and its implementation gates. |
 | [Execution tracing](tracing.md) | Trace-node, backend and intrinsics responsibilities. |
-| [Test discovery and the compiler test runner](test-discovery.md) | Language test discovery, the shared runner and its panic isolation by process. |
+| [Test discovery and the compiler test runner](test-discovery.md) | Language test discovery, the shared runner and its isolation of a test by process. |
 | [Uniform executable identity](s122-overload-reorder-publication.md) | Approved signature identity and implemented types key API. |
 | [Shared document checker](s122-shared-document-checker.md) | Shared-tool boundary and project integration contract. |
 | [Core and library boundary](core-library-boundary.md) | Evidence for the confirmed spec S124-Q16 classification; retained as ACT-1112's source. |
@@ -206,12 +206,17 @@ baseline effect, who decided it and when, and the build order. A declined or
 escalated change is a line there too, with the observation that would reopen
 it or the decision it waits on.
 
-- The implementing crate regenerates its baseline. Independent review
-  compares source, rustdoc and the actual diff with the row.
+- The implementing role reports its change's expected baseline effect against
+  the row and does not regenerate the baseline. Independent review compares
+  source and rustdoc with the row.
 - A design or change-set that needs a public change outside the record stops
   and returns to `arch`.
-- At the phase checkpoint `arch` compares each regenerated diff with the
-  record, reports it to the user and removes the reported rows.
+- From a public change landing until the checkpoint,
+  [the guard](#baseline-diff-discipline-sprint-67-close) reports that crate's
+  drift. Each drifted line traces to a row.
+- At the phase checkpoint the baselines are regenerated, once. `arch` compares
+  each regenerated diff with the record, reports it to the user and removes
+  the reported rows.
 
 Source rustdoc and BC statements replace retired facade-spec files.
 
@@ -244,8 +249,8 @@ guarded baselines: the seven library crates and `cranelisp-exe-bundle`.
   public changes take the same [gate](#public-api-discipline) with the source
   diff as the evidence.
 
-Regenerate an affected baseline in the implementing change-set with the
-canonical command:
+Regenerate an affected baseline at its phase checkpoint, as the
+[root gate](../../AGENTS.md#roles) times it, with the canonical command:
 
 ```text
 cargo +nightly public-api -s --omit auto-derived-impls --omit auto-trait-impls -p <crate> > crates/<crate>/public-api.txt
@@ -258,10 +263,11 @@ cargo +nightly public-api -s --omit auto-derived-impls --omit auto-trait-impls -
   `--omit auto-trait-impls` removes generated auto-trait implementations.
   Explicit `unsafe impl Send` and `Sync` rows remain.
 - Generate the production/default-feature surface, never with `test-support`.
-- Co-land changed source, corresponding rustdoc/BC contracts and the generated
-  diff. Review checks the approved and actual surfaces; `arch` compares the
-  diff with the [batch record](#public-api-discipline) and reports it to the
-  user at the phase checkpoint. A baseline is not a substitute for rustdoc
+- Co-land changed source and the corresponding rustdoc/BC contracts; the
+  generated diff follows at the checkpoint. Review checks the approved and
+  actual surfaces; `arch` compares the diff with the
+  [batch record](#public-api-discipline) and reports it to the user at the
+  phase checkpoint. A baseline is not a substitute for rustdoc
   currentness review.
 
 **Auto-trait promises the baselines do not show.** No baseline holds a

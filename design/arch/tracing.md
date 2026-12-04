@@ -1,965 +1,688 @@
 # Execution tracing — `(trace …)`
 
-**Status.** Adopted architecture contract, landed. The user ruled the shape on
-2026-06-04 (root special form; intrinsics-hosted runtime; codegen-baked display
-descriptors; swap every symbol table; nested trace is a runtime error; every
-build mode including `--link`); S76–S82 delivered it. Owner `arch`. Decision
-40's trace half is withdrawn ([label index](decisions/README.md) row 40); this
-document is the sole architecture authority for tracing. Strict evaluation
-within the trace extent (§7) is built. The mode-independent traced set (§5) and
-the covered-module rule the user ruled on 2026-11-19 (§5.1) are in source at
-`f8c55626`; the form's module (§5.1, *The form's module*) at `94749709`; the
-slot obligation (§3.5) at `1238b31c`; the root's result (§3.6) and the
-role-holder's stack (§4.2) at `ecae99c9` and `3c5e41ca`. Source does not meet
-the contract in one place: the first batch of a module compiled before the
-prelude publishes (§5.1, *Not met in source*; accepted residual).
+**Owner** `arch`. This document is the architecture authority for tracing:
+what each crate contributes and what crosses between them. Interiors are
+[trace codegen](../backend/trace-codegen.md) (backend),
+[trace runtime](../intrinsics/trace-runtime.md) (intrinsics) and
+[int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10)
+(the binary).
 
 **Normative surface.** [Spec §4.12](../../spec/04-expressions.md#412-trace-expression)
-(form, semantics, what is traced, nested trace, concurrency, build modes);
-[§3.2.4](../../spec/03-types.md#324-trace-type) (the `Trace` ADT);
+(the form); [§3.2.4](../../spec/03-types.md#324-trace-type) (the `Trace` ADT);
 [§2.3.10](../../spec/02-grammar.md#2310-trace----execution-trace) and
 [§2.9](../../spec/02-grammar.md#29-reserved-words) (root special form, reserved
 word); [§12.9](../../spec/12-runtime.md#129-value-display-format) (value
-display). [§11.5](../../spec/11-stdlib.md) (`core.trace`) is non-normative.
+display).
 
-**Cross-context statement.** [BC §3](bounded-contexts.md#3-backend-cratescranelisp-backend)
-(backend codegen, discovery and descriptor baking),
-[BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) invariant
-12 (the runtime is an intrinsic family), [BC §6](bounded-contexts.md#6-binary-int-src-cratescranelisp-exe-bundle)
-(the binary hosts no trace runtime). Companion:
-[test discovery](test-discovery.md) shares the runtime shape;
-[display protocol](display-protocol.md) extends the descriptor ABI of §3.4.
+## The mechanism in one page
+
+`(trace expr)` evaluates `expr` once and returns a `Trace` value: a tree of the
+function calls made while it ran, each with its name, displayed arguments,
+displayed result and elapsed time. The program owns the value and hands it to
+ordinary functions that format or inspect it.
+
+- **Calls are indirect.** Every call to a named function loads a code pointer
+  from a slot in a per-module table, the GOT, and calls through it.
+- **A form swaps tables.** When a form starts it replaces the slots of every
+  module it covers with *wrappers*. A wrapper reports the call's entry to the
+  runtime, calls the original function, and reports its exit. When the body
+  finishes the form puts the original tables back.
+- **What is recorded follows the tables.** A call is recorded exactly when the
+  slot it loads holds a wrapper. Which tables a form swaps (§5.1) is therefore
+  the whole coverage rule. How a call was reached does not matter.
+- **The backend emits, intrinsics records.** The backend finds the slots,
+  compiles the wrappers and bakes a *display descriptor* for each argument and
+  result type (§3). Intrinsics owns the swap, the stack of open calls, the
+  rendering and the returned tree (§4). The binary supplies one input, the set
+  of modules a form covers, and hosts nothing.
+- **One trace at a time.** One thread holds the *trace role* and records. The
+  body runs strictly and sequentially on that thread (§7).
+
+The same emitted code serves the REPL, `--run` and `--link` (§2.5).
+
+### Not yet in source
+
+Each item is ruled or approved. The sections named state the target; this
+table states where source differs.
+
+| Item | Source today | Authority |
+|---|---|---|
+| The swap fills the site's `originals` buffer, for a recording form only, and no emitted code writes a buffer (§3.3). A site entered again while it records leaves its recording intact | Every form stores into its site's `originals` and `wrappers` buffers in emitted code before its swap, and the swap takes no `originals`. A re-entered site's wrappers therefore call themselves without end | Spec §4.12.5; [row TR-3](interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3), approved by the user 2026-12-01 |
+
+### Open questions
+
+- **A definition at the REPL prompt and a later turn.** A function defined at
+  the prompt holds a form; a later turn loads a new module; a third turn calls
+  the function. Source compiles the form in its own turn, so it covers the
+  program as of that turn. The specification does not say which program it
+  means. Current behaviour stands.
+- **A module reached only by a qualified name.** Spec §4.12.3 says "every
+  module it imports". This contract covers such a module (§5.1) because the
+  whole-program rule needs it and no module is privileged by name
+  ([Principle 19](principles/19-no-module-privileged-by-name.md)).
 
 ---
 
 ## 1. Scope
 
-- This document covers `(trace expr)` only: the root special form that
-  evaluates an expression while instrumenting function calls and returns a
-  `Trace` value recording the call tree.
+- This document covers `(trace expr)` only.
 - `io_trace` / `IoObserver` (the `CRANELISP_IO_TRACE=1` ring buffer over the
-  IO trampoline) is a separate mechanism that shares no state with `(trace …)`
-  and never feeds the `Trace` ADT. Its homes are unchanged: the registration
-  contract in `crates/cranelisp-intrinsics/src/io_observer.rs` and the
-  binary-side buffer in `src/io_trace.rs` (BC §4b, §6).
+  IO trampoline) is a separate mechanism. It shares no state with `(trace …)`
+  and never feeds the `Trace` ADT. Its homes are
+  `crates/cranelisp-intrinsics/src/io_observer.rs` and `src/io_trace.rs`.
 
 ## 2. Language surface
 
 ### 2.1 Form and type
 
-- `trace` is a **root special form** ([Principle 10](principles/10-parser-keywords-distinct-syntax.md)):
-  recognised in head position by the AST builder and lowered to `Expr::Trace`
-  before any name lookup; always available, no import, no module path, no
-  `primitives/trace`.
-- Its name is **reserved**. `crates/cranelisp-frontend/src/ast_builder.rs::reject_reserved_binder_name`
-  rejects `trace` in every binder and definition position
-  (`RESERVED_BINDER_NAMES`); head position is not a binder.
+- `trace` is a **root special form**
+  ([Principle 10](principles/10-parser-keywords-distinct-syntax.md)). The AST
+  builder recognises it in head position before any name lookup. It needs no
+  import and has no module path.
+- Its name is **reserved**:
+  `crates/cranelisp-frontend/src/ast_builder.rs::reject_reserved_binder_name`
+  rejects `trace` in every binder and definition position.
 - The static type is always `Trace`, whatever the body's type. The body's
-  value is not returned; it produces the root node's result string (§3.6).
+  value is not returned; it becomes the root's result string (§3.6).
 
-### 2.2 The `Trace` ADT and the form/ADT asymmetry
+### 2.2 The `Trace` ADT
 
-- `Trace` is a compiler-seeded, non-parameterised `primitives` ADT with one
-  constructor, `TraceCall [name params result children nanos]`; `params` and
-  `children` are `macros/SList`, so traversal is ordinary pattern matching.
-  `params` and `result` are pre-formatted `String`s: formatting happens at
-  capture time (§3.4), never lazily from raw values.
-- The **form** needs no import; the **ADT names** (`Trace`, `TraceCall`, the
-  five field accessors) are `primitives` entries that require import or a
-  qualified name. This mirrors the `Sexp`-in-`macros` precedent and is
-  deliberate (spec §3.2.4).
-- `stdlib/core/trace.cl` re-exports the ADT names and adds `trace-show-tree`,
-  `trace-show` and `trace-call-string`; none of it is in the prelude.
+- `Trace` is a compiler-seeded `primitives` ADT with one constructor,
+  `TraceCall [name params result children nanos]`. `params` and `children`
+  are `macros/SList`, so a program walks a trace by ordinary pattern matching.
+- `params` and `result` are `String`s formatted when the call was captured
+  (§3.4), never lazily from the raw values.
+- The form needs no import. The ADT names (`Trace`, `TraceCall`, the five
+  field accessors) are `primitives` entries and need an import or a qualified
+  name, as `Sexp` does in `macros` (spec §3.2.4).
 
-### 2.3 Why a value, not a slash command
+### 2.3 Why a value
 
-A print-only `/trace` command would stop at the session boundary; the program
-could not inspect its own trace. The form returns a first-class value the
-program owns — bound, walked, summed, filtered, stored. The `core.trace`
-helpers depend on that: they are ordinary functions over `Trace`. Do not
-re-shape tracing as output.
+**The form exists to hand its data to library functions that format and
+present it** (user ruling, 2026-11-30). `stdlib/core/trace.cl` is such a
+library: it re-exports the ADT names and adds `trace-show-tree`, `trace-show`
+and `trace-call-string`, ordinary functions over `Trace`. None of it is in the
+prelude.
 
-The compiler's test runner is not a consumer. `/run-tests`, `/run-all-tests`
-and `--test` compile no form and trace nothing; the runner times a run by wall
-clock ([test runner](../int/test-runner.md)).
+- A print-only command would stop at the session boundary; a value can be
+  bound, walked, summed, filtered and stored. Do not re-shape tracing as
+  output.
+- **There is no delegated tracing.** A user's own form produces the trace and
+  a library accepts the value. A form written in a library takes the ordinary
+  coverage rule (§5.1) and serves that library's own tests.
+- The compiler's test runner compiles no form and traces nothing
+  ([test runner](../int/test-runner.md)).
 
 ### 2.4 What is traced
 
-Spec §4.12.3 is the normative list. The architectural rule behind it is
-**completeness by construction**: every callable whose GOT slot holds a real
-code pointer when the trace begins is instrumented, whichever module defines it
-and however the call reaches it (§3.5, §5), among the modules the form covers
-(§5.1). Structurally invisible: inline-CLIF primitives (no
-callable entry), host-promised externs and intrinsic-backed `primitives`
-entries (no slot of their own), anonymous lambdas (no named slot; their effects
-appear inside the enclosing traced call), and overloaded or constrained-poly
-base names (dispatch placeholders — their variants and specialisations are
-slotted and traced on their own).
+Spec §4.12.3 is the normative list. Within the tables a form swaps (§5.1),
+every named function that claims a GOT slot is wrapped, whichever module
+defines it. Four kinds of callable have no slot of their own and are never
+recorded:
+
+- inline primitives, which compile to instructions;
+- host-promised externs and intrinsic-backed `primitives` entries;
+- anonymous lambdas, whose effects appear inside the enclosing recorded call;
+- overloaded and constrained-polymorphic base names, which are dispatch
+  placeholders. Their variants and specialisations have slots and are
+  recorded.
 
 ### 2.5 Build modes
 
-`(trace …)` works identically in REPL, `--run` and `--link` (spec §4.12.9).
-One codegen path serves every mode (§3.3): backend declares the trace externs
-`Linkage::Import`, and they resolve from the intrinsics catalog at each of the
-three resolution points (§4.1). `crates/cranelisp-exe-bundle/src/lib.rs`
-force-links `cranelisp_intrinsics::trace` so the bodies are present in the
-staticlib. Nothing in the frontend or the binary rejects `trace` by mode.
+A form behaves identically in the REPL, `--run` and `--link` (spec §4.12.9).
+
+- One codegen path serves every mode (§3.3). The backend declares the trace
+  entries as imports, and each resolves from the intrinsics catalog (§4.1).
+- `crates/cranelisp-exe-bundle/src/lib.rs` force-links
+  `cranelisp_intrinsics::trace`, so a linked executable holds the bodies.
+- Nothing in the frontend or the binary rejects `trace` by mode.
 
 ## 3. Pipeline
 
-Frontend (`Expr::Trace`) → typecheck (`infer_trace`) → backend
-(`compile_trace`: discovery, wrapper emission, descriptor baking) → intrinsics
-(the runtime bodies of §4.1, the descriptor formatter, the nesting guard) →
-stdlib display helpers. The binary contributes nothing (§4.3).
+Frontend → typecheck → backend → intrinsics. The binary supplies the covered
+set (§5.1.1) and nothing else (§4.3).
 
 ### 3.1 Frontend
 
-`crates/cranelisp-frontend/src/ast_builder.rs::build_trace` accepts exactly
-one body operand (an optional `:Type` ascription rides the shared body seam)
-and produces `Expr::Trace { modules, body, span }`. Quoted occurrences
-(`'(trace x)`) are desugared to `Sexp` constructor applications before the
-builder sees them and are data, not trace forms.
+`crates/cranelisp-frontend/src/ast_builder.rs::build_trace` accepts exactly one
+body operand, with an optional `:Type` ascription, and produces `Expr::Trace`.
+A quoted `'(trace x)` is data: quoting desugars it before the builder sees it.
 
 ### 3.2 Typecheck
 
 `crates/cranelisp-typecheck/src/infer.rs::infer_trace` infers the body for its
-constraint side effects and records `Type::ADT(primitives/Trace, [])` as the
-expression's type. There is no lexical nested-trace check in typecheck: the
-dynamic case is only observable at runtime, so a single runtime guard (§6)
-covers both shapes.
+constraints and gives the expression the type `Trace`. Typecheck makes no
+nesting check; nesting is decided at run time (§6).
 
 ### 3.3 Backend codegen
 
-`crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace` emits,
-for one `(trace body)`:
+`crates/cranelisp-backend/src/compiler/trace_codegen.rs::compile_trace` emits
+this sequence for one form:
 
-1. `discover_traced_fns_from_tables` over the modules the form covers
-   (§5.1), grouped by the module whose table holds the slot — each module
-   owns one GOT and one GOT data symbol. An empty result emits no group and
-   no restore: the form is steps 3, 5 and 6, and returns the minimal
-   `::trace::` node with its result (§3.6).
-2. Per group: the GOT base as a `global_value` against the module's GOT data
-   symbol; a read-only `slots` buffer; writable `wrappers` and `originals`
-   buffers; then, per traced function, a load of the pre-swap slot contents
-   into `originals[i]` and a `compile_trace_wrapper_fn` whose address is
-   stored into `wrappers[i]` when that original is non-zero, and zero
-   otherwise (§5); then `cranelisp_trace_swap_got(got_base, n, slots,
-   wrappers)`.
-3. The body, compiled with `in_tail_position = false` and otherwise as any
-   expression. Codegen does not mark the body: the runtime declines sparks
-   for the trace's dynamic extent (§7).
-4. `cranelisp_trace_restore_got` per group in reverse order.
-5. `cranelisp_collect_trace(value, descriptor)`, emitted exactly once and as
-   the form's last trace call. It receives the body's value and a descriptor
-   baked for the body's static type (§3.4, §3.6). Its result is the form's
-   value, and it is the guard's clear point (§6).
-6. The release of the body's value, which the collect call borrowed. It is
-   the release every other value of that type gets: the category gate, then
-   the type's drop glue.
+1. **Discovery** (§5) over the modules the form covers, grouped by the module
+   whose table holds each slot.
+2. **`cranelisp_trace_begin()`**, the form's first call. Its result, the
+   form, is passed to every swap and to the collect (§6).
+3. **Per group:** call
+   `cranelisp_trace_swap_got(form, got_base, n, slots, wrappers, originals)`.
+   The form's emitted code loads no slot and writes neither buffer (§3.5).
+4. **The body**, compiled as any expression and never in tail position.
+5. **Per group, in reverse:** `cranelisp_trace_restore_got`.
+6. **One collect entry**, chosen by the body's static type, exactly once and
+   last. It receives the form and the body's value, with a descriptor where
+   the type needs one, and returns the form's `Trace` (§3.6).
+7. **The release of the body's value**, which the collect call borrowed: the
+   release every value of that type gets.
 
-Each wrapper formats every argument through `cranelisp_trace_format(value,
-descriptor)` (§3.4), calls `cranelisp_trace_enter(name, len, n, strings)`,
-calls the original through `originals[i]` (never the swapped slot, which now
-holds the wrapper), formats the result and passes it through
-`cranelisp_trace_exit`.
+A form whose discovery selects nothing emits steps 2, 4, 6 and 7 only. No
+program reaches that path, because every covered set holds `primitives`
+(§5.1).
+
+**A wrapper** calls `cranelisp_trace_enter` with the frame name, hands each
+argument to a typed parameter entry, calls the original through
+`originals[i]`, and hands the result to a typed exit entry before it returns
+it. It holds no formatted String and never calls through the swapped slot,
+which holds the wrapper itself
+([trace codegen §5.3](../backend/trace-codegen.md#53-the-wrapper)).
+
+**The buffers are per site, not per invocation.** A wrapper is entered through
+the GOT with the traced function's arguments only, so it reaches its original
+through static data. Every invocation of a site, on any thread, shares one
+`originals` buffer per group.
+
+- **`originals` has one writer**, a recording form's swap, and one kind of
+  reader, the site's wrappers
+  ([row TR-3](interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3)).
+- **`wrappers` is read-only data.** Its entries are function-address
+  relocations, and nothing writes it.
+- **A form that does not record writes nothing.** So a site entered again
+  while it records, and a form at a second site on any thread, leave the
+  recording's originals intact (spec §4.12.5). Grade: structural for the
+  single writer, since no emitted store exists. That a recording swap saves a
+  table holding no wrapper rests on the emitted order, every restore before
+  the collect.
 
 **Every address is a relocation.** GOT bases, buffers, name bytes and
-descriptor blobs are data symbols referenced through `declare_data_in_func` +
-`global_value`; nothing bakes a compiling-process pointer as an `iconst`. JIT
-patches the `global_value`, `ObjectModule` emits a relocation `ld` resolves,
-and a linked binary runs in another process. The synthetic `primitives` GOT
-is an exported static slab (`crates/cranelisp-primitives/src/lib.rs::PRIMITIVES_GOT_SLAB`,
-symbol `__cranelisp_got_primitives`), so it swaps in object mode like any
-other module. The externs are declared `(param_count, has_return)`-shaped
-through `declare_trace_extern`; every parameter and return is `i64`.
-
-`crates/cranelisp-backend/src/compiler/mod.rs::TracedFnInfo` is
-backend-internal. The one trace input that crosses the backend boundary is the
-covered set (§5.1.1).
+descriptor blobs are data symbols referenced through a `global_value`. Nothing
+bakes an address of the compiling process, because a linked binary runs in
+another process. The `primitives` GOT is an exported static slab
+(`crates/cranelisp-primitives/src/lib.rs::PRIMITIVES_GOT_SLAB`), so it swaps
+like any other module's.
 
 ### 3.4 Display descriptor
 
-**Problem.** Rendering a captured argument as canonical display text needs
-constructor names and field layouts, which live in the symbol tables. Reading
-them at capture time would make the formatter a session concern and was the
-one reason tracing once needed the binary.
+Rendering a captured value needs constructor names and field layouts, which
+live in the symbol tables. The backend holds the tables at codegen and the
+runtime must not, so the backend bakes what the renderer needs.
 
-**Contract.** Backend, which holds the symbol tables at codegen, bakes
-everything the renderer needs into a self-contained **display descriptor**
-per traced parameter and result (`bake_descriptor_blob`), substituting the
-call site's concrete type arguments so polymorphic ADT fields are rendered
-concretely. `crates/cranelisp-intrinsics/src/trace_format.rs::cranelisp_trace_format(value, descriptor) -> String`
-walks the descriptor and the heap value with **no symbol-table access and no
-thread-local state**.
-
-**Ownership and ABI.** `DisplayDescriptor` and `DescriptorKind` are owned by
-intrinsics, the crate that consumes them ([Principle 15](principles/15-facade-types-live-with-behavior.md));
-backend is the emitter and reads the layout through that rustdoc, never by
-re-deriving offsets. One kind per renderable shape (`Int`, `Bool`, `Float`,
-`String`, `Fn`, `Vec`, `Adt`, `TypeVar` residual). The exact record, string and
-constructor-table layouts are rustdoc on those types — the layout is a
-cross-crate ABI in the BC §4b invariant-2 family, and a size change on either
-side fails a compile-time assertion.
-
-**One encoding for both modes.** A descriptor tree is a flat,
-position-independent **arena blob**: fixed-size records plus the strings and
-constructor tables they reference, every cross-link a self-relative byte
-offset. The blob carries no absolute address and needs no intra-blob
-relocation, so it is identical as a JIT data symbol and as `.rodata` in a
-cached `.o`; each wrapper references its blob root through one relocation.
-Backend bounds recursive types by identity memo and `MAX_DESCRIPTOR_DEPTH`,
-degrading a cycle back-edge to `TypeVar` (bare value) rather than emitting an
-unbounded blob. Descriptors are program-lifetime and never freed.
-
-**Consequence.** With the descriptor self-contained the formatter is an
-ordinary intrinsic (§4.1). The REPL's result-display path
-(`src/display.rs`, `:Type value` envelope) is not involved in capture; the two
-renderers share the display format, not code.
+- **Contract.** The backend bakes one self-contained descriptor per traced
+  parameter and result, with the call site's concrete type arguments
+  substituted. The runtime walks the descriptor and the heap value with no
+  symbol-table access and no thread state
+  (`crates/cranelisp-intrinsics/src/trace_format.rs`).
+- **Ownership.** `DisplayDescriptor` and `DescriptorKind` belong to
+  intrinsics, the crate that reads them
+  ([Principle 15](principles/15-facade-types-live-with-behavior.md)). The
+  backend reads the layout from their rustdoc. A size change on either side
+  fails a compile-time assertion.
+- **Kinds.** `Int`, `Bool`, `Float`, `String`, `Fn`, `Vec`, `Adt`, and
+  `Io`, and `TypeVar` for a type with no concrete instantiation, which renders
+  the bare word. A nested `IO` value renders `#io` and a function value
+  `#closure`.
+- **One encoding for both modes.** A descriptor tree is a flat blob whose
+  internal links are self-relative offsets. It holds no absolute address, so
+  it is identical as a JIT data symbol and in a cached object.
+- **Recursive types terminate.** The backend degrades a cycle's back-edge to
+  `TypeVar` and bounds depth with `MAX_DESCRIPTOR_DEPTH`.
+- The REPL's result display (`src/display.rs`) is not involved in capture. The
+  two renderers share the display format, not code;
+  [display protocol](display-protocol.md) extends this descriptor.
 
 ### 3.5 GOT copy-swap and completeness by construction
 
-Calls go through per-module GOT indirection, so instrumentation is a table
-swap, not a recompilation of callees. `cranelisp_trace_swap_got`, per group:
+For a recording form, `cranelisp_trace_swap_got` copies the module's live GOT
+to a saved buffer and writes `originals[i]` from the saved entry of each
+traced slot. It then builds a copy with the wrapper address at each traced
+slot whose saved entry is not empty, and installs it over the live GOT in one
+copy. The originals are written first, so no wrapper is reachable before its
+original is in place. For an unrecorded form the swap reads and writes nothing
+(§6). `cranelisp_trace_restore_got` copies the saved buffer back and frees it.
 
-1. Copies the live GOT (`GOT_TABLE_SIZE × 8` bytes) into a saved buffer.
-2. Builds a debug copy with the wrapper addresses at the traced slots.
-3. Installs the debug copy over the live GOT in one `memcpy` — no
-   partial-swap window.
-4. On the first successful swap of a form (role acquire, §4.2) pushes the
-   `::trace::` root frame and runs the nesting check (§6).
+**A call is recorded when the slot it loads holds a wrapper.** A call site
+loads its callee's slot from the table of the module that holds the callee's
+entry (`crates/cranelisp-backend/src/compiler/apply.rs::compile_direct_call`).
+So a form records a call when it swapped that table, wherever the call was
+written and however the callee was reached: directly, through a closure,
+through a trait method or as a function value. A callee's own recursive calls
+are recorded the same way.
 
-`cranelisp_trace_restore_got` copies the saved buffer back and frees it. After
-the swap every call through a swapped slot — including a callee's own
-recursive calls — lands in a wrapper; wrappers reach the original through the
-pre-swap `originals` load (§3.3), so they never recurse into themselves.
+**Why every slot of a covered table, and not the body's static callee graph.**
+A call through a closure, a trait method or a function value is invisible to a
+static graph, so a trace narrowed to it would drop calls silently. The user
+accepted the consequence that library functions and extern primitives appear
+in trace trees. Any future filtering proposal must answer this.
 
-**Why every slot of a covered table, not the body's static callee graph.** A trace
-narrowed to callees reachable from the body would be unsound: a closure called
-through a slot, a trait method resolved at runtime, or a function passed as a
-value is a call the static graph cannot see, so a narrowed trace would silently
-drop calls. Swapping every slot of every covered GOT has no such hole inside
-the covered modules (§5.1) — any call through any swapped slot is recorded
-however the callee was reached. The user accepted the
-consequence that stdlib and extern primitives appear in trace trees. This
-rationale governs §5 and must survive any future filtering proposal.
-
-**Every call to a slotted function goes through its slot.** Completeness
-rests on it, so it is a backend obligation: no emitted call reaches a named
-function that claims a callable slot by any route other than a load of that
-slot. This includes the wrapper the backend generates when a named function
-is used as a value. A direct call saves one load, a constant factor the dev
-tier does not keep
+**Every call to a slotted function goes through its slot.** Completeness rests
+on this backend obligation, which includes the wrapper the backend generates
+when a named function is used as a value. A direct call would save one load, a
+constant factor the dev tier does not keep
 ([Principle 27](principles/27-dev-tier-optimises-only-against-blow-up.md)).
 
-- **Met in source at `1238b31c`.** The wrapper calls a target declared in the
-  unit being compiled through the target's slot in the current module's GOT,
-  as it calls every other target. Before that commit it called such a target
-  directly, so a trace covering a function taken as a value in the batch that
-  defines it recorded no frame for the call, and the tree depended on how the
-  program was batched
-  ([Principle 11](principles/11-single-pipeline-mode-parameters.md);
-  ACT-1088). Interior:
-  [compile-to-module §12.2](../backend/compile-to-module.md#122-every-call-to-a-slotted-function-goes-through-its-slot).
-- **Grade: measured.** The backend's module rows
-  `fn_as_value::slot_call_tests::wrapper_over_same_unit_target_calls_through_its_slot`
-  and its other-module control repoint the target's slot after compilation
-  and observe the call follow it; the first failed before the correction.
+- Grade: measured.
+  `crates/cranelisp-backend/src/compiler/control_flow/fn_as_value/slot_call_tests.rs::wrapper_over_same_unit_target_calls_through_its_slot`
+  repoints a slot after compilation and observes the call follow it;
   `tests/trace.rs::s124_1088_value_subject_run` and its `link` and `repl`
-  siblings observe the frame in every mode. The obligation is not structural:
-  a new emission site that calls a slotted function by its function id still
-  compiles.
+  siblings observe the frame in every mode.
+- The obligation is not structural: a new emission site that calls a slotted
+  function by its function id still compiles. Interior:
+  [compile-to-module §12.2](../backend/compile-to-module.md#122-every-call-to-a-slotted-function-goes-through-its-slot).
+
+**Wrappers are process-wide.** The GOT is shared by every thread, so a thread
+that does not hold the role also calls through wrappers while a trace is
+active. Enter and exit do nothing there (§4.2, §7).
 
 ### 3.6 The root's result
 
-**Decided, `arch`, 2026-11-20 (row B17); in source at `ecae99c9`
-(intrinsics) and `3c5e41ca` (backend).**
-[Spec §4.12.2](../../spec/04-expressions.md#4122-semantics) requires the
-body's value to produce the root node's formatted result string. Before those
-commits the value was released unformatted and the root's result was the
-empty string in every mode (ACT-1094). The cells are
-`tests/trace.rs::s124_trace_root_call_cold` and its eight siblings, with the
-four child controls beside them
-(`tests/trace.rs::s124_trace_root_child_control_cold` and its siblings).
+The node a form returns carries, as its result, the canonical display of the
+body's value (spec §4.12.2).
 
-- **Contract.** The node a form returns carries, as its result, the canonical
-  display of the body's value, rendered from a descriptor baked for the
-  body's static type (§3.4). This holds when the form's thread recorded and
-  when the form swapped no slot.
-- **Who owns what.** The root frame is intrinsics' (§4.2), so the runtime
-  writes its result. The backend holds the value and its type, so it supplies
-  the value and the descriptor. The form's closing call carries both; no
-  datum changes owner.
-- **The entry, intrinsics.** The catalog row declares two parameters.
-
-  ```rust
-  pub extern "C" fn cranelisp_collect_trace(value: i64, descriptor_ptr: i64) -> i64
-  ```
-
-  - `value` is the body's value, borrowed: the emitting site releases it
-    after the call ([BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics),
-    the convention row).
-  - `descriptor_ptr` is the blob root for the body's static type, under the
-    contract `cranelisp_trace_format` already states for its descriptor.
-  - The entry renders through the crate-private descriptor walk, not through
-    `cranelisp_trace_format`. That entry declines off the recording thread
-    because a wrapper there has no consumer (§7 rule 2). The collect call
-    always has one, the node it returns.
-- **The emission, backend.** No public item is involved. The emitted
-  sequence is §3.3 steps 4 to 6, with one tail for a form that swaps and a
-  form that does not. The backend bakes one descriptor per form for the root
-  and calls `cranelisp_trace_format` only from wrappers.
-- **A form that did not record (user rulings, 2026-11-22; not in source).**
-  Its root carries the body's displayed value as its result, as any root
-  does, and is named `::untraced::`. Source names it `::skipped::` and
-  returns an empty result. The correction is interior to the collect entry,
-  because the value arrives on every path. A recording root is always the
-  synthetic `::trace::` root, as source has it.
-- **The entry's parameters are under revision (row B18, with the user).**
-  The user did not confirm `(value: i64, descriptor_ptr: i64)` at the
-  Phase 6b checkpoint. The
-  [batch record](interfaces.md#typed-trace-value-entries-row-b18) holds the
-  proposed replacement; this section states source until it is built.
-- **Persistence and ABI.** The call sequence baked into a cached object
-  changed meaning: an object built before the row calls the entry with no
-  argument. `CACHE_SCHEMA_VERSION` went from 35 to 36 in the backend
-  change-set that changed the emitted sequence
-  ([Principle 14](principles/14-ffi-layout-discipline.md)), so every older
-  cache is refused. No serialised shape, descriptor layout, platform ABI or
-  layout hash changed.
-- **A mismatched declaration does not compile a form.** Every module
-  declares each catalog entry with the catalog's signature
-  (`crates/cranelisp-backend/src/jit.rs::declare_intrinsics_generic`), so a
-  trace codegen that declares the entry with another parameter count is
-  refused when a form compiles. Grade: asserted, read in source. Falsifier: a
-  trace form compiles while the backend and the catalog declare different
-  parameter counts for the entry.
-- **The three questions.**
-  - *Bounded context:* yes, for both crates. The runtime keeps the frame and
-    the rendering; the backend keeps discovery, baking and emission
-    ([BC §3](bounded-contexts.md#3-backend-cratescranelisp-backend), BC §4b
-    invariant 12). No dependency is added.
-  - *Simple API:* yes. One call finishes a form. The backend does not ask
-    whether the thread recorded and handles no "no string" word.
-  - *Strongly typed:* yes, within the raw-word emitted ABI that BC §4b
-    fixes. The entry that could finish a form without its value no longer
-    exists, and no parameter has an absent value. That the descriptor
-    matches the value's type stays the emitter's obligation, as it is for
-    every wrapper; the nine cells above measure it for an `Int` literal, a
-    call and a heap value. No register row's grade drops.
-- **Not chosen.**
-  - *The backend formats, then passes the String:*
-    `cranelisp_trace_format(value, descriptor)` followed by
-    `cranelisp_collect_trace(result_str)`. The formatting entry returns `0`
-    off the recording thread, so a form that swaps no slot would keep an
-    empty result, the parameter would carry an absent value, and a ruling
-    for a skipped form's result would need a second interface change.
-  - *A second export that sets the root's result before the collect.* It
-    adds a path, and a form that omits the call stays expressible.
-  - *`cranelisp_trace_exit` for the root.* Exit appends the finished node to
-    its parent's children, and the root has no parent.
-- **A second defect the release closed.** The discard that preceded the
-  row decremented the body's value with no drop glue. A body whose value
-  owned heap memory, for example a record with a `String` field, freed its
-  cell and leaked what the cell owned. Step 6 of §3.3 is the correction.
-  Grade: measured. The backend's module row
+- **Who owns what.** The root is the runtime's, so the runtime writes its
+  result. The backend holds the value and its type, so it supplies the value
+  and a descriptor. The closing call carries both, and no datum changes owner.
+- **The entries.** `cranelisp_collect_trace_{int,float,bool,described}`, one
+  per representation of the body's value. Each takes the form and the value;
+  the described entry also takes the blob root for the body's static type.
+  The value is borrowed, and the emitting site releases it after the call.
+  Signatures:
+  [row TR-2](interfaces.md#the-forms-start-row-tr-2) and the source rustdoc.
+- **One call finishes a form.** The backend does not ask whether the form
+  recorded. The value arrives in both states, so each can render it.
+- **Two states.** Recording: `::trace::`, the recorded children, the elapsed
+  time and the rendered value. Unrecorded (§6): `::untraced::`, no children,
+  the elapsed time and the rendered value.
+- **The release drops what the value owns.** Step 7 of §3.3 runs the type's
+  drop glue. Grade: measured, by
   `crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs::trace_root_release_balances_an_owning_value`
-  balances allocations across the form, and
-  `tests/trace.rs::s124_trace_owning_record_cold` and its siblings hold it
-  cold, restored and linked. Interior:
-  [trace codegen §4.3](../backend/trace-codegen.md#43-the-release).
-- **Residual: a form that swaps no slot reports `nanos` 0** (decided,
-  `arch`, 2026-11-20; asserted, with a named falsifier). Spec §4.12.2 gives
-  the root an elapsed time without exception, and no start event exists for
-  such a form. No program reaches the path: every covered set holds
-  `primitives` (§5.1), whose extern primitives claim slots, so only a test
-  fixture's empty set swaps nothing (§5.1.1). A start call would be a second
-  export on every form's path that corrects no program. Falsifier: a program,
-  not a fixture, whose trace form swaps no slot. If one appears, the start
-  call returns to this gate. The same falsifier covers a form that swaps no
-  slot running inside a recording body, whose collect would close the
-  enclosing form ([trace runtime §7.4](../intrinsics/trace-runtime.md#74-residuals-asserted-with-named-falsifiers)).
-- **Independent of the root's name.** ACT-1094 routes one question to
-  `spec`: whether `(trace (fact 5))` returns a root named for `fact`, as
-  spec §4.12.8's example shows, or the synthetic `::trace::` root that source
-  returns. Under either reading a synthetic root exists for a body that is
-  not one call, and its result is the body's value, so this row stands. A
-  ruling for the named root needs a further decision on which bodies omit
-  the synthetic root. That decision returns to this gate, and it is not
-  assumed here.
+  and `tests/trace.rs::s124_trace_owning_record_cold` with its siblings.
+- **Evidence for the result.** `tests/trace.rs::s124_trace_root_call_cold` and
+  its siblings, in every mode, cold and cached.
+- **The emitted call sequence is persisted.** A cached object holds it, so a
+  change to the sequence or to an entry's parameters changes
+  `CACHE_SCHEMA_VERSION` in the same change-set
+  ([Principle 14](principles/14-ffi-layout-discipline.md)).
 
 ## 4. Intrinsics runtime
 
 ### 4.1 The trace bodies and the catalog
 
-`crates/cranelisp-intrinsics/src/trace.rs` hosts `cranelisp_trace_enter`,
-`cranelisp_trace_exit`, `cranelisp_trace_swap_got`, `cranelisp_trace_restore_got`,
-`cranelisp_collect_trace`, the five field
-readers `cranelisp_trace_{name,params,result,children,nanos}`, and re-exports
-`cranelisp_trace_format` from `trace_format.rs`. They are intrinsics by the BC
-§4b definition — string-named targets of backend-emitted calls — and publish
-through `crates/cranelisp-intrinsics/src/catalog.rs::intrinsics_table` like
-every other intrinsic.
+`crates/cranelisp-intrinsics/src/trace.rs` hosts the begin, swap, restore,
+enter, parameter, exit and collect entries and the five field readers
+`cranelisp_trace_{name,params,result,children,nanos}`.
+`crates/cranelisp-intrinsics/src/trace_format.rs` hosts the descriptor walk
+and the scalar renderers; it publishes no entry.
 
-**Name agreement has one owner.** The catalog and its tests own the trace
-name set: a renamed or dropped symbol is a catalog test failure, not a runtime
-unresolved-symbol crash. Backend's `declare_trace_extern` strings are the
-emitted-call ABI names the catalog republishes. The three resolution points
-consume the entries uniformly: JIT construction (`crates/cranelisp-backend/src/jit.rs`,
-`JITBuilder::symbol` per entry), cache-hit load (`src/worker.rs` registers the
-same table into the linker), and `--link` (archive resolution through the
-exe-bundle force-link, §2.5).
-
-`consume_trace_call` — the drop helper that walks a `TraceCall` — lives beside
-the bodies as a leaf consumer of intrinsics' generic drop glue; the `drop`
-module does not reference it, so relocating it created no coupling.
+- They are intrinsics: string-named targets of backend-emitted calls
+  ([BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics),
+  invariant 12). They publish through
+  `crates/cranelisp-intrinsics/src/catalog.rs::intrinsics_table` like every
+  other intrinsic.
+- **The catalog owns the names.** JIT construction, cache-hit load and `--link`
+  all resolve from it, so a renamed or dropped entry is a catalog test failure
+  and not an unresolved symbol at run time.
+- `consume_trace_call`, the drop helper for a `TraceCall`, lives beside the
+  bodies. The `drop` module does not reference it.
 
 ### 4.2 Trace stack and thread ownership
 
-- `TRACE_STACK` (a process-global `Mutex<Vec<TraceFrame>>`) mirrors the live
-  call stack while the body runs: enter pushes a frame; exit pops it, stamps
-  `nanos`, builds the `TraceCall` and appends it to the new top's children;
-  `cranelisp_collect_trace` pops the root and marshals the tree.
-- `TRACE_THREAD_ID` holds the trace role, and a thread records exactly when
-  it holds it. Under §7 one crate-private predicate in `trace` answers that
-  question for every reader: the formatting entry, enter, exit and spark
-  admission. Role acquire is a CAS from 0. Enter/exit are no-ops on a thread
-  that does not own the role.
-- **Only the role holder pushes or pops the stack.** That is what keeps the
-  single stack coherent without per-thread stacks: it holds exactly the
-  recording form's frames, and that form's collect pops its root before it
-  releases the role.
-- **A form is wholly recorded or wholly skipped.** A thread whose swap finds
-  the role held elsewhere gets a sentinel saved-GOT for every swap of that
-  form, evaluates normally and yields a `::skipped::` node with no children
-  (spec §4.12.6). The skip is the thread's own state and never a frame on
-  the shared stack.
-- **In source at `ecae99c9`.** Before it a skipped swap pushed a frame onto
-  the shared stack and a collect on a thread that did not record popped it,
-  so a concurrent skipped form could take or displace the recording form's
-  frames. The rule is interior to intrinsics: it involves no export and no
-  emitted call
-  ([trace runtime §7.1 and §7.2](../intrinsics/trace-runtime.md#71-who-touches-the-trace-stack)).
-- Lock acquisition recovers from poisoning: the stack is append-only during a
-  trace, so a partially built frame is safe to discard.
+- **The role.** `TRACE_THREAD_ID` holds the id of the recording thread, or 0.
+  One crate-private predicate, `this_thread_records`, answers "does this
+  thread record" for every reader: enter, the parameter and exit entries, and
+  spark admission.
+- **The stack.** `TRACE_STACK` mirrors the open calls of the recording form.
+  Enter pushes a frame. Exit pops it, stamps its elapsed time, builds its
+  `TraceCall` and appends it to the parent's children. Collect pops the root
+  and returns the tree.
+- **Only the role holder pushes or pops.** That keeps one stack coherent
+  without per-thread stacks. The recording form's collect pops its root before
+  it releases the role.
+- **A form is wholly recorded or wholly unrecorded.** Begin decides once and
+  the form's handle carries the decision ([§6](#6-nested-trace)).
 
 ### 4.3 The binary hosts nothing
 
-The binary contributes no trace body, no registration, no formatter and no
-discovery. Its one residual touch is ordinary: it loads `core.trace` as
-stdlib. `discover-tests` is not part of this
-family; its placement is [test discovery](test-discovery.md).
+The binary contributes no trace body, registration, formatter or discovery
+([BC §6](bounded-contexts.md#6-binary-int-src-cratescranelisp-exe-bundle)).
+It computes the covered set (§5.1.1) and loads `core.trace` as ordinary
+library code. `discover-tests` is not part of this family
+([test discovery](test-discovery.md)).
 
 ## 5. Discovery — swap every symbol table
 
-`discover_traced_fns_from_tables` runs at trace-codegen time over the modules
-the form covers (§5.1). Within them it applies no project-root filter and no
-reachability set:
+`discover_traced_fns_from_tables` runs when a form is compiled, over the
+modules the form covers (§5.1). It applies no reachability filter.
 
-1. Select every entry with a callable GOT slot (`callable_got_slot()`;
-   overloaded and constrained-poly base names answer `None` structurally).
-   Selection reads the slot **claim**, never the slot's contents.
-2. Take arity, parameter types and result type from the entry's `Type::Fn`
-   scheme; skip anything else.
-3. Emit a backend-internal `TracedFnInfo { name, module_path, got_slot,
-   arity, param_types, result_type }`; descriptors are baked from it at
-   wrapper-compile time.
-   - `name` is the frame name spec §4.12.4 requires: an authored entry's own
-     qualified name, and for an instance its template's, read from
-     [`template_owner()`](interfaces.md#an-instances-template-owner-row-b16).
-     Two instances of one template share a name; the table key stays the
-     entry's identity
-     ([trace codegen §1.4](../backend/trace-codegen.md#14-a-frames-name)).
+1. Select every entry that claims a callable GOT slot and whose scheme is a
+   function. Selection reads the slot **claim**, never the slot's contents.
+2. Take arity and parameter and result types from the scheme. Descriptors are
+   baked from them.
+3. Name the frame as spec §4.12.4 requires: an authored entry's own qualified
+   name, and for an instance of a generic function its template's name, read
+   from [`template_owner()`](interfaces.md#an-instances-template-owner-row-b16).
 
 **The traced set is a function of the program, not of compilation order**
-([Principle 11](principles/11-single-pipeline-mode-parameters.md)). Slot claims
-are fixed before codegen in every mode. Slot contents are not: a batch
-compiles a module's functions before it publishes any of them, while the REPL
-published them in an earlier input. Whether a slot holds code is therefore
-decided when the trace begins, by the emitted sequence, from the pre-swap
-contents it already loads (§3.3 step 2). A slot that is empty then stays empty
-and gets no wrapper, so no wrapper calls through a null original.
+([Principle 11](principles/11-single-pipeline-mode-parameters.md)).
 
-Selection by claim and §5.1's covered set are one change (`f8c55626`).
-Selection by slot contents made the set depend on compilation and
-cache-restore order, which was ACT-1039's mechanism. Selection by claim over
-every loaded table makes every reference of §5.1's first constraint
-unconditional, so neither half stands without the other.
-Interior: [trace codegen §1](../backend/trace-codegen.md#1-the-traced-set-is-fixed-by-slot-claims-not-by-slot-contents).
+- Slot claims are fixed before codegen in every mode. Slot contents are not: a
+  batch compiles a module's functions before it publishes any of them, while
+  the REPL published them in an earlier input.
+- Whether a slot holds code is therefore decided when the form runs, from the
+  table the swap saves (§3.5). An empty slot stays empty and gets no wrapper,
+  so no wrapper calls a null original.
+- Selecting by contents made the set depend on compilation and cache-restore
+  order. Do not return to it.
+  Interior: [trace codegen §1](../backend/trace-codegen.md#1-the-traced-set-is-fixed-by-slot-claims-not-by-slot-contents).
 
-The callable address comes from the slot rather than from a code marker. That
-is what includes extern primitives (whose entries carry no code but whose
-pointers live in the primitives GOT) without a special case.
+Reading the address from the slot is what includes extern primitives without a
+special case: their entries carry no code, and their pointers live in the
+`primitives` GOT.
 
 ### 5.1 Which modules a form covers
 
-**Ruled by the user, 2026-11-19; in source at `f8c55626`.** A trace form
-covers its own module, every module that module's reference edges reach
-transitively, and `primitives`, whose GOT every image defines.
-[Spec §4.12.3](../../spec/04-expressions.md#4123-what-is-traced) states the
-rule.
+**A form covers its own module, every module that module's reference edges
+reach transitively, and `primitives`** (user ruling, 2026-11-19; spec
+§4.12.3).
 
-**The form's module is the module whose source holds the form** (decided
-2026-11-20; in source at `94749709`). It is not always the module whose batch
-compiles it.
+A module's **reference edges** are the modules it makes an image load: each
+module it imports or re-exports names from; each module it calls into,
+including one named only by a qualified reference; and the prelude, when the
+module resolves names through the prelude fallback. A declared child the
+module neither imports nor calls is not an edge. Int owns the enumeration
+([int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10)).
 
-- A generic or constrained function is instantiated in the module that
-  demands it, with a slot in that module's table, and compiled in that
-  module's batch
-  ([monomorphisation §3.7](../typecheck/monomorphisation.md#37-cross-module-body-recheck-scoping)).
-  A form in its body was written in the template's module, so it covers that
-  module's set. Spec §4.12.3 states the library rule with exactly this
-  spelling, `(defn profile [f] (trace (f)))`.
-- An instance belongs to its template's module for coverage as well. A form
-  records a call to an instance whose template is defined in a covered
-  module, when the instance's slot is in a covered table or in the table of
-  the module being compiled. A generic library function that calls its own
-  generic helper therefore records the helper, although both instances live
-  in the caller's table. An instance held in any other module's table is
-  reached only from inside a function the caller passed, and is not recorded.
-- Source before `94749709` rooted every form at the module being compiled, so
-  a form in a generic library function covered its caller's closure and
-  recorded calls inside the caller's function (ACT-1086). The cells are
-  `tests/trace.rs::s124_1086_subject_run` and its two siblings; §5.1.1 states
-  the input that corrects it.
-- Grade of the second bullet: asserted. That a nested instance is minted in
-  the demanding module is read from the typecheck design, not run.
-  Falsifier: `m` holds `(defn helper [x] x)` and
-  `(defn run [h] (trace (helper (h 1))))`, and the entry calls `(run zf)`
-  with `zf` from a module `m` does not reach. The trace holds a `helper`
-  frame and no `zf` frame, in every mode. Whether it becomes a cell is
-  `qa`'s; without one, the correction of ACT-1086 can drop the `helper`
-  frame unobserved.
+- **The entry file and the REPL prompt cover the whole program**, because
+  every module the program loads is reached from there by a reference edge.
+- **A library form takes the same rule** (user ruling, 2026-11-30). It covers
+  the library's module and what that module reaches. It records a call inside
+  a function its caller passed exactly when that call loads a slot from a
+  covered table (§3.5), for example a call to an extern primitive or into a
+  module the library also reaches. No rule forbids those frames and no
+  mechanism adds the caller's other modules.
+- **`macros` is outside every set.** It has no object and no image defines its
+  GOT.
 
-A module's **reference edges** are the modules it makes an image load:
-
-- each module it imports or re-exports names from;
-- each module it calls into, including one named only by a qualified
-  reference;
-- the prelude, when the module resolves names through the prelude fallback.
-
-A declared child the module neither imports nor calls is not an edge. A
-platform module is covered as an ordinary edge of the module that imports or
-calls it. Only the entry module declares a platform
-([spec §5.10](../../spec/05-definitions.md#510-platform-declaration)), so no library module's own
-declaration brings one in.
-[Int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10)
-owns the enumeration.
-
-- A form in the entry module or at the REPL prompt covers the whole program,
-  because every module the program loads is reached from that module by a
-  reference edge.
-- A form in a module `u` does not record calls made inside a module `u` does
-  not reach. `(defn profile [f] (trace (f)))` in a library records the
-  library's own callees and none inside the function its caller passed.
-- Inside the set there is no reachability filter (§3.5): a closure, a trait
-  method or a function value defined in a covered module is recorded however
-  it is reached.
-- `macros` is outside the set. It has no object and no image defines its GOT,
-  so tracing never reads its slot claims.
-
-**What the rule satisfies.** Reading every table loaded when the form
-compiles, as source did before `f8c55626`, fails both constraints.
+**The two constraints the rule satisfies.**
 
 - **An object may reference only a GOT that every image holding it defines.**
-  A form imports `__cranelisp_got_{M}` for each module it swaps, and int's
-  restore walk loads exactly the reference edges
-  ([int §7.1](../int/int.md#71-cache-hit-flow-inside-register_module)).
-  Observed with every loaded table
-  ([trace codegen §1.2](../backend/trace-codegen.md#12-what-the-built-selection-showed)):
-  a cached object failed with `unresolved symbol: __cranelisp_got_x` under an
-  entry that does not load `x` (ACT-1078).
-- **The set is a function of the program**
-  ([Principle 11](principles/11-single-pipeline-mode-parameters.md)). The
-  loaded set at a form's codegen depends on scheduling and on what an earlier
-  run cached. The covered set is a function of the module's validity record
-  ([int §7.6](../int/int.md#76-dependency-record-and-validity)), so it is the
-  same cold, warm and in every mode, and a change to it invalidates the object.
-  *Members that have not published*, below, states the one exception.
+  A form imports `__cranelisp_got_{M}` for each module it swaps, and a restore
+  loads exactly the reference edges
+  ([int §7.1](../int/int.md#71-cache-hit-flow-inside-register_module)). A set
+  wider than the edges fails a warm start with an unresolved symbol;
+  `tests/trace.rs::s124_1078_subject_run` holds it.
+- **The set is a function of the program.** It is derived from the module's
+  validity record ([int §7.6](../int/int.md#76-dependency-record-and-validity)),
+  not from what happens to be loaded when the form compiles, so it is the same
+  cold, warm and in every mode.
 
-**The set is rooted at the finished module.** For a module compiled from a
-file, a form's covered set is the closure from the reference edges of the
-whole file, wherever the form stands in it. `--run`, `--link` and a restored
-object record the same frames for the same source.
+**The form's module is the module whose source holds the form.** It is not
+always the module whose batch compiles it.
 
-- The specification decides this. An import takes effect for the whole module
-  whatever its position
-  ([spec §8.3.10](../../spec/08-modules.md#8310-placement)); a form in the
-  entry file covers the whole program, with no qualification by position
-  (spec §4.12.3); and a form behaves identically in every mode (spec §4.12.9).
-  Coverage fixed at the form's own position in the file satisfies none of the
-  three.
-- **An ordinary form.** A file is one cluster, and its ordinary forms compile
-  in one batch against a view that holds every import and every callee module
-  of the file
-  ([int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10)).
-  The set that batch passes is the finished module's, as the object pass's
-  is. No ordinary form compiles before a later form of its file adds an edge.
-- **A form in a macro clause body.** A `defmacro` publishes at its source
-  position, before the file's ordinary batch. Its batch passes the closure of
-  the checkpoint's view, a subset of the finished module's set, while the
-  module's object covers the whole set. Row B10's meaning admits the subset
-  (§5.1.1) because the modules it lacks are reached only through the file's
-  ordinary forms, which the clause cannot call.
-  - Grade: asserted. The argument holds for calls the clause writes and for
-    its arguments, which are syntax. It does not cover a function value the
-    clause obtains at run time from a module outside the checkpoint's
-    closure, for example from `discover-tests`.
-  - Falsifier: a trace form in a clause body records fewer frames when the
-    clause is compiled cold than when it runs from a restored object.
-- **Falsifier for the rule.** A file module holds `(defn g [h] (trace (h 1)))`
-  and, below it, a caller of `(g x/f)`, where `x` is reached by a qualified
-  name or by an import written above or below the form. The trace holds an
-  `x/f` frame in `--run`, under `--link` and at the REPL. The cells are
-  `tests/trace.rs::s124_finished_module_qualified_run` and its eight
-  siblings.
+- A generic function is instantiated in the module that demands it, with a
+  slot in that module's table
+  ([monomorphisation §3.7](../typecheck/monomorphisation.md#37-cross-module-body-recheck-scoping)).
+  A form in its body was written in the template's module and covers that
+  module's set. Coverage therefore does not depend on whether a function is
+  generic.
+- An instance belongs to its template's module for coverage as well. A form
+  records an instance whose template is defined in a covered module when the
+  instance's slot is in a covered table or in the table of the module being
+  compiled. So a generic library function that calls its own generic helper
+  records the helper (`tests/trace.rs::s124_1086_helper_run` and its
+  siblings).
+
+**The set is rooted at the finished module.** A form's set is the closure from
+the reference edges of the whole file, wherever the form stands in it, because
+an import takes effect for the whole module
+([spec §8.3.10](../../spec/08-modules.md#8310-placement)).
+`tests/trace.rs::s124_finished_module_qualified_run` and its eight siblings
+hold it.
+
+- **A form in a macro clause body is the exception.** A `defmacro` publishes
+  at its source position, so its batch passes the closure as of that
+  position, a subset. The modules it lacks are reached only through the
+  file's later forms, which the clause cannot call.
+  - Grade: asserted. It does not cover a function value the clause obtains at
+    run time from a module outside that closure.
+  - Falsifier: a form in a clause body records fewer frames compiled cold
+    than run from a restored object.
 
 **Members that have not published.** The set is read from members' slot
-claims, and a member fixes its claims when it publishes a generation. Int
-waits for an unpublished member before the batch, through its one dependency
-seam, and the cluster retries when the member publishes
+claims, and a member fixes its claims when it publishes. Int waits for an
+unpublished member before the batch
 ([int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10)).
-Two members are read as they stand, and a wait is correct for every other.
+Two members are read as they stand:
 
-- **A failed member.** It publishes nothing further, so a wait cannot end.
-  The covered set adds no refusal: whether a failed dependency refuses the
-  root is the dependency seam's decision. Reading it is safe, because a slot
-  that holds no code gets no wrapper (§5).
-- **The prelude, for a module the prelude's publication waits on.** A wait
-  would close `prelude → parent → child → prelude`
+- **A failed member**, which publishes nothing further. Reading it is safe: a
+  slot that holds no code gets no wrapper (§5).
+- **The prelude, for a module the prelude's own publication waits on.** A wait
+  would deadlock
   ([int §6.12](../int/int.md#612-the-implicit-prelude-dependency)). The batch
-  covers the prelude as it stands and does not follow its edges.
+  covers the prelude as it stands and does not follow its edges. The object
+  pass is on no publication path and waits for every member, so the module's
+  object, a restore of it and a linked image cover the full set.
 
-Both exceptions belong to a batch on a publication path. **The object pass
-reads only published members.** It is on no publication path, so it can wait
-for any member, the prelude included, and a failed member is the only one it
-reads as it stands. A module's object, and every restore and linked image
-that uses it, is therefore a function of the program.
+**Two orderings need their own mechanism** for a first launch to record the
+frames a restored one does (spec §4.12.9). Int owns both
+([binary design §6](../int/s125-binary-clean.md#6-commit-planning-1090-and-the-1087-control)).
 
-**Not met in source: the first batch of a form compiled before the prelude
-publishes.** The promise "the same cold, warm and in every mode" does not hold
-for the second case's first batch. It is the accepted residual the bullets
-below state. The object pass waits for an unpublished covered member
-([int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10),
-*The object pass waits*, C1; `fe385164`), so the module's object, a restore
-of it and a linked image cover the full set:
-`tests/trace.rs::s124_1087_subject_run_restored` and `s124_1087_subject_link`
-pass.
-
-- **Which modules.** A module whose implicit prelude import is active and
-  whose batch runs while the prelude is unpublished. These are the declared
-  children of the modules the prelude depends on, such as the stdlib's
-  `(mod- test)` children, and the modules those children load. A module the
-  prelude reaches by reference edges is not one: it must suppress the
-  implicit import
-  ([spec §8.8.1](../../spec/08-modules.md#881-implicit-import)), so
-  the prelude is no edge of it in any mode.
-- **What differs.** The batch that first compiles such a module covers the
-  prelude's claims as they stand and no module reached only through the
-  prelude. Under the contract the module's object, a restore of it and
-  `--link` cover the prelude's whole closure. A first `--run`, a
-  `--no-cache --run` or a REPL start therefore omits frames that a second
-  `--run` and `--link` record.
-- **When it is visible.** Only for a call, inside the form's extent, into the
-  prelude or a module the form's module reaches only through the prelude. A
-  call the module writes makes the callee's module its own edge, so the call
-  must go through a function value passed in from outside.
-- **What the specification requires.** The implicit import has the effect of
-  the written one (spec §8.8.1), so spec §4.12.3 covers the prelude's closure
-  and spec §4.12.9 requires the same frames in every mode. The first batch is
-  the nonconforming side.
-- **Decision (`arch`, 2026-11-19): the residual stands.** The failure is
-  missing frames in a diagnostic tree. It reads and writes no memory it
-  should not, because covering fewer modules stays inside the first
-  constraint. No shipped stdlib module holds a trace form. Each control costs
-  more than that residual:
-  - *Waiting on the prelude* deadlocks.
-  - *Removing the prelude edge from these modules in every mode* needs their
-    membership before the prelude publishes: a source walk from the prelude
-    over reference edges and declared children, memoised per prelude
-    generation, and the same answer derived again at the object pass. It also
-    contradicts spec §8.8.1 and needs the ruling below.
-  - *Recompiling the form after the prelude publishes* compiles published
-    code twice.
-- **Grade: asserted, with a named falsifier.** A project prelude holds
-  `(export [m [k]])` and `(export [p [f]])`; `m` and `p` suppress the implicit
-  import; `m` declares a child `c` that does not, and `c` holds
-  `(defn run [h] (trace (h 1)))`. The entry calls `(m.c/run f)`. A first
-  `--run` records no `p/f` frame; a second `--run` and `--link` record one.
-  The cells are `tests/trace.rs::s124_1087_subject_run_first_launch`,
-  `s124_1087_subject_run_restored` and `s124_1087_subject_link` (ACT-1087).
-  The first-launch cell fails for as long as this residual stands; it is a
-  defect of the binary, carried on that test.
-- **Reopened by** a project that needs the frame, or by a module outside
-  this population whose batch can run while the prelude is unpublished.
-  `design`(int) read the load paths and found none
-  ([int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10),
-  *Which modules compile while the prelude is unpublished*; asserted, with
-  its falsifier there). If one appears, its cold set depends on scheduling
-  and int waits on the prelude for it.
-
-**Open, with the user.** Current behaviour stands for each until ruled.
-
-- *A REPL definition and a later turn.* A function defined at the prompt
-  holds a trace form; a later turn loads a module the session had not loaded;
-  a third turn calls the function. Spec §4.12.3 says a form at the prompt
-  covers the whole program and does not say whether that is the program when
-  the form was entered or when it runs. Source compiles the form in its own
-  turn, so it covers the program as of that turn. Covering later modules
-  needs the whole-program mechanism listed under *Not chosen*.
-- *A module reached only by a qualified name.* Spec §4.12.3 says "every
-  module it imports". This contract covers such a module from a library form
-  as it does from the entry, where the whole-program rule requires it,
-  because no module is privileged by name
-  ([Principle 19](principles/19-no-module-privileged-by-name.md)). The
-  specification's wording does not state that for a library module.
-- *A form compiled before the prelude publishes.* Spec §4.12.3 and §4.12.9
-  make no exception for the residual above, so a failing cell for it is a
-  defect. An exception would be one sentence in spec §4.12.3: a trace form in
-  a module that the prelude's compilation waits on, a declared child of a
-  module the prelude depends on, does not cover the prelude or a module it
-  reaches only through its implicit prelude import. With that sentence the
-  conforming build removes the prelude edge from those modules in every
-  mode, by the source walk described above.
+- **A first launch through the prelude.** The first batch of a module compiled
+  while the prelude is unpublished cannot cover a module reached only through
+  the prelude. Commit planning flags that batch, and its trace-bearing
+  targets are owed a recompile, drained once the prelude publishes
+  ([§6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)).
+  It is visible only for a call, through a function value passed in from
+  outside, into such a module; the population is the declared children of
+  modules the prelude depends on.
+  - Module rows: the owed-set and drain rows of
+    `src/worker/tests.rs::covered_set_at_planning`, among them
+    `a_published_prelude_blind_batch_is_owed_until_drained`.
+  - End to end: `tests/trace.rs::s124_1087_subject_run_first_launch` and
+    `s126_1087_subject_repl_first_launch`, each against its restored or
+    linked controls.
+- **A mixed restore.** A form compiled while a module reached only through a
+  restored module is still compiling covers that module only once it has
+  published. Commit planning snapshots the unpublished set before it copies
+  the live tables, and counts a member as published only if it was at the
+  snapshot and still is
+  ([§6.1](../int/s125-binary-clean.md#61-read-publication-before-the-tables-1090)).
+  - Grade: asserted. It relies on the publisher writing a live table before
+    the scheduler marks the module published.
+  - Falsifier: a reading of the publication path that shows the reverse
+    order.
+  - Module rows, which guard the race:
+    `src/worker/tests.rs::a_member_publishing_after_the_table_copy_is_a_gap`,
+    with `a_member_published_before_the_table_copy_is_covered` as its
+    control.
+  - End to end: `tests/trace.rs::s124_1090_mixed_restore_subject`
+    corroborates the mixed-restore state and its recorded frames. It reaches
+    that state through a live table for the restored module's dependency
+    ([int §7.6.5](../int/int.md#765-a-regenerated-modules-key-r-meta-span)),
+    so it does not reach the publication window.
 
 #### 5.1.1 How the set reaches the backend
 
 Int owns the reference-edge enumeration and decides which module holds each
-form; the backend receives the result. The backend composes no copy of either
-([Principle 7](principles/07-single-source-of-truth.md)): a drift between two
-enumerations is an unresolved symbol on a warm start only, and a drift
-between two readings of a form's module is ACT-1086 again.
+form. The backend receives the result and composes no copy of either
+([Principle 7](principles/07-single-source-of-truth.md)): two enumerations
+that drift produce an unresolved symbol on a warm start only.
 
-**Decided, `arch`, 2026-11-20 (row B10-C2); in source at `94749709`.** The
-set travels with each target. Row B10 (`69cd9c18`, `f8c55626`) passed one set
-for the call, to which the backend added `module_path`; that could not state a
-batch whose targets were written in different modules (§5.1, *The form's
-module*).
+**The set travels with each target.**
 
-- **Delta, backend.** A new public type and a changed entry point.
+```rust
+/// One callable to compile and the modules a trace form in its body covers.
+pub struct CodegenTarget<'a> { /* private fields */ }
 
-  ```rust
-  /// One callable to compile and the modules a trace form in its body covers.
-  #[derive(Clone, Copy, Debug)]
-  pub struct CodegenTarget<'a> { /* private fields */ }
+impl<'a> CodegenTarget<'a> {
+    pub fn new(
+        target: &'a CallableTarget,
+        trace_modules: &'a BTreeSet<ModuleFullPath>,
+    ) -> Self;
+}
+```
 
-  impl<'a> CodegenTarget<'a> {
-      pub fn new(
-          target: &'a CallableTarget,
-          trace_modules: &'a BTreeSet<ModuleFullPath>,
-      ) -> Self;
-  }
+`compile_to_module` takes `targets: &[CodegenTarget<'_>]`. Rustdoc on
+`crates/cranelisp-backend/src/lib.rs::CodegenTarget` is the exact contract.
 
-  pub fn compile_to_module<M, C, L>(
-      module_path: ModuleFullPath,
-      targets: &[CodegenTarget<'_>],
-      symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
-      module: &mut M,
-      capture_clif: bool,
-  ) -> Result<CompilationArtifacts, CompilationError>
-  ```
-
-  `targets` changes its element type and the `trace_modules` parameter is
-  removed. The bounds are unchanged.
-- **Delta, types (in source, `bb217cdc`).**
-  `CallableArm::<C>::template_module(&self) -> Option<&ModuleFullPath>`: the
-  module that defines the template a minted instance was made from, and
-  `None` for any other arm. It is the module of
-  [`template_owner()`](interfaces.md#an-instances-template-owner-row-b16),
-  which reads the recorded instance link and derives nothing. Int and the
-  backend both need this one fact, and the method keeps it in one place.
-- **Meaning of a target's `trace_modules`.** Every module a trace form in
-  that target's body covers: the module whose source holds the body, the
-  transitive closure of that module's finished reference edges, and
-  `primitives`. It is the whole set; the backend adds no module to it and
-  privileges none by name
-  ([Principle 19](principles/19-no-module-privileged-by-name.md)).
-  - A batch may pass a subset only where §5.1 admits one: a macro
-    checkpoint's view, and the prelude read as it stands.
-  - It is passed for every target, whether or not the body holds a form;
-    there is no "not computed" value. An empty set means a form that swaps
-    nothing, which only a test fixture passes.
-  - A set carries no order or repetition, and the backend emits groups in its
-    iteration order.
-- **Producer.** The binary, at its two production callers: the one JIT caller
-  in `src/worker.rs`, from the sets commit planning stored on the prepared
-  turn, and the object pass in `src/session_v4/nice_worker.rs`.
-  - The module that holds a target's body is the arm's `template_module()`,
-    and the batch's module where that is `None`.
-  - Both callers derive one set per distinct such module among the batch's
-    targets, with the one crate-private function over the enumerator that
-    the restore walk also reads, and pair each target with its set
-    ([int §7.6.4](../int/int.md#764-reference-edges-and-the-covered-trace-set-row-b10)).
-  - Both callers also derive the batch's own module's set when no target was
-    written there, and for a batch with no targets. No target carries that
-    set. It keeps §5.1's wait a property of the batch: a batch waits for the
-    unpublished members of its module's closure whatever its targets are, as
-    it did under row B10.
-  - Test callers pass the set their fixture means.
-- **Consumer.** The backend's discovery, for a form in a target's body:
-  - reads the table of each listed module whole;
-  - where `module_path` is not listed, reads from `module_path`'s table only
-    the entries whose `template_module()` is listed. These are the instances
-    §5.1 assigns to a covered module;
-  - refuses a listed module that has no table with a located codegen error,
-    not a skip. `module_path` with no table is refused the same way when it
-    is not listed: its table is where the covered instances are read, so a
-    skip would drop their frames without an error.
-
-  The backend does not ask which module holds the target's own body.
+- **Meaning of `trace_modules`.** Every module a form in that target's body
+  covers: the module whose source holds the body, the closure of its finished
+  reference edges, and `primitives`. It is the whole set. The backend adds no
+  module and privileges none by name.
+  - It is passed for every target, whether or not the body holds a form.
+  - A batch passes a subset only where §5.1 admits one.
+  - An empty set means a form that swaps nothing. Only a test fixture passes
+    one.
+- **Producer.** The binary's two production callers: the JIT caller in
+  `src/worker.rs` and the object pass in `src/session_v4/nice_worker.rs`.
+  The module that holds a target's body is the arm's
+  `CallableArm::template_module()`, and the batch's module where that is
+  `None`. Both callers derive each set with one crate-private function over
+  the enumerator that the restore walk also reads.
+- **Consumer.** The backend's discovery reads the table of each listed module
+  whole. Where the module being compiled is not listed, it reads from that
+  module's table only the instances whose `template_module()` is listed. A
+  listed module with no table is a located codegen error, not a skip.
 - **What an object may reference.** A target's set is inside the closure of
-  the module being compiled, because that module demanded the instance and
-  so reaches the template's module by a reference edge. The object still
-  imports only GOTs that every image holding it defines (§5.1).
-- **Persistence.** No persisted shape, schema version or ABI changes. An
-  object holding a form in an instance changes content, and the cache's build
-  identity separates it from one built under the old rule
-  ([trace codegen §1.3](../backend/trace-codegen.md#13-which-modules-a-form-covers)).
-- **The three questions.**
-  - *Bounded context:* yes. Which module holds a form stays the binary's
-    reading of typecheck's recorded link; the backend gains no instance
-    concept beyond the two projections of the instance link, the template's
-    module here and its owner for the frame name; no dependency is added.
-  - *Simple API:* yes. One path: each target arrives with its set, and the
-    backend looks nothing up.
-  - *Strongly typed:* yes. A target without a set cannot be passed, which a
-    map keyed by module would allow. That a set lists the body's own module
-    is the producer's obligation, like the rest of its contents; every trace
-    cell that records a call in the form's own module fails if it does not.
+  the module being compiled, because that module demanded the instance and so
+  reaches the template's module. The first constraint of §5.1 holds.
 
-**Not chosen.**
+**Rejected, with the reason.**
 
-- *Whole-program coverage from a library-held form.* Each object would own
-  wrappers and descriptors for its own slotted functions and every image
-  would carry a registry a form swaps. It costs every object and every image
-  whether or not the program traces. Reopened if the user wants a library's
-  form to record its caller's functions.
-- *Moving the reference-edge enumeration into `cranelisp-types`.* A larger public
-  change that separates the null-import rule from the walk that owns it.
-- *A slice, `&[ModuleFullPath]`.* It can repeat a module and it carries the
-  enumerator's traversal order into the emitted object.
+- *Whole-program coverage from a library form.* It needs a registry of
+  wrappers in every object and image, a cost every program pays. The
+  2026-11-30 ruling against delegated tracing closes it.
 - *A map from module to set, with the backend finding each target's module.*
-  A missing key is expressible and is found only when a form compiles. Two
-  crates would each decide which module holds a body, and a disagreement
-  that still finds a key is a wrong trace with no error.
+  A missing key is expressible, and two crates would each decide which module
+  holds a body.
 - *One `compile_to_module` call per module of origin.* A batch is one unit:
-  its bodies call one another by function identifier, and each call defines
-  the module's GOT data symbol once.
-- *Instantiating a generic in its template's module.* That moves slot
-  ownership in typecheck (monomorphisation §3.7) and is a far larger change.
+  its bodies call one another by function identifier.
+- *Instantiating a generic in its template's module.* It moves slot ownership
+  in typecheck.
 
-## 6. Nested-trace guard
+## 6. Nested trace
 
-Same-thread re-entry (`(trace … (trace …))`, lexically or through a call) is a
-runtime error (spec §4.12.5); cross-thread concurrency is the §4.2 skip.
-Without the guard the inner form's swap took the same-thread multi-module
-branch, its `collect` released the role, and the outer form's bookkeeping was
-silently corrupted.
+**Ruled by the user: S126-Q4 (2026-11-30), and S124-Q18 kept (2026-12-01).
+In the uncommitted S126 Phase 5 working tree (2026-12-01), except the swap's
+`originals` parameter ([Not yet in source](#not-yet-in-source)).**
 
-**Placement.** The check is `crates/cranelisp-intrinsics/src/trace.rs::arbitrate_trace_role`,
-reached from `cranelisp_trace_swap_got` when the calling thread already owns
-the role. It must distinguish a legitimate second-group swap of the *same* form
-(all of a form's swaps precede its body) from a re-entrant form. Two
-intrinsics-owned signals do so; backend emits nothing for the guard:
+- The first form to activate is the **active trace** until it completes.
+- A form entered while a trace is active evaluates its body normally and
+  returns an **unrecorded** trace: a root named `::untraced::`, with no
+  parameters and no children, whose result is the display of the body's
+  value. This holds whether the form is nested lexically, reached through a
+  call, or entered on another thread.
+- The active trace's coverage alone decides what is recorded. Calls made in an
+  unrecorded form's body on the recording thread go through the active
+  trace's wrappers and appear in its tree.
+- A form entered inside an unrecorded form on the same thread is unrecorded
+  too, even after the active trace has completed (S124-Q18).
+- Nothing raises. Same-thread nesting and cross-thread concurrency are one
+  case.
 
-- `TRACE_BODY_RUNNING` (thread-local) is raised by the first
-  `cranelisp_trace_enter` after role acquire and cleared by
-  `cranelisp_collect_trace`. A same-thread swap while it is set is **dynamic**
-  re-entry.
-- `SWAPPED_GOT_BASES` (thread-local) records each base the active form has
-  swapped; `restore_got` removes it. A same-thread swap of a base already in
-  the set is **lexical** re-entry, which the flag alone misses because the
-  inner form's swap runs before any wrapper fires.
+**What the ruling needs.** The runtime must know where a form starts and
+which form a swap or a collect belongs to. It cannot infer either from swap
+calls: on the recording thread an inner form's first swap and the outer
+form's next one are the same call, and a form that swaps no slot makes no
+call before its collect.
 
-Either signal raises through the `runtime/panic` intrinsic with the message
-`nested trace is not supported: (trace ...) may not appear inside an
-actively-tracing (trace ...)`. A panic inside the bracket ends the process
-([bounded contexts](bounded-contexts.md) §4b invariant 13), so no later form
-runs and the guard needs no panic cleanup.
+**The mechanism ([row TR-2](interfaces.md#the-forms-start-row-tr-2)).** The
+backend emits one call at the start of every form. It returns the form's
+state, which the form's swaps and its collect take:
 
-**A form entered inside a form that did not record, on the same thread,
-raises no error and does not record either** (user ruling, 2026-11-22). The
-guard reads the role, which such a thread does not hold. Both forms return
-childless roots
-([trace runtime §7.4](../intrinsics/trace-runtime.md#74-residuals-asserted-with-named-falsifiers)).
-No cell reads it.
+```text
+form   = cranelisp_trace_begin()
+per group:            saved = cranelisp_trace_swap_got(form, got_base, n, slots, wrappers, originals)
+body
+per group, reversed:  cranelisp_trace_restore_got(got_base, saved)
+node   = collect(form, value, …)
+```
 
-**Backend obligations the guard relies on.** Backend never clears the flag,
-and emits `cranelisp_collect_trace` exactly once per form, as the form's last
-trace call (§3.3).
+- **Begin decides once.** If no trace is active and the thread has no
+  unrecorded form open, the form takes the role and the runtime pushes its
+  `::trace::` root. Otherwise the form is unrecorded.
+  The decision does not change for the life of the form.
+- **Swap and collect read the form's handle, not the thread.** An unrecorded
+  form's swaps install nothing and write no buffer (§3.3). Its collect builds the `::untraced::` root from the
+  value and touches neither the role nor the stack.
+- **Every form emits the same sequence.** The backend does not ask whether a
+  form records.
+- **Every form has a start**, so every root has an elapsed time.
+- **One per-thread fact**: that an unrecorded form is open. Begin reads it,
+  and an unrecorded form's begin and collect write it.
 
 ## 7. Strict evaluation within the trace extent
 
-**Status:** ruled by the user on 2026-11-16 and stated by spec §4.12.2 item 2;
-built at `3cdca9dc` (S124 packet row D8). ACT-1038 carries the two guards in
-`tests/trace.rs`; its closure is `qa`'s.
+Ruled by the user on 2026-11-16; spec §4.12.2 item 2; in source.
 
-**The fault.** Wrappers are installed in the process-wide GOT (§3.5), so a
-traced callee that sparks runs its calls through wrappers on worker threads.
-A wrapper formats its arguments before the runtime knows whether the calling
-thread records, and enter and exit are no-ops off the role thread (§4.2).
-Worker calls are therefore unrecorded and their formatted strings are never
-released ([BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics),
-the `cranelisp_trace_enter` and `cranelisp_trace_exit` convention rows).
+**The fault it prevents.** Wrappers are process-wide (§3.5), so a traced
+callee that sparks would run its calls through wrappers on worker threads,
+where enter and exit do nothing. Those calls would be missing from the tree,
+and the tree would depend on scheduling.
 
 **The contract.**
 
-1. **No spark is admitted inside a trace's dynamic extent.** From role acquire
-   to `cranelisp_collect_trace`, every evaluation reached from the body is
-   strict and sequential on the role thread, including code compiled outside
-   the form. The extent is dynamic, so the decision is the runtime's: emitted
-   code cannot know at compile time whether it will run under a trace. A
-   compile-time mark on the form's lexical body is not the mechanism; the
-   former `in_trace_body` flag is deleted.
+1. **No spark is admitted inside a trace's dynamic extent.** From the moment
+   the role is taken to the form's collect, every evaluation reached from the
+   body is strict and sequential on the role thread, including code compiled
+   outside the form. The extent is dynamic, so the decision is the runtime's:
+   emitted code cannot know at compile time whether it runs under a trace.
 2. **No wrapper allocates before it has a consumer.** A wrapper that will not
-   record formats nothing. With rule 1 no wrapper runs off the role thread
-   during a trace, but the rule stands alone: it is what makes a wrapper
-   reached by any other route leak-free.
+   record formats nothing. This is what makes a wrapper reached on any other
+   thread leak-free.
 3. **The recorded tree is a function of the program**, not of scheduling. A
-   trace does not show how the program parallelises and its timings are
-   sequential. Recording worker frames was rejected for now: it needs a
-   cross-thread merge in the trace runtime and makes the tree depend on
-   scheduling. It is revisited when a need arises.
-4. **Cross-thread trace forms are unchanged.** A second thread that evaluates
-   its own `(trace …)` concurrently still takes the §4.2 skip (spec §4.12.6).
+   trace does not show how the program parallelises, and its timings are
+   sequential. Recording worker frames needs a cross-thread merge and makes
+   the tree depend on scheduling; it is revisited when a need arises.
+4. **Other threads keep their parallelism.** Rule 1 is decided per thread.
 
-**Ownership.** Both rules cross the backend/intrinsics seam: spark admission
-is an intrinsics gate (BC §4b in scope) reached from backend-emitted spark
-sites, and the wrapper's call sequence is backend-emitted (§3.3) against
-intrinsics-owned role state (§4.2). The two interior designs place each rule.
-The binary contributes nothing (§4.3).
-
-**Placement.** Both rules live in existing intrinsics and change no emitted
-call sequence. `design`(backend) proposed it
-([trace codegen §2](../backend/trace-codegen.md#2-the-trace-extent-and-the-wrappers-allocation))
-and `design`(intrinsics), which owns both bodies, confirms it
-([trace runtime](../intrinsics/trace-runtime.md)):
+**Placement.** Both rules live in existing intrinsics and add no emitted call.
 
 - Rule 1: `cranelisp_spark_budget_try_reserve`, the gate every lenient spark
-  passes, declines while the calling thread holds the trace role.
-- Rule 2: `cranelisp_trace_format` returns no string (`0`) on a thread that
-  does not record. `cranelisp_trace_enter` and `cranelisp_trace_exit` already
-  ignore their string arguments on such a thread.
+  passes, declines while the calling thread holds the role. With spark
+  statistics on, the decline is counted in its own `trace_declines` field.
+- Rule 2 holds by construction: a wrapper hands each value to the runtime
+  and never holds a formatted String, and the parameter and exit entries
+  render nothing on a thread that does not record.
 - The backend does not branch on recording state. That would need a query
-  export and a second reading of a fact intrinsics owns.
-- Rule 1 is decided per thread, not while any trace is active: evaluation on
-  other threads is outside the extent and keeps its parallelism.
-- **Residual (asserted, with a named falsifier).** An IVar created before the
-  trace began and forced inside it runs on whichever thread claims the cell.
-  If a worker claims it, its calls are unrecorded and the tree depends on
-  scheduling, against rule 3; nothing leaks. The falsifier of "nothing leaks" is the backend's
-  ([trace codegen §2](../backend/trace-codegen.md#2-the-trace-extent-and-the-wrappers-allocation)).
-  Closing the scheduling dependence is not scheduled.
+  entry and a second reading of a fact intrinsics owns.
 
-**Public surface (S124 packet row D8, built).**
-No signature changed and no export was added, so the baselines read +0. The
-documented contract of the two exports changed, which a baseline cannot show;
-the row carries it. Any changed or added export returns to the gate.
-The convention rows of BC §4b state it. With spark statistics on, a
-trace decline is counted in its own `trace_declines` field, so evidence can
-tell it from a budget or depth decline.
+Interiors: trace codegen §2 and
+[trace runtime](../intrinsics/trace-runtime.md). Evidence:
+`tests/trace.rs::trace_records_every_call_of_spark_admitted_callee` and
+`tests/trace.rs::traced_spark_admitted_callee_releases_every_formatted_string`.
 
-**Mode parity.** ACT-1039 records that a `--run` trace omits user functions
-that the REPL trace records. §2.5 already requires identical behaviour in every
-mode, so that is a defect against this contract. §5 states the rule it
-violates.
+**Residual (asserted, with a named falsifier).** An IVar created before the
+trace began and forced inside it runs on whichever thread claims the cell. If
+a worker claims it, its calls are unrecorded and the tree depends on
+scheduling, against rule 3. Nothing leaks; the falsifier of that claim is the
+backend's
+([trace codegen §2](../backend/trace-codegen.md#2-the-trace-extent-and-the-wrappers-allocation)).
+Closing the scheduling dependence is not scheduled.
 
+## 8. Change history
+
+Ordinary history is in Git. The rulings that shaped the mechanism:
+
+- **2026-06-04.** Root special form; runtime hosted in intrinsics; descriptors
+  baked at codegen; every symbol table swapped; every build mode including
+  `--link`. Decision 40's trace half is withdrawn
+  ([label index](decisions/README.md)).
+- **2026-11-16.** Strict evaluation within the extent (§7).
+- **2026-11-19 to 2026-11-22.** The covered-set rule and selection by slot
+  claim (§5, §5.1); the set per target (§5.1.1); the slot obligation (§3.5);
+  the root's result (§3.6); the unrecorded root's name and result (ACT-1110).
+- **2026-11-30.** S126-Q4 replaces the nested-trace error with the unrecorded
+  trace (§6). The library ruling states the form's purpose and removes the
+  rule that a library form must not record calls in a caller-passed function
+  (§2.3, §5.1).
+- **2026-12-01.** Row TR-2 approved in its handle form; S124-Q18 kept (§6).
+  Row TR-3 approved: the swap fills the site's `originals` buffer and emitted
+  code writes neither buffer (§3.3, §3.5).

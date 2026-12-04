@@ -4,9 +4,11 @@
 (§§1, 3–7) was settled by the user on 2026-06-06 and implemented S76–S77. The
 compiler test runner and the batch refusal of `discover-tests` were
 user-approved and implemented in S122 (`src/session_v4/test_runner/`). S123 W1
-made every runtime panic end its process: it removed `catch-runtime-error`, the
-thread-local error slot and the fork-join error ferry, and split the compiler
-runner into a supervisor and a test child (user rulings, 2026-11-15).
+removed `catch-runtime-error`, the thread-local error slot and the fork-join
+error ferry, made a runtime fault end its process, and split the compiler
+runner into a supervisor and a test child (user rulings, 2026-11-15). S126
+removed the language's panic category: a failing primitive returns its failure
+as a value (the robust-primitives ruling).
 Companion: [execution tracing](tracing.md). Interior of the runner:
 [`--test` and the shared test runner](../int/test-runner.md). Normative surface:
 `spec/appendix-a-builtins.md` §A.3, `spec/03-types.md` (`Pair`),
@@ -38,12 +40,13 @@ the stdlib's `stdlib/testing/runner.cl`.
 Separately, the compiler owns **one test runner**. `/run-tests`,
 `/run-all-tests` and `--test` are argument adapters to it
 (`repl/spec/16-test-discovery.md` §16.2). It does not use the primitive or any
-library code, and it is the only place a panicking test is isolated.
+library code, and it is the only place a test that ends its process is isolated.
 
-**A panic ends the process that raised it** (`spec/12-runtime.md` §12.7.2;
-[bounded contexts](bounded-contexts.md) §4b invariant 13). No language
-construct catches one; a program avoids a panic with a checked operation that
-returns `Option`, such as `checked-quot`.
+**The language has no runtime-panic mechanism** (`spec/12-runtime.md` §12.7.2): a
+failing operation such as `div-i64` returns `None` (spec S125-Q12). A fault,
+stack exhaustion or a trap still ends the process running the test
+([bounded contexts](bounded-contexts.md) §4b invariants 13 and 14), and no
+language construct catches one.
 
 ## 2. Settled rulings
 
@@ -60,10 +63,11 @@ contributor would otherwise be tempted to undo it.
 - **`run-test` — subsumed.** Running a test is invoking a discovered callable.
   No separate invoke-by-name primitive.
 - **No protected call** (S123). `catch-runtime-error` existed only because a
-  panic used to return to its caller. Panics now end the process, so the
+  runtime failure used to return to its caller. A failing operation now returns
+  its failure as a value and a runtime fault ends the process, so the
   combinator has no outcome to report and is removed. Reintroducing a catch
-  needs unwind tables for JIT frames and reopens the S123 panic ruling, which
-  needs the user.
+  needs unwind tables for JIT frames and reopens the S123 termination ruling,
+  which needs the user.
 - **Scope — an empty vector means the session's current module.** All-modules running is the
   `/run-all-tests` case or an explicit module list.
 - **One extern taking `(Vec String)`.** Calls pass the vector:
@@ -114,15 +118,16 @@ import chain, and option-controlled failure diagnostics.
   CLI writes the report to stdout, writes warnings to stderr and exits with the
   report's status; the REPL displays both and continues. A mode-specific
   message, report or failure policy is a defect.
-- **One child, restarted after a panic** (user ruling). The supervisor runs in
-  the client's process and never compiles or runs a test. A child of the same
-  binary compiles the selection and runs the tests, streaming one record per
-  test. A panicking test ends the child; the supervisor reports that test as
-  `PANIC: <message>` and restarts the child after it
+- **One child, restarted after a test that ends it** (user ruling). The
+  supervisor runs in the client's process and never compiles or runs a test. A
+  child of the same binary compiles the selection and runs the tests, streaming
+  one record per test. When a test ends the child, the supervisor reports that
+  test failed and restarts the child after it
   ([test runner §6.5](../int/test-runner.md#65-the-test-child)).
-- **The supervisor classifies an ending by the terminator's published
-  constants**, the report prefix and the exit status, so the producer and the
-  consumer share one copy.
+- **The supervisor classifies an ending by its exit status or signal and the
+  child's final stderr line**; no intrinsics item names a report or a status
+  for it, and no language-level outcome is classified (`repl/spec/16-test-discovery.md`
+  §16.2).
 - **Selection is the only input that varies.** `/run-tests` selects the current
   or named module and `/run-all-tests` every loaded module that is not a
   library module ([test runner §4.1](../int/test-runner.md#41-classifier)). `--test`
@@ -187,7 +192,7 @@ import chain, and option-controlled failure diagnostics.
   (if (= (+ 1 2) 3) None (Some "addition broke")))
 
 (defn test-quot-by-zero []
-  (match (checked-quot 1 0)
+  (match (div-i64 1 0)
     [None     None
      (Some _) (Some "expected no quotient")]))
 ```
@@ -206,8 +211,9 @@ user> /run-tests
 the loaded project modules; `cranelisp --test` runs the entry module's import
 chain and prints the same report (`repl/spec/16-test-discovery.md` §16.2).
 A `test-` function excluded for its type produces one warning, shown before the
-report. A test that panics is reported as `PANIC: <message>`, and the tests
-after it still run.
+report. A test that ends its process is reported as `FAILED: <reason>`, the
+reason naming the exit and the child's final stderr line, and the tests after
+it still run.
 
 ### 4.3 The in-language runner over discovered pairs
 
@@ -221,18 +227,18 @@ rests on:
   exists.
 - Each callable is late-bound, so a `discover-tests` call evaluated after a new
   `test-*` is defined includes it.
-- **No panic isolation** (user ruling). The in-language runner runs every test
-  in the calling process, so a panicking test ends that process and the tests
-  after it do not run (`spec/12-runtime.md` §12.7.4). Isolation is the compiler
+- **No process isolation** (user ruling). The in-language runner runs every
+  test in the calling process, so a test that ends that process stops the tests
+  after it. Isolation is the compiler
   runner's supervisor ([§2](#explicit-test-harness--the-compiler-runner)). The runner needs no process-launching capability,
   and the binary adds no host extern for it.
 
-### 4.4 Avoiding panics in tests
+### 4.4 Observing failure in tests
 
-A test that must observe a failure case uses a checked operation that returns
-`Option`, as `test-quot-by-zero` does (`spec/12-runtime.md` §12.7.3). A test
-that panics is a failing test: the compiler runner reports it and moves on,
-while the in-language runner stops.
+A test that must observe a failure case uses the operation's result, as
+`test-quot-by-zero` does with `div-i64`'s `None` (`spec/12-runtime.md`
+§12.7.2.1). A test that ends its process is a failing test: the compiler runner
+reports it and moves on, while the in-language runner stops.
 
 ### 4.5 What `--run`, `--link` and `--test` users see
 
@@ -387,7 +393,7 @@ sequenceDiagram
         W->>T: GOT-slot-indirect call (current body)
         T-->>W: (Option String)
         W-->>SRC: (Option String)
-        Note over T: a panic in T ends the process here
+        Note over T: a fault in T ends the process here
     end
 ```
 

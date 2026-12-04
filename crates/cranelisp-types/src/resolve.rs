@@ -409,7 +409,11 @@ pub struct Resolved<C: CodeStore = ()> {
 ///    Only public exposures participate across a module boundary, and the
 ///    returned identity is the candidate's canonical terminal. A missing target
 ///    module yields [`ResolveError::QualifiedModuleUnknown`] (the orchestrator
-///    promotes this to a load-and-retry gap).
+///    promotes this to a load-and-retry gap). A qualifier that names the
+///    current module names only what that module defines or exports (§8.6.5
+///    rule 1): the candidates whose terminal home is that module, else its
+///    public exposures, else not found. An import alone does not define the
+///    qualified name, and the current module never yields a load gap.
 /// 2. Otherwise it is an **unqualified short name**: union every candidate in
 ///    `first_hop` with every public candidate exposed by the implicit prelude.
 ///    Candidates naming the same canonical terminal are deduplicated.
@@ -552,6 +556,21 @@ where
     })
 }
 
+/// Resolve `module_part/symbol_part` after module-alias substitution.
+///
+/// Own-module rule (§8.6.5 rule 1, §8.6.1): when the qualifier names
+/// `current_module`, the staged-plus-live candidate set is read once and
+/// answered in order:
+///
+/// 1. the candidates whose terminal home is `current_module`, selected by home
+///    rather than by storage key so an exposure such as `Some` → `Option.Some`
+///    still resolves;
+/// 2. otherwise the [`Visibility::Public`] exposures (exports), whose terminals
+///    live elsewhere;
+/// 3. otherwise a not-found miss, never [`ResolveError::QualifiedModuleUnknown`].
+///
+/// A private exposure (an import) never answers the qualified spelling; the
+/// bare name still reaches it.
 fn resolve_qualified_candidates<C, L>(
     symbol_tables: &SymbolTables<C, L>,
     module_aliases: &ModuleAliases,
@@ -567,14 +586,33 @@ where
 {
     let module = substitute_module_alias(module_aliases, current_module, module_part);
     if module == *current_module {
-        return resolve_unqualified_candidates(
-            symbol_tables,
-            first_hop,
-            &module,
-            symbol_part,
-            false,
-            span,
+        let (own_home, exposures): (Vec<_>, Vec<_>) = first_hop
+            .name_candidates(&Symbol::from(symbol_part))
+            .into_iter()
+            .partition(|candidate| candidate.source.module == *current_module);
+        let resolve_all = |candidates: Vec<NameCandidate>| -> Vec<Resolved<C>> {
+            candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    resolve_candidate(symbol_tables, first_hop, current_module, candidate, None)
+                })
+                .collect()
+        };
+        let own_home = resolve_all(own_home);
+        if !own_home.is_empty() {
+            return Ok(own_home);
+        }
+        let exports = resolve_all(
+            exposures
+                .into_iter()
+                .filter(|candidate| candidate.visibility == Visibility::Public)
+                .collect(),
         );
+        return if exports.is_empty() {
+            Err(not_found(symbol_part, current_module, span))
+        } else {
+            Ok(exports)
+        };
     }
 
     let table = symbol_tables

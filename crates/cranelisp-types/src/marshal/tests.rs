@@ -1,4 +1,4 @@
-//! Drift-guard for the shared Sexp/SList marshal tag constants (FIXME 0498).
+//! Drift-guard for the shared Sexp/SList marshal tag constants.
 //!
 //! `marshal.rs` is a cross-crate constant table its rustdoc *claims* must stay
 //! byte-synced with `cranelisp-primitives/src/marshal.rs` and with the
@@ -17,19 +17,18 @@
 //! - The **types ↔ typecheck `register_macros_module` ctor-order** edge cannot
 //!   be asserted from here without inverting the dependency DAG
 //!   (`cranelisp-types` depends on nothing in-workspace). That half is owned by
-//!   a typecheck-side unit assertion or a macro-round-trip e2e — noted as
-//!   0498 residue.
+//!   a typecheck-side unit assertion or a macro-round-trip e2e.
 
 use super::*;
 
-// spec: design/arch/fixmes/0498 — marshal tag values are pinned, not just commented
+// spec: design/arch/interfaces.md §Reader Output — marshal tag values are pinned, not just commented
 #[test]
 fn slist_tag_values_are_pinned() {
     assert_eq!(TAG_SNIL, 0);
     assert_eq!(TAG_SCONS, 1);
 }
 
-// spec: design/arch/fixmes/0498 — Sexp tag values are pinned, not just commented
+// spec: design/arch/interfaces.md §Reader Output — Sexp tag values are pinned, not just commented
 #[test]
 fn sexp_tag_values_are_pinned() {
     assert_eq!(TAG_SEXP_INT, 0);
@@ -42,7 +41,7 @@ fn sexp_tag_values_are_pinned() {
     assert_eq!(TAG_SEXP_ANNOTATED, 7);
 }
 
-// spec: design/arch/fixmes/0498 — SList tags are a dense 0-indexed sequence
+// spec: design/arch/interfaces.md §Reader Output — SList tags are a dense 0-indexed sequence
 #[test]
 fn slist_tags_are_dense_and_distinct() {
     let mut tags = [TAG_SNIL, TAG_SCONS];
@@ -56,7 +55,7 @@ fn slist_tags_are_dense_and_distinct() {
     }
 }
 
-// spec: design/arch/fixmes/0498 — Sexp tags are a dense 0-indexed sequence
+// spec: design/arch/interfaces.md §Reader Output — Sexp tags are a dense 0-indexed sequence
 #[test]
 fn sexp_tags_are_dense_and_distinct() {
     let mut tags = [
@@ -79,7 +78,7 @@ fn sexp_tags_are_dense_and_distinct() {
     }
 }
 
-// spec: design/arch/fixmes/0498 — the two ADTs' tag spaces are independent
+// spec: design/arch/interfaces.md §Reader Output — the two ADTs' tag spaces are independent
 // (each is 0-indexed in its own value; SNil and SexpInt share tag 0 legitimately
 // because they are distinguished by static type, not by a shared tag space).
 #[test]

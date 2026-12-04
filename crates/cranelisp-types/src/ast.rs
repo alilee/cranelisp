@@ -262,9 +262,10 @@ pub enum Expr {
         inferred_type: Option<Box<Type>>,
     },
 
-    // --- Defined, deferred to Ring 4 ---
+    /// `(trace expr)`: `body` evaluated under tracing (spec §4.12.1). The
+    /// modules the form covers reach codegen as the compile target's
+    /// `trace_modules`, not on this node.
     Trace {
-        modules: Vec<Symbol>,
         body: Box<Expr>,
         span: Span,
         #[serde(default)]

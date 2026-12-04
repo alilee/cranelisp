@@ -201,7 +201,7 @@ How to get from the current state to the architecture described in `pipeline-v3.
 **Changes**:
 - Replace `main.rs` with the structure from `pipeline-v3.md` §2.2.
 - CLI parsing handles: positional entry module, `--run`, `--link`, `--release`, `--lib_search`, `--no-color`.
-- Entry module defaults to `cwd/user.cl` when omitted.
+- Entry module defaults to `<cwd>/user.cl` when omitted.
 - Settings from `cranelisp.toml` (if present).
 - Delete `main_new.rs` scratch file.
 
@@ -267,7 +267,7 @@ Steps 1-10 and 14 are complete (Sprints 29-38). Steps 11-13 (concurrency) planne
 Step 15 as written ("New main.rs") is substantially delivered by Step 6 (Sprint 33). The current `main.rs` (306 lines) is clean, well-structured, and uses `compile_unit` exclusively. What remains from the Step 15 spec:
 
 - **Positional entry module**: Not implemented. `--run <file>` is required; bare `cranelisp file.cl` does not work. Low priority — the `--run` flag is clear and unambiguous.
-- **Entry module defaults to `cwd/user.cl`**: Not implemented. The REPL starts when no file is given. Could be useful but is not blocking.
+- **Entry module defaults to `<cwd>/user.cl`**: Not implemented. The REPL starts when no file is given. Could be useful but is not blocking.
 - **`--release` flag**: Not relevant until Phase H (Tier 2 backend).
 - **`--lib_search` flag**: Not implemented. `CRANELISP_LIB` env var and `assemble_lib_dirs` serve this role already.
 - **`cranelisp.toml` settings**: Not implemented. No user demand yet. Premature to add a config file format before the language is stable.

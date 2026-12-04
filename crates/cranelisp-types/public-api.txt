@@ -181,7 +181,6 @@ pub cranelisp_types::Expr::StringLit::value: alloc::string::String
 pub cranelisp_types::Expr::Trace
 pub cranelisp_types::Expr::Trace::body: alloc::boxed::Box<cranelisp_types::Expr>
 pub cranelisp_types::Expr::Trace::inferred_type: core::option::Option<alloc::boxed::Box<cranelisp_types::Type>>
-pub cranelisp_types::Expr::Trace::modules: alloc::vec::Vec<cranelisp_types::Symbol>
 pub cranelisp_types::Expr::Trace::span: cranelisp_types::Span
 pub cranelisp_types::Expr::Var
 pub cranelisp_types::Expr::Var::inferred_type: core::option::Option<alloc::boxed::Box<cranelisp_types::Type>>
@@ -367,7 +366,6 @@ pub cranelisp_types::MonoExpr::StringLit::unique_static: core::option::Option<bo
 pub cranelisp_types::MonoExpr::StringLit::value: alloc::string::String
 pub cranelisp_types::MonoExpr::Trace
 pub cranelisp_types::MonoExpr::Trace::body: alloc::boxed::Box<cranelisp_types::MonoExpr>
-pub cranelisp_types::MonoExpr::Trace::modules: alloc::vec::Vec<cranelisp_types::Symbol>
 pub cranelisp_types::MonoExpr::Trace::span: cranelisp_types::Span
 pub cranelisp_types::MonoExpr::Trace::ty: cranelisp_types::ConcreteType
 pub cranelisp_types::MonoExpr::Var
@@ -1162,6 +1160,7 @@ pub fn cranelisp_types::SymbolTable<C, L>::public_symbols(&self) -> impl core::i
 pub fn cranelisp_types::SymbolTable<C, L>::publish_body_ownership(&mut self, &cranelisp_types::CallableTarget, cranelisp_types::ModeSummary, cranelisp_types::MonoDefnVariant) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::publish_compiled_owner(&mut self, &cranelisp_types::CallableTarget, C) -> core::result::Result<core::option::Option<C>, cranelisp_types::CompiledOwnerRejection<C>>
 pub fn cranelisp_types::SymbolTable<C, L>::record_lookup_dependency(&mut self, cranelisp_types::ModuleFullPath)
+pub fn cranelisp_types::SymbolTable<C, L>::record_written_origin(&mut self, cranelisp_types::Symbol, cranelisp_types::Span)
 pub fn cranelisp_types::SymbolTable<C, L>::remove_non_callable(&mut self, &cranelisp_types::Symbol) -> core::result::Result<core::option::Option<cranelisp_types::Binding<C>>, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::replace_callees(&mut self, &cranelisp_types::Symbol, alloc::vec::Vec<cranelisp_types::FQSymbol>) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::replace_unpublished_synthesized_concrete(&mut self, cranelisp_types::Symbol, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, cranelisp_types::CallableOrigin, cranelisp_types::SynthSpec, cranelisp_types::MonoDefnVariant, cranelisp_types::Visibility) -> core::result::Result<cranelisp_types::CallableSlot, cranelisp_types::LifecycleError>
@@ -1180,6 +1179,7 @@ pub fn cranelisp_types::SymbolTable<C, L>::update_declared_scheme(&mut self, &cr
 pub fn cranelisp_types::SymbolTable<C, L>::upsert_written_trait_impl(&mut self, cranelisp_types::WrittenTraitImpl) -> core::result::Result<(), cranelisp_types::CranelispError>
 pub fn cranelisp_types::SymbolTable<C, L>::validate_lifecycle(&self) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::validate_name_candidates(&self, &cranelisp_types::SymbolTables<C, L>) -> core::result::Result<(), cranelisp_types::LifecycleError>
+pub fn cranelisp_types::SymbolTable<C, L>::written_origin(&self, &cranelisp_types::Symbol) -> core::option::Option<cranelisp_types::Span>
 impl<C: cranelisp_types::CodeStore> cranelisp_types::SymbolTable<C, ()>
 pub fn cranelisp_types::SymbolTable<C, ()>::publish_compiled_staged(&mut self, cranelisp_types::SymbolTable<C, ()>, &[cranelisp_types::StagedPublicationDecision], std::collections::hash::map::HashMap<cranelisp_types::CallableTarget, C>) -> core::result::Result<alloc::vec::Vec<cranelisp_types::PublicationRecord<C>>, cranelisp_types::CompiledPublicationRejection<C>>
 pub fn cranelisp_types::SymbolTable<C, ()>::publish_staged(&mut self, cranelisp_types::SymbolTable<C, ()>, &[cranelisp_types::StagedPublicationDecision]) -> core::result::Result<alloc::vec::Vec<cranelisp_types::PublicationRecord<C>>, cranelisp_types::LifecycleError>

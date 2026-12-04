@@ -210,11 +210,10 @@ are recorded in [backend design §2](../backend/backend.md#2-the-reading-discipl
 
 ### 1.4 Backend-synthesized names
 
-- `compile_operator_as_value` (`crates/cranelisp-backend/src/compiler/literals.rs`)
-  maps an operator to its `primitives` implementation
-  (`operator_primitive_name`) — a fixed compile-time mapping into a static
-  home — and performs a direct `got_entry_at` fetch with a hard miss. No
-  carrier is needed and no resolver is involved.
+- An operator spelling in value position synthesizes no name: it takes the
+  keyed function-as-value path of any other name
+  (`crates/cranelisp-backend/src/compiler/literals.rs`). No spelling-to-primitive
+  map exists ([backend §7.5](../backend/backend.md#75-the-operator-spelling-map-goes)).
 - `crates/cranelisp-backend/src/compiler/resolution.rs` retains only name
   *composition*: `got_data_symbol_name` (a forward to the types-owned mint),
   `inner_fn_discriminator_for` and the closure/curry glue names. Composition

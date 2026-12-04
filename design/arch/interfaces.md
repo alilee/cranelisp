@@ -786,11 +786,20 @@ single-constructor value classifies as a heap value. The binary's display walk
 ## Approved changes not yet in source (S124)
 
 The public-API batch record ([discipline](AGENTS.md#public-api-discipline)). A row is a
-decided change that no phase checkpoint has reported yet, or an escalated one with the
-decision it waits on. The S124 checkpoints reported every other row and removed it. The
-S125 integrated gate reported rows IO-T and D-1 against the regenerated baselines (types −2
-and one line changed, every other baseline +0), and they are removed; row TR-1 stays,
-approved and deferred by the user. A reported row's contract is the source rustdoc and its baseline line. The S123 and S124
+decided change that no phase checkpoint has reported yet, an escalated one with the
+decision it waits on, or a reported row awaiting the user's confirmation of the report.
+A reported row's contract is the source rustdoc and its baseline line. At the
+[S126 Phase 5 checkpoint](#s126-phase-5-checkpoint-2026-12-03) the baselines were
+regenerated and every S126 row was reported against them: B18, TR-1, TR-2, TR-3, SL-1,
+the String read edge, SP-1, SD-1, PR-1, RP-1, DQ-1 as amended, DQ-2, PN-1, TM-1 and WO-1,
+with the withdrawn row TG-1. Each leaves the record once the user confirms the report.
+The gap-module row is not built and stays. Row PF-1 was decided
+after that regeneration and amended at review. It was reported at the same checkpoint
+against the backend baseline regenerated from the amended build. Two built rows wait for
+the next checkpoint's report: the ADT layout edge, built in S126 Phase 5 Wave 3, and row
+PF-2, decided and built in S126 Phase 6b. The backend baseline was regenerated for PF-2
+on 2026-12-03; the diff is in [the row's section](#disassembly-by-artifact-row-pf-2). How each S126 row was
+decided is in its own section and in Git. The S123 and S124
 approval packets and architecture reviews were retired at the S124 close. They are in
 Git at commit `d4e930a7`, in the `sprints` directory. A design
 that needs a public change outside these rows stops and returns to `arch`.
@@ -798,10 +807,77 @@ that needs a public change outside these rows stops and returns to `arch`.
 | Row | Change | Owning surface | Other surfaces that change | Baseline | Decided | Contract |
 |---|---|---|---|---|---|---|
 | Gap module | `ResolutionGap::SymbolTypechecked` names the module resolution probed: the written qualifier after one alias substitution. No item changes | types (meaning); typecheck (producer) | the binary stops reading the module as a written qualifier | +0 | `arch`, 2026-11-19; not scheduled (ACT-1082) | [resolution gaps](#resolution-gaps) |
-| ADT layout edge | `crates/cranelisp-primitives/src/marshal.rs` reads the ADT tag and field offsets from `cranelisp_intrinsics::alloc::HeapAdt` in place of its own constants. A new consumer edge; no item changes | intrinsics (producer) | primitives | +0 | the user, 2026-11-17, as part of S124 packet row R10-9; the rest of that row is in source; not scheduled (ACT-1114) | [BC §4b invariant 2](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) |
-| B18 | The two trace entries that take a value with its descriptor become one entry per representation: `cranelisp_collect_trace` and `cranelisp_trace_format` are each replaced by `_int`, `_float`, `_bool` and `_described` entries, and the backend emits the one the value's static type selects | intrinsics (the entries, the catalog rows) | backend selects the entry and bumps `CACHE_SCHEMA_VERSION`; no backend public item changes | intrinsics −3, +12; every other baseline +0 | **Escalated to the user, 2026-11-22. Carried by the user as ACT-1111; the shape and its bounded-contexts sentence are not approved.** S125 Phase 2: `arch` recommends it stay carried; no S125 row depends on it | [typed trace value entries](#typed-trace-value-entries-row-b18) |
-| TR-1 | `DescriptorKind::Io` added; a trace renders a nested `IO` value as `#io` and a function value as `#closure` | intrinsics | backend bakes `Io` for an `IO` type; `CACHE_SCHEMA_VERSION` +1 | intrinsics +2; every other baseline +0 | `arch`, 2026-11-26; deferred by the user the same day until the built-ins and primitives are the focus module | [display markers in a trace](#display-markers-in-a-trace-row-tr-1) |
-| TG-1 | Intrinsics would publish its trap guard for the binary's macro-clause call. No item changes now | intrinsics | binary | +0 | `arch`, 2026-11-28: approved, then **withdrawn the same day.** The binary installs no trap handler, so the item has no consumer. It reopens only if the user rules that a trap in a macro clause ends the process with a report | [one trap guard](#one-trap-guard-row-tg-1) |
+| ADT layout edge | Primitives reads the ADT size, tag offset and field offsets from `cranelisp_intrinsics::alloc::HeapAdt` in place of its own constants, in its one ADT node module (`crates/cranelisp-primitives/src/adt.rs`), which marshalling and `int.rs::option_int` use. A new consumer edge; no item changes | intrinsics (producer) | primitives | +0 | the user, 2026-11-17, as part of S124 packet row R10-9; the rest of that row is in source. **Built** in S126 Phase 5 Wave 3: `adt.rs` reads `HeapAdt::payload_size` and `HeapAdt::TAG_OFFSET`. Baseline +0: primitives and intrinsics unchanged at the Phase 5 and Phase 6b regenerations. Waits for the next checkpoint's report | [BC §4b invariant 2](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) |
+| B18 | **The typed intrinsics batch** (ACT-1111 parts 1 to 3, the Vec entries, most of part 4, and the unanchored borrows). Every emitted-call entry outside allocation and teardown states its parameters' meanings; the catalog states each one's register class; no public function returns a `'static` borrow of a runtime value | intrinsics | backend reads the catalog's classes and selects entries by static type; primitives and the binary take the typed Rust-path functions and delete their wrappers; `CACHE_SCHEMA_VERSION` +1 | intrinsics: 12 lines removed, 29 added, 20 changed; every other baseline +0 | Drafted by `arch`, 2026-11-29. **Approved by the user, 2026-11-29: "approve b18 as drafted"**, bounded-contexts changes included; separate entries kept over a single entry with an enum parameter. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics as expected, with rows TR-1, TR-2, TR-3, SL-1, PN-1 and SD-1 | [the typed intrinsics batch](#the-typed-intrinsics-batch-row-b18) |
+| String read edge | `crates/cranelisp-primitives/src/string.rs` reads a String through `heap_string::read_string_as_str` as row B18 anchors it, and stops reading `HeapString::LEN_OFFSET` and `DATA_OFFSET`. A removed consumer edge; no item changes in this row, and row SL-1 narrows what it leaves unread | intrinsics (producer) | primitives deletes its three local readers | +0 | `arch`, 2026-12-01: approved. Not covered by row B18 as the user approved it. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: primitives +0 | [the String read edge](#the-string-read-edge) |
+| SL-1 | The String layout leaves the public surface: `heap_string::HeapString`, its fields `header` and `len`, `LEN_OFFSET`, `DATA_OFFSET` and `payload_size` become `pub(crate)`. Items removed; no layout change | intrinsics | none: after the String read edge no other crate names them | intrinsics −7, counted after row B18; every other baseline +0 | `arch`, 2026-12-01: approved. Built after `dev`(primitives)'s step of row B18's cascade. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics −7 | [the String layout made private](#the-string-layout-made-private-row-sl-1) |
+| TR-1 | `DescriptorKind::Io` added; a trace renders a nested `IO` value as `#io` and a function value as `#closure` | intrinsics | backend bakes `Io` for an `IO` type; `CACHE_SCHEMA_VERSION` +1 | intrinsics +2; every other baseline +0 | `arch`, 2026-11-26; deferred by the user the same day until the built-ins and primitives are the focus module; scheduled for S126 at its Phase 1 (2026-11-28). In source, S126 Phase 5 Wave 1, on the bump rows B18, TR-2 and TR-3 share. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics +2 | [display markers in a trace](#display-markers-in-a-trace-row-tr-1) |
+| TR-2 | A trace form's start: `cranelisp_trace_begin() -> TraceForm` added, and the swap entry and the four collect entries of row B18 take the form. A form entered while a trace is active returns an unrecorded `::untraced::` root and raises nothing | intrinsics | backend emits the begin call first in every form and passes its result; `CACHE_SCHEMA_VERSION` +1 | intrinsics, counted after row B18: 2 added, 5 changed; every other baseline +0 | Drafted by `arch`, 2026-12-01, for user ruling S126-Q4 (2026-11-30). **Approved by the user, 2026-12-01: "approve TR-2 handle version, keep S124-Q18"**, with its amendment of five row B18 entries and its bounded-contexts changes. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics +2, and the five entries carry the form | [the form's start](#the-forms-start-row-tr-2) |
+| TR-3 | The swap entry takes the site's `originals` buffer and, for a recording form only, fills it from the table it saves; it leaves an empty slot empty. Emitted code stops writing either buffer, and the `wrappers` buffer becomes read-only data. A signature change and a change of meaning of `cranelisp_trace_swap_got` | intrinsics | backend deletes the emitted load and stores and emits `wrappers` as relocated read-only data; the `CACHE_SCHEMA_VERSION` bump of rows B18 and TR-2 serves it in the same change-set | intrinsics, counted after row TR-2: +0 (the swap line is already counted as changed); every other baseline +0 | Drafted by `arch`, 2026-12-01, on `design`(backend)'s return. **Approved by the user, 2026-12-01: "approve tr3"**, with its amendment of the swap entry approved in rows B18 and TR-2. Its load-path condition is disposed (`arch`, 2026-12-01): the cache-hit loader applies data relocations, no row change. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: the swap line carries `originals` | [the swap owns the site's buffers](#the-swap-owns-the-sites-buffers-row-tr-3) |
+| TG-1 | Intrinsics would publish its trap guard for the binary's macro-clause call. No item changes now | intrinsics | binary | +0 | `arch`, 2026-11-28: approved, then **withdrawn the same day.** The binary installs no trap handler, so the item has no consumer. **Closed by spec S125-Q12 (user, 2026-11-28):** a trap in a macro clause may end the process on its signal, so nothing reopens the row. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0 | [one trap guard](#one-trap-guard-row-tg-1) |
+| RP-1 | The schemes of `primitives/div-i64`, `primitives/vec-get` and `primitives/vec-set` change so that each reports its failure in its result type and raises nothing. A change of meaning; no Rust item changes | primitives (the declaration rows and their ownership facts) | backend lowers the new result; typecheck's fixture seed follows; the binary, stdlib, examples, exemplar, `user/`, demos and tests migrate | +0 | `arch`, 2026-11-28: approved in shape. The result types and names are the user's (S126-Q1 and Q2, 2026-11-29): names kept, each returns `Option`, and `checked-quot` is retired. In source, S126 Phase 5 Wave 3, with `CACHE_SCHEMA_VERSION` at 40. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0 | [robust primitive schemes](#robust-primitive-schemes-row-rp-1) |
+| PN-1 | `panic::runtime_panic` (export `runtime/panic`), its catalog row, `panic::PANIC_REPORT_PREFIX` and `panic::PANIC_EXIT_STATUS` are removed | intrinsics | backend deletes its raise module and bumps `CACHE_SCHEMA_VERSION`; primitives and the binary's test runner stop naming the items; `platforms/poll-pool` drops its import | intrinsics −3; every other baseline +0 | `arch`, 2026-11-28: approved, built last, once no raiser was left. In source, S126 Phase 5 Wave 4. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics −3 | [the panic entry removed](#the-panic-entry-removed-row-pn-1) |
+| SD-1 | The intrinsics trap handler reports stack exhaustion in one line and is installed before the first language frame in every process. One Rust-path function, `panic::install_trap_handlers()`, added for the compiler process. Allocation failure needs no item | intrinsics | the binary calls it first in `main`; the linked startup already calls the runtime first | intrinsics +1; every other baseline +0 | `arch`, 2026-11-28 (owner and constraints) and 2026-11-29 (the item): approved. In source, S126 Phase 5 Wave 2, with the binary's call. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics +1 | [the exhaustion diagnostic](#the-exhaustion-diagnostic-row-sd-1) |
+| SP-1 | Emitted code carries inline stack probes, in every mode. A change of meaning of `cranelisp_backend::build_isa`: every ISA it returns probes. No item changes | backend | the binary's three `build_isa` callers (`src/exe.rs`, `src/session_v4/nice_worker.rs`) take the probing ISA with no source change; `CACHE_SCHEMA_VERSION` +1 | every baseline +0 | **Decided by the user, 2026-12-01: "yes"**, on `arch`'s brief. In source, S126 Phase 5 Wave 1: `CACHE_SCHEMA_VERSION` 38, the rustdoc promise, and the bounded-contexts texts applied. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: backend +0; the `build_isa` lines are unchanged | [stack probes in emitted code](#stack-probes-in-emitted-code-row-sp-1) |
+| PR-1 | A force of a poll-shape leaf starts from the leaf's constructed state, and what a force writes is that force's alone. A change of meaning; `PollFn`, the state layout and `ABI_VERSION` do not change | intrinsics (the force) | platform authors' leaves need no source change; the backend is unchanged | +0 | `arch`, 2026-11-28: approved. In source, S126 Phase 5 Wave 2. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0 | [per-force poll-leaf state](#per-force-poll-leaf-state-row-pr-1) |
+| DQ-1 | `panic::cranelisp_run_program` returns only when no spark task is live in the process, and it must be entered from a host thread, never from a spark task or a `rayon` worker. **Amended 2026-12-02:** a second caller obligation, that no other host thread runs compiled code while the call runs. A change of meaning; signature, symbol and ABI unchanged | intrinsics (the driver and the spark task's life) | the binary's callers (`src/pipeline.rs`, `src/session_v4/lifecycle.rs`, the linked stub emitted by `src/exe.rs`, and the test runner's `run_one` by row DQ-2) add no wait of their own; the REPL and the test child meet the second obligation through row DQ-2 | +0 | `arch`, 2026-12-02: approved as proposed, on `design`(int)'s request and `design`(intrinsics)'s design. In source, S126 Phase 5 Wave 3, with its bounded-contexts texts applied (BC §4b scope, §6 "One program driver"). The amendment, by `arch` the same day on `design`(int)'s refutation, is in source as the driver's second caller obligation in `crates/cranelisp-intrinsics/src/panic.rs` and in bounded contexts. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0; the driver's line is unchanged | [the driver returns quiescent](#the-driver-returns-quiescent-row-dq-1) |
+| DQ-2 | The root crate's `scheduler::ExecutionReadiness` changes meaning: from "no cached-object load is in flight" to "no load is in flight that can still run compiled code". Its one constructor, `CompileScheduler::wait_cached_loads_settled`, is renamed `wait_execution_ready` with the same signature and waits for both; crate-private `ModulePool::is_in_flight` added. The test runner's `run_one` calls each test through `cranelisp_run_program(code, false)` | the binary (`src/scheduler.rs`) | the binary: `src/eval.rs` and the test runner's `run_tests` by the rename; `pipeline::execute_compiled_expr` and the runner's `prepare` already take the value, so neither can reach the driver without the wait | no baseline (root crate); no schema or ABI change | `arch`, 2026-12-02: approved in shape, then **the exact delta approved the same day** ([int §7.1](../int/int.md#71-cache-hit-flow-inside-register_module), *No load in flight*), with the conditions in [the row's section](#the-driver-returns-quiescent-row-dq-1). In source, S126 Phase 5 Wave 3; `qa` judged it adequate ([evidence delta §23](../../tests/plan/s126-evidence-delta.md)). **Reported at the S126 Phase 5 checkpoint (2026-12-03)** from the source diff: no baseline | [the driver returns quiescent](#the-driver-returns-quiescent-row-dq-1) |
+| TM-1 | `Expr::Trace.modules` and `MonoExpr::Trace.modules` removed: the field is always empty and no code reads it | types | frontend stops writing the empty list and its builder test stops reading it; the conversion in types stops copying it; the binary's `src/bind_chain_analysis.rs` rebuild and backend's trace codegen unit fixtures drop the field; `CACHE_SCHEMA_VERSION` +1 | types −2; every other baseline +0 | Proposed by `arch`, 2026-12-01; scheduled by `sprint` into S126 Phase 5 Wave 5. **Approved by `arch`, 2026-12-02**, after re-reading source the same day: each of the three answers is yes and no module's intent changes. In source, S126 Phase 5 Wave 5. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: types −2 | [the trace node's module list](#the-trace-nodes-module-list-row-tm-1) |
+| WO-1 | Each module's `SymbolTable` carries the written origin of every definition read from its file, and persists it. A private field and two methods, `record_written_origin` and `written_origin`, added; the binary's session-wide origin map is retired | types | backend steps `CACHE_SCHEMA_VERSION`; the binary records origins into the table and its two batch gates read them there | types +2; every other baseline +0 | `arch`, 2026-12-02: approved on T-1036 (`tests/spec_09_macros.rs::s125_1036_cached_written_location`). Not escalated: each answer is yes and no bounded-contexts statement changes. In source, S126 Phase 5 Wave 5, on the schema step it shares with row TM-1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: types +2 | [each definition's written origin](#each-definitions-written-origin-row-wo-1) |
+| PF-1 | `CompilationArtifacts` returns each compiled target's CLIF, code size and JIT address in `functions`, keyed by the `CallableTarget` passed, and loses its joined `clif_ir` and summed `code_size`. `FunctionArtifacts` becomes public with private fields and three read accessors (amended 2026-12-03). `produce_disasm` takes the target's `&FunctionArtifacts` in place of a size, and refuses unless the target's live slot holds that artifact's address | backend | the binary records each target's own artifacts (`src/worker.rs`, the one writer of [binary design §6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)) and passes the record's artifacts to `produce_disasm` (`src/repl/commands.rs`); no schema or ABI change | backend −2, +6, 1 changed; every other baseline +0 | `arch`, 2026-12-03: approved on condition 45 ([evidence delta §27.10](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)). Not escalated: each answer is yes and no bounded-contexts statement changes. Built as first approved in S126 Phase 5. **Amended by `arch`, 2026-12-03, on `review`'s blocking finding**: public fields let safe code pair one compile's address with another's size. Amended shape built in S126 Phase 5. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: backend −2/+6/1 changed | [per-function compile artifacts](#per-function-compile-artifacts-row-pf-1) |
+| PF-2 | `produce_disasm` disassembles the body its artifact was compiled for. Its `fq` parameter is removed: each `FunctionArtifacts` holds its own `CallableTarget` in a private field, and the slot check reads that target's own GOT slot, so an overload arm is read through the arm's slot. No item is added | backend | the binary's `/disasm` stops refusing an overload arm before the call (`src/repl/commands.rs::handle_disasm`); no schema or ABI change | backend: 1 changed (the `produce_disasm` line); every other baseline +0 | `arch`, 2026-12-03: approved on REPL §3.10 ("Introspection selection", user, 2026-12-03). Not escalated: each answer is yes and no bounded-contexts statement changes. **Built** in S126 Phase 6b. Backend baseline regenerated 2026-12-03 with cargo-public-api 0.52.0: 1 changed, the `produce_disasm` line, as expected; every other baseline +0. Waits for the next checkpoint's report | [disassembly by artifact](#disassembly-by-artifact-row-pf-2) |
+
+### S126 Phase 5 checkpoint (2026-12-03)
+
+Every baseline was regenerated from the working tree with cargo-public-api 0.52.0 and the
+[canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close). Two baselines
+moved: intrinsics −42/+54 and types −2/+2. Backend, frontend, typecheck, primitives,
+platform and exe-bundle moved +0. Every changed line lies in an approved row, and every
+row's expected effect is in the diff.
+
+| Row | Expected | Actual |
+|---|---|---|
+| B18 | intrinsics: 12 removed, 29 added, 20 changed | as listed in [the row's baseline](#consumers-schema-and-baseline); the four collect entries and the swap line appear in the shapes rows TR-2 and TR-3 gave them |
+| TR-1 | intrinsics +2 | `DescriptorKind::Io = 8` at `trace::` and `trace_format::` |
+| TR-2 | intrinsics +2, 5 changed | `TraceForm` and `cranelisp_trace_begin() -> TraceForm` added; the swap and the four collect entries take `TraceForm` first |
+| TR-3 | +0 beyond TR-2 | the swap line ends `*const *const u8, *mut *const u8) -> SavedGot` |
+| SL-1 | intrinsics −7 | `HeapString`, `header`, `len`, its `impl`, `DATA_OFFSET`, `LEN_OFFSET`, `payload_size` removed |
+| PN-1 | intrinsics −3 | `runtime_panic`, `PANIC_REPORT_PREFIX`, `PANIC_EXIT_STATUS` removed |
+| SD-1 | intrinsics +1 | `pub fn panic::install_trap_handlers()` |
+| TM-1 | types −2 | `Expr::Trace::modules` and `MonoExpr::Trace::modules` removed |
+| WO-1 | types +2 | `SymbolTable::record_written_origin(&mut self, Symbol, Span)` and `written_origin(&self, &Symbol) -> Option<Span>` |
+| String read edge, RP-1, PR-1, DQ-1, SP-1, TG-1 | +0 | +0; the `cranelisp_run_program` and `build_isa` lines are unchanged |
+| DQ-2 | no baseline | `src/scheduler.rs`: `wait_execution_ready` replaces `wait_cached_loads_settled`; `ModulePool::is_in_flight` is `pub(crate)` |
+
+- **Row PF-1, reported separately.** It was decided after this regeneration and
+  amended at review. Once the amended shape was built, every baseline was regenerated
+  again with the same tool and command. Backend moved −2/+6/1 changed, exactly the
+  lines the row names: `CompilationArtifacts::clif_ir` and `::code_size` removed;
+  `CompilationArtifacts::functions`, `pub struct cranelisp_backend::FunctionArtifacts`
+  with no field lines, one `impl cranelisp_backend::FunctionArtifacts` line and the
+  `clif_ir`, `code_size` and `jit_address` accessor lines added; the `produce_disasm`
+  line's second parameter is `&cranelisp_backend::FunctionArtifacts`. Every other
+  baseline was identical to its regeneration above. The amended row had first stated
+  +5. It named six lines, and the count was corrected to them.
+
+- **Count.** B18's −32/+49, with TR-1 +2, TR-2 +2, SL-1 −7, PN-1 −3 and SD-1 +1, gives
+  −42/+54, the intrinsics diff exactly.
+- **A rendering the baseline cannot show.** `vec_runtime::ElemFn` is
+  `extern "C" fn(i64) -> i64` in source and appears as `fn(i64) -> i64`: the generator
+  drops a function-pointer type's ABI. The source and its rustdoc are the contract.
+- **Changes the baselines cannot show.** `CACHE_SCHEMA_VERSION` went from 37 to 42 in
+  five steps: SP-1 (38); B18, TR-1, TR-2 and TR-3 (39); RP-1 (40); PN-1 (41); TM-1 and
+  WO-1 (42). The changes of meaning of SP-1, PR-1, DQ-1 and RP-1 are carried by rustdoc,
+  bounded contexts and the declaration rows.
+- **Bounded-contexts change for the user.** BC §4b invariant 13 is restated as "a fault
+  ends the process" (row PN-1). Beyond the row it states that a compiler defect detected
+  outside intrinsics ends the process without the terminator's report: the emitted match
+  fallthrough traps, and primitives' unknown-tag arm aborts.
+- **ACT-1111** is delivered by rows B18, TR-2 and TR-3: no intrinsics entry takes a value
+  with a run-time description of its own type, and the remainder of its part 4 is
+  carried by ACT-0959.
+
+### S124 checkpoints
 
 **Phase 5 checkpoints (2026-11-20).** Each used cargo-public-api 0.52.0 and the
 [canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close) of its format.
@@ -859,6 +935,771 @@ checkpoint.
 under `crates/*/src` or `src/` changed after the Phase 6b checkpoint. Two rows stay in
 the record: the gap-module row, not scheduled, and row B18, carried.
 
+### Per-function compile artifacts (row PF-1)
+
+**Approved by `arch`, 2026-12-03, and built in S126 Phase 5. Amended by `arch` the same
+day on `review`'s blocking finding, and built as amended. Reported at the
+[S126 Phase 5 checkpoint](#s126-phase-5-checkpoint-2026-12-03).**
+
+- **The amendment.** In the first-approved shape, `FunctionArtifacts`' fields were
+  public. `#[non_exhaustive]` stops a crate outside the backend from constructing one.
+  It does not stop that crate from mutating one that compilation returned. Safe code
+  could set a short function's `code_size` to a longer function's size and keep the
+  short function's address. The slot check would pass, and `produce_disasm` would read
+  past the function's end. The first shape's *strongly typed* answer was therefore
+  wrong: the address and size arrived as one value, but nothing held them together.
+  The amended shape makes the fields private and gives read accessors. Only the backend
+  constructs or changes an artifact, so every artifact a caller holds keeps the
+  address and size of the one compile that produced it. The change is confined to the
+  backend's surface. No consumer writes a field: `src/code_facts.rs` reads and clones
+  artifacts, and `src/repl/commands.rs` reads `code_size`.
+
+- **Need.** REPL §3.1 and §3.6 require `/clif`, `/info` and `/disasm` of a name to
+  describe the code that name runs. `compile_to_module` joins every compiled function's
+  CLIF and sums their sizes, so the binary records the whole compile against each member
+  (condition 45). `produce_disasm` then reads the summed size from one member's address,
+  past that function's end.
+- **The delta, in `crates/cranelisp-backend/src/lib.rs`.**
+
+  ```rust
+  #[non_exhaustive]
+  pub struct CompilationArtifacts {
+      pub functions: HashMap<CallableTarget, FunctionArtifacts>, // replaces clif_ir, code_size
+      pub compile_duration: Duration,                            // unchanged
+      pub drop_glues: HashMap<ConcreteType, DropGlueArtifact>,  // unchanged
+  }
+
+  #[derive(Debug, Clone)]
+  pub struct FunctionArtifacts {       // was pub(crate), code_size: u32
+      clif_ir: Option<String>,         // private: only the backend writes an artifact
+      code_size: usize,
+      jit_address: Option<usize>,
+  }
+
+  impl FunctionArtifacts {
+      pub fn clif_ir(&self) -> Option<&str>;      // Some exactly when the call captured CLIF
+      pub fn code_size(&self) -> usize;           // this function's native code alone
+      pub fn jit_address(&self) -> Option<usize>; // its finalized entry; Some exactly in JIT mode
+  }
+
+  pub fn produce_disasm<C, L>(
+      fq: &FQSymbol,
+      code: &FunctionArtifacts,        // was code_size: usize
+      symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+  ) -> Result<String, CompilationError>
+  ```
+
+- **Rustdoc promises.**
+  - On `Ok`, `functions` holds exactly one entry for each target passed, keyed by that
+    target. Drop glue is not a target and stays in `drop_glues`.
+  - `produce_disasm` reads `code_size` bytes from `jit_address` only when `fq`'s live
+    GOT slot holds `jit_address`. It refuses with `SymbolNotCompilable` when
+    `jit_address` is `None` or the slot holds other code. Its `# Safety` note rests on
+    that check. The variant's rustdoc is widened to "no installed code matches the
+    request". No new variant: the binary's one reader treats every refusal alike
+    ([Principle 02](principles/02-narrow-interfaces.md)).
+- **Producer and consumers.**
+  - Producer: `compile_to_module`, in both modes. The size and address are what
+    `compile_defn_in_module` and `write_finalized_got_slots` already read per function.
+  - The binary: `src/worker.rs` (`PreparedCompilation`, `record_compiled_artifacts`,
+    and step 7 of `inline_jit_codegen_for_names` while it exists) records each target's
+    own entry; `src/repl/commands.rs::handle_disasm` passes the record's artifacts.
+    The record's shape is `design`(int)'s. It is keyed by the owner, while a key here
+    may be an overload arm or a macro clause. As built, `produce_disasm` refuses those,
+    because it resolves only the slot under the owner's name; row PF-2 reads the
+    artifact's own target's slot instead.
+  - The backend's own tests that read the joined text move to per-target lookups. A
+    crate-private helper may join them; nothing joined goes on the public surface
+    ([Principle 05](principles/05-testability-is-structural.md)).
+- **Schema and ABI.** Neither artifact type is persisted and emitted code does not
+  change, so `CACHE_SCHEMA_VERSION` does not step.
+- **Expected baseline, backend.**
+  - Removed (2): `CompilationArtifacts::clif_ir` and `CompilationArtifacts::code_size`.
+  - Added (6), as amended: `CompilationArtifacts::functions`; the line
+    `pub struct cranelisp_backend::FunctionArtifacts` with no field lines; one
+    `impl cranelisp_backend::FunctionArtifacts` line; and the three accessor lines
+    `FunctionArtifacts::clif_ir(&self) -> core::option::Option<&str>`,
+    `::code_size(&self) -> usize` and
+    `::jit_address(&self) -> core::option::Option<usize>`. The first-approved shape
+    added five: `functions`, a `#[non_exhaustive]` struct line and three field lines.
+  - Changed (1): the `produce_disasm` line, whose second parameter becomes
+    `&cranelisp_backend::FunctionArtifacts`.
+  - Every other baseline +0. A field line, or an `impl` line other than the accessors'
+    one, is outside the row.
+  - `Clone` and `Debug` stay derived, and are omitted from the baseline. A clone copies
+    the pair together, so it cannot split it.
+- **The three questions.**
+  - *Bounded context:* yes. Per-function code facts are the backend's, already computed
+    and discarded. Introspection stays the binary's: the backend keys its byproducts by
+    its own input, as `cache::load_cached_object` already keys addresses by
+    `CallableTarget`, and never names the record
+    ([introspection ownership §5](d1-introspection-repl-only.md#5-public-boundary)). No
+    dependency is added. `produce_disasm`'s new parameter is data its tables do not hold:
+    no table persists a size.
+  - *Simple API:* yes. The joined forms are removed, not kept beside the per-function
+    forms ([Principle 07](principles/07-single-source-of-truth.md)). The binary records
+    what it is given, and does not split joined text or divide a sum.
+  - *Strongly typed:* yes. Each entry is keyed by its typed identity, not by position or
+    a generated label. Uncaptured CLIF is `None`, not an empty string. As amended,
+    address and size reach `produce_disasm` as one value that only the backend can
+    write ([Principle 20](principles/20-model-invariants-by-representation.md)). Safe
+    code outside the backend therefore cannot pair one compile's address with another's
+    size. Grade: structural, since an assignment to a field does not compile outside the
+    backend. Measured: a field made public again adds a field line to the backend
+    baseline, which the public-API guard (`tests/public_api_relocations.rs`, armed by
+    its detection-proof test) reports as drift. The first-approved answer claimed this
+    with public fields and was wrong: one value is not a held pair while its parts can
+    be assigned.
+- **The `/disasm` hazard: carry the address rather than derive the size.**
+  - *Derive the size from the installed code: not chosen.* The backend would keep a
+    size table in the JIT and in the cache `Linker`, and reach it from an entry through
+    the sealed `CodeStore` contract in types. That is a larger change for the same
+    guarantee.
+  - *Chosen:* the record holds the address with the size, and the read happens only
+    while the slot holds that address. A stale record, from a path that installs code
+    without recording, is refused rather than read. That is the class conditions 43 and
+    45 both showed. Since condition 44's skip-data decoding, an over-long range is
+    printed to its end, which raises the cost of a wrong size.
+  - *Residual, asserted with a falsifier.* A slot stored after the check and before the
+    read leaves the read on displaced code. That code is still mapped only while its
+    owner is retained ([Principle 22](principles/22-published-pointers-have-retention-owners.md)).
+    Every reader and every drain runs on the evaluation thread
+    ([binary design §6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)).
+    Falsifier: a GOT store into a module, from another thread, while `/disasm` runs.
+  - *Residual: address reuse, asserted with a falsifier.* The slot check identifies
+    code by its address, so a stale artifact would pass it if new code were installed
+    at the address the artifact recorded. The binary's session retention pool keeps
+    every displaced owner's code mapped for the session
+    ([session transaction §6.1](../int/session-transaction.md#61-the-pool)), so no new
+    body can take a displaced body's address, and on every pooling path a stale
+    artifact cannot meet a reused address. Two displacement paths do not pool:
+    cache-hit owner publication (`worker::load_cached_module_via_linker`) drops the
+    owners it displaces, and a commit with no session `SharedState` keeps the plain
+    drop. Only the first runs in a session that serves `/disasm`. The residual is
+    therefore §6.1's own retention claim, and closes with it. Falsifier: `/disasm`
+    disassembling a body whose slot word equals a recorded `jit_address` after a
+    cache-hit publication displaced the recorded owner. Measuring reachability is
+    `qa`'s, as §6.1 assigns.
+- **Evidence owed with the change-set.**
+  - `dev`(backend) adds module tests in `jit/disasm_tests.rs` and the assembly tests:
+    - a two-target compile gives two entries, each with one `function` header and the
+      size of that body compiled alone;
+    - `capture_clif = false` gives `None`;
+    - object mode gives `jit_address: None`.
+  - The refusal needs a detection proof. After a recompile of the target, an artifact
+    whose address the slot no longer holds is refused. The negative leg: the current
+    artifact disassembles to exactly one return.
+  - Condition 45 is the acceptance cell.
+  - For the amendment, the backend's existing tests read through the accessors. No new
+    test is owed for privacy itself: it is a compile-time fact, and the baseline guard
+    measures its regression.
+- **The amended build (handoff).** It is small and touches two surfaces, in this order.
+  The workspace does not build between the passes, so the suite runs after the second.
+  - `dev`(backend): make the three fields of `FunctionArtifacts` private and drop its
+    `#[non_exhaustive]`, which private fields make redundant. Add the three accessors
+    with rustdoc that carries the field promises. Add to the type's rustdoc that only
+    the backend constructs or changes an artifact, and that `produce_disasm`'s
+    `# Safety` note relies on that. Move the crate's own reads to the accessors or keep
+    them on the fields, whichever is clearer. Change no other item.
+  - `dev`(`src/`): `src/code_facts.rs` reads `piece.jit_address()` and
+    `piece.clif_ir()`, and `src/repl/commands.rs` reads `piece.code_size()`. The
+    module tests in `src/code_facts/tests.rs` and `src/worker/tests.rs` that read the
+    fields move to the accessors. Every one of these sites reads and none writes, so no
+    other change is needed. The e2e suite names no field.
+  - Then `arch` regenerates the backend baseline, compares it with the amended
+    expectation above and reports the row.
+- **Noted, not in the row.** `CompilationArtifacts::compile_duration` has no reader in
+  any crate. Its removal is a separate +0/−1 change and waits for its own row.
+- **Build order.** `design`(backend), then `dev`(backend). Then `dev`(`src/`), after
+  condition 46's change to `src/repl/commands.rs`, with the one writer of binary
+  design §6.2. The workspace does not build between the two `dev` passes, so the suite
+  runs after the second.
+- **Returns to `arch` if** a consumer needs a joined form or a target-free entry, or
+  if the slot check cannot be made at `produce_disasm`'s one read.
+
+### Disassembly by artifact (row PF-2)
+
+**Approved by `arch`, 2026-12-03, in S126 Phase 6b. Built in S126 Phase 6b; waits for
+the next checkpoint's report.**
+
+- **Baseline, regenerated 2026-12-03.** cargo-public-api 0.52.0 and the
+  [canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close). Backend: one
+  changed line, `produce_disasm`, which loses `&cranelisp_types::newtype::FQSymbol` and
+  keeps `&cranelisp_backend::FunctionArtifacts` and the table map. No line for the private
+  `target` field. Types, frontend, typecheck, primitives, intrinsics, platform and
+  exe-bundle regenerated identical to their baselines. The diff matches
+  the expected baseline below.
+
+- **Need.** REPL §3.10 ("Introspection selection", user, 2026-12-03) requires
+  `/disasm :(Fn [Int] Int) f` to show the one body the qualifier selects, including one
+  arm of an overloaded name. `produce_disasm(fq, code, tables)` resolves the slot through
+  `fq`'s binding (`Binding::callable_got_slot`), which an overloaded declaration does not
+  have, so the binary refuses an arm before calling it.
+- **Every body has its own slot.** Each overload arm and macro clause is a `Life::Concrete`
+  arm with its own GOT slot in its owner's module, and a call to an arm loads that slot
+  (`crates/cranelisp-backend/src/compiler/apply.rs::compile_moded_family_target_call`,
+  through `callable_arm_slot`). The binary's currency read already checks each arm
+  against that slot (`src/code_facts.rs::live_bodies`). The arm's code is therefore
+  current exactly when its own slot holds the artifact's address, and PF-1's check
+  applies unchanged once the read resolves the target instead of the name.
+- **The delta, in `crates/cranelisp-backend/src/lib.rs`.**
+
+  ```rust
+  pub struct FunctionArtifacts {
+      target: CallableTarget,  // added, private: the target this artifact was compiled for
+      clif_ir: Option<String>,
+      code_size: usize,
+      jit_address: Option<usize>,
+  }
+
+  pub fn produce_disasm<C, L>(
+      code: &FunctionArtifacts,  // `fq: &FQSymbol` removed
+      symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+  ) -> Result<String, CompilationError>
+  ```
+
+  - `compile_to_module` writes the target as it keys the artifact in `functions`. It
+    already refuses a target with no owner before compiling, so no artifact holds one;
+    how the read reaches the owner is `design`(backend)'s.
+  - The read resolves the owner's module table, then `SymbolTable::callable_target` on
+    the artifact's target, then that arm's `Life::Concrete` slot. A missing table or arm,
+    a non-concrete arm, no address or a slot holding other code refuses with
+    `SymbolNotCompilable`, naming the owner. The table's read guard is held through the
+    read, as before. No accessor for the target is added: the binary keys its pieces by
+    target already.
+- **Rejected: the binary passes the live address it validated.** The address would be
+  the caller's claim, so `produce_disasm`'s `# Safety` note would rest on its caller
+  and the function would be unsound as a safe `fn`. It would also repeat, at the
+  caller, a check the backend can make from its own tables
+  ([Principle 07](principles/07-single-source-of-truth.md)). The premise, that an arm
+  has no slot to check, is false.
+- **Soundness.** Unchanged from [compile-to-module §11.2](../backend/compile-to-module.md#112-why-the-read-is-sound):
+  the address and size are one compile's facts about one body, and the slot that
+  holds the address is that body's own. Both residuals keep their grade, asserted with
+  a falsifier. The store-between-check-and-read falsifier is a GOT store into the
+  target's owner's module from another thread while `produce_disasm` runs; address
+  reuse is unchanged.
+- **Producer and consumers.**
+  - Producer: `compile_to_module` (`publish_finalized_functions`) writes the target;
+    `produce_disasm` reads it.
+  - The binary: `src/repl/commands.rs::handle_disasm` passes the selected piece and
+    deletes its `CallableTarget::Binding` match and the arm refusal. A macro clause is
+    refused before selection, as REPL §3.10 requires, so the widened entry does not
+    change what `/disasm` shows for a macro.
+  - Backend tests in `jit/disasm_tests.rs` drop the `fq` argument.
+- **Schema and ABI.** `FunctionArtifacts` is not persisted and emitted code does not
+  change, so `CACHE_SCHEMA_VERSION` does not step.
+- **Expected baseline.** Backend: 1 changed, the `produce_disasm` line, which loses its
+  `&cranelisp_types::newtype::FQSymbol` parameter. A private field adds no line. Every
+  other baseline +0.
+- **The three questions.**
+  - *Bounded context:* yes. Disassembly of installed code stays with the backend, which
+    owns the artifact and reads the table's slot. No datum changes owner and no
+    dependency is added. The removed parameter is data the artifact can carry itself.
+  - *Simple API:* yes. One path: disassemble this artifact. The binary's pre-call
+    target match and its refusal are deleted, not moved.
+  - *Strongly typed:* yes. A caller can no longer pair one name with another body's
+    artifact; today the slot check turns that mismatch into a refusal, and after the row
+    it cannot be expressed. The R11 and PF-1 grades do not drop: the slot check stays in
+    the backend.
+- **Noted, not in the row.** `CallableTarget` has no public owner accessor, so the
+  backend (`crates/cranelisp-backend/src/lib.rs::callable_target_owner`) and the binary
+  (`src/worker.rs::callable_target_owner`) each derive an `Option` owner, although every
+  variant names one. A total `CallableTarget::owner()` in types would retire both. It is
+  a types change with its own consumers and waits for its own row.
+- **Evidence owed with the change-set.** `dev`(backend), in `jit/disasm_tests.rs`: a
+  compile of an overloaded declaration with two arms gives two artifacts, each of which
+  disassembles. Detection proof: after one arm is recompiled, that arm's old artifact is
+  refused; the negative leg is that its sibling arm's current artifact still
+  disassembles. `dev`(`src/`): no test pins today's arm refusal; a module test that a
+  qualified `/disasm` of one arm shows that arm's code is red first. The e2e cell for `/disasm :(Fn …) f` on an overloaded name is `qa`'s to
+  allocate.
+- **Build order.** `design`(backend) states §11.1 for a target, then `dev`(backend), then
+  `dev`(`src/`). The workspace does not build between the two `dev` passes.
+- **Returns to `arch` if** a body that runs has no `Life::Concrete` slot of its own, or a
+  consumer needs to disassemble code that no artifact names.
+
+### Robust primitive schemes (row RP-1)
+
+**In source, S126 Phase 5 Wave 3. Reported at the S126 Phase 5 checkpoint (2026-12-03).**
+
+- **Need.** Spec S125-Q12 (user, 2026-11-28): every primitive reports failure through its
+  type, and `div-i64` with a zero divisor and `vec-get` and `vec-set` out of bounds become
+  robust forms. S126-Q1 and Q2 (user, 2026-11-29) chose the signatures: the names stay,
+  `div-i64` returns `(Option Int)` and is `None` for a zero divisor and for
+  `Int.MIN / -1`, `vec-get` returns `(Option a)`, `vec-set` returns `(Option (Vec a))`,
+  and `checked-quot` is retired.
+- **Three rows and no more.** `add-i64`, `sub-i64` and `mul-i64` wrap as defined behaviour
+  and keep their types (user, 2026-11-29). Wrapping addition and multiplication leave a
+  library free to build an arbitrary-precision integer over `(Vec Int)`; no primitive is
+  added for it.
+- **Contract, primitives.** The three rows of
+  `crates/cranelisp-primitives/src/declarations.rs` state the new schemes and their
+  ownership facts. `PRIMITIVES_TABLE` is unchanged as an item.
+- **One realisation each.** Division has one: the extern body
+  `crates/cranelisp-primitives/src/int.rs::div_i64`, which the backend calls through its
+  slot; the backend's inline division is deleted
+  ([Principle 07](principles/07-single-source-of-truth.md);
+  [BC §4a invariant 5](bounded-contexts.md#4a-primitives-cratescranelisp-primitives)).
+  The Vec forms stay inline: a polymorphic operation has no slot.
+- **The backend reads the result type's constructors by key.** An inline form takes the
+  constructor tags of the sum its declaration returns from its codegen tables,
+  never from a constant (`crates/cranelisp-backend/src/compiler/context.rs::robust_sum_at`;
+  [Principle 24](principles/24-resolve-once.md)).
+- **No second spelling of one operation.** `checked-quot` is not declared; `div-i64` is
+  the one integer division.
+- **Schema and ABI.** No serialised shape changes. Emitted code changes, so
+  `CACHE_SCHEMA_VERSION` steps in the backend change-set; it reads 40.
+- **The three questions.** *Bounded context:* yes; a primitive changes when the
+  specification does (BC §4a invariant 7), and no dependency is added. *Simple API:* yes,
+  on the two conditions above. *Strongly typed:* yes; a failure is a value of the result
+  type and no caller can read a result that was never produced.
+- **Returns to `arch` if** the lowering needs a backend or types public item, or if
+  `Vec` update through the new `vec-set` result stops being linear for a uniquely held
+  vector ([Principle 27](principles/27-dev-tier-optimises-only-against-blow-up.md)).
+
+### The panic entry removed (row PN-1)
+
+**In source, S126 Phase 5 Wave 4, in intrinsics, backend, the binary's test runner and
+`platforms/poll-pool`. Reported at the S126 Phase 5 checkpoint (2026-12-03).**
+
+- **Need.** The same ruling removes runtime panics as a category. With RP-1 built, the
+  emitted division and index raises and the primitive body's raise are gone.
+- **Delta, intrinsics.** Removed: `panic::runtime_panic`, its catalog row,
+  `panic::PANIC_REPORT_PREFIX` and `panic::PANIC_EXIT_STATUS`. The `panic` module stays for
+  `cranelisp_run_program`. The terminator stays crate-private and keeps its other kinds:
+  the platform dispatch fault, the runtime defect, the expired backstop and the
+  configuration fault.
+- **Consumers.**
+  - Backend: the raise module and the handle it threaded through compilation are
+    deleted, and the match fallthrough ends in a trap
+    ([backend §7.4](../backend/backend.md#74-the-match-fallthrough-is-a-trap)); no public
+    item.
+  - Primitives: `crates/cranelisp-primitives/src/marshal.rs`'s unknown-tag arm is a
+    defect and ends as one, with no intrinsics item.
+  - Binary: `src/session_v4/test_runner/child.rs` classifies an ended child by its exit
+    and last stderr line only.
+  - `platforms/poll-pool` dropped its link-name import of `runtime/panic`, and its
+    `poll-fault` leaf is retired
+    ([poll-leaf authoring §2.1](../platform/poll-leaf-authoring.md#21-failure-is-a-value-the-poll-path-has-no-fault-channel)).
+- **Schema and ABI.** A cached object that imports the removed symbol must be refused:
+  `CACHE_SCHEMA_VERSION` +1; it reads 41. The platform ABI does not change; no platform contract names
+  the entry.
+- **The three questions.** *Bounded context:* yes; a removed item has no consumer once
+  its raisers are gone ([Principle 02](principles/02-narrow-interfaces.md)). *Simple API:*
+  yes; one way for a process to end on a fault, the terminator, with no entry a caller can
+  reach. *Strongly typed:* yes; "a language panic" stops being a constructible fault kind.
+- **Reported to the user as a bounded-contexts change.** BC §4b invariant 13 is restated
+  as "a fault ends the process" and loses its panic sources. The change carries out ruling
+  item 3 and adds nothing to it.
+- **Safety register.** [Register row R13](safety-invariants.md#4-the-foundational-invariant-register)
+  is restated, not retired, as **no continuation past a fault**: a thread that continued
+  past a fault would still run on broken state. Its emitted half had no subject left and
+  was removed with the module, with its census, detection proof, blind-spot note and
+  falsifier; a new process-ending export is a public addition the
+  [gate](AGENTS.md#public-api-discipline) and the intrinsics baseline report. No grade
+  dropped.
+- **Built last.** It landed after the remaining raisers were replaced: the empty
+  `select`, the nested-trace guard (row TR-2) and the emitted match safety net.
+
+### The exhaustion diagnostic (row SD-1)
+
+**In source, S126 Phase 5 Wave 2, in intrinsics and in the binary's `main`. Reported at
+the S126 Phase 5 checkpoint (2026-12-03).**
+
+- **Need.** Ruling item 4: on stack exhaustion or failed allocation the implementation
+  should write one line naming the cause, at no cost to execution that does not fail.
+- **Owner.** Intrinsics, in the trap handler it already owns
+  ([BC §4b invariant 14](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)).
+  No second writer of the trap dispositions is added, in the binary or the linked startup.
+- **Constraints.**
+  - No emitted check: no stack-limit test in a function prologue.
+  - The handler tells exhaustion from a defect from the trap alone. An unarmed `SIGSEGV`
+    or `SIGBUS` is exhaustion when its fault address lies within a fixed window of the
+    interrupted stack pointer, read from the signal context. Every other unarmed trap goes
+    to the recorded action.
+    - *Why not the thread's recorded bounds.* The system query for a thread's stack is not
+      async-signal-safe, and bounds recorded in advance need a hook on every thread that
+      runs language code, which the binary's own threads start without. Stack around the
+      stack pointer is mapped, so a fault next to it is a fault on the region that ends the
+      stack.
+    - *The window is a constant of intrinsics.* The backend owes it no frame-size bound
+      and no probe; no cross-crate fact is added
+      ([Principle 02](principles/02-narrow-interfaces.md)). The probes of
+      [row SP-1](#stack-probes-in-emitted-code-row-sp-1) are a separate control, and
+      recognition is correct with or without them.
+    - *A miss is the safe direction.* An exhaustion the window does not recognise is
+      forwarded like any other unarmed trap: the process still ends on its signal, without
+      the line. User ruling S126-Q6 bounds the diagnostic to what a zero-cost mechanism
+      reaches.
+    - *Grade: asserted, with named falsifiers.* A frame larger than the window, whose
+      first touch lands outside it; and a defect that faults beside the stack pointer,
+      such as a corrupted stack pointer, reported as exhaustion.
+      - *Row SP-1, in source, narrows the first falsifier.* A probed emitted frame
+        faults in its probe, not at its first use. Every x86-64 probe and every unrolled
+        aarch64 probe stores at the lowered stack pointer, so the fault is at the
+        interrupted stack pointer and inside any window. The aarch64 probe loop stores
+        below a stack pointer it has not moved, so only an aarch64 emitted frame larger
+        than the window can still miss
+        ([backend §7.9](../backend/backend.md#79-stack-probes) holds the probe shapes,
+        read from Cranelift by `design`(backend)). A Rust frame larger than the window
+        is unchanged by row SP-1. The narrowing is a consequence, not a dependency: the
+        handler reads no probe fact.
+      [Process lifecycle §1.9](../intrinsics/process-lifecycle.md#19-stack-exhaustion-row-sd-1)
+      holds the window and its unit rows.
+  - The handler is installed before the first language frame in every process, and every
+    thread that runs language code has an alternate signal stack. A linked executable has
+    no Rust runtime start, so intrinsics provides both there.
+  - One text in every mode. The report allocates nothing.
+- **Delta.** One function, in `crates/cranelisp-intrinsics/src/panic.rs`:
+
+  ```rust
+  /// Install the runtime's trap handler for this process. Idempotent.
+  pub fn install_trap_handlers()
+  ```
+
+  - *Compiler process.* The binary calls it first in `src/main.rs::main`, before the
+    environment supply and before any thread exists. Every later thread is one Rust's
+    runtime spawns, so each already has an alternate signal stack (asserted; T-STACK's
+    `--run`, REPL and macro-clause cells are the falsifier).
+  - *Linked executable.* +0. `cranelisp_install_runtime_switches`, which the startup stub
+    already calls first, performs the same install and gives the main thread and each
+    worker it creates an alternate stack.
+  - It is the install the platform guard already performs on first use, moved earlier;
+    the guard's `Once` makes the two the same act. It reads no switch, so it does not
+    disturb the rule that switches install before their first read.
+  - *Bounded context:* yes; the binary is the named consumer
+    ([BC §4b invariant 1](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)),
+    and intrinsics stays the one writer of the dispositions. *Simple API:* yes; one call
+    with no argument, and no handler installed as a side effect of an unrelated call.
+    *Strongly typed:* not applicable to a function with no parameter; the "installed
+    before the first frame" rule is measured by T-STACK's macro-clause and linked cells.
+  - **The compiler's own recursion is reported by the same handler.** A compile worker
+    that overflows its stack (defect 1067) takes the same signal. The line names stack
+    exhaustion and does not say whose. The worker's stack size does not enter the design:
+    the handler reads the interrupted stack pointer, whichever thread trapped.
+- **Allocation failure: no item and, by reading, no mechanism.** A runtime allocation
+  that fails ends in Rust's allocation-error path, which writes one line and aborts. The
+  counted-heap funnel (`alloc::alloc_with_rc`) and the Vec data buffer check for null and
+  call it.
+  - *The trace swap takes the same path.* Its saved table and its substituted copy
+    (`crates/cranelisp-intrinsics/src/trace.rs::install_wrappers`) are a `Box` and a `Vec`,
+    as rewritten under [row TR-2](#the-forms-start-row-tr-2).
+  - *Grade: asserted.* *Falsifier:* a mode in which a failed allocation ends the process
+    with no line; `qa` measures it.
+- **Bounded contexts: applied with source (2026-12-01).**
+  [BC §4b invariant 14](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
+  gains two statements and loses none, in the wording the user confirmed on 2026-12-01
+  ("confirmed"): the handler is installed before the first language frame in every
+  process; and an unarmed trap recognised as stack exhaustion is reported in one line and
+  ends the process on its signal, before any other unarmed trap is forwarded. The owner of
+  the dispositions does not change.
+  - The invariant also states what the two statements rest on: recognition from the trap
+    alone, and the alternate signal stack. Invariant 19 states that only the handler runs
+    on that stack.
+  - *As built.* The line is `error: stack exhausted`. It shares the terminator's
+    termination claim, so one report is written under concurrency, and it flushes no
+    buffered output: it is written in signal context. The window is 64 KiB either side of
+    the interrupted stack pointer. On a target whose signal-context layout intrinsics does
+    not know, no stack pointer is read and every unarmed trap is forwarded.
+
+### Stack probes in emitted code (row SP-1)
+
+**In source, S126 Phase 5 Wave 1. Reported at the S126 Phase 5 checkpoint (2026-12-03).**
+
+- **Need.** Memory safety, not the diagnostic. An emitted frame is spill area and has no
+  bound ([backend §7](../backend/backend.md#7-runtime-failure)). Without a probe, a frame
+  larger than the guard region below a stack moves the stack pointer past the guard, and
+  its first write lands in whatever is mapped beyond: a silent wild write where the
+  language promises a process ending.
+- **Decision (user, 2026-12-01, "yes").** Emitted code carries Cranelift's inline stack
+  probes: a frame of a page or more touches each page of its extent in descending order
+  before using it, so growth past the stack faults on the guard.
+  - *Every mode.* One ISA is built for `--run`, `--link` and the REPL, and the setting
+    lives there ([Principle 11](principles/11-single-pipeline-mode-parameters.md)).
+  - *Not an optimisation question.* The probe is the simplest correct lowering of a
+    large frame, so [Principle 27](principles/27-dev-tier-optimises-only-against-blow-up.md)
+    does not weigh it.
+  - *Separate from row SD-1.* The probe decides whether exhaustion faults; row SD-1
+    decides what the handler prints when it does. Neither depends on the other, and user
+    ruling S126-Q6's zero-cost bound applies to the diagnostic, not to this control.
+- **Frames under a page carry no probe.** *Grade: asserted, with a named falsifier.* The
+  reasoning is that consecutive frames each smaller than a page cannot pass a guard
+  region without one of them writing into it. *Falsifier:* a target or a thread whose
+  guard is smaller than the span consecutive unprobed frames can leave unwritten, for
+  example a callee that writes only at the far end of its frame below a caller that wrote
+  only at the near end of its own. The probe interval is 4 KiB on every target, and the
+  per-target guard it assumes is in [backend §7.9](../backend/backend.md#79-stack-probes).
+- **Every stack that runs language code has a guard of at least 4 KiB.** Both the probed
+  and the unprobed case rest on it.
+  - *Owner.* The context that creates the thread: intrinsics for the worker pool
+    (`crates/cranelisp-intrinsics/src/runtime_switches.rs`), the binary for its workers
+    and the REPL evaluator. The backend states the interval and owns no thread.
+  - *Rule.* Neither creator sets a guard size or runs language code on a stack it
+    allocated itself. A change that does either returns to `arch` first, because the
+    probe interval is a backend constant the creator cannot see.
+  - *Grade: asserted, with a named falsifier.* Read 2026-12-01: every such thread is
+    the main thread, a `std::thread` or a worker of the default `rayon` pool, and no
+    source in `crates/` or `src/` sets a guard size or creates a thread or a stack
+    another way. `std::thread` offers no guard-size setting, so the guard is the host
+    default, which is at least a page. *Falsifier:* a guard-size call, a direct
+    `pthread_create`, a `rayon` spawn handler or a runtime-allocated stack, such as a
+    stackful strand, in a context that runs language code; or a host whose default
+    thread guard is under 4 KiB. Row SD-1's worker start handler and the alternate
+    signal stack it maps are neither: the handler creates no thread, and only the
+    trap handler runs on that stack.
+  - *Why no check.* A start-of-thread measurement needs a hook on every thread, which
+    the binary's threads start without (the same limit as
+    [row SD-1](#the-exhaustion-diagnostic-row-sd-1)), and reading a guard size is
+    host-specific. A source census would repeat what the absence of a `std` setting
+    already gives and would not see a dependency's threads. The falsifier's likeliest
+    form is a deliberate design change, which the rule routes to `arch`.
+- **Rust frames are outside this row.** Intrinsics, primitives and platform code are
+  compiled by `rustc`, which probes its own frames on the supported targets.
+- **Owner and delta.** Backend, in the ISA it builds
+  (`crates/cranelisp-backend/src/cache/object.rs::build_isa`). No intrinsics entry and
+  no new item: the probe is inline code, not a call. `design`(backend) owns the
+  mechanism.
+  - *A change of meaning the baseline cannot show.* `build_isa` is public and the
+    binary calls it for the startup object, the main alias and each module's object.
+    Every ISA it returns probes, so those objects are probed with no change in the
+    binary. Its rustdoc states the promise.
+  - *Bounded context:* yes; the shape of an emitted frame is backend's fact, and the
+    binary receives it without stating it. *Simple API:* yes; the signature is
+    unchanged and one construction point serves every mode
+    ([Principle 11](principles/11-single-pipeline-mode-parameters.md)). *Strongly
+    typed:* yes; no probe parameter is added, so a consumer cannot ask for an unprobed
+    ISA, and row R23's grade rises
+    ([Principle 18](principles/18-enforce-invariants-structurally.md)).
+  - A second ISA construction point, in any crate, returns to `arch`: it would be an
+    unprobed path the one-builder argument does not cover.
+    - *What the rule counts.* A path by which emitted code can come from an ISA that
+      `build_isa` did not return. `build_isa`'s private helpers `isa_flags` and
+      `finish_isa` are one construction: production composes them only in `build_isa`.
+    - *The test-only `unprobed_isa` is not a second point* (`arch`, 2026-12-01). It
+      composes the same two helpers with the probe turned off, inside the `cfg(test)`
+      child module of `cache::object`, as the planted fault of row R23's detection
+      proof. No production build contains it and no other module or crate can call
+      it. Widening either helper's visibility, or exposing an unprobed ISA through
+      `test_support`, returns to `arch`.
+- **Schema.** `CACHE_SCHEMA_VERSION` 37 to 38 with the setting. A cached object holds
+  unprobed frames and the serde shape does not change, so a warm hit on unchanged source
+  would load them; `BUILD_ID` does not cover an uncommitted build. One bump serves this
+  row and any other backend row landing in the same change-set.
+- **Register.** [Safety invariants](safety-invariants.md) row R23 holds the invariant, its
+  grades and its detection proof.
+- **Bounded contexts.** [BC §3](bounded-contexts.md#3-backend--cratescranelisp-backend)
+  invariant 11 states the frame invariant: every emitted frame of 4 KiB or more probes
+  its extent before use, in every mode.
+  [BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) invariant 19 and
+  [BC §6](bounded-contexts.md#6-binary--int--src--cratescranelisp-exe-bundle), under its
+  known constraints, state the thread-guard rule above for the threads each creates.
+
+### Per-force poll-leaf state (row PR-1)
+
+**In source, S126 Phase 5 Wave 2. Reported at the S126 Phase 5 checkpoint (2026-12-03).**
+
+- **Need.** Spec §10.8.1: each force of an `IO` value is interpreted as the first. A
+  poll-shape leaf's state closure is built once with the node, and a leaf that keeps its
+  phase in the result slot leaves it set for the next force
+  ([safety invariants](safety-invariants.md) R20).
+- **Contract.** A force starts from the constructed state: the result slot zero and the
+  baked arguments as built. What a force writes is that force's alone. The state closure
+  reachable from a published node is not written after construction, as R20 already
+  requires of the node. Every force borrows the baked arguments; the node's closure owns
+  them.
+- **Realisation, in source.** `crates/cranelisp-intrinsics/src/io.rs::await_poll_node`
+  takes one reference on the closure for the life of the force, and
+  `crates/cranelisp-intrinsics/src/reactor.rs::ForceState` copies the closure's
+  environment into a state block of the same layout that the poll function runs on. Both
+  are released once, on completion or on cancellation. No return condition below was met.
+- **Bounded contexts: applied with source (2026-12-01).**
+  [BC §4b invariant 15](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
+  states the per-force reference and copy; [safety invariants](safety-invariants.md) R20
+  holds the grade and the cells.
+- **Schema and ABI.** None. `PollFn`, the `PollEnv` layout and `ABI_VERSION` are
+  unchanged, and no leaf's source changes.
+- **The three questions.** *Bounded context:* yes; the host owns when a leaf runs and what
+  state it runs on. *Simple API:* yes; a leaf author keeps one rule, "the slot is zero on
+  the first poll". *Strongly typed:* yes for the node, which gains no mutable field; the
+  per-force rule itself is measured by the two T-POLL-REUSE subjects.
+- **Returns to `arch` if** the repair needs a change to `PollFn`, the state layout, the
+  `drop_state` hook's meaning or `ABI_VERSION`.
+
+### The driver returns quiescent (row DQ-1)
+
+**Approved by `arch`, 2026-12-02. In source, S126 Phase 5 Wave 3** (the two rustdoc
+clauses in `panic.rs`, the wait `ivar.rs::await_no_live_spark_tasks` at the driver's
+single exit). The amendment below and row DQ-2 are in source in the same wave (the
+driver's second caller obligation in `panic.rs`; the readiness wait, the execution point
+and the test runner in `src/`). **Reported at the S126 Phase 5 checkpoint (2026-12-03).**
+At approval `arch` read the driver
+(`crates/cranelisp-intrinsics/src/panic.rs`), the spark spawn
+(`crates/cranelisp-intrinsics/src/ivar.rs::ivar_spark`) and the binary's three call
+sites in the working tree, and ran nothing.
+
+- **Need.** The driver returns while a spark task's tail can still run: the claimant's
+  release of the thunk, which runs JIT drop glue, and the task's release of the cell.
+  Int's exit-time counters, its `/mem` window and the retention of a turn's code
+  ([Principle 22](principles/22-published-pointers-have-retention-owners.md)) need
+  the tails ended at the return
+  ([io integration §1](../int/io-integration.md#1-running-a-program); intake
+  [evidence delta §19.6](../../tests/plan/s126-evidence-delta.md)).
+- **Delta.** Two clauses join the driver's rustdoc; no item, signature, symbol or
+  layout changes.
+  - *Postcondition:* on return, no spark task is live anywhere in the process.
+  - *Precondition:* the caller is a host thread, never a spark task or a `rayon`
+    worker.
+- **Realisation, `design`(intrinsics)'s.**
+  [Process lifecycle §3](../intrinsics/process-lifecycle.md#3-the-driver-returns-quiescent):
+  a crate-private live-task count held by one guard per spark task, constructed
+  before the spawn and dropped last; one wait at the driver's single exit. The live
+  count, its guard and the wait stay `pub(crate)`.
+- **Producers and consumers.** Intrinsics produces. The binary's callers are
+  `src/pipeline.rs` (the REPL), `src/session_v4/lifecycle.rs` (`--run`) and the
+  startup stub `src/exe.rs` emits (`--link`). All three call from a host thread and
+  need no source change. The driver is not in the catalog, so compiled code cannot
+  reach it.
+- **Schema, ABI and baseline.** None; `CACHE_SCHEMA_VERSION` and `ABI_VERSION` do not
+  change. Every baseline +0. The intrinsics line for the driver is unchanged.
+- **The three questions.**
+  - *Bounded context:* yes. A spark task's life is runtime cadence, which intrinsics
+    owns; no datum changes owner and no crate edge is added. Int needs the promise now
+    and no longer needs a wait of its own, so the one driver keeps serving every mode
+    ([Principle 11](principles/11-single-pipeline-mode-parameters.md)).
+  - *Simple API:* yes. One entry, one exit, and the consumer uses the returned word as
+    before. No second entry and no liveness query is published.
+  - *Strongly typed:* yes for what representation can carry. A spark task cannot exist
+    uncounted, because the guard's construction is the spawn path
+    ([Principle 18](principles/18-enforce-invariants-structurally.md)). The settle is
+    measured by the red leg of process lifecycle §3.6. The precondition cannot be
+    carried by a C-ABI signature: it is structural for compiled code, which cannot
+    reach the driver, and asserted for Rust callers with a named falsifier, a driver
+    call reached from a `rayon` worker or spark task, observed as a hang at the
+    driver's exit. No safety-register grade drops.
+- **Not chosen.**
+  - A runtime check of the precondition, such as refusing entry on a `rayon` worker.
+    No Rust caller runs on a worker, the binary uses no `rayon`, and the check would
+    need its own detection proof for a misuse that a new call site makes visible at
+    once as a hang.
+  - Waiting on `IN_FLIGHT_SPARKS`, for the reasons process lifecycle §3.2 gives.
+  - A wait in the binary, which would cover one mode.
+- **Bounded contexts on landing.** `arch` adds the postcondition to the "One program
+  driver" bullet of
+  [BC §6](bounded-contexts.md#6-binary--int--src--cratescranelisp-exe-bundle) and to
+  the driver's line in BC §4b's scope; the driver's rustdoc states both clauses.
+- **Amended by `arch`, 2026-12-02: a second caller obligation.** At approval, process
+  lifecycle §3.4 asserted that the host runs no compiled code on another thread while
+  the driver runs. `design`(int) refuted that for the REPL by reading source; nothing
+  was run ([io integration §3](../int/io-integration.md#3-open-gaps)). A turn that
+  names an unloaded module waits only for its declarations, so it can execute while a
+  priority worker expands the module's declared children and runs their macro
+  clauses, which may spark. `arch` read the path the same day (`src/eval.rs`
+  `register_dep_for_eval`, `src/process_form.rs` publishing the generation before
+  `drive_submodules`, `src/expander.rs::invoke_clause`) and ran nothing.
+  - *Effect.* The wait still ends, because a compile is finite, but it can last until
+    the concurrent compile stops sparking. A task such code sparks after the driver's
+    zero reading can be live at the return, so the postcondition as written is false
+    for that turn. Every task the call itself created has ended: each was created
+    before `main` returned, and so before the zero reading. The turn's own code
+    retention ([Principle 22](principles/22-published-pointers-have-retention-owners.md))
+    therefore still holds. What is lost is the settled reading int's `/mem` window
+    needs ([Principle 26](principles/26-record-from-settled-state.md)), and that
+    window is already disturbed by the concurrent clauses' own allocations.
+  - *Delta.* A third rustdoc clause: while the call runs, no other host thread runs
+    compiled code. The postcondition holds when both obligations hold. The driver can
+    neither see nor prevent another thread's compiled code, so the obligation is the
+    caller's. Signature, symbol, ABI and every baseline are unchanged.
+  - *Who keeps it.* Int. `--run`, REPL startup and the linked stub meet it by
+    ordering. A REPL turn and the test child meet it through row DQ-2.
+  - *The three questions*, unchanged. Bounded context: yes; when compiled code runs
+    on which host thread is int's scheduling, and intrinsics states only what its
+    wait needs. Simple API: yes; one sentence and no item. Strongly typed: the C-ABI
+    signature cannot carry the obligation; on int's side row DQ-2 carries it as the
+    readiness value the execution point already requires.
+- **Row DQ-2: the REPL waits for in-flight loads before executing** (`arch`,
+  2026-12-02, approved in shape). The execution point already required
+  `scheduler::ExecutionReadiness`, then built only by a wait for cached-object loads
+  (`wait_cached_loads_settled`). Its meaning widens to "no load is in
+  flight that can still run compiled code", which covers a named module's declared
+  children and any load an earlier turn left compiling. Its one constructor waits
+  for both. A turn then runs compiled code only after the loads it started have
+  settled, as `--run` and REPL startup already do
+  ([Principle 11](principles/11-single-pipeline-mode-parameters.md)), and it cannot
+  reach the driver without the wait
+  ([Principle 18](principles/18-enforce-invariants-structurally.md)).
+  - *Not chosen.* Narrowing the postcondition to "every task this call created has
+    ended". It is true without int's ordering, but it moves the settle onto every
+    process-wide reader, and the concurrent clauses still disturb `/mem`.
+  - *Constraints on int's design.* The set of turns the REPL refuses does not
+    change: a load that fails during the wait reports as it does today, and a change
+    to which turns are refused goes to `spec`. The wait cannot deadlock on a load
+    blocked on the REPL module itself. Every host thread that can run compiled code
+    is named, including the embedded agent's.
+  - *Exact delta, approved by `arch` 2026-12-02.* As
+    [int §7.1](../int/int.md#71-cache-hit-flow-inside-register_module), *No load in
+    flight*, states it. The root crate has no baseline, so the source diff is the
+    evidence. `arch` read `src/scheduler.rs` (`ModulePool`, the wait, every pool
+    transition and its wakeup), `src/eval.rs`, `src/process_form/dependency.rs::block_dep`,
+    the test runner's `run_tests` and the wait's test callers, and ran nothing.
+    - *Bounded context:* yes. When compiled code runs is int's scheduling; no datum
+      changes owner and no crate edge is added. The pool stays the one
+      classification of a module's progress
+      ([Principle 07](principles/07-single-source-of-truth.md)).
+    - *Simple API:* yes. One wait, one value, one execution point; the rename stops
+      the name claiming the narrower meaning.
+    - *Strongly typed:* yes. The readiness value keeps its private field and one
+      constructor, and `is_in_flight` is an exhaustive match, so a new pool cannot
+      compile unclassified ([Principle 18](principles/18-enforce-invariants-structurally.md)).
+    - *Refused turns: int's judgment that no `spec` ruling is needed holds.* The
+      wait's only refusal input stays a failed cached load. A load that fails
+      during the longer wait is one that, in another interleaving today, has
+      already failed when the turn reaches the wait, so the set of refused turns
+      is unchanged and only the race goes. No `repl/spec` text fixes when a turn
+      executes relative to a background compile. Two observable shifts are not
+      refusals and need no ruling: a compile that never ends, such as a macro
+      clause that never returns, now holds every code turn, as it already holds
+      REPL startup and `--run`; and `/time` and `/mem` include the wait.
+    - *Deadlock: int's argument holds on source.* The eval thread never moves its
+      entry out of its terminal pool (`block_dep`'s eval branch records only a
+      cycle-check edge). Every module in a typecheck pool is in a priority queue,
+      because `register_module` and `requeue_for_typecheck` always enqueue, and a
+      session has at least one priority worker. Every transition out of an
+      in-flight pool wakes `completion`: `notify_settled`, `notify_module_failed`,
+      `fail_generation` and `hold_waiting_generation`. The cycle and
+      failed-dependency refusals inside `block_for_typecheck` mark `Failed` without
+      a wakeup of their own; the worker's error path then calls
+      `notify_module_failed`, which wakes.
+    - *Host threads:* every thread is named in
+      [io integration §1.3](../int/io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call),
+      including the embedded agent, which runs on the eval thread.
+    - *Conditions on the build.* (1) The wait checks the whole table for a failed
+      cached load before it parks on anything in flight, as today. (2) The rustdoc
+      of the wait and of `ExecutionReadiness` state the widened proof and drop the
+      cached-only wording. (3) The wait's test callers are not pure renames: a
+      fixture with a fresh module queued and no priority worker now parks. Each
+      caller is checked against its intent, and a hang there is a fixture defect.
+    - *Grade.* Landed with E1 to E3, E6 and S1 green and each red before the
+      change: safety register R24 property 4 is structural at the execution point
+      for the REPL and the test child. No REPL step and no test reaches the driver
+      without the widened wait. That the wait suffices is asserted, with
+      io integration §1.3's two named falsifiers: a load registered by anything
+      but the eval thread, and a thread that runs compiled code missing from the
+      table.
+- **The test runner calls through the driver** (`arch`, 2026-12-02; in source with
+  row DQ-2). `run_one` (`src/session_v4/test_runner/run.rs`) calls each compiled
+  test, on the test child's main thread, through `cranelisp_run_program(code, false)`:
+  a test has the driver's non-IO entry shape, `extern "C" fn() -> i64`. Macro
+  clauses are left as the one host site that runs compiled code outside the driver,
+  and each test's spark tails end before the next test and before `code_owner` drops; runner row 9
+  gates the order (R24 property 5).
+  No public item changes: the binary already consumes the driver. Process
+  lifecycle §3.5's trigger therefore stays scoped to macro clauses.
+- **Returns to `arch` if** the realisation needs a public item, including process
+  lifecycle §3.5's settle entry for macro clauses; or if a host path is found that
+  runs compiled code on another thread during a driver call and row DQ-2's wait does
+  not cover it.
+
 ### Display markers in a trace (row TR-1)
 
 - **Need.** Spec §12.9.1 is one format for the REPL and for `trace`. A
@@ -875,9 +1716,236 @@ the record: the gap-module row, not scheduled, and row B18, carried.
   intrinsics and baking in the backend. *Simple API:* yes; one kind per
   marker, as `Fn` is. *Strongly typed:* yes; the runtime renders no node it
   cannot describe.
-- **Independent of row B18.** Neither changes the other's shape.
+- **Beside row B18.** Row B18 keeps the descriptor layout, so the new kind stands in either order.
+- **In source, S126 Phase 5 Wave 1:** the kind, both markers and the backend's `Io`
+  arm. One `CACHE_SCHEMA_VERSION` step, 38 to 39, serves this row and rows B18, TR-2 and
+  TR-3, which landed in one change-set. **Reported at the S126 Phase 5 checkpoint
+  (2026-12-03).**
+
+### The form's start (row TR-2)
+
+**Approved by the user, 2026-12-01 ("approve TR-2 handle version, keep S124-Q18"). In
+source, S126 Phase 5 Wave 1. Reported at the S126 Phase 5 checkpoint (2026-12-03).**
+[Tracing §6](tracing.md#6-nested-trace) states the behaviour and the emitted
+sequence.
+
+- **Need.** User ruling S126-Q4: the first form to activate is the active
+  trace, and any form entered while it is active returns an unrecorded
+  `::untraced::` root carrying its value. The runtime cannot do this from the
+  calls it receives today.
+  - It infers a form from its swap calls. On the recording thread an inner
+    form's first swap and the outer form's next swap are the same call.
+  - A form that swaps no slot makes no call before its collect.
+  - The collect entry reads the thread's role before it knows which form it
+    closes, so an inner form's collect would close the outer form.
+- **Delta, intrinsics.** Stated against row B18's signatures.
+
+  ```rust
+  // crates/cranelisp-intrinsics/src/trace.rs
+  #[repr(transparent)] #[derive(Clone, Copy)]
+  pub struct TraceForm(i64);   // opaque: made by begin, read by swap and collect
+
+  pub extern "C" fn cranelisp_trace_begin() -> TraceForm               // added
+  pub extern "C" fn cranelisp_trace_swap_got(
+      form: TraceForm, got_base: *mut *const u8, n_slots: usize,
+      slots: *const u32, wrappers: *const *const u8) -> SavedGot       // + form
+  pub extern "C" fn cranelisp_collect_trace_int(form: TraceForm, value: i64) -> Owned
+  pub extern "C" fn cranelisp_collect_trace_float(form: TraceForm, value: f64) -> Owned
+  pub extern "C" fn cranelisp_collect_trace_bool(form: TraceForm, value: bool) -> Owned
+  pub extern "C" fn cranelisp_collect_trace_described(
+      form: TraceForm, value: Borrowed<'_>, descriptor: NonNull<DisplayDescriptor>) -> Owned
+  ```
+
+  `cranelisp_trace_restore_got`, the wrapper entries and the field readers are
+  as row B18 has them. The catalog gains one row.
+- **Meaning.**
+  - `cranelisp_trace_begin` is emitted once per form, before any swap. If no
+    trace is active and the calling thread has no unrecorded form open, it
+    takes the role, pushes the `::trace::` root and returns a recording form.
+    Otherwise it returns an unrecorded form. Either form holds its start time.
+  - **S124-Q18 stands** (user, 2026-12-01). A form entered inside an
+    unrecorded form on the same thread is unrecorded, even after the active
+    trace has completed. A thread therefore remembers that it has an
+    unrecorded form open, from that form's begin to its collect.
+  - A swap installs wrappers for a recording form and nothing for an
+    unrecorded one, for which it returns the `SavedGot` that restore ignores.
+  - A collect closes the form it is given. For a recording form it pops the
+    root and releases the role. For an unrecorded form it builds `::untraced::`
+    with no children and touches neither the role nor the stack. Both roots
+    carry the value's display and the elapsed time since begin.
+  - What `TraceForm` holds, and how a thread remembers its open unrecorded
+    forms, are interior to intrinsics.
+- **Backend.** `compile_trace` emits begin first and passes its result to each
+  swap and to the collect. Every form emits the same sequence.
+  `CACHE_SCHEMA_VERSION` +1, because a cached object holds the sequence; one
+  bump serves this row and row B18 when one backend change-set carries both.
+- **What it removes.** The nested-trace panic, which was one of the three
+  raisers [row PN-1](#the-panic-entry-removed-row-pn-1) waited on; the
+  per-thread boundary flag, swapped-base set and skip mark; and the collect
+  entry's unswapped state, with its elapsed time of 0.
+- **Baseline.** Intrinsics, counted after row B18: 2 lines added (`TraceForm`,
+  `cranelisp_trace_begin`) and 5 changed (the swap entry and the four collect
+  entries). Every other baseline +0.
+- **The three questions.**
+  - *Bounded context:* yes. Which form is active is the runtime's fact, and
+    where a form starts is the emitter's. No dependency is added and no datum
+    changes owner.
+  - *Simple API:* yes. A form is one bracket, begin to collect, and the
+    backend never asks whether it records.
+  - *Strongly typed:* yes, within the emitted ABI. A swap or a collect cannot
+    be emitted without the form's value, and the runtime reads a form's state
+    from that value, not from thread state read in an order. That a form is
+    collected once stays the emitter's obligation, as it is today.
+- **What the user approved beyond the lines.** The row amends five entries
+  approved "as drafted" in row B18, and it restates
+  [BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics): the
+  swap and collect convention rows, and the nested-trace guard among invariant
+  13's sources. Those statements change with source.
+- **Not chosen.**
+  - *`cranelisp_trace_begin()` with no result, the form's state kept per
+    thread.* One line added and none changed. The runtime would still work
+    out which form a swap or a collect belongs to from thread state, which is
+    the fault this row repairs, and a collect with no begin would stay
+    expressible. The user chose the handle.
+  - *One call that swaps every table of a form.* The call would be the form's
+    start, but it needs a relocated table of GOT symbols in data: a larger
+    emitted change for the same result.
+  - *A compile-time nesting check.* It sees lexical nesting only.
+- **Build order.** With row B18's trace family, in the same cascade: both
+  rewrite the swap and collect entries and the emitted sequence, so building
+  them apart writes each twice.
+- **Returns to `arch` if** `spec`'s §4.12 revision gives an unrecorded root a
+  field this row does not carry.
+
+### The swap owns the site's buffers (row TR-3)
+
+**Approved by the user, 2026-12-01 ("approve tr3"). In source, S126 Phase 5 Wave 1.
+Reported at the S126 Phase 5 checkpoint (2026-12-03).** It amends the swap
+entry the user approved in rows B18 and TR-2.
+
+- **Need.** A trace site's `originals` and `wrappers` buffers are static, one pair per
+  site and group, and a wrapper reaches its original only through them
+  ([tracing §3.3](tracing.md#33-backend-codegen)). Under row TR-2 every form fills
+  them in emitted code before its swap, whether or not it records. The runtime decides
+  whether a form records, so the party that writes the buffers does not know whether the
+  write is wanted.
+  - *The defect `review` found.* A site entered again while it records stores its own
+    wrapper as the original, and the wrapper calls itself without end. Spec §4.12.5
+    requires the inner form to evaluate its body normally.
+  - *The repair inside row TR-2, which is not built.* A guard on each emitted store
+    would leave alone a slot that holds this site's wrapper. It repairs the defect and
+    leaves a residual: across threads, an unrecorded form's late store can land in a
+    buffer that a later recording at that site is using, so a call is recorded twice or
+    two wrappers call each other without end.
+- **Delta, intrinsics.** Stated against row TR-2's signature, as in the working tree.
+
+  ```rust
+  // crates/cranelisp-intrinsics/src/trace.rs
+  pub extern "C" fn cranelisp_trace_swap_got(
+      form: TraceForm, got_base: *mut *const u8, n_slots: usize,
+      slots: *const u32, wrappers: *const *const u8,
+      originals: *mut *const u8) -> SavedGot                           // + originals
+  ```
+
+  The catalog row gains one word parameter. No item is added or removed.
+- **Meaning.**
+  - For a recording form the swap saves the table, writes `originals[i]` from the
+    saved entry of `slots[i]` for every `i`, and then installs `wrappers[i]` at each
+    slot whose saved entry is not empty, in one copy. The originals are written before
+    the table is installed, so no wrapper is reachable before its original is in place.
+  - For an unrecorded form the swap reads and writes nothing, as row TR-2 states.
+  - `wrappers` holds the site's wrapper addresses for the life of the program and is
+    never written. `originals` has one writer, a recording form's swap, and one kind
+    of reader, the site's wrappers.
+  - The empty-slot rule moves from emitted code into the swap: an empty slot stays
+    empty and gets no wrapper
+    ([tracing §5](tracing.md#5-discovery--swap-every-symbol-table)).
+- **Why the failure cannot be built.** The role is taken at begin and released at
+  collect, and every restore precedes the collect. A recording form's swap therefore
+  saves a table that holds no wrapper, and what it writes to `originals` is the slot's
+  body. An unrecorded form has no code that writes a buffer. Re-entry of a recording
+  site, and a form at a second site on any thread, write nothing.
+  - *Grade.* Single writer: structural, since no emitted store exists. A wrapper-free
+    saved table: rests on the emitted order of restore before collect, which the
+    backend's module rows read from one emission site.
+  - A same-type REPL redefinition is still picked up: every recording swap refills
+    `originals` from the live table.
+- **Backend.** `compile_trace` stops loading the slots and stops storing to either
+  buffer. It emits `wrappers` as read-only data whose entries are function-address
+  relocations, the relocation the GOT's own data symbol already carries, and passes the
+  `originals` buffer's address to the swap. The emitted sequence needs no guard on a
+  store and carries no cross-thread residual. The interior and its evidence are
+  `design`(backend)'s
+  ([trace codegen §5.1](../backend/trace-codegen.md#51-the-forms-sequence)); its
+  re-entry row still discriminates the defect. No extra `CACHE_SCHEMA_VERSION` bump when it lands in the change-set
+  that carries rows B18 and TR-2.
+- **Baseline.** Intrinsics +0 beyond row TR-2's count: the swap line is one of its five
+  changed lines. Every other baseline +0.
+- **The three questions.**
+  - *Bounded context:* yes. The swap decides whether a form installs wrappers, and
+    with this row it also writes the data the wrappers read. The backend keeps what it
+    owns: where the buffers are and what the wrappers are. No dependency is added
+    ([Principle 15](principles/15-facade-types-live-with-behavior.md)).
+  - *Simple API:* yes. The emitted fill is a consumer-side derivation of a fact the
+    callee already holds in the table it saves, and it goes
+    ([Principle 07](principles/07-single-source-of-truth.md)). The backend still
+    never asks whether a form records. The entry has six parameters, three of them
+    parallel arrays; that is its cost.
+  - *Strongly typed:* yes, within the emitted ABI. `wrappers` is a `*const` to
+    read-only data and `originals` the one `*mut` buffer. A write by a form that does
+    not record is not expressible, because no emitted code writes
+    ([Principle 18](principles/18-enforce-invariants-structurally.md)).
+- **Not chosen.**
+  - *The guard alone, with its residual.* The residual needs a thread held between two
+    adjacent instructions across two whole forms, with forms at two sites over one
+    function on several threads, and it ends in a doubled frame or the stack-exhaustion
+    line. The guard costs a branch per slot in every form and a rule that takes four
+    sub-rules to justify, and its claim stays asserted.
+  - *Per-invocation originals.* A wrapper is entered through the GOT with the traced
+    function's arguments only and reaches no frame of the form.
+  - *Emitted code that asks whether the form records.* A query entry and a second
+    reading of a fact intrinsics owns, which row TR-2 excluded.
+  - *A lock around the buffer writes.* A mechanism that keeps the second writer.
+- **Build order.** In the open B18 and TR-2 cascade, before the Phase 5 checkpoint:
+  `design`(intrinsics) and `design`(backend) restate their sections, then
+  `dev`(intrinsics), then `dev`(backend). The guard is not built.
+- **The three load paths (`arch`, 2026-12-01).** `design`(backend) returned the row:
+  relocated read-only `wrappers` data holds in the JIT and under `--link` and does not
+  hold on a cache hit
+  ([trace codegen §5.1.1](../backend/trace-codegen.md#511-the-cache-hit-loader-relocates-data)).
+  - *Verified in source.* `crates/cranelisp-backend/src/cache/linker.rs::Linker::load_object`
+    copies each data section and applies relocations from the text section only. A
+    restored `wrappers` buffer would read zero.
+  - *Disposition: the loader applies data relocations.* On a cache hit the loader
+    applies the absolute relocations of the data sections it loads, after the object's
+    text symbols are registered, and refuses a data relocation of a kind it does not
+    implement. The `.o`'s own GOT atom stays unused and zeroed, as
+    `Linker::load_data_sections` leaves it today. The row stands as
+    approved: its delta, its meaning and its baseline do not change.
+  - *Gate.* No public item, signature or consumer edge changes, and no persisted shape
+    changes, so no row and no further `CACHE_SCHEMA_VERSION` bump. The loader now does
+    for data what `cache::load_cached_object`'s rustdoc already promises. The interior
+    is `design`(backend)'s.
+  - *Why not a writable `wrappers` filled by every form.* It leaves the loader silently
+    dropping data relocations, so the next relocated datum fails the same way on a
+    cache hit only. It also puts an emitted store per slot back in every form and
+    makes the cache-hit path differ from the other two in which code initialises the
+    buffer ([Principle 11](principles/11-single-pipeline-mode-parameters.md),
+    [Principle 18](principles/18-enforce-invariants-structurally.md)). The loader
+    change reuses the two absolute-relocation arms the text loop already has.
+  - *What "read-only" means per path.* Nothing writes `wrappers` after load in any
+    path. The JIT and the system linker also page-protect it. The cache-hit loader
+    maps every data section writable, string constants included, and this row does
+    not change that.
+  - *Evidence.* The loader change lands with a cache-hit cell that runs a traced call
+    from a restored form; without one the change has no executing consumer. Allocation
+    is `qa`'s.
+  - The intrinsics side is the same under either option: the swap reads `wrappers[i]`
+    and never writes it.
 
 ### One trap guard (row TG-1)
+
+**Withdrawn 2026-11-28. Reported at the S126 Phase 5 checkpoint (2026-12-03), +0.**
 
 - **The rule the row served stands without it.** The dispositions of `SIGFPE`,
   `SIGILL`, `SIGBUS` and `SIGSEGV` are process state with one owner,
@@ -894,159 +1962,553 @@ the record: the gap-module row, not scheduled, and row B18, carried.
   with no consumer fails the
   bounded-context question
   ([Principle 02](principles/02-narrow-interfaces.md)).
-- **What reopens it.** The user ruling that a trap in a macro clause ends the
-  process with a report (binary design §8.5, option B; `spec` is framing the
-  question). The row would then return to `arch` with two constraints the
-  withdrawn shape did not meet:
-  - The binary needs a way to end the process through intrinsics' terminator
-    with a line that is not a panic report. The guard alone does not give it
-    one.
-  - The guard must not turn stack exhaustion into anything but the runtime
-    panic that spec §12.7.2.1 and §9.12 make it. Stack exhaustion arrives as
-    `SIGSEGV` or `SIGBUS`, so no consumer may recover from those two, and a
-    reported ending must still distinguish it from a defect.
+- **Nothing reopens it.** Spec S125-Q12 (user, 2026-11-28) rules that a trap in a
+  macro clause may end the process on its signal, with no report. Stack exhaustion is
+  reported by intrinsics' own handler ([row SD-1](#the-exhaustion-diagnostic-row-sd-1)),
+  which needs no guard around the clause call.
 - **Declined in any case.** A second handler in the binary, including one
   that follows the install-once rule; and recovery from a clause trap as an
   expansion error at the call site, which abandons frames without their
   destructors and contradicts spec §9.12.
 
-### Typed trace value entries (row B18)
+### The typed intrinsics batch (row B18)
 
-**Brief for the user, `arch`, 2026-11-22. Not approved.** The user carried the
-work on 2026-11-22 as
-[ACT-1111](../../sprints/actions/ACT-1111-typed-runtime-entry-points-for-trace-values.md)
-and has approved neither the shape below nor its bounded-contexts sentence. At
-the Phase 6b checkpoint the user did not confirm row B17's line,
-`cranelisp_collect_trace(value: i64, descriptor_ptr: i64) -> i64`, and
-directed: "we should have (at least) two functions so that the parameters can
-be typed (ie. an enum or multiple functions). compiler would emit the right
-call." This entry is the exact delta `arch` drafts to that direction.
+**Approved by the user, 2026-11-29 ("approve b18 as drafted"). In source, S126 Phase 5
+Wave 1, with rows TR-2 and TR-3 applied to its trace family. Reported at the S126 Phase 5
+checkpoint (2026-12-03).** On
+2026-11-22 the user directed that the trace value entries be typed, "an enum or
+multiple functions; compiler would emit the right call". On 2026-11-29 the user
+widened the decision to ACT-1111 parts 1 to 3 and to the Vec entries whose
+element meaning a nullable function-pointer word decides at run time, and asked
+for the repair of the `'static` borrows minted from raw words. This entry is the
+exact delta. Every signature below was drafted against the function's source.
 
-- **What the direction removes.** `value` is a word whose meaning the
-  descriptor decides at run time: an integer, float bits, a truth value, or a
-  counted reference the runtime dereferences. The backend knows which when it
-  emits the call. One entry per representation puts that fact in the entry
-  chosen. A scalar entry takes no descriptor and reads no memory, so a
-  mis-emitted scalar call can print wrong text and cannot read a wild
-  address. The reference entry always has a descriptor, so the null
-  descriptor and its "render the bare word" arm go.
-- **Why functions and not an enum parameter.** An enum with a payload does
-  not cross the emitted C ABI as a word; it would travel through a stack
-  slot, and its tag would be validated at run time, which is the descriptor
-  again.
-- **Delta, intrinsics.** Two exports are removed and eight added. `Owned`
-  and `Borrowed` are the crate's existing word-sized handles
-  (`crates/cranelisp-intrinsics/src/handle.rs`).
+- **The rule the batch applies.** A fact the backend knows when it emits a call
+  is carried by the entry it chooses or by the parameter's type, never by a
+  second word the runtime inspects. After the batch no public entry takes a
+  value together with a run-time description of its own representation.
 
-  ```rust
-  // removed
-  pub extern "C" fn cranelisp_collect_trace(value: i64, descriptor_ptr: i64) -> i64
-  pub extern "C" fn cranelisp_trace_format(value: i64, descriptor_ptr: i64) -> i64
+#### 1. The catalog states register classes (ACT-1111 part 3)
 
-  // the form's closing call: returns the form's Trace node
-  pub extern "C" fn cranelisp_collect_trace_int(value: i64) -> Owned
-  pub extern "C" fn cranelisp_collect_trace_float(bits: i64) -> Owned
-  pub extern "C" fn cranelisp_collect_trace_bool(value: i64) -> Owned
-  pub extern "C" fn cranelisp_collect_trace_described(
-      value: Borrowed<'_>,
-      descriptor: *const DisplayDescriptor,
-  ) -> Owned
+```rust
+// crates/cranelisp-intrinsics/src/catalog.rs
+pub enum AbiClass { Word, Float, Bool }
 
-  // a wrapper's parameter or result: a fresh String, or 0 off the recording thread
-  pub extern "C" fn cranelisp_trace_format_int(value: i64) -> i64
-  pub extern "C" fn cranelisp_trace_format_float(bits: i64) -> i64
-  pub extern "C" fn cranelisp_trace_format_bool(value: i64) -> i64
-  pub extern "C" fn cranelisp_trace_format_described(
-      value: Borrowed<'_>,
-      descriptor: *const DisplayDescriptor,
-  ) -> i64
-  ```
+pub struct IntrinsicEntry {
+    pub name: &'static str,
+    pub ptr: *const u8,
+    pub params: &'static [AbiClass],     // replaces param_count
+    pub result: Option<AbiClass>,        // replaces has_return
+}
+```
 
-  - `_described` serves every type whose display reads the heap or a
-    constructor table: `String`, `Vec`, every ADT including one whose value
-    may be a bare nullary tag, and a function value. Its value is borrowed.
-  - Each collect entry behaves as tracing §3.6 states for the one entry
-    today, in every state of the form. Each format entry keeps tracing §7
-    rule 2.
-  - The catalog gains eight rows and loses two. Its signature derivation
-    (`crates/cranelisp-intrinsics/src/catalog/signature.rs`) already admits
-    typed pointers as words; the two handles join that crate-private set.
-  - The descriptor layout does not change. `Int`, `Float` and `Bool` kinds
-    remain for fields inside a described value.
-- **Delta, backend.** No public item. One crate-private selection from a
-  value's concrete type to one of the four representations, read at the
-  form's closing call and at each wrapper parameter and result. A scalar
-  root or parameter bakes no descriptor.
-- **Producers and consumers.** Producer: intrinsics. Consumers:
-  backend-emitted code, and the Rust-path test callers in both crates. The
-  binary and `cranelisp-exe-bundle` reach the entries only through the
-  catalog and do not change.
-- **Schema, ABI and cache.** Every parameter and return is still one word,
-  so no register class changes. The emitted symbols change, so
-  `CACHE_SCHEMA_VERSION` goes from 36 to 37 in the backend change-set: a
-  cached object naming a removed entry is refused and rebuilt, not left to
-  fail at load. No serialised shape, descriptor layout or platform ABI
-  changes. Emitted code changes inside trace forms and wrappers only.
-- **Expected baseline, current format.** Intrinsics: 3 lines removed and 12
-  added. The collect entry is listed once. The format entry is listed at two
-  paths, `trace::` and `trace_format::`, so its four replacements are eight
-  lines. Every other baseline +0.
+- `Word` is a 64-bit integer register, `Float` a 64-bit float register and
+  `Bool` a truth value in an integer register. A row still derives its pair
+  from its function's pointer type, so a row cannot disagree with its function.
+- The count and the return flag are not kept beside the classes: the slice's
+  length and the option answer them
+  ([Principle 07](principles/07-single-source-of-truth.md)).
+- `AbiClass` is a closed sum. The backend's exhaustive match on it is the
+  safety contract, so it is not `#[non_exhaustive]`.
+- **Backend.** `crates/cranelisp-backend/src/jit.rs::declare_intrinsics_generic`
+  builds each signature from the classes. The trace lowering stops declaring
+  the trace entries a second time from literal arities
+  (`crates/cranelisp-backend/src/compiler/trace_codegen.rs`) and takes each
+  from the one declaration. Emitted values stay 64-bit words: a `Float`
+  argument is a bit-cast at the call, and a `Bool` argument is a comparison
+  against zero, never a truncation, so an entry cannot receive a truth value
+  that is neither 0 nor 1.
+
+#### 2. The trace family (parts 1 and 2)
+
+```rust
+// crates/cranelisp-intrinsics/src/trace.rs
+
+// the form's bracket
+#[repr(transparent)] pub struct SavedGot(i64);   // opaque: made by swap, taken by restore
+pub extern "C" fn cranelisp_trace_swap_got(
+    got_base: *mut *const u8, n_slots: usize,
+    slots: *const u32, wrappers: *const *const u8) -> SavedGot
+pub extern "C" fn cranelisp_trace_restore_got(got_base: *mut *const u8, saved: SavedGot)
+
+// a wrapper: enter, one call per parameter, the original, one exit call
+pub extern "C" fn cranelisp_trace_enter(name: *const u8, name_len: usize)
+pub extern "C" fn cranelisp_trace_param_int(value: i64)
+pub extern "C" fn cranelisp_trace_param_float(value: f64)
+pub extern "C" fn cranelisp_trace_param_bool(value: bool)
+pub extern "C" fn cranelisp_trace_param_described(
+    value: Borrowed<'_>, descriptor: NonNull<DisplayDescriptor>)
+pub extern "C" fn cranelisp_trace_exit_int(value: i64)
+pub extern "C" fn cranelisp_trace_exit_float(value: f64)
+pub extern "C" fn cranelisp_trace_exit_bool(value: bool)
+pub extern "C" fn cranelisp_trace_exit_described(
+    value: Borrowed<'_>, descriptor: NonNull<DisplayDescriptor>)
+
+// the form's closing call: returns the form's Trace node
+pub extern "C" fn cranelisp_collect_trace_int(value: i64) -> Owned
+pub extern "C" fn cranelisp_collect_trace_float(value: f64) -> Owned
+pub extern "C" fn cranelisp_collect_trace_bool(value: bool) -> Owned
+pub extern "C" fn cranelisp_collect_trace_described(
+    value: Borrowed<'_>, descriptor: NonNull<DisplayDescriptor>) -> Owned
+
+// the Trace field readers: each takes the Trace
+pub extern "C" fn cranelisp_trace_name(trace: Owned) -> Owned
+pub extern "C" fn cranelisp_trace_params(trace: Owned) -> Owned
+pub extern "C" fn cranelisp_trace_result(trace: Owned) -> Owned
+pub extern "C" fn cranelisp_trace_children(trace: Owned) -> Owned
+pub extern "C" fn cranelisp_trace_nanos(trace: Owned) -> i64
+```
+
+Removed: `cranelisp_trace_format` (listed at `trace::` and `trace_format::`),
+`cranelisp_collect_trace` and `cranelisp_trace_exit(i64, i64) -> i64`.
+
+- **This differs from the row as first drafted, and is better typed at the
+  same cost.** The first draft kept a formatting entry that returned "a String
+  or 0", which the wrapper stored in a stack array and handed to enter and
+  exit. That word could not be typed, and its ownership crossed emitted code
+  three times. Here the wrapper hands each value to the runtime once, and the
+  runtime formats it only when the thread records. No formatted String exists
+  in emitted code, the parameter array and its stack slot go, and exit no
+  longer passes the result through as a word of unknown type.
+- **Tracing §7 rule 2 holds by construction.** A wrapper that does not record
+  allocates nothing, because it never holds a string.
+- `_described` serves every value whose display reads the heap or a
+  constructor table: `String`, `Vec`, every ADT including one whose value may
+  be a bare nullary tag, and a function value. The descriptor is a blob root
+  with data after the struct, so it is a non-null raw pointer and not a
+  reference.
+- **Every static type selects an entry** (confirmed from `design`(backend)'s return,
+  2026-12-01). A type that is not concrete selects `_described` with a `TypeVar`
+  descriptor, whose walk formats the word and reads nothing through it
+  (`crates/cranelisp-intrinsics/src/trace_format.rs`). No wrapper root is expected to
+  meet that arm: discovery selects only entries holding a callable slot, and only a
+  concrete signature holds one
+  ([register row R11](safety-invariants.md#4-the-foundational-invariant-register),
+  I-CONC). The arm keeps the selection total; it carries no claim of its own.
+- The collect entries behave as tracing §3.6 states in every state of the
+  form. The descriptor layout does not change.
+- The field readers are also bodies of host-promised entries
+  ([BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics));
+  their emitted calls do not change.
+
+#### 3. The Vec entries
+
+```rust
+// crates/cranelisp-intrinsics/src/vec_runtime.rs
+pub type ElemFn = extern "C" fn(i64) -> i64;    // backend-generated element glue
+
+pub extern "C" fn vec_new(cap: usize) -> Owned                                // runtime/vec_new
+pub extern "C" fn vec_set_copy_scalar(vec: Borrowed<'_>, idx: usize, elem: i64) -> Owned
+pub extern "C" fn vec_set_copy_counted(
+    vec: Borrowed<'_>, idx: usize, elem: Owned, retain: ElemFn) -> Owned
+pub extern "C" fn vec_push_copy_scalar(vec: Borrowed<'_>, elem: i64) -> Owned
+pub extern "C" fn vec_push_copy_counted(vec: Borrowed<'_>, elem: Owned, retain: ElemFn) -> Owned
+pub extern "C" fn vec_push_grow(vec: Owned, elem: i64) -> Owned               // vec-push-grow
+pub extern "C" fn vec_drop_scalar(vec: i64)                                   // runtime/vec_drop_scalar
+pub extern "C" fn vec_drop_counted(vec: i64, release: ElemFn)                 // runtime/vec_drop_counted
+```
+
+Removed: `vec_set_copy(i64, i64, i64, i64)`, `vec_push_copy(i64, i64, i64)` and
+`vec_drop(i64, i64)`. The four new copy entries take the export names
+`vec-set-copy-scalar`, `vec-set-copy-counted`, `vec-push-copy-scalar` and
+`vec-push-copy-counted`.
+
+- **Two entries, not `Option<ElemFn>`.** A nullable function pointer is one
+  word and would change no emitted code, but the runtime would still decide
+  per call what the backend knew at emission. The backend already chooses
+  whether to pass 0 from the element's category; it now chooses the entry.
+- A scalar element is a word the Vec stores and never reads, so it stays
+  `i64`. A counted element is the reference the emitting site supplies.
+- `vec_drop_*` keep the allocation as a word. It is a teardown tail: the count
+  has reached zero, so the word is neither an owned nor a borrowed reference
+  (item 6).
+- These are the entries robust `vec-set` and `vec-get` lower to
+  ([row RP-1](#robust-primitive-schemes-row-rp-1)); the split lands before or
+  with that lowering.
+
+#### 4. Entries the same vocabulary types (most of part 4)
+
+```rust
+pub extern "C" fn heap_alloc_string(bytes: *const u8, len: usize) -> Owned   // runtime/alloc_string
+pub extern "C" fn cranelisp_run_io(tree: Owned) -> i64                       // runtime/run_io
+pub extern "C" fn ivar_create(thunk: Owned) -> Owned
+pub extern "C" fn ivar_spark(cell: Borrowed<'_>) -> i64
+pub extern "C" fn ivar_force(cell: Borrowed<'_>) -> i64
+pub extern "C" fn spark_budget_try_reserve(n: usize) -> bool
+```
+
+- **`arch` decides these join.** With parts 1 to 3 built they cost signature
+  lines and no new vocabulary, and leaving them would keep two conventions in
+  one catalog. Only `spark_budget_try_reserve` changes emitted code: its
+  result is a truth value and is stated as one.
+- The results of `cranelisp_run_io` and `ivar_force` stay words: each is a
+  value whose type the runtime never learns.
+
+#### 5. No `'static` borrow of a runtime value
+
+```rust
+// crates/cranelisp-intrinsics/src/handle.rs
+impl<'a> Borrowed<'a> {
+    pub unsafe fn from_abi(raw: &'a i64) -> Borrowed<'a>      // was (i64) -> Borrowed<'static>
+    pub unsafe fn field(self, offset: usize) -> Borrowed<'a>  // new
+}
+// crates/cranelisp-intrinsics/src/heap_string.rs
+pub unsafe fn read_string_as_str<'a>(s: Borrowed<'a>) -> &'a str   // was (i64) -> &'static str
+// crates/cranelisp-intrinsics/src/vec_runtime.rs
+pub unsafe fn vec_strings_from_owned(elements: Vec<Owned>) -> Owned      // was (Vec<i64>) -> i64
+pub unsafe fn with_vec_strings<R>(
+    vec: Borrowed<'_>, read: impl for<'e> FnOnce(&'e [Borrowed<'e>]) -> R) -> R
+```
+
+Removed: `heap_string::string_read`.
+
+- **What was wrong.** `read_string_as_str` returned a `&'static str` into an
+  allocation that a later release frees, and `Borrowed::from_abi` returned a
+  `Borrowed<'static>`. Every production caller then narrowed the result by
+  hand. `with_vec_strings` minted no `'static` borrow itself; it took a raw
+  word and yielded raw words, which its one consumer turned into strings
+  through `read_string_as_str`.
+- **`from_abi` takes its lifetime from the word's holder.** The borrow cannot
+  outlive the variable the raw word sits in.
+- **`field` replaces three copies of one helper**: a `borrowed_field` in each
+  of the primitives and binary marshal modules and a `borrowed_io_field` in
+  the intrinsics IO module. Each read a child word and narrowed a `'static`
+  borrow to its parent. None is in the working tree (2026-12-01);
+  `crates/cranelisp-intrinsics/src/handle.rs::field` is the one reader.
+- **A string's bytes live as long as the borrow that reached them.**
+  `string_read` wrote the same bytes through two out-pointers with no
+  lifetime at all; its one caller, `src/marshal.rs`, takes
+  `read_string_as_str`.
+- **Primitives deletes its wrapper** over `vec_strings_from_owned`
+  (`crates/cranelisp-primitives/src/string.rs`), which existed to convert
+  handles to words and back.
+- All five stay `unsafe`: a `Borrowed` does not say which layout it points to.
+
+#### 6. Left out, with ACT-0959
+
+- **The allocation and teardown entries:** `runtime/alloc`,
+  `heap_alloc_payload`, `cranelisp_alloc_with_tag`, `runtime/dealloc`,
+  `cranelisp_ivar_dealloc`, the allocation word of `vec_drop_*`, and the
+  Rust-path `alloc_with_rc`, `alloc_string`, `dealloc` and `rc_inc`.
+- **Why they stay carried.** An allocation that is not yet initialised and one
+  whose count has reached zero are neither `Owned` nor `Borrowed`. Typing them
+  needs new vocabulary, which is ACT-0959's question, and typing them as bare
+  pointers now would restate them twice. The platform's host callbacks and
+  defect 1018's free path are in the same set, and platform is not in focus.
+- ACT-0959 loses two of its items to this batch: borrowed child projection
+  (`field`) and the Vec-of-String constructor.
+- `io::run_io_trampoline` and the `drop` funnels are Rust-path functions, not
+  entries, and are unchanged.
+
+#### Consumers, schema and baseline
+
+- **Producer:** intrinsics. **Consumers:** backend (the declaration loop,
+  trace lowering, Vec lowering and drop glue, the spark site); primitives
+  (`string.rs`, `marshal.rs`, `int.rs`, `bool.rs`); the binary
+  (`src/marshal.rs`, `src/display.rs`, `src/session_v4/test_runner.rs`,
+  `src/session_v4/test_runner/run.rs`); the unit tiers of all four. The
+  binary's linker registration reads names and pointers only.
+  `cranelisp-exe-bundle` re-exports modules and does not change.
+- **Schema, ABI and cache.** Every parameter and result still crosses in one
+  register. Emitted symbols and three register classes change, so
+  `CACHE_SCHEMA_VERSION` +1. No serialised shape, descriptor layout or
+  platform ABI changes.
+- **Expected baseline.** Intrinsics: 12 lines removed, 29 added, 20 changed in
+  place. Every other baseline +0.
+  - *Removed (12):* `param_count` and `has_return` at two paths (4);
+    `string_read`; `cranelisp_collect_trace`; `cranelisp_trace_format` at two
+    paths (2); `cranelisp_trace_exit`; `vec_drop`, `vec_push_copy`,
+    `vec_set_copy`.
+  - *Added (29):* `params` and `result` at two paths (4); `AbiClass` and its
+    three variants (4); `Borrowed::field`; `SavedGot`; twelve trace entries;
+    six Vec entries; `ElemFn`.
+  - *Changed (20):* `Borrowed::from_abi`; `heap_alloc_string`;
+    `read_string_as_str`; `cranelisp_run_io`; four fork-join entries; five
+    field readers; `cranelisp_trace_enter`; the two GOT entries; `vec_new`;
+    `vec_push_grow`; `vec_strings_from_owned`; `with_vec_strings`.
+
+#### The three questions
+
+- *Bounded context:* yes for each crate. The runtime keeps rendering, the
+  trace frame and the Vec layout; choosing an entry from a static type is code
+  generation. No dependency is added and no datum changes owner. Two
+  consumer-side helpers and one wrapper are deleted.
+- *Simple API:* yes, with the cost stated. Each static type has one entry and
+  each fact one carrier. The catalog grows by twelve rows: nine in the trace
+  family and three in Vec.
+- *Strongly typed:* yes. A scalar entry cannot be handed a reference to read;
+  a described entry cannot be handed a missing descriptor; a counted Vec entry
+  cannot be handed a missing glue function; a borrow of a runtime value cannot
+  outlive what anchors it.
+
+#### What the user approved beyond the lines
+
+- **Separate entries, not one entry with an enum parameter.** The user asked
+  and kept separate entries: an enum with a payload does not cross the
+  emitted C ABI as a word, and its tag would be read at run time.
+- **Three bounded-contexts statements change, approved with the row.** They
+  are applied to bounded contexts in the change-set that changes source,
+  because that document states current state. In
+  [BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics):
+  - "Emitted-call and platform entry signatures remain raw ABI words" becomes:
+    an emitted-call entry states each parameter's meaning in its Rust
+    signature, each still crosses in one register, and platform entry
+    signatures are unchanged.
+  - Invariant 11's record becomes name, register classes and pointer.
+  - The conventions table loses its `cranelisp_trace_format` row and restates
+    the enter, exit and collect rows; the Vec rows are stated per entry.
+
+#### Returns to `arch` if
+
+- `Owned`, which has a destructor in debug builds only, cannot be a parameter
+  or result of an `extern "C"` entry without a lint or an ABI difference
+  between profiles;
+- the poll-leaf row needs a class this sum lacks. It keeps its three-word
+  declaration, which describes no call; an address-only row kind is a larger
+  change.
+
+#### Build order
+
+One cascade, closing on the full run: `design`(intrinsics) and
+`design`(backend); then `dev`(intrinsics); `dev`(backend) with the bump;
+`dev`(primitives); `dev`(`src/`). After the intrinsics step no consumer
+builds until its own step, and none of the intermediate steps is a handoff.
+
+### The String read edge
+
+**Approved by `arch`, 2026-12-01. In source, S126 Phase 5 Wave 1. Reported at the S126
+Phase 5 checkpoint (2026-12-03).** Returned by `design`(primitives).
+Row B18 does not cover it: the user approved that row's listed deletions, and a removed
+consumer edge is its own change under the gate.
+
+- **Delta.** In `crates/cranelisp-primitives/src/string.rs`, the local readers
+  `read_string_parts`, `read_str` and `read_scoped_vec_string` and the raw length load in
+  `str_len` go. Each read takes
+  `heap_string::read_string_as_str<'a>(Borrowed<'a>) -> &'a str` as
+  [row B18 item 5](#the-typed-intrinsics-batch-row-b18) states it; bytes and length come
+  from the `&str`. Primitives' production source no longer names `HeapString`.
+- **No item changes in this row.** Every baseline +0. No schema or ABI effect. The edge
+  leaves `HeapString` and its offsets with no reader outside intrinsics;
+  [row SL-1](#the-string-layout-made-private-row-sl-1) narrows them.
 - **The three questions.**
-  - *Bounded context:* yes for both crates. The runtime keeps rendering and
-    the frame; choosing an entry from a static type is code generation. No
-    dependency is added and no datum changes owner.
-  - *Simple API:* yes, with a cost stated. Each static type has exactly one
-    entry and the runtime dispatches on no kind for a scalar. The trace
-    family grows by six exports.
-  - *Strongly typed:* yes, and better than row B17. A scalar entry cannot
-    be handed a reference to read; the reference entry cannot be handed a
-    missing descriptor; counted references and the returned node carry
-    their handle types. Three things stay words (see *Left as words*).
-- **Why it is escalated although each answer is yes.**
-  - The user holds the unconfirmed line, and this is the exact form of the
-    user's own direction.
-  - [BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
-    states that emitted-call entry signatures remain raw ABI words and that
-    `Owned` and `Borrowed` are a Rust-side discipline. Handles in these
-    signatures change that sentence. The emitted ABI is unchanged.
-- **Left as words in this row; a better-typed form is a larger change.**
-  - *Float as `f64` and Bool as `bool`.* They use another register class or
-    width. The catalog describes a signature as a count of words, and the
-    backend declares every intrinsic from that count, so typing them changes
-    the public `IntrinsicEntry` and the backend's declaration loop.
-  - *A format entry's result.* It is a String or 0. A typed absent value is
-    not one word.
-- **The boundary of the row.**
-  - *Covered:* the two entries that take a value with its descriptor. They
-    are one concept, and the backend's selection serves both. Typing only
-    the collect entry would leave two conventions for handing the runtime a
-    value.
-  - *Separable:* the collect half alone is 1 line removed and 4 added, with
-    the same backend selection and the same cache bump; the format half
-    then follows with a second bump. Each half is coherent on its own.
-  - *Left:* `cranelisp_trace_enter`, `cranelisp_trace_exit`,
-    `cranelisp_trace_swap_got`, `cranelisp_trace_restore_got` and the five
-    field accessors.
-- **Carried by the same direction, outside this row.** None is approved
-  here; each returns to this gate.
-  1. The rest of the trace family can state pointers, lengths and handles
-     in place of `i64` with no new symbol and no emitted change: only the
-     Rust signatures and the baseline lines move.
-  2. A catalog that describes each parameter's register class, so a float
-     or a truth value can be typed as itself.
-  3. The remaining intrinsics entries, with the allocation surface
-     ([ACT-0959](../../sprints/actions/ACT-0959-public-allocation-api-redesign.md)).
-- **Build order, if approved.** As row B17: `design`(intrinsics) and
-  `design`(backend), then `dev`(intrinsics), then `dev`(backend) with the
-  bump, closing on the trace root and owning-value cells
-  (`tests/trace.rs::s124_trace_root_call_cold`,
-  `tests/trace.rs::s124_trace_owning_record_cold` and their siblings) and the
-  full suite. Between the two source steps no trace form builds, and the
-  intrinsics step is not a handoff.
-- **What to design first.** The next sprint's trace and display work opens
-  the same entries: the unrecorded root, and the `#io` and `#closure` markers
-  in the descriptor walk. Designing the register-class catalog (item 2 above)
-  before this row avoids typing floats and truth values twice.
+  - *Bounded context:* yes. The String layout is intrinsics' datum, and primitives stops
+    holding a second reader of it. Primitives still takes layout constants for the
+    [ADT layout edge](#approved-changes-not-yet-in-source-s124), so its
+    [BC §4a](bounded-contexts.md#4a-primitives-cratescranelisp-primitives) statement does not change.
+  - *Simple API:* yes. A Rust-path reader has one way to a String's text
+    ([Principle 07](principles/07-single-source-of-truth.md)); three consumer-side copies
+    go.
+  - *Strongly typed:* yes. `read_scoped_vec_string` took a raw word and returned a borrow
+    of a lifetime its caller chose; the element borrows `with_vec_strings` yields now
+    bound it.
+- **Build order.** `dev`(primitives)'s step of row B18's cascade, after the intrinsics
+  step anchors the reader. Not separable before it: today's `read_string_as_str` returns
+  a `'static` borrow.
+
+### The String layout made private (row SL-1)
+
+**Approved by `arch`, 2026-12-01. In source, S126 Phase 5 Wave 1. Reported at the S126
+Phase 5 checkpoint (2026-12-03).** Returned by `dev`(intrinsics).
+The String read edge first recorded that the offsets stay public because the backend
+emits loads at them. Source does not support that.
+
+- **What was opened (2026-12-01, working tree).**
+  - No backend source names `HeapString`, `LEN_OFFSET` or `DATA_OFFSET` of
+    `heap_string`, and none loads a String field at a literal offset. The backend
+    builds a String through `runtime/alloc_string` and reads one through
+    `read_string_as_str`; the struct's own rustdoc says the layout is opaque to the
+    backend.
+  - `crates/cranelisp-primitives/src/string.rs` is the one source outside intrinsics
+    that names `HeapString`, and the String read edge removes that use.
+  - The binary, the platform crate, `platforms/`, `stdlib/`, `exemplar/` and `tests/`
+    name none of the items. The exe-bundle re-exports the `heap_string` module to keep
+    its symbols linked and reads no item of it.
+- **Delta.** In `crates/cranelisp-intrinsics/src/heap_string.rs`, `HeapString`, its
+  fields `header` and `len`, and its associated items `LEN_OFFSET`, `DATA_OFFSET` and
+  `payload_size` become `pub(crate)`. Values, types and the layout do not change. The
+  module and its functions stay public as row B18 states them.
+- **Baseline.** Intrinsics −7, counted after row B18: the struct line, two field lines,
+  the `impl` line, two constant lines and the `payload_size` line. Every other baseline
+  +0; the exe-bundle's one `intrinsics_string` line is the module re-export and stays.
+- **Schema and ABI.** None. No emitted code and no cached artifact depends on the
+  items' visibility.
+- **The three questions.**
+  - *Bounded context:* yes. [BC §4b invariant 2](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
+    already says a layout with no outside reader stays private to its module; the row
+    makes source agree, and no bounded-contexts text changes. A removed item has no
+    consumer ([Principle 02](principles/02-narrow-interfaces.md)).
+  - *Simple API:* yes. `read_string_as_str` is the one way to a String's text from
+    another crate ([Principle 07](principles/07-single-source-of-truth.md)); a second,
+    offset-based way can no longer be written.
+  - *Strongly typed:* yes. A reader outside intrinsics cannot form a String field
+    address, so the borrow `read_string_as_str` bounds is the only access
+    ([Principle 18](principles/18-enforce-invariants-structurally.md)). No register
+    grade drops.
+- **Texts that follow the row, each its owner's.** The rustdoc of the two constants,
+  which names primitives as their reader, and the consumer list in
+  `crates/cranelisp-intrinsics/src/lib.rs`; the layout line in
+  `crates/cranelisp-intrinsics/AGENTS.md`; the module rustdoc of
+  `crates/cranelisp-primitives/src/string.rs`; the String row's readers in
+  [heap layout owners](../intrinsics/heap-layout.md).
+- **Returns to `arch` if** a source outside intrinsics still names one of the items
+  when the row is built. The build then fails at that site.
+- **Build order.** `dev`(intrinsics), after `dev`(primitives)'s step of row B18's
+  cascade removes the last outside reader. Before that step the narrowing does not
+  build.
+
+### The trace node's module list (row TM-1)
+
+**Approved by `arch`, 2026-12-02. In source, S126 Phase 5 Wave 5. Reported at the S126
+Phase 5 checkpoint (2026-12-03).** Proposed 2026-12-01 on
+`design`(backend)'s and `dev`(backend)'s returns, which both found the field unread.
+
+- **What was opened (2026-12-02, working tree).**
+  - `crates/cranelisp-frontend/src/ast_builder.rs::build_trace` is the one production
+    writer of `Expr::Trace` and writes `modules: vec![]`.
+  - `crates/cranelisp-types/src/mono_expr.rs` copies the field into `MonoExpr::Trace` at
+    two sites, and `src/bind_chain_analysis.rs` copies it when it rebuilds the node.
+  - No production code reads it. Every other match in the crates and the binary skips it
+    with `..`. The one read is `crates/cranelisp-frontend/src/ast_builder/tests.rs`,
+    asserting that it is empty. No source under `tests/` names the node.
+  - The modules a form covers reach the backend as `trace_modules` on the compile
+    target ([tracing §5.1](tracing.md#51-which-modules-a-form-covers)), not on the
+    node. The form `(trace expr)` has no module operand (`spec/04-expressions.md`
+    §4.12.1).
+- **Delta.** `modules: Vec<Symbol>` leaves `Expr::Trace` and `MonoExpr::Trace` in
+  `crates/cranelisp-types/src/ast.rs` and `crates/cranelisp-types/src/mono_expr.rs`. No
+  other item changes.
+- **Consumers.** Frontend's builder and its unit test; the two conversion sites in types;
+  the binary's rebuild; seven node constructions in
+  `crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs`.
+- **Schema.** `MonoExpr` is persisted in the cache sidecar through its serde derive, so
+  `CACHE_SCHEMA_VERSION` (`crates/cranelisp-backend/src/cache/mod.rs`) steps by one in
+  the same change-set ([Principle 14](principles/14-ffi-layout-discipline.md)): 41 to
+  42 if no other step lands first. No ABI effect.
+- **Baseline.** Types −2: the two `Trace::modules` field lines. Every other baseline +0.
+- **The three questions.**
+  - *Bounded context:* yes. A removed item has no consumer
+    ([Principle 02](principles/02-narrow-interfaces.md)), and the covered set keeps its
+    one owner, the binary's supply.
+  - *Simple API:* yes. The field reads as a second carrier of the covered set, beside
+    `trace_modules`, and holds nothing
+    ([Principle 07](principles/07-single-source-of-truth.md)).
+  - *Strongly typed:* yes. A node can no longer state a module list that disagrees with
+    the set the form covers.
+- **Build order.** One change-set, built serially after any other source work in the
+  tree has stopped; the removal breaks every constructor until the later steps land, so
+  nothing is built between steps.
+  1. `arch`(types): remove both fields and the two conversion copies.
+  2. `dev`(frontend): the builder's write and the unit test's read.
+  3. `dev`(backend): the seven fixture constructions and the schema step.
+  4. `dev`(`src/`): the rebuild in `src/bind_chain_analysis.rs`.
+  5. The last `dev` builds the workspace with all targets and runs the suite. No new
+     test is owed: the removal is structural, and the builder test keeps its body
+     assertion.
+- **Returns to `arch` if** `spec` gives the trace form a module operand.
+
+### Each definition's written origin (row WO-1)
+
+**Approved by `arch`, 2026-12-02. In source, S126 Phase 5 Wave 5. Reported at the S126
+Phase 5 checkpoint (2026-12-03).** Not escalated: each of the three answers is yes, and
+no bounded-contexts statement changes.
+
+- **Need.** REPL spec §5.5 locates a compiler-stage refusal at its subject's written form,
+  and spec §9.3.5 places an expansion at its macro call. The guard
+  `tests/spec_09_macros.rs::s125_1036_cached_written_location` restores a macro-produced
+  function from the cache into a `--run` and finds the `discover-tests` refusal at the
+  expansion's synthetic offset. Its cold twin, `s125_1036_cold_written_location`, passes.
+  This is the residual [test runner §7.3](../int/test-runner.md) named, with its remedy:
+  the stored module carries each definition's origin.
+- **What was opened (2026-12-02, working tree).**
+  - `src/exe.rs::refuse_dev_session_externs` reads the session's
+    `definition_origins: DashMap<FQSymbol, Span>`, and falls back to the declaration's own
+    span. For a macro-produced function that span is the expansion's.
+  - The map's writers are in `src/process_form.rs`: `BuiltProgram::extend` stages the
+    authored form's span for each built definition, and `record_macro_origin` writes a
+    published macro's. `ProcessedCluster::install_published_records` (`src/cluster.rs`)
+    installs the staged spans after the generation publishes. Its other reader is the
+    `main` gate, `validate_entry_main` in `src/session_v4/lifecycle.rs`.
+  - A cache restore installs the decoded table (`install_cached_table`,
+    `src/process_form/cache_restore.rs`) and writes no origin. `write_meta` and `load_meta`
+    (`crates/cranelisp-backend/src/cache/serialize.rs`) persist the table and nothing
+    else.
+  - Every origin key is in its writer's module: a declaration's name, or a written
+    implementation's `trait_impl_key` (`src/session_v4/types.rs::impl_identity`).
+- **Delta, types** (`crates/cranelisp-types/src/module.rs`).
+  - A private field on `SymbolTable`, a map from `Symbol` to `Span`, serialised with no
+    `#[serde(default)]`. A pre-change sidecar fails to decode, as one without
+    `lookup_dependencies` does.
+  - Two methods:
+
+    ```rust
+    pub fn written_origin(&self, name: &Symbol) -> Option<Span>
+    pub fn record_written_origin(&mut self, name: Symbol, origin: Span)
+    ```
+
+  - Rustdoc promise: the origin is the byte range, in this module's file, of the written
+    top-level form that defined `name`; for a definition a macro produced it is the macro
+    call. `name` is a declaration's name or a written implementation's `trait_impl_key`.
+    `None` means no form read from the file defined it, such as a minted instance or a
+    definition entered at the REPL. A later record for `name` replaces the earlier one.
+    No removal exists; a reader keys from a live definition, so a retired name's origin
+    is never read, and a whole-file rebuild starts a new table.
+  - Maintenance follows [qualified lookup dependencies](#qualified-lookup-dependencies):
+    producers record into the cluster's staging table, staged publication carries the
+    records into the live table with the declarations, a gap or failure discards them,
+    and `into_concrete` carries the field.
+- **Delta, backend.** `CACHE_SCHEMA_VERSION` steps by one in the types change-set
+  ([Principle 14](principles/14-ffi-layout-discipline.md)). If row TM-1 lands in the same
+  change-set, one step serves both. `write_meta`, `load_meta` and `CachedModule` do not
+  change.
+- **Delta, binary** (no baseline; `design`(int) designs the interior).
+  - Producers record into the table: the cluster's origins into its staging table before
+    publication, or into the live table where the check committed directly, and a
+    published macro's origin under its table's guard.
+  - Only a form read from the module's file records an origin. An entered form's span is
+    not a position in the file, and no gate runs in the REPL.
+  - `refuse_dev_session_externs` and `validate_entry_main` read
+    `table.written_origin(..)`. `SharedState.definition_origins` and the post-publication
+    install are deleted in the same change-set.
+  - **Restore step: none.** The restored table carries its origins, and its spans stay
+    valid because the restore matched the file's hash.
+- **Baseline.** Types +2: the two methods; the field is private. Every other baseline +0.
+- **The three questions.**
+  - *Bounded context:* yes, for types, backend and the binary. The table already holds
+    the module's written-form records: the import, export, platform and `mod` forms with
+    their spans, the preamble and the written implementations. A definition's written
+    origin is the same kind of fact. The writer stays the binary, which owns the table
+    ([bounded contexts §7](bounded-contexts.md#7-cross-crate-types--cratescranelisp-types)).
+    No dependency is added, and the binary reads the methods now.
+  - *Simple API:* yes. One writer and one reader replace the session's parallel map, so
+    the record has one carrier, which the cache persists with the declarations it locates
+    ([Principle 07](principles/07-single-source-of-truth.md)). The gates use the span as
+    given.
+  - *Strongly typed:* yes. The value has one meaning from every producer: a byte range in
+    the module's file. Entered forms, the one producer that would have given it a second
+    meaning, record nothing. A `Span` can still hold a synthetic value. A written-span
+    type that excludes one would need a types-owned predicate and a frontend constructor,
+    because the frontend's synthetic-span convention is private to it. That is a larger
+    change, and this row does not widen to it.
+- **Not chosen.**
+  - *`write_meta` and `load_meta` carry the origins beside the table.* This would bring
+    back the envelope removed at S111 and keep two carriers in memory, the session map
+    and the decoded sidecar, with a copy step at each end.
+  - *A field on `Binding`.* A written implementation's key has no binding. Typecheck
+    builds bindings and does not know the authored form behind an expansion, so a second
+    writer would have to patch each binding afterwards.
+  - *Stamping the expansion's declaration with the call's span.* Declaration spans key
+    bodies and lambdas, and several definitions from one call would share one span.
+- **Build order.** Serial, after TM-1 or in its change-set.
+  1. `arch`(types) and `dev`(backend): the field, the methods, both publication funnels,
+     `into_concrete`, the constructors and the schema step, with a types unit test that
+     staged publication carries an origin, and a backend round-trip unit test.
+  2. `design`(int): §7.3's *A cache-restored definition* and *Residual* in
+     [test runner](../int/test-runner.md), and the origin's carrier in
+     [io-integration §1](../int/io-integration.md#1-running-a-program).
+  3. `dev`(`src/`): the producers, the two readers and the map's retirement. The guard
+     turns green; the cold twin and the `main` location cells stay green.
+- **Returns to `arch` if** an origin's key lies outside its writer's module, or a gate in
+  the REPL needs an entered form's origin.
 
 ### The root's result (row B17)
 

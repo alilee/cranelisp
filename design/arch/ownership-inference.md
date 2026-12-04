@@ -404,7 +404,7 @@ value use of an inline primitive is fenced end to end by `tests/vec_query_value_
 are called under Decision 24 like any host-promised extern; every other named intrinsic has its
 own heap-argument convention
 ([BC §4b invariant 6](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)). For example,
-`cranelisp_trace_format` borrows its value argument.
+`cranelisp_collect_trace_described` borrows its value argument.
 
 ### 3.2 Class B — advisory: per-site facts
 

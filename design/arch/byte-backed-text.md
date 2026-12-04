@@ -16,6 +16,23 @@ rustdoc, the relevant sequence diagrams, and `overview.md`; then move this
 exploration to `design/arch/archive/`. If the direction is rejected, archive it
 when the replacement design records why.
 
+**Superseded in part (user ruling S126-Q8, 2026-12-01;
+[appendix D](../../spec/appendix-d-open-questions.md)).** `String` is Unicode
+text. Every string primitive counts and indexes in characters, a character is
+a Unicode scalar value, and no primitive splits one; grapheme-aware functions
+are library material. A byte or ASCII string is a future `(Vec u8)`.
+
+- §1 item 3 describes source before that ruling is built: `str-len`, `char-at`
+  and `substring` work in bytes there
+  (`crates/cranelisp-primitives/src/string.rs`).
+- Scalar-value counting and indexing are now native `String` behaviour, so the
+  direction below that moves them to the library is not the language's. The
+  byte substrate, the literal certificate and compact storage are untouched by
+  the ruling and stay unratified.
+- The ruling changes no `design/arch/` contract: it moves no datum between
+  contexts and no public Rust item
+  ([BC §4a](bounded-contexts.md#4a-primitives-cratescranelisp-primitives)).
+
 ## 1. Problem
 
 Cranelisp currently has a native, immutable UTF-8 `String`. It is a distinct

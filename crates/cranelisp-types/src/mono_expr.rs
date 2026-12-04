@@ -356,7 +356,6 @@ pub enum MonoExpr {
         unique_static: Option<bool>,
     },
     Trace {
-        modules: Vec<Symbol>,
         body: Box<MonoExpr>,
         span: Span,
         ty: ConcreteType,
@@ -709,13 +708,7 @@ impl MonoExpr {
                 confined: None,
                 unique_static: None,
             }),
-            Expr::Trace {
-                modules,
-                body,
-                span,
-                ..
-            } => Ok(MonoExpr::Trace {
-                modules: modules.clone(),
+            Expr::Trace { body, span, .. } => Ok(MonoExpr::Trace {
                 body: Box::new(MonoExpr::from_expr(
                     body,
                     pattern_ctors,
@@ -997,13 +990,7 @@ impl MonoExpr {
                 escapes: None,
                 unique_static: None,
             },
-            Expr::Trace {
-                modules,
-                body,
-                span,
-                ..
-            } => MonoExpr::Trace {
-                modules: modules.clone(),
+            Expr::Trace { body, span, .. } => MonoExpr::Trace {
                 body: Box::new(rec(body)),
                 span: *span,
                 ty: node_ty(expr),

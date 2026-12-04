@@ -736,3 +736,184 @@ fn lookup_module_names_the_table_that_answered_a_foreign_qualified_spelling() {
         "descendant's qualified spelling of an ancestor-private binding"
     );
 }
+
+/// `exposure_visibility` applies to every staged and live exposure:
+/// `Private` models an import, `Public` an export.
+fn own_module_scope_fixture(
+    exposure_visibility: Visibility,
+    staging_entries: Vec<(&str, Binding)>,
+    staging_exposures: &[(&str, &str, &str)],
+    live_exposures: &[(&str, &str, &str)],
+    dependency_names: &[&str],
+) -> (SymbolTables<(), ()>, SymbolTable, SymbolTable) {
+    let mut staging = table("cur", staging_entries);
+    for (local, module, symbol) in staging_exposures {
+        expose(&mut staging, local, module, symbol, exposure_visibility);
+    }
+    let mut live = table("cur", vec![]);
+    for (local, module, symbol) in live_exposures {
+        expose(&mut live, local, module, symbol, exposure_visibility);
+    }
+    let tables = SymbolTables::new();
+    tables.insert(ModuleFullPath::from("cur"), live.clone());
+    let dependency_entries = dependency_names
+        .iter()
+        .map(|name| (*name, declared(Visibility::Public)))
+        .collect();
+    tables.insert(ModuleFullPath::from("m"), table("m", dependency_entries));
+    (tables, staging, live)
+}
+
+fn fq(module: &str, symbol: &str) -> FQSymbol {
+    FQSymbol {
+        module: ModuleFullPath::from(module),
+        symbol: Symbol::from(symbol),
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1, §8.6.1 — a qualifier naming the
+//   current module selects that module's own declaration, not its imports
+//   (tests/plan/s126-evidence-delta.md §29, condition 47).
+#[test]
+fn own_module_qualifier_selects_staged_local_over_private_import() {
+    let (tables, staging, live) = own_module_scope_fixture(
+        Visibility::Private,
+        vec![("f", declared(Visibility::Private))],
+        &[],
+        &[("f", "m", "f")],
+        &["f"],
+    );
+    let aliases = ModuleAliases::new();
+    let view = View::union(&staging, &live);
+    let current_path = ModuleFullPath::from("cur");
+    let scope = ResolutionScope::new(&tables, &aliases, &view, &current_path, None);
+
+    let qualified: Vec<_> = scope
+        .resolve_candidates("cur/f", Span::SYNTHETIC)
+        .unwrap()
+        .into_iter()
+        .map(|resolved| resolved.canonical)
+        .collect();
+    assert_eq!(qualified, vec![fq("cur", "f")]);
+    assert_eq!(
+        scope.resolve("cur/f", Span::SYNTHETIC).unwrap().canonical,
+        fq("cur", "f")
+    );
+
+    let bare: Vec<_> = scope
+        .resolve_candidates("f", Span::SYNTHETIC)
+        .unwrap()
+        .into_iter()
+        .map(|resolved| resolved.canonical)
+        .collect();
+    assert_eq!(bare, vec![fq("cur", "f"), fq("m", "f")]);
+    assert!(matches!(
+        scope.resolve("f", Span::SYNTHETIC),
+        Err(ResolveError::Ambiguous { candidates, .. }) if candidates.len() == 2
+    ));
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — the own-module selection is by
+//   terminal home, so a local constructor whose storage key differs from its
+//   spelling still resolves (arch condition C1, S126). The imported `m/Some`
+//   makes a by-key selection fall back to the ambiguous whole set.
+#[test]
+fn own_module_qualifier_reaches_staged_local_constructor_by_terminal_home() {
+    let (tables, staging, live) = own_module_scope_fixture(
+        Visibility::Private,
+        vec![("Option.Some", declared(Visibility::Private))],
+        &[("Some", "cur", "Option.Some")],
+        &[("Some", "m", "Some")],
+        &["Some"],
+    );
+    let aliases = ModuleAliases::new();
+    let view = View::union(&staging, &live);
+    let current_path = ModuleFullPath::from("cur");
+    let scope = ResolutionScope::new(&tables, &aliases, &view, &current_path, None);
+
+    assert_eq!(
+        scope
+            .resolve("cur/Some", Span::SYNTHETIC)
+            .unwrap()
+            .canonical,
+        fq("cur", "Option.Some")
+    );
+}
+
+fn own_module_scope(
+    tables: &SymbolTables<(), ()>,
+    view: &View<'_, (), ()>,
+    resolve: impl FnOnce(&ResolutionScope<'_, (), ()>),
+) {
+    let aliases = ModuleAliases::new();
+    let current_path = ModuleFullPath::from("cur");
+    resolve(&ResolutionScope::new(
+        tables,
+        &aliases,
+        view,
+        &current_path,
+        None,
+    ));
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — an import alone does not define a
+//   qualified name: with no own-home candidate and no export, `cur/f` misses in
+//   the not-found class (never a load gap), while bare `f` still reaches the
+//   import (user ruling 2026-12-04, S126).
+#[test]
+fn own_module_qualifier_does_not_reach_an_import() {
+    let (tables, staging, live) =
+        own_module_scope_fixture(Visibility::Private, vec![], &[], &[("f", "m", "f")], &["f"]);
+    own_module_scope(&tables, &View::union(&staging, &live), |scope| {
+        assert!(matches!(
+            scope.resolve("cur/f", Span::SYNTHETIC),
+            Err(ResolveError::TypeNotFound { .. })
+        ));
+        assert_eq!(
+            scope.resolve("f", Span::SYNTHETIC).unwrap().canonical,
+            fq("m", "f")
+        );
+    });
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — an export defines the qualified
+//   name: `cur/f` reaches the exported terminal, from live and from staging.
+#[test]
+fn own_module_qualifier_reaches_an_export() {
+    let (tables, staging, live) =
+        own_module_scope_fixture(Visibility::Public, vec![], &[], &[("f", "m", "f")], &["f"]);
+    own_module_scope(&tables, &View::union(&staging, &live), |scope| {
+        assert_eq!(
+            scope.resolve("cur/f", Span::SYNTHETIC).unwrap().canonical,
+            fq("m", "f")
+        );
+    });
+
+    let (tables, staging, live) =
+        own_module_scope_fixture(Visibility::Public, vec![], &[("f", "m", "f")], &[], &["f"]);
+    own_module_scope(&tables, &View::union(&staging, &live), |scope| {
+        assert_eq!(
+            scope.resolve("cur/f", Span::SYNTHETIC).unwrap().canonical,
+            fq("m", "f")
+        );
+    });
+}
+
+// spec: spec/08-modules.md §8.6.5 rule 1 — the own-home declaration beats an
+//   export of the same spelling.
+#[test]
+fn own_module_qualifier_prefers_home_over_an_export() {
+    let (tables, staging, live) = own_module_scope_fixture(
+        Visibility::Public,
+        vec![("f", declared(Visibility::Private))],
+        &[],
+        &[("f", "m", "f")],
+        &["f"],
+    );
+    own_module_scope(&tables, &View::union(&staging, &live), |scope| {
+        assert_eq!(
+            scope.resolve("cur/f", Span::SYNTHETIC).unwrap().canonical,
+            fq("cur", "f")
+        );
+    });
+}

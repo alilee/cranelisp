@@ -317,6 +317,15 @@ retention (binary); runtime helpers (intrinsics) and primitive bodies
     resolved and fully qualified; a carrier miss is a located codegen error,
     never a re-resolution, precedence walk or scan. The only by-name references
     are the fixed intrinsic catalog and the naming primitives.
+11. **Every emitted frame of 4 KiB or more probes its extent before use, in
+    every mode.** `build_isa` is the one ISA construction point and every ISA
+    it returns emits inline stack probes, so stack growth faults on the
+    thread's guard region and never writes beyond it. Frames under 4 KiB carry
+    no probe. Backend owns the 4 KiB interval and no thread; each thread's
+    guard is its creator's (§4b invariant 19, §6). A second ISA construction
+    point, in any crate, returns to `arch`
+    ([safety invariants](safety-invariants.md) R23;
+    [backend §7.9](../backend/backend.md#79-stack-probes)).
 
 **Effect concurrency.** Backend constructs poll-shape, launch and select nodes;
 the arm is chosen by the effect's declared shape, never by a build feature. The
@@ -347,8 +356,9 @@ mounting (binary).
   types `into_concrete` bridge at session start; the inner GOT is shared, so the
   process has exactly one primitives GOT.
 - **In:** types vocabulary; the intrinsics allocator, blessed layout constants,
-  typed counted-reference funnels and the two Vec-of-String operations
-  (§4b invariant 17). Nothing from backend.
+  typed counted-reference funnels, the String text reader
+  `heap_string::read_string_as_str` (§4b invariant 4) and the two
+  Vec-of-String operations (§4b invariant 17). Nothing from backend.
 
 **Invariants.**
 
@@ -426,12 +436,15 @@ produces no handoff to any other cadence.
 - String and vector runtime; fork-join cells (`IVar`); the spark-budget gate.
 - The IO trampoline, effect reactor, permit pools, launch supervision and the
   `HostCtx`/waker vtable ([reactor design](../intrinsics/reactor.md)).
-- The program driver `cranelisp_run_program` and the process-ending fault
-  terminator (invariant 13).
+- The program driver `cranelisp_run_program`, which returns only when no spark
+  task is live in the process. It is entered from a host thread while no other
+  host thread runs compiled code. Also the process-ending fault terminator
+  (invariant 13).
 - The runtime-switch source, its link-time capture and its install entry
   (invariant 18).
 - The `(trace …)` runtime family and its display-descriptor layout.
-- The fault guard at the platform-effect force site.
+- The fault guard at the platform-effect force site, and the process's trap
+  handler with its install (invariant 14).
 - The IO-observer registration point; observer state is the binary's.
 - The published catalog `intrinsics_table()` and the single
   `host_callbacks()` builder.
@@ -444,11 +457,22 @@ and diagnostics composition (binary); platform DLL loading (binary).
   operations above; the observer registration API.
 - **In:** types layout constants and identifiers; platform's IO tags, host
   context and effect-outcome types.
-- Emitted-call and platform entry signatures remain raw ABI words. `Owned` and
-  `Borrowed` are a Rust-side discipline for primitives, backend fixtures and the
-  binary's macro marshalling; they change no emitted ABI. A public allocation
-  API redesign is separate future work
-  ([ACT-0959](../../sprints/actions/ACT-0959-public-allocation-api-redesign.md)).
+- An emitted-call entry states each parameter's meaning in its Rust signature:
+  `Owned` or `Borrowed` for a counted reference, a typed pointer, count or
+  truth value otherwise, and a bare word only for a value whose type the
+  runtime never learns. Each parameter still crosses in one register, so the
+  types change no emitted ABI. A fact the backend knows when it emits a call
+  is carried by the entry it selects or by a parameter's type, never by a
+  second word the runtime inspects.
+  - The allocation and teardown entries are the exception and keep raw words:
+    an allocation not yet initialised, or one whose count has reached zero,
+    is neither `Owned` nor `Borrowed`. Typing them is separate future work
+    ([ACT-0959](../../sprints/actions/ACT-0959-public-allocation-api-redesign.md)).
+  - Platform entry signatures are raw ABI words (§5).
+  - No public function returns a `'static` borrow of a runtime value: a
+    `Borrowed` takes its lifetime from the holder of the word it was made
+    from, and a child or a String's text lives no longer than the borrow that
+    reached it.
 - Primitives' private adoption, borrowed-projection and storage-transfer sites
   are a bounded, named trusted base, approved by the user on 2026-09-10 (the
   S122 primitives allocation proposal, Git history). The exact site sets and
@@ -469,25 +493,23 @@ populations, each with one source of its call convention:
 
 | Entry | Convention |
 |---|---|
-| `cranelisp_trace_format` | Borrows the value. On the thread holding the trace role it returns a fresh String; on any other thread it returns `0` and allocates nothing |
-| `cranelisp_trace_enter` | Takes each formatted parameter String. On the thread holding the trace role it stores them in the trace frame; on any other thread it returns without storing or releasing them. Every argument on such a thread is `0`, so nothing is left unreleased |
-| `cranelisp_trace_exit` | Returns `result` unchanged and takes the result String. On the thread holding the trace role it stores it in the trace frame; on any other thread it returns without storing or releasing it; that argument is `0` there |
-| `cranelisp_collect_trace` | Borrows the body's value and returns a fresh `Trace`; the emitting site releases the value after the call ([tracing §3.6](tracing.md#36-the-roots-result)) |
+| `cranelisp_trace_param_described`, `cranelisp_trace_exit_described` | Borrow the value. On the thread that records, the entry renders it into the trace frame; on any other thread it reads nothing and allocates nothing. The wrapper keeps the value and holds no formatted String |
+| `cranelisp_collect_trace_described` | Borrows the body's value and returns a fresh `Trace`, owned by the caller, whether or not the form records; the emitting site releases the value after the call ([tracing §3.6](tracing.md#36-the-roots-result)) |
 | `runtime/run_io` | Consumes the caller's tree; the trampoline it drives borrows that tree |
 | `cranelisp_ivar_create` | Takes the thunk into the new cell. Only the force that claims the cell releases the thunk, after evaluation; the cell's teardown does not. The emitting site therefore sparks every cell it creates |
 | `cranelisp_ivar_spark` | Borrows the cell; the spark task takes its own reference and releases it after its force |
 | `cranelisp_ivar_force` | Borrows the cell; returns the stored value without an increment. The cell never releases the value, so exactly one force per cell may treat its result as transferred: the joining site's. The spark task's force discards its result |
-| `vec-set-copy`, `vec-push-copy` | Borrow the source Vec; take the new element's reference, which the emitting site supplies; return a fresh Vec |
-| `vec-push-grow` | Takes the uniquely owned Vec and the new element's reference; returns the same Vec |
-| `runtime/dealloc`, `runtime/vec_drop`, `runtime/free_io_node`, `cranelisp_ivar_dealloc` | Teardown tails, called only after the caller's decrement reached zero; they free the allocation rather than release a reference |
+| `vec-set-copy-counted`, `vec-push-copy-counted` | Borrow the source Vec; take the new element's reference, which the emitting site supplies; retain each copied element through the element glue the site passes; return a fresh Vec |
+| `vec-set-copy-scalar`, `vec-push-copy-scalar` | Borrow the source Vec; the element is a word the Vec stores and never reads; return a fresh Vec |
+| `vec-push-grow` | Takes the uniquely owned Vec and the new element, with its reference when it is counted; returns the same Vec |
+| `runtime/dealloc`, `runtime/vec_drop_scalar`, `runtime/vec_drop_counted`, `runtime/free_io_node`, `cranelisp_ivar_dealloc` | Teardown tails, called only after the caller's decrement reached zero; they free the allocation rather than release a reference. `runtime/vec_drop_counted` first releases each live element through the element glue it is passed |
 | `runtime/rc_dec_check` | Reads the count word; no ownership effect |
 
-`heap_string::string_read` is not a catalog entry: no emitted code calls it
-(invariant 1). It is a public Rust function the binary calls, writing a
-String's bytes pointer and length through two out-pointers without an
-ownership effect.
-`runtime/sleep_pollfn` is a poll function the reactor calls. The remaining
-entries take no counted heap argument.
+The backend selects the scalar or the counted Vec entry, and the `_int`,
+`_float`, `_bool` or `_described` trace entry, from the static type at the
+emitting site. `runtime/sleep_pollfn` is a poll function the reactor calls.
+The remaining entries, the scalar trace entries and the form's begin, swap
+and restore among them, take no counted heap argument.
 
 **Invariants.**
 
@@ -500,22 +522,27 @@ entries take no counted heap argument.
    outside its module is published there as named constants, and every
    reader, in this crate, the backend, primitives and the binary, reads those
    constants and writes no offset of its own. A layout with no outside reader
-   stays private to its module. Backend otherwise reads layout through named
+   stays private to its module; the String layout is one (invariant 4).
+   Backend otherwise reads layout through named
    externs. [Heap layout owners](../intrinsics/heap-layout.md) lists each
-   layout's owner and readers. **Not yet true of primitives' Sexp
-   marshaller:** `crates/cranelisp-primitives/src/marshal.rs` derives the ADT
-   tag and field offsets from the header size and does not read
-   `alloc::HeapAdt`. The layout census reads intrinsics' sources only, so no
-   check sees it, and a change to the ADT layout must change it by hand until
-   it converges
-   ([ACT-1114](../../sprints/actions/ACT-1114-primitives-marshal-derives-adt-layout-locally.md)).
+   layout's owner and readers. Primitives builds and reads every ADT node, the
+   Sexp and SList nodes of marshalling and the `Some` node of `Option Int`,
+   through its one ADT node module (`crates/cranelisp-primitives/src/adt.rs`),
+   at `alloc::HeapAdt`'s size and offsets
+   ([primitives §2.4](../primitives/primitives.md#24-typed-abi-boundary)).
+   The layout census reads intrinsics' sources only; a check that no other
+   primitives source writes an ADT offset is primitives' control.
 3. **Atomic reference counting.** Every increment and decrement is atomic, with
    an acquire fence on the free path before glue reads fields. Every Rust-path
    increment routes through `rc::rc_inc` (release ordering, the NFR floor)
    unless a stronger ordering is documented at the site. The one documented
    exception is the `IVar` spark increment, which stays sequentially consistent
    because the cell's count and state machine share one total order.
-4. **Strings are opaque to backend.** All string operations are extern calls.
+4. **The String layout is private to `heap_string`.** Backend performs every
+   string operation as an extern call. A Rust-path reader in another crate
+   takes a String's text through `heap_string::read_string_as_str`, whose
+   result lives no longer than the borrow it is given; no item outside the
+   module names a String offset, so an offset-based read does not compile.
 5. **Closures embed their drop-glue pointer** beside the code pointer, so a
    closure released in another module needs no side table. The glue is
    backend-generated per lambda and null when nothing is captured by heap.
@@ -524,8 +551,9 @@ entries take no counted heap argument.
    entries (§4a invariant 8) and the platform-function rule (§5) do not cover
    them. The bodies of host-promised entries follow §3 invariant 2; the
    conventions table above states every other entry's convention, and the
-   backend site that emits the call matches it: `cranelisp_trace_format`
-   borrows, so its caller keeps the value. A convention binds the extern, not
+   backend site that emits the call matches it:
+   `cranelisp_collect_trace_described` borrows, so its caller keeps the value
+   and releases it. A convention binds the extern, not
    the Rust helpers behind it.
 7. **The trampoline releases only the IO nodes it owns, each through the
    single IO teardown tail.** It borrows the caller's tree, which the caller's
@@ -550,57 +578,70 @@ entries take no counted heap argument.
 10. **No type names at the public surface.** The crate operates on heap words
     and marshalling tags.
 11. **The catalog is flat and self-published.** `intrinsics_table()` returns
-    `name → (arity, has-return, pointer)` records. It is read at three
-    resolution points — JIT construction, cache-hit linking and the linked
-    executable — and never at codegen, which names intrinsics by string. It is a
+    `name → (parameter register classes, result class, pointer)` records. A
+    register class is a word, a float or a truth value; a row derives its
+    classes from its function's pointer type, so a row cannot disagree with
+    its function. The pointers are read at three resolution points — JIT
+    construction, cache-hit linking and the linked executable. Backend's one
+    declaration loop builds every import signature from the classes; a
+    codegen site names an intrinsic by string and declares no signature of
+    its own. It is a
     function rather than a static to avoid an `unsafe impl Sync` over raw
     pointers. The catalog's own name-set test owns the entry list; no count is
     restated here. Host-promised externs (§7) are not catalog entries.
 12. **The `(trace …)` runtime is an intrinsic family** published through the
     catalog and working in every mode, including linked executables. The value
     formatter is a pure walk of a backend-baked descriptor and the heap value,
-    with no symbol-table access. Under the D8 target the walk stays pure and
-    the exported entry in front of it reads the trace role to decide whether
-    to format at all. Discovery and baking are backend's; the binary
-    hosts no trace runtime ([tracing](tracing.md)).
-13. **A runtime panic ends the process.** `runtime/panic` and every other
-    fault kind enter one crate-private terminator, which claims termination
-    once per process, flushes buffered standard output, writes one report to
-    stderr and exits (`spec/12-runtime.md` §12.7). Nothing runs on the raising
-    thread afterwards, and a panic on a worker or detached strand ends the
-    process from that thread; there is no error slot, no fork-join ferry and
-    no protected call ([safety invariants](safety-invariants.md) R13). The
-    interior is `design/intrinsics/process-lifecycle.md` §1.
-    - **Every panic source routes through it:** emitted checks, intrinsic
-      bodies, primitive bodies and platform code that calls `runtime/panic`.
-      The raiser diverges (`-> !`) and every emitted call ends its block, so no
-      caller resumes with a placeholder; a raising primitive body returns no
-      sentinel.
+    with no symbol-table access; a wrapper's entry runs it only on the thread
+    that records, so a wrapper that does not record allocates nothing.
+    - **A form is one bracket.** `cranelisp_trace_begin` decides once whether
+      the form records and returns the form; every swap and the one collect
+      take it. The backend emits the same sequence for every form and never
+      asks whether it records. A form entered while a trace is active returns
+      an unrecorded `::untraced::` root and raises nothing.
+    - **The swap owns the site's buffers.** A recording form's swap is the one
+      writer of a site's `originals` buffer; `wrappers` is read-only data;
+      emitted code writes neither.
+    - Discovery and baking are backend's; the binary hosts no trace runtime
+      ([tracing](tracing.md)).
+13. **A fault ends the process.** Every fault kind enters one crate-private
+    terminator, which claims termination once per process, flushes buffered
+    standard output, writes one report to stderr and exits. Nothing runs on
+    the faulting thread afterwards, and a fault on a worker or detached strand
+    ends the process from that thread; there is no error slot, no fork-join
+    ferry and no protected call ([safety invariants](safety-invariants.md)
+    R13). The interior is `design/intrinsics/process-lifecycle.md` §1.
+    - **The fault kinds are runtime-owned:** a platform dispatch fault
+      (invariant 14), a Rust panic inside runtime code, the reactor's
+      `OneShot` backstop and a configuration fault. Stack exhaustion shares
+      the termination claim (invariant 14). Language code has no fault
+      source: no primitive raises, and each reports failure in its result
+      type (`spec/12-runtime.md` §12.7.2; `div-i64`, `vec-get` and `vec-set`
+      return `Option`). Intrinsics exports no entry that ends the process,
+      and emitted code calls none. A compiler defect detected outside
+      intrinsics ends the process without the terminator's report: the
+      emitted match fallthrough traps, and primitives' unknown-tag arm
+      aborts.
     - **No mode distinction.** The terminator reads no mode or host state; the
       REPL, `--run`, `--test` and linked executables end identically, and the
-      REPL host does not intercept a panic
+      REPL host does not intercept a fault
       ([Principle 11](principles/11-single-pipeline-mode-parameters.md)).
     - **One report under concurrency.** The first entrant reports and exits;
-      later entrants wait for the process to end. Which concurrent panic is
-      reported is unspecified (`spec/12-runtime.md` §12.4.3): a
-      sequentially-first report would need the join-side ferry this rule
-      removes.
-    - **The report is the panic's.** Output buffered before the panic is
+      later entrants wait for the process to end. Which concurrent fault is
+      reported is unspecified: a sequentially-first report would need the
+      join-side ferry this rule removes.
+    - **The report is the fault's.** Output buffered before the fault is
       flushed before the report. A diagnostic exit hook must not replace the
-      panic's message or status; the allocation-parity check does not abort
-      on the leak a panic exit legitimately leaves (§12.7.8).
-    - **Other endings share the claim.** A Rust panic inside runtime code is
-      an internal defect and still terminates: the detached-strand
-      `catch_unwind` is a terminating arm, and elsewhere an unwind cannot leave
-      an `extern "C"` entry. Dispatch faults (invariant 14) and the reactor's
-      `OneShot` backstop end through the same terminator, so one report is
-      ever written.
-    - **The report prefix and exit status are published constants**
-      (`PANIC_REPORT_PREFIX`, `PANIC_EXIT_STATUS`) so the compiler test
-      runner's supervisor classifies an ending from the producer's own copy;
-      it isolates a panicking test by process, not by catching it
-      ([test discovery](test-discovery.md)). A checked operation returning
-      `Option`, such as `checked-quot`, is how a program avoids a panic.
+      fault's report or status; the allocation-parity check stands down
+      instead of aborting on the leak a fault exit legitimately leaves
+      (§12.7.8).
+    - **A Rust panic inside runtime code is a defect and terminates:** the
+      detached-strand `catch_unwind` is a terminating arm, and elsewhere an
+      unwind cannot leave an `extern "C"` entry.
+    - **No exit constant is published.** The compiler test runner's
+      supervisor classifies an ended child by its exit status or signal and
+      its final stderr line, and isolates a test that ends its process by
+      process, not by catching it ([test discovery](test-discovery.md)).
 14. **A platform fault ends the process through the terminator.** The guard
     at the single effect force site keeps the signal half host-side, reads the
     DLL-returned effect outcome and the effect name carried on the node, and
@@ -610,11 +651,41 @@ entries take no counted heap argument.
     The guard installs its handler once per process, records the actions it
     replaces and never restores them; a call changes only its own thread's
     jump context, so one call's return cannot remove another thread's
-    protection. A trap on a thread with no context armed is forwarded to the
-    recorded action
-    ([process lifecycle §1.8](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread)).
-    No other workspace code writes these dispositions, and the binary
-    installs no trap handler: measured by the census
+    protection. **The handler is installed before the first language frame in
+    every process:** the binary calls `panic::install_trap_handlers()` first in
+    `main`, and a linked executable's startup stub reaches the same install
+    through `cranelisp_install_runtime_switches`, its first call (invariant
+    18). **An unarmed trap recognised as stack exhaustion is reported in one
+    line and ends the process on its signal, before any other unarmed trap is
+    forwarded.** The line is the same in every mode, shares invariant 13's
+    termination claim and, being written in signal context, flushes no
+    buffered output. A trap on a thread with no context armed that is not
+    exhaustion is forwarded to the recorded action
+    ([process lifecycle §1.8](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread),
+    [§1.9](../intrinsics/process-lifecycle.md#19-stack-exhaustion-row-sd-1)).
+    - **Recognition is from the trap alone:** the fault address lies within a
+      fixed window of the interrupted stack pointer. The window is this
+      crate's constant; no other context supplies a bound or a probe fact.
+      Asserted, with the named falsifiers of
+      [interfaces row SD-1](interfaces.md#the-exhaustion-diagnostic-row-sd-1).
+      An exhaustion the window misses is forwarded and the process still
+      dies on its signal, without the line.
+    - **The handler needs an alternate signal stack on the trapping thread.**
+      Rust's runtime gives one to every thread it starts, which covers the
+      compiler process. A linked executable has no Rust runtime start, so
+      the install gives one to its calling thread and to each worker it
+      creates. Only the handler runs on that stack (invariant 19).
+    - **Measured** by
+      `crates/cranelisp-intrinsics/src/io_guard/tests.rs::stack_exhaustion_writes_the_line_and_dies_on_its_signal`
+      and `::a_thread_given_an_alternate_stack_reports_its_exhaustion`, each
+      with a planted leg, and the control
+      `::a_null_dereference_dies_without_the_exhaustion_line`; in every mode
+      by the `s125_stack_exhaustion_*_reports_stack_exhausted` cells of
+      `tests/spec_12_runtime.rs`. `arch` read these cells on 2026-12-01 and
+      did not run them.
+
+    No other workspace code writes these dispositions; the binary calls the
+    install and writes none: measured by the census
     `src/expander/trap_dispositions_tests.rs::trap_dispositions_are_written_only_by_the_intrinsics_guard`.
     Overlapping platform calls are measured by
     `tests/platform_errors.rs::overlapping_platform_trap_reports_fault_without_signal_death`.
@@ -622,9 +693,17 @@ entries take no counted heap argument.
     signals is not seen by any check.
 15. **Argument lifetime across suspension is runtime-owned.** A reactor-deferred
     effect's baked arguments stay alive until the reactor resolves the effect
-    by completion or cancellation, and the state closure is consumed exactly
-    once on those same two paths that release the permit. Backend's obligation
-    is unchanged: it emits data and does not model when the runtime polls. A
+    by completion or cancellation. Each force of a poll-shape node holds its
+    own reference on the node's state closure and runs the poll function on
+    its own copy of the closure's state, so every force starts from the
+    constructed state and the published closure is never written
+    ([safety invariants](safety-invariants.md) R20). The force releases that
+    reference and its copy exactly once, on the same two paths that release
+    the permit; the node's own reference is released at the node's teardown.
+    The copy borrows the baked arguments, which the closure owns. Backend's
+    obligation is unchanged: it emits data and does not model when the runtime
+    polls. A leaf author's rule is unchanged: the result slot is zero on a
+    force's first poll. A
     compile-time suspension transform is deferred
     ([effect concurrency](effect-concurrency.md)).
 16. **Deep release is type-directed; every displacement and typed-context exit
@@ -676,6 +755,15 @@ entries take no counted heap argument.
       `cranelisp_types::ownership_analysis_off` stays outside because it is
       read only at analysis time; falsifier: a linked-runtime path that calls
       it.
+19. **Worker-pool threads keep the host's default stack guard.** Intrinsics
+    creates the worker pool (`runtime_switches`). It sets no guard size on a
+    thread and runs no language code on a stack it allocated itself. The
+    alternate signal stack it gives a linked executable's threads (invariant
+    14) runs only the trap handler, above its own guard page. Emitted
+    frames probe at a 4 KiB interval (§3 invariant 11), a backend constant
+    this context cannot see, so a change that does either returns to `arch`
+    first. Asserted, with a named falsifier
+    ([safety invariants](safety-invariants.md) R23).
 
 ---
 
@@ -880,7 +968,7 @@ and watcher state cannot cross-contaminate.
   [symbol-table lifecycle](symbol-table-lifecycle.md);
   [session transaction §5.2](../int/session-transaction.md#52-no-symbol-is-left-broken)).
 - **The compiler test runner**: a supervisor in the client's process and a
-  test child of the same binary, restarted after a panicking test
+  test child of the same binary, restarted after a test that ends it
   ([test discovery](test-discovery.md)).
 - **The environment supply.** At startup, before any thread starts and before
   the earliest reader, the binary reads the project `.env` and the user file
@@ -937,11 +1025,26 @@ and primitives (§4b, §4a); the platform ABI (§5).
   facilities are side effects gated in the REPL arm and provably inert
   elsewhere; they reuse the shared pipeline functions against an isolated
   substrate rather than forking them.
-- **One program driver.** `--run`, the REPL and linked executables all reach the
-  runtime through intrinsics' `cranelisp_run_program`, which returns the
+- **One program driver.** `--run`, the REPL, the test child and linked
+  executables all reach the runtime through intrinsics' `cranelisp_run_program`,
+  which returns the
   program's result word. A fault during the run ends the process through the
   terminator (§4b invariant 13), so a return is always a completed run and no
-  mode carries an error branch of its own.
+  mode carries an error branch of its own. On return no spark task is live in
+  the process, so the exit-time counters, the REPL's `/mem` window and the
+  retention of a turn's code read a settled runtime and no mode adds a wait of
+  its own. Every caller is a host thread, never a spark task or a `rayon`
+  worker, and no other host thread runs compiled code while the call runs
+  ([row DQ-1](interfaces.md#the-driver-returns-quiescent-row-dq-1)). Int keeps
+  both. `--run`, REPL startup and the linked stub meet the second by ordering. A
+  REPL turn and the test child meet it structurally: running compiled code
+  requires the readiness value that only the wait for no load in flight returns
+  ([int §7.1](../int/int.md#71-cache-hit-flow-inside-register_module), *No load
+  in flight*; [io integration §1.3](../int/io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call)).
+  The test runner calls each test through the driver
+  ([Principle 11](principles/11-single-pipeline-mode-parameters.md)); the one
+  host site that runs compiled code outside it is macro clauses, by design
+  ([process lifecycle §3.5](../intrinsics/process-lifecycle.md#35-potential-extension)).
 - **A missing `main` is the batch entry operations' own outcome, not a
   compiler diagnostic** (REPL §5.5, missing-`main` exception; S124-Q8).
   The root-library change is
@@ -971,6 +1074,13 @@ and primitives (§4b, §4a); the platform ABI (§5).
   Agent settings are read only in the binary's agent module, never by the
   runtime's switch source, so they are never baked, and the exe-bundle does
   not depend on the root crate.
+- **The binary's threads keep the host's default stack guard.** The binary
+  creates its compile workers and the REPL evaluator. It sets no guard size
+  on a thread and runs no language code on a stack it allocated itself.
+  Emitted frames probe at a 4 KiB interval (§3 invariant 11), a backend
+  constant this context cannot see, so a change that does either returns to
+  `arch` first. Asserted, with a named falsifier
+  ([safety invariants](safety-invariants.md) R23).
 - **Every file the compiler writes is replaced atomically.** A panic on one
   thread can end the process while another writes, such as a background
   cache write, as `SIGKILL` already can. Named falsifier: a truncated or

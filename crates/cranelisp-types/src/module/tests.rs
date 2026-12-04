@@ -5726,6 +5726,82 @@ fn lookup_dependencies_round_trip_and_absence_fails_to_decode() {
     );
 }
 
+// --- Written origins (design/arch/interfaces.md §Each definition's written origin) ---
+
+// spec: design/arch/interfaces.md §Each definition's written origin (row WO-1) — staged
+// publication carries origins into the live table, a later record replaces an earlier one
+#[test]
+fn both_publish_funnels_carry_staged_written_origins_into_live() {
+    let live = || {
+        let mut live = SymbolTable::<String, ()>::new_with_params(ModuleFullPath::from("m"));
+        live.record_written_origin(Symbol::from("kept"), Span::new(0, 4));
+        live.record_written_origin(Symbol::from("moved"), Span::new(5, 9));
+        live
+    };
+    let staging = || {
+        let mut staging = SymbolTable::<String, ()>::new_with_params(ModuleFullPath::from("m"));
+        staging.record_written_origin(Symbol::from("moved"), Span::new(20, 30));
+        staging.record_written_origin(Symbol::from("new"), Span::new(40, 50));
+        staging
+    };
+    let assert_published = |table: &SymbolTable<String, ()>| {
+        assert_eq!(
+            table.written_origin(&Symbol::from("kept")),
+            Some(Span::new(0, 4))
+        );
+        assert_eq!(
+            table.written_origin(&Symbol::from("moved")),
+            Some(Span::new(20, 30))
+        );
+        assert_eq!(
+            table.written_origin(&Symbol::from("new")),
+            Some(Span::new(40, 50))
+        );
+        assert_eq!(table.written_origin(&Symbol::from("absent")), None);
+    };
+
+    let mut plain = live();
+    plain.publish_staged(staging(), &[]).unwrap();
+    assert_published(&plain);
+
+    let mut compiled = live();
+    if let Err(rejection) = compiled.publish_compiled_staged(staging(), &[], HashMap::new()) {
+        panic!("empty compiled publication refused: {}", rejection.reason());
+    }
+    assert_published(&compiled);
+}
+
+// spec: design/arch/interfaces.md §Each definition's written origin (row WO-1) — the
+// origins survive concrete conversion and the sidecar, and a sidecar without them fails
+#[test]
+fn written_origins_survive_conversion_and_absence_fails_to_decode() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("m"));
+    table.record_written_origin(Symbol::from("f"), Span::new(3, 7));
+
+    let serialized = serde_json::to_value(&table).unwrap();
+    let restored: SymbolTable = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(
+        restored.written_origin(&Symbol::from("f")),
+        Some(Span::new(3, 7))
+    );
+    let concrete: SymbolTable<String, ()> = restored.into_concrete();
+    assert_eq!(
+        concrete.written_origin(&Symbol::from("f")),
+        Some(Span::new(3, 7))
+    );
+
+    let mut without = serialized;
+    without
+        .as_object_mut()
+        .unwrap()
+        .remove("written_origins")
+        .expect("written origins serialize under their field name");
+    assert!(
+        serde_json::from_value::<SymbolTable>(without).is_err(),
+        "a sidecar without written origins must not decode as an empty map"
+    );
+}
+
 fn settled_concrete(table: &mut SymbolTable, name: &str) -> CallableSlot {
     declare(table, name, concrete_scheme(), CallableOrigin::Plain);
     table

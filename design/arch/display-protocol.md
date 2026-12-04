@@ -11,7 +11,7 @@ record of the two rulings, so neither is re-litigated.
 ## 1. Requirement
 
 `repl/spec/01-display-format.md` §1.5 renders stdlib `List` and `Seq` through the generic ADT
-formatter — `(List.Cons 1 (List.Cons 2 List.Nil))`, `(Seq.SeqCons h <closure>)` — and names the
+formatter — `(List.Cons 1 (List.Cons 2 List.Nil))`, `(Seq.SeqCons h #closure)` — and names the
 surface forms `(list 1 2 3)` and `(seq h +more)` as the aspirational target, promoted to MUST only
 when a mechanism exists. The render is type-directed: the value's nominal type selects a fold that
 collapses the cons/nil spine. Nothing structural distinguishes `List` from any other two-constructor
@@ -22,7 +22,7 @@ recursive ADT, so selection is by type identity, never by shape.
 | Path | Code | Substrate |
 |---|---|---|
 | REPL result echo (`:Type value`) | `src/display.rs::format_result_value` / `format_value` | live heap value + live `TypeDefInfo` from the session tables |
-| Trace capture (`(trace …)`) | `cranelisp-intrinsics` `cranelisp_trace_format(value, descriptor)` | backend-baked `DisplayDescriptor` blob; no symbol tables, `--link`-safe ([tracing](tracing.md) §3.4) |
+| Trace capture (`(trace …)`) | the `cranelisp-intrinsics` descriptor walk behind the `_described` trace entries (`crates/cranelisp-intrinsics/src/trace_format.rs::render_described`) | backend-baked `DisplayDescriptor` blob; no symbol tables, `--link`-safe ([tracing](tracing.md) §3.4) |
 
 There is no third path: `--run`/`--link` program output goes through in-language `print`, never the
 compiler's ADT display. **Invariant: the same value renders byte-identically on both paths.** A
@@ -66,18 +66,18 @@ CollectionRender { keyword: Symbol, spine_tag: i32, nil_tag: i32,
 The design extends the landed `DisplayDescriptor` arena-blob ABI
 (`crates/cranelisp-intrinsics/src/trace_format.rs`) and reuses its encoding unchanged: the
 position-independent self-relative `i32` offsets, `BlobStr` strings, the 24-byte record, JIT and
-object-mode baking, and the `cranelisp_trace_format(value, descriptor)` signature and arity.
+object-mode baking, and the `_described` trace entries, which take the value and the blob root.
 
 Added:
 
-1. `DescriptorKind::Collection = 8` — appended after `TypeVar = 7`; discriminants are the
+1. `DescriptorKind::Collection = 9` — appended after `Io = 8`; discriminants are the
    backend↔intrinsics contract and are never renumbered.
 2. A `CollectionSpec` sub-block referenced from one of the record's reserved offset words
    (`_pad`/`_pad2`; `child0_off` carries the element descriptor as `Vec` does):
    `[ keyword: BlobStr | spine_tag | nil_tag | head_field | tail_field | lazy_tail | elem_child_off ]`.
    The element descriptor nests recursively, so `(List (Option Int))` bakes
    `Collection → Adt(Option) → Int`.
-3. One arm in the `cranelisp_trace_format` walk: from the spine pointer, while the constructor tag
+3. One arm in the descriptor walk: from the spine pointer, while the constructor tag
    equals `spine_tag`, render `head_field` through the element descriptor and advance through
    `tail_field`; stop at `nil_tag` or at an unforced lazy tail; emit `(<keyword> e…)`, appending
    `+more` when the walk stopped on a thunk.
@@ -108,7 +108,7 @@ force-evaluates a lazy tail (user ruling, §7.2).
 | `arch` | `DescriptorKind::Collection`, `CollectionSpec` layout, `TypeDefInfo.render` carrier; API gate |
 | `dev` (typecheck) | passthrough only — carry `TypeDefInfo.render` into the symbol table; no trait resolution or dispatch |
 | `dev` (backend) | descriptor baker `Collection` arm |
-| `dev` (intrinsics) | `cranelisp_trace_format` `Collection` arm |
+| `dev` (intrinsics) | descriptor-walk `Collection` arm |
 | `dev` (`src/`) | `format_value` collection arm reading the live marker; the bootstrap seed for `List`/`Seq` |
 | `dev` (`stdlib/`) | owns the `List`/`Seq` `deftype` sites the seed keys on; no source change to opt in |
 | `spec` | promote §1.5 to MUST; `qa` restores the traceability band |

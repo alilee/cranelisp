@@ -18,7 +18,7 @@ There is no separate batch pipeline, REPL pipeline, or module-loading pipeline. 
 enum Action { Run, Link, Release, Repl }
 ```
 
-The positional argument is an entry module path (`foo.cl`) or a directory (resolved to `path/user.cl`). If omitted, defaults to `cwd/user.cl`. The action flag (`--run`, `--link`, `--release`) determines what happens after compilation. No flag means REPL.
+The positional argument is an entry module path (`foo.cl`) or a directory (resolved to `<dir>/user.cl`). If omitted, defaults to `<cwd>/user.cl`. The action flag (`--run`, `--link`, `--release`) determines what happens after compilation. No flag means REPL.
 
 ### 2.2 Main Structure
 
