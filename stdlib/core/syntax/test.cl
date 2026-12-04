@@ -6,13 +6,19 @@
 ;; This module is the SList substrate every macro-authoring module in the stdlib
 ;; stands on — `derive.helpers`, `defs` and `derive` all fold and reverse through
 ;; `sfold`/`sreverse`.
-;;
-;; Not covered: `sreverse`, `slist` and sfold's inductive case.
 
-(import [super [sempty? sfold make-def-name annotated? annotation unannotate]])
+(import [super [sempty? sfold sreverse slist make-def-name annotated? annotation unannotate]])
 (import [testing.assertions [assert-eq assert-true assert-false]])
 (import [macros [Sexp SList SCons SNil SexpSym SexpInt SexpAnnotated]])
-(import [primitives [Option Some None String Int Bool add-i64]])
+(import [primitives [Option Some None String Int Bool add-i64 str-concat]])
+
+(defn- joined "An SList of strings concatenated in order, without sfold"
+  [:(SList String) xs] :String
+  (match xs
+    [SNil ""
+     (SCons h t) (str-concat h (joined t))]))
+
+(defn- abc [] :(SList String) (SCons "a" (SCons "b" (SCons "c" SNil))))
 
 ;; ── sempty? ────────────────────────────────────────────────────────────
 
@@ -24,10 +30,29 @@
 (defn test-sempty-false-on-cons [] :(Option String)
   (assert-false (sempty? (SCons (SexpSym "a") SNil))))
 
-;; ── sfold (base case only — see the header) ────────────────────────────
+;; ── sfold ──────────────────────────────────────────────────────────────
 
 (defn test-sfold-over-empty-returns-init [] :(Option String)
   (assert-eq 99 (sfold (fn [acc _] (add-i64 acc 1)) 99 :(SList Sexp) SNil)))
+
+(defn test-sfold-folds-left-in-order [] :(Option String)
+  (assert-eq "<abc" (sfold (fn [acc x] (str-concat acc x)) "<" (abc))))
+
+;; ── sreverse ───────────────────────────────────────────────────────────
+
+(defn test-sreverse-reverses [] :(Option String)
+  (assert-eq "cba" (joined (sreverse (abc)))))
+
+(defn test-sreverse-empty-is-empty [] :(Option String)
+  (assert-true (sempty? (sreverse :(SList String) SNil))))
+
+;; ── slist ──────────────────────────────────────────────────────────────
+
+(defn test-slist-builds-in-order [] :(Option String)
+  (assert-eq "abc" (joined (slist "a" "b" "c"))))
+
+(defn test-slist-without-elements-is-empty [] :(Option String)
+  (assert-true (sempty? :(SList String) (slist))))
 
 ;; ── make-def-name ──────────────────────────────────────────────────────
 ;; The mangling `defs.cl`'s `def`/`def-` depend on: symbol → symbol + "-def".

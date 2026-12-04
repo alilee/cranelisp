@@ -27,7 +27,10 @@
   [t]
   (match t
     [(TraceCall n p _ _ _)
-      (str-concat "(" (str-concat n (str-concat " " (str-concat (format-params p) ")"))))]))
+      (let [args (match p
+                   [SNil ""
+                    _ (str-concat " " (format-params p))])]
+        (str-concat "(" (str-concat n (str-concat args ")"))))]))
 
 (defn format-params
   "Format an SList of param strings as space-separated text."
@@ -48,7 +51,15 @@
         (str-concat " => "
           (str-concat r
             (str-concat " ["
-              (str-concat (int-to-string (div-i64 ns 1000000)) "ms]")))))]))
+              (str-concat (show-ms ns) "ms]")))))]))
+
+;; The divisor is a non-zero constant other than -1, so `div-i64` cannot
+;; return `None` here.
+(defn- show-ms "Whole milliseconds in a nanosecond count, as a string."
+  [:Int ns] :String
+  (match (div-i64 ns 1000000)
+    [(Some ms) (int-to-string ms)
+     None      ""]))
 
 ;; ── Tree Display ────────────────────────────────────────────────────────────
 
@@ -77,3 +88,8 @@
       (if (str-eq n "::trace::")
         (trace-show-children ch "")
         (trace-show-node t ""))]))
+
+;; ── Self-tests ───────────────────────────────────────────────────────
+;; Backing file `core/trace/test.cl` (module `core.trace.test`).
+
+(mod- test)

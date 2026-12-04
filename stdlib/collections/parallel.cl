@@ -48,17 +48,21 @@
 ;; plan-stdlib.md §3.3
 
 (import [prelude []])
-(import [primitives [Int vec-len vec-get add-i64 sub-i64 div-i64 le-i64 lt-i64]])
+(import [primitives [Int Some None vec-len vec-get add-i64 sub-i64 shr le-i64]])
 (import [collections.vec [vec-concat]])
 
-;; Midpoint of the half-open range [lo, hi). Pure integer arithmetic — cheap,
+;; Midpoint of the half-open range [lo, hi), halving by arithmetic shift
+;; (callers pass lo <= hi). Pure integer arithmetic — cheap,
 ;; so never sparked, and safely RECOMPUTED in each half (kept OUT of a shared
 ;; `let` binding on purpose: a shared cheap binding would make both halves
 ;; "depend on an earlier non-sparked binding" and the §2.1 independence check
 ;; would then refuse to spark them).
 (defn- par-mid "Midpoint of the half-open range [lo, hi)"
   [:Int lo :Int hi] :Int
-  (add-i64 lo (div-i64 (sub-i64 hi lo) 2)))
+  (add-i64 lo (shr (sub-i64 hi lo) 1)))
+
+;; Each leaf range [lo, hi) holds at most one element and hi never exceeds the
+;; length, so `(vec-get v lo)` is `None` exactly when the leaf is empty.
 
 ;; ── par-map ──────────────────────────────────────────────────────────
 ;; Map `f` over every element of `v`, returning a new Vec — every per-element
@@ -73,7 +77,7 @@
 (defn- par-map-range "Divide-and-conquer par-map over the half-open range [lo, hi)"
   [f v :Int lo :Int hi]
   (if (le-i64 (sub-i64 hi lo) 1)
-      (if (lt-i64 lo hi) [(f (vec-get v lo))] [])   ;; leaf: 1 element, or empty
+      (match (vec-get v lo) [(Some x) [(f x)] None []])   ;; leaf: 1 element, or empty
       (let [left   (par-map-range f v lo (par-mid lo hi))   ;; independent spark
             right  (par-map-range f v (par-mid lo hi) hi)]  ;; independent spark
         (vec-concat left right))))                          ;; combine = let body (post-barrier, no spark)
@@ -93,7 +97,7 @@
 (defn- par-reduce-range "Divide-and-conquer par-reduce over the half-open range [lo, hi)"
   [f init v :Int lo :Int hi]
   (if (le-i64 (sub-i64 hi lo) 1)
-      (if (lt-i64 lo hi) (vec-get v lo) init)   ;; leaf: 1 element, or identity
+      (match (vec-get v lo) [(Some x) x None init])   ;; leaf: 1 element, or identity
       (let [left   (par-reduce-range f init v lo (par-mid lo hi))    ;; independent spark
             right  (par-reduce-range f init v (par-mid lo hi) hi)]   ;; independent spark
         (f left right))))                                           ;; combine = let body (post-barrier, no spark)
@@ -111,7 +115,7 @@
 (defn- par-map-reduce-range "Divide-and-conquer par-map-reduce over [lo, hi)"
   [mapf redf init v :Int lo :Int hi]
   (if (le-i64 (sub-i64 hi lo) 1)
-      (if (lt-i64 lo hi) (mapf (vec-get v lo)) init)   ;; leaf: mapf one element, or identity
+      (match (vec-get v lo) [(Some x) (mapf x) None init])   ;; leaf: mapf one element, or identity
       (let [left   (par-map-reduce-range mapf redf init v lo (par-mid lo hi))    ;; independent spark
             right  (par-map-reduce-range mapf redf init v (par-mid lo hi) hi)]   ;; independent spark
         (redf left right))))                                                    ;; combine = let body (post-barrier, no spark)

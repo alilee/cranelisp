@@ -1,10 +1,11 @@
 ;; text/string.cl — String operations and str macro
 ;;
-;; Higher-level string functions built on the string primitives.
-;; The 11 primitives (substring, char-at, split, join, replace, trim,
-;; starts-with?, ends-with?, contains?, to-upper, to-lower) plus
-;; str-len, str-concat, str-eq are auto-available from the primitives
-;; module. This module provides additional convenience functions.
+;; Higher-level string functions built on the string primitives
+;; (`substring`, `char-at`, `split`, `join`, `str-len`, `str-concat`, …),
+;; which this module imports from `primitives` like any other module.
+;;
+;; Lengths, indices and widths count Unicode scalar values, as the primitives
+;; do (spec §3.1).
 ;;
 ;; Also provides the `str` macro for concatenating string representations.
 ;;
@@ -12,6 +13,7 @@
 
 (import [prelude []])
 (import [primitives [*]])
+(import [collections.vec [vec-reverse]])
 
 ;; Macro bodies use qualified macros/ names so expansion results are
 ;; independent of the call-site's imports (spec §9.1.3).
@@ -29,29 +31,22 @@
   (if (le-i64 n 0) ""
     (str-concat s (repeat-str s (sub-i64 n 1)))))
 
-(defn index-of "Find the index of the first occurrence of substr, or -1 if not found"
+;; `index-of` keeps its -1 not-found result: it is this function's own
+;; contract, not a mapped failure. The empty substring occurs at 0. Otherwise
+;; the text before the first occurrence is the first piece of a split, which
+;; a non-empty separator always yields.
+(defn index-of "Scalar-value index of the first occurrence of substr, or -1 if not found"
   [:String s :String substr] :Int
-  (let [slen (str-len s)
-        sublen (str-len substr)]
-    (if (gt-i64 sublen slen) -1
-      (index-of-loop s substr slen sublen 0))))
+  (if (str-eq substr "") 0
+    (if (contains? s substr)
+      (match (vec-get (split s substr) 0)
+        [(Some before) (str-len before)
+         None          -1])
+      -1)))
 
-(defn- index-of-loop "Helper loop for index-of"
-  [:String s :String substr :Int slen :Int sublen :Int i] :Int
-  (if (gt-i64 (add-i64 i sublen) slen) -1
-    (if (str-eq (substring s i (add-i64 i sublen)) substr) i
-      (index-of-loop s substr slen sublen (add-i64 i 1)))))
-
-(defn reverse-str "Reverse a string character by character"
+(defn reverse-str "Reverse a string by Unicode scalar value"
   [:String s] :String
-  (let [len (str-len s)]
-    (if (le-i64 len 0) ""
-      (reverse-str-loop s (sub-i64 len 1) ""))))
-
-(defn- reverse-str-loop "Helper loop for reverse-str"
-  [:String s :Int i :String acc] :String
-  (if (lt-i64 i 0) acc
-    (reverse-str-loop s (sub-i64 i 1) (str-concat acc (char-at s i)))))
+  (join "" (vec-reverse (split s ""))))
 
 (defn pad-left "Pad a string on the left to the given width with the pad character"
   [:String s :Int width :String pad] :String
@@ -86,11 +81,11 @@
   [:Int d] :String
   (if (lt-i64 d 0) ""
     (if (gt-i64 d 9) ""
-      (substring "0123456789" d (add-i64 d 1)))))
+      (char-at "0123456789" d))))
 
 ;; ── replace-at / str-assoc ───────────────────────────────────────────
-;; Functional string-index set: return `s` with the character at `idx`
-;; replaced by `ch` (a single-character string). Composed from
+;; Functional string-index set: return `s` with the scalar value at `idx`
+;; replaced by `ch` (a single-scalar string). Composed from
 ;; `substring`/`str-concat`. `str-assoc` is the Clojure-aligned alias
 ;; (matching collections `assoc`'s "set at key" shape). Out-of-range `idx`
 ;; returns `s` unchanged.
@@ -101,7 +96,7 @@
     (if (lt-i64 idx 0) s
       (if (ge-i64 idx len) s
         (str-concat (substring s 0 idx)
-          (str-concat ch (substring s (add-i64 idx 1) len)))))))
+          (str-concat ch (substring s (add-i64 idx 1) (sub-i64 len (add-i64 idx 1)))))))))
 
 (defn str-assoc "Clojure-aligned alias for replace-at: set the char at idx"
   [:String s :Int idx :String ch] :String

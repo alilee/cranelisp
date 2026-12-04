@@ -1,17 +1,26 @@
 ;; num/int.cl — Int operations
 ;;
-;; Integer-specific functions built on the Int primitives.
-;; No remainder/modulus primitive exists, so rem is implemented
-;; using truncated division: rem(a, b) = a - (a / b) * b
+;; Integer-specific functions built on the Int primitives. Division and
+;; remainder return `(Option Int)`: `None` for a zero divisor, and for
+;; `quot`, `Int.MIN / -1` (spec §12.7.3). Quotients truncate toward zero.
 ;;
 ;; Spec: plan-stdlib.md §3.3
 
 (import [prelude []])
 (import [primitives [*]])
 
-(defn rem "Integer remainder (truncated division): a - (a / b) * b"
-  [:Int a :Int b] :Int
-  (sub-i64 a (mul-i64 (div-i64 a b) b)))
+(defn quot "Integer quotient truncated toward zero; None for a zero divisor or Int.MIN / -1"
+  [:Int a :Int b] :(Option Int)
+  (div-i64 a b))
+
+;; `Int.MIN rem -1` is 0, as Cranelift's `srem` defines it, so only a zero
+;; divisor fails; `div-i64` alone would also refuse that pair.
+(defn rem "Integer remainder with the dividend's sign (truncated division); None for a zero divisor"
+  [:Int a :Int b] :(Option Int)
+  (if (eq-i64 b -1) (Some 0)
+    (match (div-i64 a b)
+      [(Some q) (Some (sub-i64 a (mul-i64 q b)))
+       None     None])))
 
 (defn abs "Absolute value of an integer"
   [:Int x] :Int
@@ -28,11 +37,11 @@
 
 (defn even? "Test if an integer is even"
   [:Int x] :Bool
-  (eq-i64 (rem x 2) 0))
+  (eq-i64 (bit-and x 1) 0))
 
 (defn odd? "Test if an integer is odd"
   [:Int x] :Bool
-  (not (eq-i64 (rem x 2) 0)))
+  (eq-i64 (bit-and x 1) 1))
 
 (defn min-int "Return the smaller of two integers"
   [:Int a :Int b] :Int

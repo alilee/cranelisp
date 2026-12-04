@@ -10,11 +10,12 @@
 ;; A test is a zero-arg fn named `test-*` of type `(Fn [] (Option String))`:
 ;; None is a pass, (Some why) an assertion failure.
 ;;
-;; NO PANIC ISOLATION. Every test runs in the calling process, so a panicking
-;; test ends that process and the tests after it do not run
-;; (spec/12-runtime.md §12.7.4). Isolation is the `cranelisp --test`
-;; supervisor's, which restarts its child after a panic
-;; (design/arch/test-discovery.md).
+;; NO FAULT ISOLATION. Every test runs in the calling process, so a test that
+;; faults (for example by exhausting the stack, spec/12-runtime.md §12.7.5)
+;; ends that process and the tests after it do not run. Isolation is the
+;; `cranelisp --test` supervisor's: when its child ends abnormally it counts
+;; the interrupted test failed and restarts the child after it (REPL spec
+;; §16.2; design/arch/test-discovery.md).
 ;;
 ;; REPL ONLY, WHOLE MODULE. `run-all` and `run-matching` reference
 ;; `discover-tests`, and importing any name from this module (or from
@@ -29,9 +30,8 @@
 
 (import [primitives [discover-tests
                      Int Bool String Pair Option Some None
-                     str-concat int-to-string add-i64 eq-i64 ge-i64
-                     vec-len vec-get]])
-(import [collections.vec [vec-map vec-filter]])
+                     str-concat int-to-string add-i64 eq-i64 ge-i64]])
+(import [collections.vec [vec-map vec-filter vec-reduce]])
 (import [collections.pair [first second]])
 (import [text.string [index-of]])
 
@@ -86,12 +86,8 @@
 
 (defn report "Render a Vec of Outcomes as a multi-line report string."
   [outcomes] :String
-  (report-loop outcomes (vec-len outcomes) 0 ""))
-
-(defn- report-loop [outcomes :Int len :Int i :String acc] :String
-  (if (ge-i64 i len) acc
-    (report-loop outcomes len (add-i64 i 1)
-      (str-concat acc (str-concat (present-one (vec-get outcomes i)) "\n")))))
+  (vec-reduce (fn [:String acc :Outcome o] (str-concat acc (str-concat (present-one o) "\n")))
+              "" outcomes))
 
 ;; ── Tallying outcomes ────────────────────────────────────────────────
 
@@ -107,11 +103,7 @@
 
 (defn tally "Aggregate a Vec of Outcomes into pass/fail counts."
   [outcomes] :Tally
-  (tally-loop outcomes (vec-len outcomes) 0 (Tally 0 0)))
-
-(defn- tally-loop [outcomes :Int len :Int i :Tally acc] :Tally
-  (if (ge-i64 i len) acc
-    (tally-loop outcomes len (add-i64 i 1) (bump acc (vec-get outcomes i)))))
+  (vec-reduce bump (Tally 0 0) outcomes))
 
 (defn tally-line "Render a Tally as \"P passed, F failed\"."
   [:Tally t] :String

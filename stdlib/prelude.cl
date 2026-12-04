@@ -8,7 +8,7 @@
 ;; Domain modules (traits, types, macros):
 ;;   compare.eq       — Eq trait + impls
 ;;   compare.ord      — Ord trait + impls
-;;   num.num          — Num trait + impls
+;;   num.num          — Num, Fractional traits + impls
 ;;   text.display     — Display trait + impls
 ;;   text.string      — str macro + string operations
 ;;   fn.option        — Option type
@@ -26,7 +26,7 @@
 
 (export [compare.eq   [Eq = !=]])
 (export [compare.ord  [Ord < > <= >=]])
-(export [num.num      [Num + - * /]])
+(export [num.num      [Num Fractional + - * /]])
 (export [text.display [Display show]])
 (export [text.string  [str]])
 (export [fn.option    [Option Some None]])

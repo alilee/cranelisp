@@ -113,10 +113,14 @@
                [(Some why) why _ "<passed>"]))
           "check should report a failure in its last position"))
 
-;; The assertion after the first failure divides by zero, which panics if it
-;; is evaluated.
+;; Unbounded non-tail recursion: evaluating it exhausts the stack, which ends
+;; the process (spec §12.7.5).
+(defn- exhaust-stack [:Int n] :Int
+  (primitives/add-i64 1 (exhaust-stack n)))
+
+;; The assertion after the first failure exhausts the stack if it is evaluated.
 (defn test-check-short-circuits [] :(Option String)
   (expect (= "expected 1 but got 2"
-             (match (check (assert-eq 1 2) (assert-eq 1 (primitives/div-i64 1 0)))
+             (match (check (assert-eq 1 2) (assert-eq 1 (exhaust-stack 0)))
                [(Some why) why _ "<passed>"]))
           "check should not evaluate assertions after the first failure"))

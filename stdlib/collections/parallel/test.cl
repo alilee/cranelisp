@@ -6,12 +6,13 @@
 ;; result as the sequential vec-* counterparts. Because parallelism is
 ;; semantically transparent (pure code), correctness is checked serially —
 ;; the result is the contract, the speed-up is a separate, transparent property.
-;; Vec results reduce to Int scalars (via count/get/vec-reduce) for assert-eq.
+;; Vec results reduce to Int scalars (via count/vec-reduce) or `(Option Int)`
+;; (via get) for assert-eq.
 
 (import [super [par-map par-reduce par-map-reduce]])
 (import [collections.vec [count get vec-map vec-reduce]])
 (import [testing.assertions [assert-eq]])
-(import [primitives [Option String Int add-i64 mul-i64]])
+(import [primitives [Option Some String Int add-i64 mul-i64]])
 
 (defn- dbl "double an Int" [:Int x] :Int (mul-i64 x 2))
 (defn- add "Int +" [:Int a :Int b] :Int (add-i64 a b))
@@ -23,16 +24,16 @@
 
 (defn test-par-map-elements [] :(Option String)
   ;; doubles of [1 2 3 4 5] = [2 4 6 8 10]; check first and last
-  (assert-eq 2 (get (par-map dbl [1 2 3 4 5]) 0)))
+  (assert-eq (Some 2) (get (par-map dbl [1 2 3 4 5]) 0)))
 
 (defn test-par-map-last [] :(Option String)
-  (assert-eq 10 (get (par-map dbl [1 2 3 4 5]) 4)))
+  (assert-eq (Some 10) (get (par-map dbl [1 2 3 4 5]) 4)))
 
 (defn test-par-map-empty [] :(Option String)
   (assert-eq 0 (count (par-map dbl []))))
 
 (defn test-par-map-single [] :(Option String)
-  (assert-eq 14 (get (par-map dbl [7]) 0)))
+  (assert-eq (Some 14) (get (par-map dbl [7]) 0)))
 
 (defn test-par-map-matches-vec-map [] :(Option String)
   ;; element-for-element identical to the sequential vec-map at an interior index

@@ -52,10 +52,9 @@
 
 (defn- cycle-from "Helper: cycle from index i through a Vec"
   [v :Int i]
-  (if (ge-i64 (vec-len v) 1)
-    (let [idx (if (ge-i64 i (vec-len v)) 0 i)]
-      (SeqCons (vec-get v idx) (fn [] (cycle-from v (add-i64 idx 1)))))
-    SeqNil))
+  (match (vec-get v i)
+    [(Some x) (SeqCons x (fn [] (cycle-from v (add-i64 i 1))))
+     None     (if (ge-i64 i 1) (cycle-from v 0) SeqNil)]))
 
 ;; ── Core Lazy Operations ────────────────────────────────────────────────
 
@@ -129,14 +128,15 @@
   [s]
   (to-list-helper (to-vec s)))
 
-(defn- to-list-helper "Build a list from a vec by iterating from end to start"
+(defn- to-list-helper "Build a list from a vec by consing from end to start"
   [v]
-  (vec-to-list-rev v (sub-i64 (vec-len v) 1)))
+  (vec-to-list-rev v (sub-i64 (vec-len v) 1) Nil))
 
-(defn- vec-to-list-rev "Build list from vec indices in reverse"
-  [v :Int i]
-  (if (lt-i64 i 0) Nil
-    (Cons (vec-get v i) (vec-to-list-rev v (sub-i64 i 1)))))
+(defn- vec-to-list-rev "Cons vec elements onto acc from index i down to 0"
+  [v :Int i acc]
+  (match (vec-get v i)
+    [(Some x) (vec-to-list-rev v (sub-i64 i 1) (Cons x acc))
+     None     acc]))
 
 (defn to-vec "Force an entire lazy sequence into a Vec (caution: infinite seqs will loop)"
   [s]
@@ -167,3 +167,8 @@
          [SeqNil SeqNil
           (SeqCons hb tb)
             (SeqCons (f ha hb) (fn [] (seq-zip-with f (ta) (tb))))])]))
+
+;; ── Self-tests ───────────────────────────────────────────────────────
+;; Backing file `seq/lazy/test.cl` (module `seq.lazy.test`).
+
+(mod- test)

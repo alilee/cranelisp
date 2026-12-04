@@ -77,11 +77,10 @@
 (mod- test)
 
 ;; NOTE: `Ord String` is intentionally NOT implemented. Lexicographic
-;; string ordering needs a code-point comparison primitive (a `char→int`
-;; or `str-lt` style code-unit test). The string primitive surface
+;; order compares Unicode scalar values (spec §3.1), and no primitive orders
+;; two strings or exposes a scalar's code point: the string primitives
 ;; (`char-at`/`substring`/`str-eq`/`str-len`/`starts-with?`/`contains?` …)
-;; can test character EQUALITY but has no way to order two differing
-;; characters. `Eq String` (in compare/eq.cl) covers equality; ordering of
-;; strings is blocked on a missing primitive — tracked as a usability
-;; finding (see plan-stdlib.md §"Known blockers"). Adding a bogus
-;; substring-based order would be silently wrong, so it is omitted.
+;; can test scalars for EQUALITY but cannot order two differing ones.
+;; `Eq String` (in compare/eq.cl) covers equality. A substring-based order
+;; would be silently wrong, so it is omitted until the primitive exists
+;; (plan-stdlib.md §6.3).

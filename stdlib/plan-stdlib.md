@@ -62,6 +62,7 @@ Status labels used below:
 | `derive` | none | Generated trait implementations |
 | `const` / `def` | `def` | Inline substitution versus a zero-argument function |
 | `assert-eq` | `(is (= …))` | Returns `(Option String)` rather than raising |
+| `/` on `Float` only; `num.int/quot` | `/` on integers returns a ratio | `/` is `Fractional`, implemented for `Float` alone; integer division is `quot`, returning `(Option Int)` (§3.3 Division; user ruling 2026-12-03) |
 
 ### 1.4 Prelude
 
@@ -148,18 +149,17 @@ The user may revisit this boundary. Promotion is a one-line `(export …)`.
   - `stdlib_all_public_modules_compile_and_run` compiles and runs every public
     module;
   - the `stdlib_core_io_*` and `stdlib_timeout_*` cases exercise `core.io`.
-- Coverage: 25 of the 38 non-prelude modules carry self-tests. Nine more are
-  shells that need none. Four definition-bearing modules have no self-tests:
-  `core.io`, `core.trace`, `derive.helpers` (exercised only through
-  `derive.test`) and `seq.lazy`. See §6.2.
+- Coverage: 27 of the 38 non-prelude modules carry self-tests. Nine more are
+  shells that need none. Two definition-bearing modules have no self-tests:
+  `core.io` (below) and `derive.helpers` (exercised only through
+  `derive.test`). See §6.2.
 - A discovered test is `(Fn [] (Option String))`, so it cannot run an IO
   action. `core.io` therefore has no self-tests: every combinator returns an
   IO action. Its evidence is the `stdlib_core_io_*` and `stdlib_timeout_*`
   cells, which run `>>`, `map-io`, `when-io`, `unless-io`, `sequence-io` and
   `timeout` in every mode. `io/monad/test.cl` covers only the forms that
   expand without `bind`.
-- Two test headers list withheld cases: `core/syntax/test.cl` and
-  `io/monad/test.cl`.
+- One test header lists withheld cases: `io/monad/test.cl`.
 
 ## 3. Modules
 
@@ -186,8 +186,8 @@ stdlib/
 │   └── helpers.cl          Sexp construction helpers for derive
 ├── compare/  eq.cl (t)     Eq trait + scalar, Option/Result/Pair impls
 │             ord.cl (t)    Ord trait + Int/Float/Bool, Option/Result/Pair impls
-├── num/      num.cl (t)    Num trait + Int/Float impls
-│             int.cl (t)    Int helpers
+├── num/      num.cl (t)    Num (+ - *) for Int/Float; Fractional (/) for Float
+│             int.cl (t)    Int helpers, including quot and rem
 │             float.cl (t)  Float helpers
 │             bits.cl (t)   64-bit bitwise layer over native primitives
 ├── text/     display.cl (t) Display trait + scalar, Option/Result/Pair impls
@@ -201,11 +201,11 @@ stdlib/
 │                pair.cl (t)     re-exports primitives Pair + accessors
 │                either.cl (t)   Either type + Eq/Ord/Display, operations
 │                parallel.cl (t) par-map, par-reduce, par-map-reduce
-├── seq/      lazy.cl       lazy Seq with producers and consumers
+├── seq/      lazy.cl (t)   lazy Seq with producers and consumers
 ├── io/       monad.cl (t)  do, bind!
 ├── core/     syntax.cl (t) SList and reader-annotation helpers for macro authors
 │             io.cl         IO combinators: >>, map-io, timeout, when-io, unless-io, sequence-io
-│             trace.cl      Trace re-exports + display (spec §11.5)
+│             trace.cl (t)  Trace re-exports + display (spec §11.5)
 └── testing/  assertions.cl (t) assert-eq, assert-true, assert-false, check
               runner.cl (t)     discovery runner, Outcome/Tally reporting (REPL only)
 ```
@@ -218,7 +218,7 @@ The depth-1 shells `collections.cl`, `compare.cl`, `core.cl`, `fn.cl`, `io.cl`,
 **Current.** This section records non-obvious decisions only; source docstrings
 carry the rest.
 
-- **Traits.** The stdlib declares `Eq`, `Ord`, `Num`, `Display` and `Default`,
+- **Traits.** The stdlib declares `Eq`, `Ord`, `Num`, `Fractional`, `Display` and `Default`,
   with impls for the scalar primitives. `Eq`, `Ord` and `Display` are also
   implemented for `Option`, `Result`, `Pair`, `List` and `Either`, each
   constrained on its type arguments, and `Default` for `Option` (`None`).
@@ -240,13 +240,28 @@ carry the rest.
   defines only `do` and `bind!`. A second library `pure` would make the bare
   name ambiguous for a program that also imports `primitives/pure`. `IO` has
   no constructors (spec §10.1), so library code lifts with `pure`.
-- **`Ord String` is deliberately absent.** Lexicographic order needs a
-  code-point comparison primitive, and a substring-based order would be
-  silently wrong. `Eq String` exists. See §6.3.
+- **`Ord String` is deliberately absent.** Lexicographic order compares
+  Unicode scalar values (spec §3.1), no primitive orders them, and a
+  substring-based order would be silently wrong. `Eq String` exists. See §6.3.
+- **Division.** `/` belongs to `Fractional`, not `Num`, and only `Float`
+  implements it (IEEE 754, total). `Int` has no `/`: integer division fails
+  for a zero divisor and for `Int.MIN / -1`, a `self`-typed method cannot
+  report that, and mapping the failure to a value would hide it from callers
+  that need it ([spec §7.7.1](../spec/07-traits.md#771-num),
+  [§12.7.3](../spec/12-runtime.md#1273-arithmetic-policy)). Integer division is
+  `num.int/quot`, Clojure's name, returning the primitive's `(Option Int)`.
+  `num.int/rem` returns `(Option Int)`, `None` only for a zero divisor;
+  `Int.MIN rem -1` is `Some 0`, as Cranelift's `srem` defines it.
+- **Vec access.** `collections.vec/get` and `assoc` keep the primitives'
+  `Option` results. The `vec-*` loops end on `vec-get`'s `None`, which marks
+  the end of the walk.
 - **`num.bits`** applies full 64-bit two's-complement semantics over the native
   bitwise primitives (spec appendix A §A.3). `bit-shift-right` is arithmetic,
   and no unsigned shift exists.
-- **`text.string`.** The public names `char-to-digit`/`digit-to-char` keep the
+- **`text.string`.** Lengths, indices and widths count Unicode scalar values,
+  as the primitives do ([spec §3.1](../spec/03-types.md#31-primitive-types)).
+  `index-of` keeps its `-1` not-found result as its own contract and is linear
+  (one `split`); `reverse-str` reverses the `split ""` scalars. The public names `char-to-digit`/`digit-to-char` keep the
   `-to-` spelling. Names containing `->` now parse, but renaming would break
   callers. `str-assoc` is the Clojure-aligned alias of `replace-at`.
 - **`collections.vec/range`** is half-open `[lo, hi)` and empty when `hi <= lo`.
@@ -294,7 +309,7 @@ carry the rest.
 | `compare.hash` | `Hash` trait + scalar impls; prerequisite for Map/Set |
 | `compare.ord` | generic `min`, `max`, `clamp` over `Ord` (today `num.int`/`num.float` carry type-specific versions) |
 | `num.num` | `inc`, `dec` |
-| `num.int` | `quot`, `zero?`, `pos?`, `neg?` |
+| `num.int` | `zero?`, `pos?`, `neg?` |
 | `num.float` | `floor`, `ceil`, `round`, `sqrt`, `nan?`, `inf?` (may need primitives) |
 | `num.unchecked` | `Unchecked` wrapping-arithmetic trait; never in the prelude |
 | `text.string` | curated surface for the string primitives (`split`, `join`, `replace`, `trim`, `substring`, `to-upper`, …), which are reached from `primitives` today |
@@ -408,10 +423,11 @@ The user deferred the choice on 2026-11-27. FIXME 0800 carries it.
 
 ### 6.2 Self-test gaps
 
-**Open.** `core.trace` and `seq.lazy` have no self-tests. `derive.helpers` is
-covered only through `derive.test`.
+**Open.** `derive.helpers` is covered only through `derive.test`. `core.io`'s
+evidence is the conformance cells (§2).
 
 ### 6.3 `Ord String`
 
-**Open usability finding, no filing.** It needs a code-point ordering
-primitive (§3.3). A language-capability request is routed as an action.
+**Open.** It needs a primitive that orders strings by Unicode scalar value, or
+one that exposes a scalar's code point (§3.3). [ACT-1120](../sprints/actions/ACT-1120-scalar-ordering-primitive-for-ord-string.md)
+asks `spec` for the user's ruling on that primitive.
