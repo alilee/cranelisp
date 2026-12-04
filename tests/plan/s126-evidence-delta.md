@@ -46,6 +46,8 @@ Its last addendum reads `dev`'s full run of the tree with the fix
 and probes that binary.
 §30 reads the working tree's debug binary, a release build of it, and
 binaries built from `77103eb0` and `cfb2eae1`, in one focused run and probes.
+§34 reads the tree at `c610a841` with `test`'s uncommitted cells and stamps,
+in one full run and probes with that run's binary.
 
 | § | Content |
 |---|---|
@@ -81,6 +83,8 @@ binaries built from `77103eb0` and `cfb2eae1`, in one focused run and probes.
 | 30 | Phase 6b: turn latency in three cases, with no target; the hard puzzle's slowdown is the accepted `Option` cost; ACT-1114 narrowed to a retargeted census; the `Int`/`Float` lead is T-NARROW, one cell owed; intake: a file-defined constrained function displays without its constraint, grade C; the arity lead is module evidence; `trace-call-string` recorded; the band |
 | 31 | Phase 6b acceptance: adequate with three items before the checkpoint; 79 failing, one an instrument flaw; two further own-module qualifier defects, A and B; the five leads |
 | 32 | Phase 6b re-acceptance after the canonical-qualifier ruling: 78 failing, exactly the known guards; defects A and B fixed; the two open edges disposed; adequate |
+| 33 | Phase 6b final re-acceptance after the import-only ruling: 78 failing, the same names; the import-only reds green; the `seed_specific_import` fixture defect, grade D; two probe observations routed |
+| 34 | Phase 7 close: the definition/export restriction of §8.6.4 is unimplemented, grade C, `src/` provisional, carried on two reds; condition 48; the §8.6.4 band restored as partial; the 54 `fixed=` stamps verified; the closing carry is 16 defects on 80 cells |
 
 ## 1. The opening suite reading (2026-11-28)
 
@@ -7550,3 +7554,177 @@ items of §33.3 and the non-blocking items of §31.7.
 | `test` | `fixed=` stamps for the three import-only cells at the Phase 7 commit, with the A and B cells of §32.6 |
 | `dev`(typecheck) | §33.2, when the action is scheduled |
 | `spec` | Row 8 of §33.3, as an open question for the user |
+
+## 34. Phase 7 close: the definition/export restriction, the stamps and the closing carry (2026-12-04)
+
+**Nothing here stops the close. The suite fails 80 cells: §33.1's 78 and the
+two new reds for the definition/export restriction. The restriction is a
+requirement ruled today and not implemented: grade C, module `src/`
+provisional, not the focus module, carried on its two reds. All ten former
+§8.6.4 cells still validate the prose and return to the band. The 54
+`fixed=` stamps are correct. The closing carry is 16 defects on 80 cells.**
+
+Read: [§8.6.4](../../spec/08-modules.md#864-module-scope-candidate-registration)
+as `spec` recorded it in `e95e4eb3`, against its parent; the ten tests the
+heading named; `test`'s four cells and 54 stamps, uncommitted; the export
+installer and the staging commit in `src/`; `SymbolTable::expose_candidate`
+in `cranelisp-types`. Probes ran in scratch directories with `--no-cache`
+and no library path.
+
+### 34.1 The suite
+
+`cargo nextest run --no-fail-fast`: **8,937 run, 8,857 passed, 80 failed,
+1 skipped, 331 s.** No timeout or signal.
+
+- **Against §33.1:** four cells more, two of them red, and 78 other reds.
+  §33's list of names was not kept, so the 78 were compared by count, not
+  by name.
+- **No stamped cell is red**, and no red cell's `// defect:` line carries
+  `fixed=`.
+
+### 34.2 The restriction: intake and attribution
+
+- **Requirement:** a module that defines `f` and also exports a different
+  canonical declaration under the name `f` is rejected at compile time,
+  even if its own `f` is private (user ruling, 2026-12-04; scheduled S127).
+  It answers row 8 of §33.3.
+- **Entered at the requirement.** The prose before the ruling permitted the
+  combination, and the behaviour conformed to it. No role's work regressed,
+  and no earlier allocation could have held a condition for it.
+
+All rows: `m` defines `f` returning 23; `x` exports `m [f]`.
+
+| `x` also contains | Observed | Outcome |
+|---|---|---|
+| `(defn- f [] 11)`, before or after the export | `(x/f)` from `user` | exit 23, no diagnostic, under `--run` and `--link`; `:primitives/Int 23` at the REPL |
+| `(defn f [] 11)`, before or after the export | `(x/f)` from `user` | refused in `user`: `ambiguous bare name 'x/f'; surviving declarations: m/f, x/f` |
+| `(defn f [] 11)` and `(defn g [] 5)` | `(x/g)` from `user` | exit 5: `x` itself is accepted |
+| nothing (control) | `(x/f)` | exit 23 |
+| `(defn- g [] 11)` (control) | `(x/f)` | exit 23 |
+| `(import [m [f]])` in place of the export (control, permitted) | `(x/f)` inside `x` | exit 11 |
+
+At the REPL, in `user`, with the definition and the export as separate
+inputs in either order: both are accepted, a bare `(f)` is ambiguous between
+the two declarations, and `(user/f)` returns 11.
+
+- **Class** `silent-accept`. **Grade C:** an illegal program is accepted and
+  nothing legal runs wrongly. The public form's refusal lands in the
+  referencing module, a wrong-layer diagnostic, which is also C.
+- **Symptom confirmed; mechanism provisional.** The controls differ from the
+  subjects only in the same-named definition. Visibility, form order and
+  mode do not change acceptance of `x`.
+- **Read in source, not observed at its own seam:** `install_exports`
+  installs public exposures through `SymbolTable::expose_candidate`, which
+  appends a foreign candidate beside an own binding without comparing them.
+  `commit_staging_to_live` publishes definitions against the recorded
+  export set and checks closure only. A file's exports install before its
+  definitions commit, so the admitting write differs by form order at the
+  REPL.
+- **Module `src/`, owner `dev`(`src/`), provisional.** Both writers and the
+  recorded export set are in `src/`. No control separates the two writers,
+  and where the gate belongs is `design`(int)'s decision.
+- **What would refute it:** a design that makes an own binding beside a
+  public foreign candidate unrepresentable in `SymbolTable`. The module is
+  then `cranelisp-types`, and the change passes `arch`'s public-API gate.
+- **The `// defect:` lines:** `locus=src/imports.rs::install_exports` in
+  place of `src/process_form/form_dispatch.rs`, which only classifies the
+  form. `test` edits the two lines and removes the comment that names the
+  seam provisional; this section carries that.
+
+### 48. C-DEF-EXPORT: a module that defines `f` cannot export a different `f`
+
+**48. C-DEF-EXPORT.** Compiling a module that defines `f` and exports a
+different canonical declaration as `f` fails with a diagnostic located in
+that module, in every mode, whether `f` is private or public and whether
+or not any module refers to `x/f`.
+
+- **Risk and harm:** one spelling, `x/f`, names two declarations depending
+  on where it is written (row 8 of §33.3). A reader of `x` and a caller of
+  `x` disagree about what runs.
+- **Wrong implementations the cells must reject:**
+  1. accept the module (today);
+  2. refuse only at a reference to `x/f`, as the public form does today;
+  3. refuse only a public definition;
+  4. refuse only one order of the two forms;
+  5. refuse an export with no same-named definition, or a definition beside
+     an import of the same spelling, which §8.6.4 still permits.
+- **Seam:** the exit status and diagnostic of `--run` and `--link`, and the
+  REPL's response to the input that completes the pair.
+- **Fixture properties:** the two declarations return different values. A
+  subject whose `user` never names `x/f` separates 2. Private and public
+  subjects separate 3. At the REPL, the two forms as separate inputs in
+  both orders separate 4. The diagnostic names `x.cl`.
+- **Held now:** the private form through `--run` and the REPL, each with
+  its no-definition control (four cells). They reject 1 and half of 5.
+- **Residual, S127, for the user's approval through `sprint`:** cells for 2,
+  3, 4, `--link` and the import control; and a diagnostic assertion that
+  names the module. Today's assertion accepts any error text containing
+  `export`, `conflict` or `already defined`. The requirement is scheduled
+  S127 and the correction is not in this sprint, so no red is added at the
+  close.
+- **Before the gate lands** (`dev`(`src/`), inside its design window): build
+  the standard library, the examples and the exemplar with the gate and
+  count the modules it refuses. A library module that defines a name and
+  re-exports another module's declaration under it is refused. That count
+  was not taken here.
+
+### 34.3 The §8.6.4 band
+
+- **The ten former cells were re-read against the new prose and all still
+  validate it.** The ruling removed one pair from the permission: a
+  definition beside an export of a different declaration. No fixture among
+  the ten has that pair.
+
+| Cells | Prose they validate, unchanged by the ruling |
+|---|---|
+| `def_over_import_repl_rejected` | A local definition beside an import: both register, and the later use is ambiguous |
+| `deftrait_over_prelude_mode_parity_all_modes` | A local trait beside a prelude binding, in three modes |
+| `glob_and_reexport_of_same_terminal_dedup`, `distinct_terminal_overlap_collides` | Terminal identity. The re-exporting module defines nothing |
+| `type_named_like_other_types_ctor_matches_its_own_ctors` | A type and a derived constructor sharing a spelling in one module |
+| The three `s124_modules_alias_*`, `s124_modules_mnt_different_later_form`, `s124_modules_q4_conflict_import_first` | Module-routing names are not candidate sets |
+
+- **Heading:** `[S127 — partial: Tested+Neg …]` with the ten cells. It is
+  partial because the restriction beneath it is nonconforming.
+- **The restriction:** `[S127 — nonconforming: …]`, naming the two reds,
+  the two controls and the faces with no cell.
+- **Not evidenced, before or after:** the removed `convert` example's three
+  candidates on one spelling. The new example is informative.
+
+### 34.4 The `fixed=` stamps
+
+**Correct: 54 stamps, each a pure suffix on an existing `// defect:` line.**
+
+- **Against the plan:** the 33 lines of §26.9's list, R-MACRO-WARM's two and
+  conditions 43 to 46 (§28.2), condition 47's six, defects A and B's six
+  (§32.2) and the three import-only cells (§33.6). The counts by class and
+  file match exactly.
+- **Each commit is an S126 commit that changes its line's locus file.** One
+  exception: T-1036's locus is the backend's cache serializer, and its
+  stamp names the backend commit, which changes that module's tests and the
+  written-origin lowering, not `serialize.rs`. §25 records T-1036 closed
+  with row WO-1, so the stamp stands.
+- **Not repeated:** the red-before reading of each cell, recorded in the
+  sections above.
+
+### 34.5 The closing carry
+
+Defects / failing cells. One row is new.
+
+| Module | A | B | C | D | Total |
+|---|---|---|---|---|---|
+| `cranelisp-typecheck` | 4 / 30 | 4 / 23 | 6 / 20 | 0 / 0 | 14 / 73 |
+| `cranelisp-platform` | 0 / 0 | 1 / 5 | 0 / 0 | 0 / 0 | 1 / 5 |
+| `src/`, provisional (condition 48) | 0 / 0 | 0 / 0 | 1 / 2 | 0 / 0 | 1 / 2 |
+| Focus: `cranelisp-primitives`, `cranelisp-intrinsics` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| **Total** | **4 / 30** | **5 / 28** | **7 / 22** | **0 / 0** | **16 / 80** |
+
+Each defect is on a failing, un-ignored cell, so none needs an action.
+
+### 34.6 Handoffs
+
+| To | Item |
+|---|---|
+| `sprint` | The closing carry: 16 defects on 80 cells, none in the focus module. Condition 48's residual for the user's approval. Row 8 of §33.3 is answered by the ruling |
+| `test` | Before the commit: the locus token on the two condition 48 lines (§34.2). In S127: condition 48's residual cells and the diagnostic assertion |
+| `design`(int), `dev`(`src/`) | S127: where the gate sits; the corpus count before it lands |
+| `arch` | Only if the gate becomes a `SymbolTable` invariant |
