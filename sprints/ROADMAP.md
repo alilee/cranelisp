@@ -48,12 +48,27 @@ Phase 1 of S127 chooses the focus module and the scope. Candidates:
    2026-12-04, spec §8.6.4): a module may not define `f` and export a
    different `f`. Grade C, provisionally `src/`; `design`(int) places the gate
    and counts the stdlib, examples and exemplar modules it would refuse.
-3. **Private names and submodules** (user, 2026-12-05, spec §8.7.3):
-   condition 49's three grade C defects, typecheck and `src/`.
+3. **Private names and submodules** (user, 2026-12-05, spec §8.7.3), with
+   the user's rulings on condition 49 (2026-12-05): "If it's importable, it
+   should be addressable with FQname - this is implying duplicated resolution
+   paths which we should investigate." "Re-exporting a private name is
+   allowed." "A module should not be able to access private symbols merely by
+   FQ. Again this is implying duplicated resolution code."
+   - D1 (typecheck) and D3 (`src/`) stay defects. `arch` and `qa` investigate
+     why import and qualified reference resolve through separate paths, so
+     the fix converges them rather than patching each.
+   - D2 is not a defect. `spec` records the ruling, which conflicts with
+     §8.7.3's "MUST NOT be exported" bullet, and `test` retires or inverts
+     `tests/spec_08_modules.rs::s126_private_subtree_export_not_importable_neg`,
+     which now asserts the wrong outcome.
 4. **Clean-up step**, now standing (`METHOD.md`): first item
    [ACT-1124](actions/ACT-1124-coverage-annotations-out-of-spec-headings.md),
    coverage annotations out of spec headings.
-5. [ACT-1123](actions/ACT-1123-dotted-member-through-a-re-exporting-module.md)
+5. [ACT-1125](actions/ACT-1125-study-of-ambiguous-definitions-and-imports.md):
+   `spec`'s study of ambiguous definitions and imports, ahead of a single
+   user ruling (including the parked question of refusing a deliberate
+   same-type clash when it is written).
+6. [ACT-1123](actions/ACT-1123-dotted-member-through-a-re-exporting-module.md)
    intake to `qa`.
 
 Scheduled for S127 whatever its focus module (user, 2026-12-03, "carry it
