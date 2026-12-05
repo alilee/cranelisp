@@ -988,6 +988,222 @@ fn run_project(files: &[(&str, &str)]) -> helpers::e2e::CrOutput {
         .output()
 }
 
+// C-PRIVATE-SUBTREE (S126 evidence delta §35, condition 49).
+fn s126_private_subtree_project(parent: &str, child: &str, main: &str) -> Cranelisp {
+    Cranelisp::new()
+        .file("p.cl", parent)
+        .file("p/c.cl", child)
+        .file("main.cl", main)
+}
+
+fn s126_private_subtree_check(project: impl Fn() -> Cranelisp, rejection: Option<(&str, &str)>) {
+    let mut verdicts = Vec::new();
+    for mode in ["run", "link", "repl"] {
+        let out = match mode {
+            "run" => project().cli_flag("--no-cache").run("main.cl").output(),
+            "link" => project().link_then_run("main.cl").output(),
+            _ => project().cli_flag("main.cl").stdin("(main)\n").output(),
+        };
+        let diag = format!("{}{}", out.stdout, out.stderr);
+        let ok = match rejection {
+            Some((name, needle)) => {
+                diag.contains(name)
+                    && diag.contains(needle)
+                    && if mode == "repl" {
+                        matches!(out.status.code(), Some(0 | 1))
+                            && !out.stdout.contains(":primitives/Int 42")
+                    } else {
+                        out.status.code() == Some(1)
+                    }
+            }
+            None if mode == "repl" => {
+                out.status.success()
+                    && out.stdout.contains(":primitives/Int 42")
+                    && !diag.contains("[errors:")
+            }
+            None => out.status.code() == Some(42),
+        };
+        verdicts.push((mode, ok, out));
+    }
+    let report = verdicts
+        .iter()
+        .map(|(mode, ok, out)| {
+            format!(
+                "[{}] {mode}: exit={:?}, expected={}\nstdout:\n{}\nstderr:\n{}",
+                if *ok { "ok" } else { "FAIL" },
+                out.status.code(),
+                rejection
+                    .map(|(name, needle)| format!("refusal naming {name}: {needle}"))
+                    .unwrap_or_else(|| "value 42".to_string()),
+                out.stdout,
+                out.stderr,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(verdicts.iter().all(|(_, ok, _)| *ok), "{report}");
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE D1: qualified private constructor in a child
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs::resolve_constructor_entry found=S126 owner=/dev
+// Attribution to typecheck is provisional (S126 evidence delta §35.2).
+#[test]
+fn s126_private_subtree_qualified_constructor() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(import [primitives [Int]]) (deftype- Box (Bx [:Int v])) (mod c)",
+                "(defn run [] (match (p/Bx 42) [_ 42]))",
+                "(defn main [] (primitives/pure (p.c/run)))",
+            )
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE D1 discriminating controls
+#[test]
+fn s126_private_subtree_constructor_controls() {
+    for (parent, child) in [
+        (
+            "(import [primitives [Int]]) (deftype Box (Bx [:Int v])) (mod c)",
+            "(defn run [] (match (p/Bx 42) [_ 42]))",
+        ),
+        ("(defn- hid [] 42) (mod c)", "(defn run [] (p/hid))"),
+        (
+            "(import [primitives [Int]]) (deftype- Box (Bx [:Int v])) (defn mk [] (Bx 42)) (mod c)",
+            "(defn value [:p/Box b] (match b [_ 42])) (defn run [] (value (p/mk)))",
+        ),
+        (
+            "(import [primitives [Int]]) (deftype- Box (Bx [:Int v])) (mod c)",
+            "(import [p [Bx]]) (defn run [] (match (Bx 42) [(Bx v) v]))",
+        ),
+        (
+            "(import [primitives [Int]]) (deftype- Box (Bx [:Int v])) (defn mk [] (p/Bx 42)) (mod c)",
+            "(defn run [] (match (p/mk) [_ 42]))",
+        ),
+    ] {
+        s126_private_subtree_check(
+            || {
+                s126_private_subtree_project(
+                    parent,
+                    child,
+                    "(defn main [] (primitives/pure (p.c/run)))",
+                )
+            },
+            None,
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE D2: a child cannot export an ancestor's private name
+// defect: class=silent-accept locus=src/imports.rs::collect_name found=S126 owner=/dev
+#[test]
+fn s126_private_subtree_export_not_importable_neg() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(defn- hid [] 42) (mod c)",
+                "(export [p [hid]])",
+                "(import [p.c [hid]]) (defn main [] (primitives/pure (hid)))",
+            )
+        },
+        Some(("hid", "not public")),
+    );
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE D2 discriminating controls
+#[test]
+fn s126_private_subtree_export_controls() {
+    for (parent, child, main, rejection) in [
+        (
+            "(defn hid [] 42) (mod c)",
+            "(export [p [hid]])",
+            "(import [p.c [hid]]) (defn main [] (primitives/pure (hid)))",
+            None,
+        ),
+        (
+            "(defn- hid [] 42) (mod c)",
+            "(export [p [hid]])",
+            "(defn main [] (primitives/pure (p.c/hid)))",
+            Some(("hid", "`hid` is private to module `p`")),
+        ),
+        (
+            "(defn- hid [] 42) (mod c)",
+            "(export [p [*]])",
+            "(import [p.c [hid]]) (defn main [] (primitives/pure (hid)))",
+            Some(("hid", "'hid' not found in module 'p.c'")),
+        ),
+        (
+            "(mod c) (export [p.c [hid]])",
+            "(defn- hid [] 42)",
+            "(import [p [hid]]) (defn main [] (primitives/pure (hid)))",
+            Some(("hid", "'hid' is not public in 'p.c'")),
+        ),
+    ] {
+        s126_private_subtree_check(
+            || s126_private_subtree_project(parent, child, main),
+            rejection,
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.2.3; §8.7.3 — C-PRIVATE-SUBTREE D3: outside qualified access through mod-
+// defect: class=silent-accept locus=src/process_form/dependency.rs::check_private_submodule_import found=S126 owner=/dev
+#[test]
+fn s126_private_submodule_qualified_access_not_allowed_neg() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(mod- internal) (defn anchor [] 0)",
+                "",
+                "(import [p [anchor]]) (defn main [] (primitives/pure (p.internal/leaf)))",
+            )
+            .file("p/internal.cl", "(defn leaf [] 42)")
+        },
+        Some(("internal", "private")),
+    );
+}
+
+// spec: spec/08-modules.md §8.2.3; §8.7.3 — C-PRIVATE-SUBTREE D3 discriminating controls
+#[test]
+fn s126_private_submodule_access_controls() {
+    for (parent, child, main, rejection) in [
+        (
+            "(mod internal) (defn anchor [] 0)",
+            "",
+            "(import [p [anchor]]) (defn main [] (primitives/pure (p.internal/leaf)))",
+            None,
+        ),
+        (
+            "(mod- internal) (defn anchor [] 0)",
+            "",
+            "(import [p [anchor]]) (import [p.internal [leaf]]) (defn main [] (primitives/pure (leaf)))",
+            Some(("internal", "8.2.3")),
+        ),
+        (
+            "(mod- internal) (defn run [] (p.internal/leaf))",
+            "",
+            "(defn main [] (primitives/pure (p/run)))",
+            None,
+        ),
+        (
+            "(mod- internal) (mod c)",
+            "(defn run [] (p.internal/leaf))",
+            "(defn main [] (primitives/pure (p.c/run)))",
+            None,
+        ),
+    ] {
+        s126_private_subtree_check(
+            || {
+                s126_private_subtree_project(parent, child, main)
+                    .file("p/internal.cl", "(defn leaf [] 42)")
+            },
+            rejection,
+        );
+    }
+}
+
 // spec: spec/08-modules.md §8.6.6 step 1; spec/03-types.md §3.9.2 — an
 // alias-qualified trait in a stacked bound resolves in the aliased module
 // defect: class=resolver-mirror locus=crates/cranelisp-typecheck/src/program/register.rs::resolve_bound_param found=S122 owner=/dev fixed=S122/56e4d2e1
