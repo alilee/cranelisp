@@ -754,7 +754,7 @@ A module declaration introduces a submodule. It triggers module loading: if a so
 - The module name MUST be a simple symbol (not qualified, not dotted).
 - `mod` is processed during the module loading phase, before macro expansion and AST construction. It is NOT an AST node.
 - `mod` does not switch into the child module. In a REPL, use `/mod name` to switch.
-- `mod-` declares a private submodule. Other modules MUST NOT import from or reference names in a private submodule. See [Section 8.2.3](08-modules.md#823-private-submodule-declaration).
+- `mod-` declares a private submodule. Access follows [§8.7.3](08-modules.md#873-private-name-semantics). See [Section 8.2.3](08-modules.md#823-private-submodule-declaration).
 
 ## 5.9 Import and Export [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs, tests/spec_08_modules::import_glob_brings_in_all_exports]
 
@@ -809,9 +809,9 @@ A platform declaration specifies which platform DLL provides IO primitives for t
 - `platform` is processed during the module loading phase, before macro expansion. It is NOT an AST node.
 - See [Section 10: IO Model](10-io.md) for platform loading and IO semantics.
 
-## 5.11 Visibility [S124 — partial; was Tested tests/spec_05_definitions::private_defn_callable_in_module (evidence delta §14.14, row 30)]
+## 5.11 Visibility [S127 — partial: Tested tests/spec_05_definitions::private_defn_callable_in_module — a private function used in its own module; no cell for the other private forms; access by other modules is annotated at §8.7.3 (S126 evidence delta §35)]
 
-All definitions are **public by default**. A `-` suffix on the definition keyword makes the definition private to the defining module.
+All definitions are **public by default**. A `-` suffix on the definition keyword makes the definition private.
 
 | Public | Private | Definition |
 |---|---|---|
@@ -825,7 +825,7 @@ All definitions are **public by default**. A `-` suffix on the definition keywor
 
 **Semantics:**
 
-- Private names are accessible only within the defining module and its submodule subtree. They MUST NOT be imported by other modules.
+- Import, qualified-reference and export access to private names follow [§8.7.3](08-modules.md#873-private-name-semantics).
 - `impl` has no private variant. Trait implementations are always visible wherever both the trait and the type are in scope. The phrase "in scope" means **reachable through the transitive import closure of the current module** — see §5.11.1 for the precise rule and worked example, and cross-references to [§7.11](07-traits.md#711-scope-and-visibility) (trait-side) and [§8.4.8](08-modules.md#848-implicit-impl-re-export) (module-side).
 - `import`, `export`, and `platform` have no private variants.
 

@@ -856,7 +856,7 @@ There is no nested pattern matching -- constructor patterns bind field values to
 
 ## 2.6 Visibility [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn_private]
 
-Definitions may be public (visible to importing modules) or private (visible only within the defining module). The visibility is indicated by a `-` suffix on the definition keyword:
+Definitions may be public or private, with access governed by [§8.7.3](08-modules.md#873-private-name-semantics). The visibility is indicated by a `-` suffix on the definition keyword:
 
 | Public | Private | Description |
 |---|---|---|
@@ -877,7 +877,7 @@ The following forms have no private variant:
 
 Library macros such as `const`/`const-` and `def`/`def-` follow `defmacro` visibility rules and are described in [Section 9.10](09-macros.md#910-example-prelude-macros).
 
-By default (without the `-` suffix), all definitions are public. Private definitions MUST NOT be accessible to importing modules through `import` or `export`.
+By default (without the `-` suffix), all definitions are public. Import, qualified-reference and export access to private definitions follow [§8.7.3](08-modules.md#873-private-name-semantics).
 
 ## 2.7 Docstrings [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn_with_docstring]
 

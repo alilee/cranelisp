@@ -67,13 +67,13 @@ After extraction, the submodule is indistinguishable from one created manually. 
 
 In the REPL, an inline `(mod name ...)` writes the backing file and loads the submodule via the standard file-based path.
 
-### 8.2.3 Private Submodule Declaration [Tested+Neg tests/spec_08_modules::mod_dash_private_submodule_not_importable_from_peer_neg]
+### 8.2.3 Private Submodule Declaration [S127 — nonconforming: a qualified reference through a private submodule from outside the declaring module's subtree is accepted, and no cell fails on it. tests/spec_08_modules::mod_dash_private_submodule_not_importable_from_peer_neg passes and cannot tell the refusal from an unrelated one; no cell for access from inside the subtree (S126 evidence delta §35)]
 
 ```clojure
 (mod- internal)
 ```
 
-Declares `internal` as a private submodule, accessible only within the declaring module and its submodule subtree. Other modules MUST NOT import from or reference names in a private submodule. Surfacing a private submodule's symbol as an importable result — e.g. advertising it in a REPL `/search` row with an `(import …)` hint (`repl/spec/17a-agent-language-awareness.md §17.19.2`) — counts as such a reference and MUST NOT occur; a private submodule's names are not eligible for import from outside its subtree.
+Declares `internal` as a private submodule. The private submodule, and names reached through it, MAY be imported or accessed by qualified reference only from within the declaring module's subtree ([§8.7.3](#873-private-name-semantics)); a qualified reference through it from outside that subtree is a compile-time error. Surfacing a private submodule's symbol as an importable result outside the declaring module's subtree — e.g. advertising it in a REPL `/search` row with an `(import …)` hint (`repl/spec/17a-agent-language-awareness.md §17.19.2`) — counts as such a reference and MUST NOT occur.
 
 ### 8.2.5 File Resolution [Tested+Neg tests/spec_08_modules::s124_declared_child_run_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_link_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_cached_not_replaced_by_new_project_file, tests/spec_08_modules::s124_declared_child_not_replaced_by_earlier_library_file, tests/spec_08_modules::bare_mod_decl_resolves_nested_child_for_entry_main, tests/spec_08_modules::s124_declared_child_project_module_override_control — a declared child resolves only beside its declaring file; a project-root `(mod helper)` whose child exists only in a library is refused (S125: tests/spec_08_modules::stdlib_module_compiles_and_runs asserts the superseded acceptance and is re-baselined)]
 
@@ -141,13 +141,13 @@ name         = symbol                            ; bare import — local name = 
 member_glob  = symbol '.*'                       ; e.g. Display.*
 ```
 
-### 8.3.1 Specific Name Import [Tested+Neg crates/cranelisp-frontend/src/module_extract/tests.rs::test_import_specific_names, tests/spec_08_modules::import_of_non_existent_name_errors_neg]
+### 8.3.1 Specific Name Import [S127 — partial: Tested+Neg crates/cranelisp-frontend/src/module_extract/tests.rs::test_import_specific_names, tests/spec_08_modules::import_of_non_existent_name_errors_neg — a listed name is imported and a missing one refused; no cell imports a private name from the subtree; its refusal elsewhere is annotated at §8.7.3 (S126 evidence delta §35)]
 
 ```clojure
 (import [core.option [Some None]])
 ```
 
-Imports `Some` and `None` from module `core.option` as bare names. Each listed name MUST be a public name in the source module; otherwise it is a compile-time error.
+Imports `Some` and `None` from module `core.option` as bare names. Each listed name MUST be public in the source module or accessible under the private-name rules of §8.7.3; otherwise it is a compile-time error.
 
 ### 8.3.2 Glob Import
 
@@ -619,7 +619,7 @@ The load-on-reference obligation is subject to the following normative edges.
 
 8. **Idempotence.** A second qualified reference to an already-loaded module resolves against the loaded instance and MUST NOT reload it; the resolution MAY be satisfied from cache. Auto-load happens at most once per module per compilation context.
 
-9. **Visibility unchanged.** Auto-load does not widen visibility (§8.7.3): a private symbol in the auto-loaded module remains inaccessible through the qualified reference exactly as it would be through an `import`. Accessing a private name via a qualified reference is a compile-time error (§8.6.6).
+9. **Visibility unchanged.** Auto-load does not widen visibility: access to a private symbol in the auto-loaded module is governed by §8.7.3, just as it is for an `import` (§8.3.1) or a qualified reference to an already-loaded module (§8.6.6).
 
 10. **No scope pollution.** Auto-load is NOT an implicit import. It installs **no bare-name bindings** in the referencing module — only the qualified reference resolves. Bare names in the referencing module are unaffected, and no ambiguity (§8.6.5) is introduced by an auto-load.
 
@@ -730,7 +730,7 @@ For a qualified name `module_path/local_name` (per §1.4.3, where `module_path` 
 
 **Alias substitution operates on dot-separated segments of `module_path` (per §1.4.3), NOT across `/`.** The resolver walks `module_path` segment-by-segment, looking for the longest dot-separated prefix that resolves to a known module. At that hit, it checks the resolved module's alias table for the next segment; on hit, the alias's target replaces the matched segment, and resolution restarts on the rewritten `module_path`. This continues until either a full `module_path` match resolves, the chain-follow depth limit is reached, or no further substitution is possible (unknown module). The single `/` in the qualified name is reached only AFTER `module_path` resolves to a known module; the `/` is never crossed during alias substitution.
 
-The target symbol MUST be public in the resolved module. Accessing a private name through a qualified reference is a compile-time error.
+The target symbol MUST be public in the resolved module or accessible under the private-name rules of §8.7.3; otherwise it is a compile-time error.
 
 ### 8.6.7 Impl Resolution Boundary [S66]
 
@@ -762,12 +762,12 @@ Private variants of definition forms use a `-` suffix on the form name:
 
 These are special forms, not macros.
 
-### 8.7.3 Private Name Semantics [Tested+Neg tests/spec_08_modules::glob_import_excludes_private_neg, tests/spec_08_modules::fq_ctor_pattern_private_constructor_rejected_neg]
+### 8.7.3 Private Name Semantics [S127 — partial: Tested+Neg tests/spec_05_definitions::private_defn_callable_in_module, tests/spec_08_modules::private_defn_not_importable_neg, tests/spec_08_modules::fq_ref_private_member_rejected_neg, tests/spec_08_modules::fq_ref_public_member_resolves, tests/spec_08_modules::fq_ctor_pattern_private_constructor_rejected_neg — use in the defining module, and refusal of an import and of a qualified reference from outside the subtree; no cell for the subtree bullet or for a glob; nonconforming on a qualified private constructor from the subtree and on an export from the subtree, with no failing cell (S126 evidence delta §35)]
 
 A private name:
 
 - Is accessible within the defining module.
-- Is accessible within the submodule subtree of the defining module.
+- MAY be imported or accessed by qualified reference by a module in the defining module's submodule subtree. It is not brought into a submodule's scope automatically.
 - MUST NOT be exported, even with `[*]` glob exports. Glob exports include only public names.
 - MUST NOT be accessed via qualified reference from outside the defining module's subtree. A qualified reference to a private name from an external module is a compile-time error.
 
