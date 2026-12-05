@@ -7720,6 +7720,9 @@ Defects / failing cells. One row is new.
 
 Each defect is on a failing, un-ignored cell, so none needs an action.
 
+[§35.5](#355-the-closing-carry-restated) restates this table with three
+defects found on 2026-12-05.
+
 ### 34.6 Handoffs
 
 | To | Item |
@@ -7728,3 +7731,179 @@ Each defect is on a failing, un-ignored cell, so none needs an action.
 | `test` | Before the commit: the locus token on the two condition 48 lines (§34.2). In S127: condition 48's residual cells and the diagnostic assertion |
 | `design`(int), `dev`(`src/`) | S127: where the gate sits; the corpus count before it lands |
 | `arch` | Only if the gate becomes a `SymbolTable` invariant |
+
+## 35. Phase 7 close: private names in a submodule (2026-12-05)
+
+**For a private function, macro, trait and type name the compiler does what
+the ruling says. Three defects sit at the edges, all grade C, none in the
+focus module and none caused by the ruling. No failing cell holds them yet:
+`test` writes three reds with their controls before the commit. Of the six
+cleared rows, two return as they were, two return partial and two are
+nonconforming. One sentence of §8.2.3 goes back to `spec`.**
+
+Read: the user's statement of 2026-12-05 ("private symbols are not private
+for submodules (may be imported). we are not saying: private symbols are
+automatically imported in submodules"); `spec`'s uncommitted edit
+(`git diff spec/`); the six former covering sets; the visibility filters in
+`src/imports.rs`, `src/process_form/dependency.rs` and
+`cranelisp-types`' `resolve.rs`. Probes ran the debug binary of the S126
+tree in scratch directories with no prelude and no library path; `--run`
+used `--no-cache`. Twelve former and restored cells were run and pass. No
+full suite was run.
+
+### 35.1 Conformance
+
+Every fixture: `p` defines the name, `(mod c)` declares the child, `main`
+calls `(p.c/run)` and names nothing in `p`. Each private subject has a
+twin differing only in the missing `-`.
+
+| Face | Private subject | Public twin |
+|---|---|---|
+| `p.c` imports `[p [hid]]`; `p.c.g` does the same | exit 42 | exit 42 |
+| `p.c` writes `(p/hid)` with no import | exit 42; also `--link` and the REPL | exit 42 |
+| `p.c` writes bare `(hid)` with no import | refused, `undefined variable: hid`; also `--link` | refused the same way |
+| `p.c` imports `[p [*]]`, then bare `(hid)` | refused, `undefined variable: hid` | exit 42 |
+| Root module `q` imports `[p [hid]]` | refused, `'hid' is not public in 'p'` | exit 42 |
+| `q` writes `(p/hid)` | refused, `` `hid` is private to module `p` ``; also `--link` and the REPL | exit 42 |
+| `p.b` imports `[p.a [hid]]` (a sibling) | refused, not public | exit 42 |
+| `defmacro-` imported, and qualified, from `p.c` | exit 42 | exit 42 |
+| `deftrait-` and its method imported from `p.c` | exit 42 | exit 42 |
+| `deftype-`: type and constructor imported from `p.c`; `:p/Box` in an annotation | exit 42 | exit 42 |
+
+- A parent that imports from, or qualifies into, the child closes a cycle
+  ([§8.3](../../spec/08-modules.md#83-import)), so the permission serves a
+  submodule its ancestor does not depend on. The first probes failed on
+  that cycle, in the public twin too.
+
+### 35.2 Three defects
+
+| | Observed | Control | Class, grade | Module, owner |
+|---|---|---|---|---|
+| **D1** | `p.c` writes `(p/Bx 42)` or the pattern `(p/Bx v)` for the constructor of `(deftype- Box (Bx [:Int v]))`: refused, `module 'p' has no member 'Bx'` | Public twin: exit 42. Private `(p/hid)`, `:p/Box`, and the constructor imported: exit 42. `p` qualifying its own constructor: exit 42 | `wrong-reject`, C: the import is a workaround | `cranelisp-typecheck`, `dev`, provisional |
+| **D2** | `p.c` holds `(export [p [hid]])` for private `hid`; `main` imports `[p.c [hid]]`: exit 42 | `main` writes `(p.c/hid)`: refused as private to `p`. `(export [p [*]])`: `hid` not exported. `p` exporting `[p.c [hid]]`: refused | `silent-accept`, C | `src/`, `dev`(`src/`) |
+| **D3** | `p` holds `(mod- internal)`; `main` imports a name from `p` and writes `(p.internal/leaf)`: exit 42 | `main` imports `[p.internal [leaf]]`: refused, naming §8.2.3. `p` and `p.c` reaching `p.internal`: exit 42 | `silent-accept`, C | `src/`, `dev`(`src/`) |
+
+- **Symptoms confirmed; mechanisms provisional.** Each control differs from
+  its subject in one property.
+- **D1, not read at its seam.** `src/process_form.rs` writes the diagnostic
+  when typecheck reports the qualified name unresolved. `visibility_check`
+  in `cranelisp-types` admits the subtree, and the function and type-name
+  faces pass through it. The constructor route therefore fails before or
+  beside that check. Suspected locus:
+  `crates/cranelisp-typecheck/src/checker.rs::resolve_constructor_entry`.
+  **Refuted if** the constructor entry is found and `visibility_check` is
+  what refuses it; the module is then `cranelisp-types`.
+- **D2, read in source.** `src/imports.rs::collect_name` serves `import` and
+  `export` and admits a private candidate whenever the current module is in
+  the source's subtree. An export then publishes it. The qualified face
+  refuses because resolution follows the chain to `p` and checks there.
+- **D3, read in source.**
+  `src/process_form/dependency.rs::check_private_submodule_import` runs for
+  an `import` only; a qualified reference has no such check. The same
+  function returns without checking when the declaring parent is not
+  loaded: `main` importing `[p.internal [leaf]]` with nothing naming `p`
+  exits 42. Whether that program is legal is not decided here
+  ([§8.2.5](../../spec/08-modules.md#825-file-resolution)); it is a lead
+  for `design`(int).
+- **All three predate the ruling.** The earlier prose required the same
+  outcome in each case.
+- **Entered at coverage.** No cell reached a private name from the subtree,
+  exported one from it, or qualified through a private submodule. The one
+  `mod-` cell asserts only a failing exit, and its fixture's `main` returns
+  `Int`: with `mod` in place of `mod-` it fails the same way, on
+  `main must return IO _`.
+
+### 49. C-PRIVATE-SUBTREE: a private name is reachable from the subtree, by import or qualifier only
+
+**49. C-PRIVATE-SUBTREE.** A module in the defining module's subtree
+compiles and runs when it imports a private name of an ancestor or writes
+it qualified. Without an import the bare name is undefined there. A module
+outside the subtree is refused on both routes, and no export makes the name
+importable. A private submodule's names follow the same rule.
+
+- **Risk and harm:** a private name is either unusable where the ruling
+  permits it, or leaves the subtree.
+- **Wrong implementations the cells must reject:**
+  1. refuse the subtree's import or qualified reference (today, D1);
+  2. put an ancestor's private names in a submodule's scope with no import,
+     or through `[*]`;
+  3. admit a sibling or an unrelated module;
+  4. let a subtree module export the name onward (today, D2);
+  5. check a private submodule on `import` only (today, D3);
+  6. decide differently for functions, types, constructors, macros and
+     traits.
+- **Seam:** exit status and diagnostic of `--run`; `--link` and the REPL for
+  the import, qualified and bare faces.
+- **Fixture properties:** §35.1's shape. `main` returns `IO`, so a refusal
+  can only be the one under test. Every refusal asserts the diagnostic
+  names the private name. Every subject has its public twin.
+- **Required before the commit:** one red for each of D1, D2 and D3, with
+  the control in its row of §35.2. `// defect:` tokens: `class` and `owner`
+  from the table; `locus` the function §35.2 names, D1's marked provisional.
+- **Residual, S127, for the user's approval through `sprint`:** the passing
+  cells of §35.1 for wrong implementations 2, 3 and 6 and the three modes;
+  and repair of the negatives listed in §35.3.
+
+### 35.3 The band
+
+| Row | Outcome |
+|---|---|
+| §2.6 | **Restored** `[Tested …]`. The cell checks that `defn-` builds a private definition, which is what the section still states; access is deferred to §8.7.3 |
+| §5.8 | **Restored** `[Tested …]`, as it was. Only the `mod-` bullet changed, and it defers to §8.2.3 and §8.7.3. The three cells never evidenced that bullet |
+| §5.11 | **`[S127 — partial …]`**, as it stood before the clearing ([S124 §14.14](s124-evidence-delta.md), row 30): one cell, a private function used in its own module |
+| §8.2.3 | **`[S127 — nonconforming …]`**: D3. The former cell is not restored (§35.2) |
+| §8.3.1 | **`[S127 — partial: Tested+Neg …]`**: both former cells hold. Unevidenced: a private name imported from the subtree |
+| §8.7.3 | **`[S127 — partial: Tested+Neg …]`** on five cells: own-module use, refusal of an outside import and of an outside qualified reference with its public twin, and the private constructor. Unevidenced: the subtree bullet and a glob. Nonconforming: D1 and D2 |
+
+- **Not restored at §8.7.3:** `glob_import_excludes_private_neg`. Its `main`
+  returns `Int` and it asserts only a failing exit, so the public twin
+  fails too.
+- **The same weakness, for `test` in S127:**
+  `glob_import_private_not_accessible_via_qualified_ref_neg`,
+  `export_private_name_not_reexported_neg`,
+  `defmacro_dash_private_not_importable_neg` and
+  `private_deftype_not_importable_neg`, whose fixture fails on an unknown
+  `Int` in both forms. Each refuses for the right reason today. The rows
+  that cite them were not in this delta and are unchanged.
+- **§8.5.4 edge 9 and §8.6.6** carried no annotation and carry none now.
+  Their evidence is §8.7.3's.
+
+### 35.4 Heading anchors
+
+- The user asked for coverage annotations to leave spec headings
+  ([ACT-1124](../../sprints/actions/ACT-1124-coverage-annotations-out-of-spec-headings.md),
+  S127). Until then a heading's rendered anchor contains its annotation,
+  and every annotation edit renames it.
+- **No inbound link fails the document checker.** Six links target the six
+  headings: five to `#873-private-name-semantics` and one to
+  `#823-private-submodule-declaration`, all in `spec/`, all in the short
+  form. The checker accepts a short fragment against a heading that
+  continues with an annotation. No link uses a long form.
+- **In a renderer that matches anchors exactly, none of the six lands on its
+  heading**, before this edit or after it. ACT-1124 repairs that.
+
+### 35.5 The closing carry, restated
+
+Defects / failing cells. The last two rows are new and have no cell yet.
+
+| Module | A | B | C | D | Total |
+|---|---|---|---|---|---|
+| `cranelisp-typecheck` | 4 / 30 | 4 / 23 | 6 / 20 | 0 / 0 | 14 / 73 |
+| `cranelisp-platform` | 0 / 0 | 1 / 5 | 0 / 0 | 0 / 0 | 1 / 5 |
+| `src/`, provisional (condition 48) | 0 / 0 | 0 / 0 | 1 / 2 | 0 / 0 | 1 / 2 |
+| `cranelisp-typecheck`, provisional (D1) | 0 / 0 | 0 / 0 | 1 / 0 | 0 / 0 | 1 / 0 |
+| `src/` (D2, D3) | 0 / 0 | 0 / 0 | 2 / 0 | 0 / 0 | 2 / 0 |
+| Focus: `cranelisp-primitives`, `cranelisp-intrinsics` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| **Total** | **4 / 30** | **5 / 28** | **10 / 22** | **0 / 0** | **19 / 80** |
+
+With the three reds of condition 49 the total is 19 defects on 83 cells.
+
+### 35.6 Handoffs
+
+| To | Item |
+|---|---|
+| `sprint` | Three reds before the commit, or the carry table counts defects that no cell holds. Condition 49's residual for the user's approval. The §8.2.3 sentence below |
+| `spec` | §8.2.3 no longer says that importing from a private submodule, or qualifying through it, is the access §8.7.3 governs, and "counts as such a reference" has lost its antecedent. D3 rests on the reading the earlier prose stated |
+| `test` | Before the commit: D1, D2 and D3 as reds with controls (condition 49). In S127: the residual cells and the five weak negatives of §35.3 |
+| `dev`(`cranelisp-typecheck`), `dev`(`src/`) | S127: D1; D2 and D3. D1's locus is to be probed before it is corrected |
+| `design`(int) | Whether a private submodule's check holds when its declaring parent is not loaded (§35.2, D3) |
