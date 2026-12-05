@@ -115,7 +115,7 @@ Review findings on the sketch's ABI (currently version 3):
 Search order (first match wins):
 1. `CRANELISP_PLATFORM_PATH` env var, if set — colon-separated list of directories
 2. `./platforms/` relative to the project root (the project_root used by the REPL session)
-3. Cargo build output: `target/debug/` then `target/release/` (development convenience only)
+3. Cargo build output: `target/debug/` then `target/release/` (development convenience only) <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 4. `~/.cranelisp/platforms/` (user-global install location)
 
 The sketch's `resolve_platform_path` already implements items 2-4. Adding `CRANELISP_PLATFORM_PATH` as item 1 provides the missing explicit override mechanism. This is consistent with standard Unix conventions (`LD_LIBRARY_PATH`, `PATH`).

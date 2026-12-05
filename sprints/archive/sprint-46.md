@@ -323,7 +323,7 @@ No code-level debt items. The sprint is clean.
 
 ### Delivered
 - **Scheduler Mutex + condvars**: `CompileScheduler` migrated from `&mut self` to `&self` with internal `Mutex<SchedulerState>` + 3 condvars (`priority_work_available`, `object_work_available`, `completion`). All scheduler methods and `WorkerContext` updated.
-- **Nice worker loop**: `nice_worker_loop()` runs at low OS priority, parks on condvar, claims TypecheckDone modules, compiles to `.o` via `build_object_compile_input` + `compile_module_to_object`, writes to `.cranelisp-cache/`.
+- **Nice worker loop**: `nice_worker_loop()` runs at low OS priority, parks on condvar, claims TypecheckDone modules, compiles to `.o` via `build_object_compile_input` + `compile_module_to_object`, writes to `.cranelisp-cache/`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - **`Arc<SharedState>`**: Thread-safe shared state (scheduler, cache_dir, compiled_o_paths, promote flag, object codegen stash) accessible by nice workers via `Arc::clone`.
 - **`ObjectCodegenInput` stash**: Priority worker stashes `CheckResult` + `Program` after codegen; nice worker consumes it for `.o` compilation. Stash-before-notify ordering prevents race.
 - **`run_with_nice_workers`**: Scoped thread spawning with `wait_object_complete` before shutdown.

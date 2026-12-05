@@ -11,7 +11,7 @@ The compiler has supported Ring 2 features (traits, modules) since Sprint 8 and 
 The stdlib plan (`stdlib/plan-stdlib.md §5.3–5.4`) calls for 28 Ring 2 modules and 13 Ring 3 additions. Currently there are 2 files (prelude.cl monolith + core/syntax.cl). The exemplar plan (`exemplar/plan-exemplar.md`) calls for 4 pure-core modules (grid.cl, solver.cl, html.cl, form.cl) with test submodules — all Ring 3 work. Zero exist.
 
 Three compiler features complete Ring 3:
-- **String primitives (U1.1)**: 3x deferred. 11 extern C wrappers needed by both stdlib text/string.cl and exemplar form.cl/html.cl.
+- **String primitives (U1.1)**: 3x deferred. 11 extern C wrappers needed by both stdlib text/string.cl and exemplar form.cl/html.cl. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - **List type**: Commented out in prelude. Recursive ADTs already work. Trivial uncomment.
 - **derive macro**: Pure stdlib macro (spec §7.13). Needed by exemplar (derive Eq/Display on Cell, Grid, etc.).
 
@@ -82,30 +82,30 @@ Key questions for /arch:
 **Acceptance**: ~40 stdlib source files implementing the plan's module tree. Prelude is a re-export shell. Each module has `(mod test ...)`. List type and list macro work. derive macro generates Eq/Ord/Display impls. All self-tests pass. Collaborate with /repl on `stdlib-progress.demo` content — provide the REPL session that showcases modular imports, derive, List, threading, string ops.
 
 **Ring 2 modules (§5.3 build order)**:
-1. `compare/eq.cl` — Eq trait + primitive impls
-2. `text/display.cl` — Display trait + primitive impls
-3. `fn/option.cl` — Option type + basic functions
+1. `compare/eq.cl` — Eq trait + primitive impls <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+2. `text/display.cl` — Display trait + primitive impls <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+3. `fn/option.cl` — Option type + basic functions <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 4. `testing/assertions.cl` — assert-eq, assert-true, assert-false
-5. `compare/ord.cl` — Ord + impls
-6. `compare/hash.cl` — Hash + impls
-7. `num/num.cl` — Num + impls
+5. `compare/ord.cl` — Ord + impls <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+6. `compare/hash.cl` — Hash + impls <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+7. `num/num.cl` — Num + impls <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 8. `default.cl` — Default + impls
-9. `text/string.cl` — String operations (depends on F2 string primitives)
-10. `fn/result.cl` — Result type
-11. `fn/compose.cl` — compose, pipe, identity
-12. `fn/combinators.cl` — partial, juxt
-13. `collections/functor.cl` — Functor trait
-14. `collections/foldable.cl` — Foldable trait
-15. `collections/list.cl` — List type (depends on F1)
-16. `collections/pair.cl` — Pair type
-17. `collections/either.cl` — Either type
-18. `collections/vec.cl` — Vec extensions
-19. `collections/map.cl` — Map type
-20. `collections/set.cl` — Set type
-21. `num/int.cl` — Int operations (abs, sign, even?, odd?)
-22. `num/float.cl` — Float operations (floor, ceil, round)
-23. `num/unchecked.cl` — Unchecked trait
-24. `text/format.cl` — Formatting
+9. `text/string.cl` — String operations (depends on F2 string primitives) <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+10. `fn/result.cl` — Result type <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+11. `fn/compose.cl` — compose, pipe, identity <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+12. `fn/combinators.cl` — partial, juxt <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+13. `collections/functor.cl` — Functor trait <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+14. `collections/foldable.cl` — Foldable trait <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+15. `collections/list.cl` — List type (depends on F1) <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+16. `collections/pair.cl` — Pair type <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+17. `collections/either.cl` — Either type <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+18. `collections/vec.cl` — Vec extensions <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+19. `collections/map.cl` — Map type <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+20. `collections/set.cl` — Set type <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+21. `num/int.cl` — Int operations (abs, sign, even?, odd?) <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+22. `num/float.cl` — Float operations (floor, ceil, round) <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+23. `num/unchecked.cl` — Unchecked trait <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+24. `text/format.cl` — Formatting <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 25. `seq/lazy.cl` — Seq type
 26. `seq/producers.cl` — range, iterate, repeat
 27. `seq/consumers.cl` — take, drop, to-list
@@ -115,14 +115,14 @@ Key questions for /arch:
 29. `macros.cl` — sexp/slist helpers (already exists as core/syntax.cl — relocate)
 30. `control.cl` — cond, case, when, unless
 31. `defs.cl` — const, def, const-, def-
-32. `fn/threading.cl` — ->, ->>, as->
+32. `fn/threading.cl` — ->, ->>, as-> <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 33. `derive.cl` — derive dispatch macro
-34. `compare/eq.cl` — +derive-Eq
-35. `compare/ord.cl` — +derive-Ord
-36. `text/display.cl` — +derive-Display
-37. `collections/list.cl` — +list construction macro
-38. `collections/vec.cl` — +vec construction macro
-39. `text/string.cl` — +str interpolation macro
+34. `compare/eq.cl` — +derive-Eq <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+35. `compare/ord.cl` — +derive-Ord <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+36. `text/display.cl` — +derive-Display <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+37. `collections/list.cl` — +list construction macro <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+38. `collections/vec.cl` — +vec construction macro <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+39. `text/string.cl` — +str interpolation macro <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 40. `testing/runner.cl` — check macro
 41. `prelude.cl` — updated with Ring 3 re-exports
 

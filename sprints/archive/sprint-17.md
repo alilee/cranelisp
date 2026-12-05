@@ -177,7 +177,7 @@ The `/int` verification task (B3) is appropriate — end-to-end testing will con
 **Acceptance**: 0 ignored tests for in-scope features. IO `do` tested. Pure sequencing via `let` tested. Export re-export chain tested. All IO sequencing spec requirements have tests.
 
 ### /stdlib
-**Task**: (B1) Prelude remediation — move all 12 inline macros to domain modules per `plan-stdlib.md` §3.2: `control.cl` (when, cond, case + add unless), `defs.cl` (const, const-, def, def-), `io/monad.cl` (do, bind!), `collections/vec.cl` (vec macro), `collections/list.cl` (list macro), `text/string.cl` (str macro). Convert prelude from `(import ...)` to `(export ...)` per spec §8.4 — zero definitions remain. (B2) Implement IO-aware `do` in `io/monad.cl` expanding to `bind` chains. Migrate existing pure `do` uses to `let [_ ...]`. Resolve FIXME in `prelude.cl:115`.
+**Task**: (B1) Prelude remediation — move all 12 inline macros to domain modules per `plan-stdlib.md` §3.2: `control.cl` (when, cond, case + add unless), `defs.cl` (const, const-, def, def-), `io/monad.cl` (do, bind!), `collections/vec.cl` (vec macro), `collections/list.cl` (list macro), `text/string.cl` (str macro). Convert prelude from `(import ...)` to `(export ...)` per spec §8.4 — zero definitions remain. (B2) Implement IO-aware `do` in `io/monad.cl` expanding to `bind` chains. Migrate existing pure `do` uses to `let [_ ...]`. Resolve FIXME in `prelude.cl:115`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 **Design doc**: Update `stdlib/plan-stdlib.md` with remediation status.
 **Acceptance**: Prelude contains only `(export ...)` forms. `(do (print "hello") (print "world"))` sequences IO effects. No regressions — all existing examples, tests, and exemplar still work.
 
@@ -225,7 +225,7 @@ B0 (export mechanism) is the critical path — B1 depends on it. X1 (double-free
 
 | Skill | Task | Status | Notes |
 |-------|------|--------|-------|
-| /stdlib | B1: move 12 macros to domain modules | done | NEW: control.cl, defs.cl, io.cl, io/monad.cl. UPDATED: collections/vec.cl, collections/list.cl, text/string.cl. |
+| /stdlib | B1: move 12 macros to domain modules | done | NEW: control.cl, defs.cl, io.cl, io/monad.cl. UPDATED: collections/vec.cl, collections/list.cl, text/string.cl. | <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 | /stdlib | B1: convert prelude to `(export ...)` | done | 13 `(export ...)` forms, zero `(import ...)`, zero `defmacro`. Pipeline discovery extended for export specs. |
 | /stdlib | B2: IO-aware `do` in io/monad.cl | done | `bind`-based expansion per spec 10.4. 3 existing tests updated. 2 IO do tests un-ignored and passing. |
 | /int | B3: verify `read-line` end-to-end | done | Already works. QA tests (`io_read_line_*`) confirm end-to-end. |

@@ -123,7 +123,7 @@ Sprint 20 delivered trace end-to-end and cleared all 3x-deferred debt. This spri
 - Measures Rust compiler code coverage, not JIT-emitted code paths
 - E2E tests invoke subprocess — subprocess profiling requires `LLVM_PROFILE_FILE` env var propagation
 - Serial RC tests may need `--test-threads=1` coordination
-- `coverage/` directory should be gitignored
+- `coverage/` directory should be gitignored <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 ### /stdlib
 **Task**: (S1) `stdlib/testing.cl` — `run-tests-pass-default`, `run-tests-fail-default`, `run-tests-report`. Import `Trace` from primitives. (S2) `str-eq` prelude export.

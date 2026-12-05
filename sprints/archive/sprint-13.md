@@ -50,7 +50,7 @@ Sprint 12 found 12 bugs via demo-driven testing and deferred them with FIXMEs. F
 
 | Issue | Rationale |
 |-------|-----------|
-| U1.1 string primitives (spec/appendix-a-builtins.md) | 3x deferred, user-approved. `text/string.cl` not scheduled. |
+| U1.1 string primitives (spec/appendix-a-builtins.md) | 3x deferred, user-approved. `text/string.cl` not scheduled. | <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 | Stdlib modular structure | Blocked by FIXME #1 (submodule primitive seeding). Single-file prelude is correct for now. |
 
 ## FIXME Debt

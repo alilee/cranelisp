@@ -155,7 +155,7 @@ Each returns to `arch` if its design finds otherwise.
 | Persistence (1005, 1068, 1101, 1102) | Binary-internal: `save.rs` section writers, `session_v4/lifecycle.rs` final persist. 1101 can tell an instance from a declaration through published `Life` and `template_owner()` | a cache refusal or invalidation needs a new backend cache entry |
 | Module loading and search (1092, 1096, 1100) | Binary-internal: `index_worker.rs`, `process_form/dependency.rs`, `process_form/macro_resolution.rs` (the expander is the binary's) | an expansion must carry its defining module across the frontend boundary |
 | 1090 | `worker.rs::plan_staging_commit_inner` read order | — |
-| ACT-1110 | `crates/cranelisp-intrinsics/src/trace.rs::SKIPPED_NAME` is `::skipped::`; the collect entry already receives the value and descriptor, so `::untraced::` with the body's value is internal to intrinsics | — |
+| ACT-1110 | the skipped-frame name in `crates/cranelisp-intrinsics/src/trace.rs` was `::skipped::` (no longer in source); the collect entry already receives the value and descriptor, so `::untraced::` with the body's value is internal to intrinsics | — |
 | ACT-0965 | Items 1 and 2 are `design`(int)'s. Item 3: two routes resolve host externs (`worker.rs::dlsym_host_symbol` for the cache linker; the JIT's lookup map). `arch` prefers converging on one resolver, a structural grade, to a parity observation | convergence needs a backend public change |
 | ACT-1060, ACT-1093, FIXMEs 0863 and 0889, `src/platform.rs:555` | binary-internal or comment-only | — |
 

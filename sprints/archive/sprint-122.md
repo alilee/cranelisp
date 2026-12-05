@@ -1096,7 +1096,7 @@ commit, publication or phase advance is included in this dispatch.
 
 
 Test delivered the process runner, two task manifests, stub/parser self-checks
-and usage guidance. The report at `.local/s122-local-evals-test-result.md`
+and usage guidance. The report at `.local/s122-local-evals-test-result.md` <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 records a fresh isolated agent build, 17/17 expected self-check outcomes,
 2/2 generic normal-run outcomes and three effective grader-fault detections.
 All source/build reservations are released. These observations validate the
@@ -1109,8 +1109,8 @@ QA sessions `2954b139-b344-4ad3-8286-dafd60c69ee9` and
 `3257b79c-ec13-4b42-a31f-0b5f374ea874` (Claude Fable/high) settled the review
 findings and the coordinator's list-encoding counterexample. Both completed
 and released the evidence delta. Their reports are
-`.local/s122-local-evals-qa-result.md` and
-`.local/s122-local-evals-qa-probe-result.md`. The corrected allocation narrows
+`.local/s122-local-evals-qa-result.md` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-local-evals-qa-probe-result.md`. The corrected allocation narrows <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 automatic attribution to supported observations and requires exact per-element
 list comparison. Test now owns one L+D correction batch, including the
 counterexample's executing before/after evidence and offline live-readiness
@@ -1121,7 +1121,7 @@ review cycle. Live E2 evidence and user D6 configuration remain outstanding.
 
 The L+D correction completed on Claude Opus 5, with the intended four RED
 mismatches followed by 18/18 GREEN outcomes. Report:
-`.local/s122-local-evals-test-correction-result.md`. The real counterexample
+`.local/s122-local-evals-test-correction-result.md`. The real counterexample <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 List 1,1,13 passed the old encoding and fails the exact-value probe; 1,2,3
 remains green. Offline configuration refusals and report survival after a later
 attempt failure also pass. No compiler source changed.
@@ -1131,8 +1131,8 @@ this build uses Rig 0.39.0's Ollama `Client::new`, not its environment-reading
 constructor. Test corrected the report to name the actual localhost endpoint
 and label the override as ignored. Session
 `e446ebe2-537a-4ecb-9ca7-8d7dd4ad1b8c` (Claude Opus/high) completed; report:
-`.local/s122-local-evals-endpoint-result.md`. The final runner self-check is
-18/18, exit 0; report `.local/s122-agent-evals/endpoint-green-self-check/report.json`,
+`.local/s122-local-evals-endpoint-result.md`. The final runner self-check is <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+18/18, exit 0; report `.local/s122-agent-evals/endpoint-green-self-check/report.json`, <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 SHA-256 `16a5b05956937bcfa61b486aea7a8de768cc1f5e5b3e04bfddfd90e88374a4a3`.
 All source/build reservations are released. QA's stated local E1 completion
 condition is met. Usage lives in test guidance; E2 remains unobserved.
@@ -1140,7 +1140,7 @@ condition is met. Usage lives in test guidance; E2 remains unobserved.
 The stable-tree document check before the final endpoint-only source repair
 observed 722 documents and 2,519 findings at 3,088 locations: three identities
 removed, none added, no suppression; historical exclusions remain 182. Report:
-`.local/s122-local-evals-final.json`, SHA-256
+`.local/s122-local-evals-final.json`, SHA-256 <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 `3876e5ba6923565bbf911f0cba75d212f5d7bb4d2c0a996c73029d623f061dde`.
 The endpoint repair changed no Markdown; subsequent ledger edits receive scoped
 reference/diff checks. Wiring checks pass; NOTES remains unchanged and ignored.
@@ -1168,7 +1168,7 @@ score can be inferred.
 Raw outcomes remain `not_completed/unknown` as emitted by the conservative
 runner; the observed provider rejection establishes provider-configuration
 attribution for this attempt. Raw report and separate assessment are retained
-under `.local/s122-agent-evals/haiku-baseline-20260919/`. No retries or provider
+under `.local/s122-agent-evals/haiku-baseline-20260919/`. No retries or provider <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 changes were attempted. The next execution dependency is a workspace-scoped
 credential in the same private file, or an explicitly selected header-support
 change. Future comparison/configuration extensions remain deferred in ACT-0960.
@@ -1179,19 +1179,19 @@ change. Future comparison/configuration extensions remain deferred in ACT-0960.
 The replacement workspace-scoped key was accepted. Both next requests were
 rejected before inference because our request cap was 65,536 versus Haiku's
 64,000 limit. Those attempts remain in
-`.local/s122-agent-evals/haiku-baseline-20260919-workspace-key/`.
+`.local/s122-agent-evals/haiku-baseline-20260919-workspace-key/`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 Dev narrowed the private cap to 64,000 and added a request-bound unit
 (session `25d475ae-78ae-4e84-9899-094b24381154`, Claude Opus/high).
 The isolated binary rebuilt successfully. The new unit could not execute:
 agent-feature module tests have 23 compilation errors involving obsolete or
 private types across four agent files, before and after this change. This is
 current sprint evidence debt, not a passed unit test or an accepted carry.
-Dev report: `.local/s122-haiku-token-limit-dev-result.md`.
+Dev report: `.local/s122-haiku-token-limit-dev-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 The next bounded live invocation completed both tasks with executable passes:
 generic replacement 4.327 seconds, one submit, zero repairs; ordered IO 15.282
 seconds, one submit, one repair. Raw report and artifacts:
-`.local/s122-agent-evals/haiku-baseline-20260919-token-fix/`.
+`.local/s122-agent-evals/haiku-baseline-20260919-token-fix/`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 The two earlier invocations contribute four preserved pre-inference rejections;
 they are not model-quality failures. This is one completed attempt per task,
 not a reliability estimate. Token usage and cost remain unavailable.
@@ -1207,8 +1207,8 @@ three requested Pure values, so source-based API compliance passes. Its first
 candidate was rejected and logged a give-up event before the model continued
 to a successful submit; that event is not a final refusal. Raw reports remain
 unchanged; the separate reviewed disposition is
-`.local/s122-agent-evals/haiku-baseline-20260919-token-fix/assessment.json`.
-QA report: `.local/s122-haiku-live-qa-result.md`. All reservations are released.
+`.local/s122-agent-evals/haiku-baseline-20260919-token-fix/assessment.json`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+QA report: `.local/s122-haiku-live-qa-result.md`. All reservations are released. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 The fixture compilation and request-cap unit obligations are completed in the
 agent integration verification below. The live baseline does not confer
@@ -1228,12 +1228,12 @@ needed to report it.
   implicit-prelude candidates.
 - Final affected module/import tier: **175/175 passed**. Full agent end-to-end
   lane: **81/81 passed**. Logs:
-  `.local/s122-agent-lookup-modules-green.log` and
-  `.local/s122-agent-lookup-e2e-green.log`.
+  `.local/s122-agent-lookup-modules-green.log` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+  `.local/s122-agent-lookup-e2e-green.log`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Final default suite: **5,968 passed, 1 failed, 1 skipped**, 111.3 seconds.
   Sole failure: unsuppressed document conformance (2,519 findings). All finding
   identities match the preceding baseline. Log:
-  `.local/s122-default-lookup-final.log`. The scoped golden repairs pass.
+  `.local/s122-default-lookup-final.log`. The scoped golden repairs pass. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Independent review found no blocking issue; its required defect annotation
   and mechanical wording repairs are applied. QA accepts the bounded agent
   corrections. Design reconciled the changed harvesting description.
@@ -1293,7 +1293,7 @@ for bare `/mod` and repaired its stale prose; both existing `/mod` cases pass.
   cases; 12/12 public imports cases; both `/mod` cases; restored exit witness.
   Final default suite: **5,969 passed, 1 failed, 1 skipped** in 113.2 seconds,
   including all five allocated exports cases. Sole failure is document
-  conformance. Log: `.local/s122-cohort-default-final.log`.
+  conformance. Log: `.local/s122-cohort-default-final.log`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Feature-enabled Clippy lib/bin check exits 0 with warnings outside the
   changed executable lines. Formatting differences are the same pre-existing
   locations. Diff and role-wiring checks pass. NOTES remains unchanged.
@@ -1307,7 +1307,7 @@ for bare `/mod` and repaired its stale prose; both existing `/mod` cases pass.
 Stable-tree document result: **715 documents, 2,444 findings**; exactly 75
 identities removed and none added against the checkpoint snapshot. No baseline,
 exception or historical-reference policy changed. Report:
-`.local/s122-cohort-stable-final.json`. This observation precedes only this
+`.local/s122-cohort-stable-final.json`. This observation precedes only this <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 ledger status update, which receives a scoped check. All eight retirements and
 remaining obligations are accounted for in the canonical master and QA homes.
 
@@ -1337,16 +1337,16 @@ ambiguity is presented to the user; no display rule changes before approval.
 The separate qualified re-export observation shows a closure at bare lookup
 and the defining primitive at `/sig`; existing authority settles agreement,
 so it goes to QA for permanent reproduction, not a new semantics ruling.
-Observation logs: `.local/s122-b2-collision-observation.json` and
-`.local/s122-b2-display-observation.json`. Scratch directories were removed.
+Observation logs: `.local/s122-b2-collision-observation.json` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-b2-display-observation.json`. Scratch directories were removed. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Batch-2 retention: QA deletes the completed S69/S75/S92/S94 working plans and
 retains four cited S99–S101 evidence records with repaired references and explicit
 standing-versus-dated scope. Their class is established in test guidance. The
 S92 annotation-band lead remains in PLAN; retirement does not close it. Root
 integrates owner-specified citation repairs. Remaining cross-owner currentness
-items are enumerated in `.local/s122-b2-arch-result.md` and
-`.local/s122-b2-docs-establishment-result.md`, including the stale integration
+items are enumerated in `.local/s122-b2-arch-result.md` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-b2-docs-establishment-result.md`, including the stale integration <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 candidate/conflict prose and architecture interface inventories. They remain
 queued for their owning batches, not accepted exceptions. QA Fable/high
 `6d72a1ad-c8f2-4ee1-b81a-01e0d14a64e2` allocates helper-removal evidence and
@@ -1356,7 +1356,7 @@ Batch-2 verification is complete: 267/267 focused cases; default suite
 5,969 passed, one document-conformance failure, one skipped (119.283 seconds).
 Clippy all-targets exits 0 with existing warnings; formatting reports the same
 known locations, shifted only by deleted lines. Wiring and diff checks pass.
-The stable document report `.local/s122-b2-stable.json` has **710 documents,
+The stable document report `.local/s122-b2-stable.json` has **710 documents, <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 2,284 findings: 160 removed, none introduced** versus the preceding cohort.
 QA Fable/high `239636ff-ba86-4eb3-bab8-b2ab1ec7d407` accepts the helper
 removal as adequate; all reservations are released. The qualified-display lead
@@ -1399,7 +1399,7 @@ not approval of any display change.
 User authorized continuation. Integration design and architecture alignment are
 complete: display consumes the existing language candidate set, renders each
 canonical declaration and remains non-defining. No public-API change is needed.
-The source-before snapshot is `.local/s122-display-source-before.json` for a
+The source-before snapshot is `.local/s122-display-source-before.json` for a <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 focused review against the prior uncommitted cleanup.
 
 The discriminating before-state is established: ten cases, eight display
@@ -1407,15 +1407,15 @@ failures and two passing controls (ambiguous application and terminal
 deduplication). The canonical qualified-name control passes; its re-exported
 spelling fails. Both `/doc` cases now run independently and show the allocated
 omission/unknown-name defects. Existing language/import controls pass 142/142.
-Evidence: `.local/s122-display-red-followup.log` and
-`.local/s122-display-controls-before.log`. QA attributes the display failures
+Evidence: `.local/s122-display-red-followup.log` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-display-controls-before.log`. QA attributes the display failures <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 to the binary introspection seam; the test reservation is released.
 
 Dev Opus/high `5c85dab5-ea0f-4d83-b5b5-a48c9194023a` released the Binary/int
 implementation. Focused evidence passes 1,111/1,111; the default suite has
 5,983 passing tests, one known document-conformance failure and one skipped
-(117.444 seconds). Logs: `.local/s122-display-green.log` and
-`.local/s122-display-default.log`. Root corrected only newly introduced
+(117.444 seconds). Logs: `.local/s122-display-green.log` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-display-default.log`. Root corrected only newly introduced <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 formatting and is running the isolated agent lane.
 
 The isolated agent lane passes 81/81. Clippy exits 0 with no diagnostic on
@@ -1424,7 +1424,7 @@ wording, the retained unused helper, and the mixed-candidate case. QA confirms
 private-qualified command refusal conforms and allocates one additional
 constructor/function listing cell. That reproduction fails for the predicted
 ambiguity while the singleton constructor control passes
-(`.local/s122-display-edge-red.log`).
+(`.local/s122-display-edge-red.log`). <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 The final correction is complete. Design records the constructor listing rule
 and the truthful remaining legacy readers; the unused description helper,
@@ -1457,7 +1457,7 @@ Import-policy work remains deferred in ACT-0961; no phase transition or commit
 is authorized by this continuation.
 
 Stable document measurement after this correction:
-`.local/s122-display-final-documents.json` reports **711 documents and 2,280
+`.local/s122-display-final-documents.json` reports **711 documents and 2,280 <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 findings — four identities removed, none introduced** versus the prior
 710-document, 2,284-finding checkpoint. The additional document is the deferred
 import-policy action. No suppression or discovery policy changed.
@@ -1490,7 +1490,7 @@ have incomplete disposition records. QA must also reconcile the named Vec
 null-slot test (not found in the current test/source tree) and the historical
 ferry-regression claim. No implementation defect or closure is inferred from
 these record gaps. The bounded retirement evidence is
-`.local/s122-audit-retirement-result.md`; Git retains the original reports and
+`.local/s122-audit-retirement-result.md`; Git retains the original reports and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 the backend diagram companions.
 
 Typecheck disposition removed seven historical plans (3,497 lines); the three
@@ -1500,12 +1500,12 @@ The guard-lifetime rule extracted from the old migration plan now lives in
 The rendering working record remains because three current types tests cite its
 contract: arch must relocate that contract and its citations together before
 retirement. Design records canonical destinations in the typecheck guidance;
-`.local/s122-typecheck-document-retirement-result.md` carries the source checks.
+`.local/s122-typecheck-document-retirement-result.md` carries the source checks. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 Root applied the owner-provided mechanical inbound-reference repairs and removed
 only the deleted files from the declared inventory. No checking exemption or
 suppression was added.
 
-Integrated verification: `.local/s122-doc-retirement-complete.json` reports
+Integrated verification: `.local/s122-doc-retirement-complete.json` reports <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 702 documents and **2,147 findings**, down from 712 documents / 2,280 findings
 after ACT-0962 was added: **133 identities removed, none introduced**. The
 checker remains nonzero for the existing backlog. `git diff --check` passes;
@@ -1531,13 +1531,13 @@ assurance remains next-increment work in ACT-0962.
 
 Root integrates inventory and mechanical incoming-reference repairs, then runs
 one whole-repository checker followed only by any required correction checks.
-Before-state: `.local/s122-wide-docs-before.json`; checker baseline:
-`.local/s122-doc-retirement-complete.json` (702 documents / 2,147 findings).
+Before-state: `.local/s122-wide-docs-before.json`; checker baseline: <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-doc-retirement-complete.json` (702 documents / 2,147 findings). <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Audit succession: four reports and four diagram companions retired; backend S110
 and platform S117 retain the unresolved findings and provenance. The owner
 verified current sources and added dated succession notes; no recommendation
-was silently accepted or declined. `.local/s122-wide-audits-result.md` owns the
+was silently accepted or declined. `.local/s122-wide-audits-result.md` owns the <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 batch detail. Backend S110 R3 prompted the bounded assessment below; its two lookup leads
 are not reproduced defects. The complete historical recommendation is not
 disposed by document retirement. Platform filings 0870 and 0874 appear delivered
@@ -1567,11 +1567,11 @@ filings 0870/0871/0873/0874 have owner-verified completion leads but still requi
 their filing owners' disposition. The remaining backend ownership staging
 material requires deeper source verification before further retirement.
 
-Batch records: `.local/s122-wide-backend-result.md`,
-`.local/s122-wide-platform-result.md`, `.local/s122-wide-audits-result.md`. All
+Batch records: `.local/s122-wide-backend-result.md`, <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-wide-platform-result.md`, `.local/s122-wide-audits-result.md`. All <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 reservations are released.
 
-Final integrated document check: `.local/s122-wide-final.json` reports
+Final integrated document check: `.local/s122-wide-final.json` reports <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 **682 documents / 1,878 findings**, versus 702 / 2,147 before this batch:
 **269 finding identities removed, none introduced**. The checker remains red
 for the existing backlog. Integration repaired the newly exposed section links
@@ -1634,10 +1634,10 @@ current lifecycle contract and the assessment's named falsifier remain the
 authority for any future reachable-lifetime investigation.
 
 Evidence: `.local/s122-backend-obligations-{arch,qa}-result.md`,
-`.local/s122-backend-obligation-doc-repair-result.md` and
-`.local/s122-retention-record-repair-result.md`. All reservations released.
+`.local/s122-backend-obligation-doc-repair-result.md` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-retention-record-repair-result.md`. All reservations released. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
-Final correction check: `.local/s122-obligation-repair-final-documents.json`
+Final correction check: `.local/s122-obligation-repair-final-documents.json` <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 reports **1,878 findings, unchanged identities and no new findings**. The
 correction changes the substance of misleading claims rather than the finding
 count. `git diff --check` passes. No tests were run or new runtime claims made;
@@ -1670,8 +1670,8 @@ extensions remain deferred in ACT-0962. No implementation or phase transition.
 | `design/intrinsics/**` | Claude / Opus / high | `4118c29c-7a1d-4415-b25c-4d306972015e` | complete; ownership/disposal consolidated |
 | S102–S121 `tests/plan/` records and PLAN.md | Claude / Fable / high | `0c11c7e8-0b52-43d2-8754-42f6def2295e` | complete; six retired plans, cited sections retained |
 
-Batch baseline: `.local/s122-next-docs-before.json`; checker baseline:
-`.local/s122-obligation-repair-final-documents.json` (682 documents,
+Batch baseline: `.local/s122-next-docs-before.json`; checker baseline: <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-obligation-repair-final-documents.json` (682 documents, <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 1,878 findings). Role results are `.local/s122-next-{frontend,intrinsics,qa}-result.md`.
 
 QA removed six completed records and trimmed seven plans to still-cited
@@ -1683,7 +1683,7 @@ QA evidence delta carries the D7 disposition. Its older request is not new scope
 The released slot continues with the Binary/int standing surface, including
 older compiler-concurrency and session narratives. Reservation: `design/int/**`;
 Claude / Opus / high, session `98c00e36-3f1f-450a-909d-490322097ae4`, running.
-Result: `.local/s122-next-int-result.md`. Other owners' citation edits wait for
+Result: `.local/s122-next-int-result.md`. Other owners' citation edits wait for <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 that reservation to release.
 
 Intrinsics consolidation produced the current ownership/disposal home and
@@ -1694,7 +1694,7 @@ closure and the user's 2026-09-11 baseline confirmation; no evidence rerun.
 
 QA is classifying the separate A6 diagnostic detection-proof lead read-only:
 Claude / Fable / high, session `a6020cb1-5b30-4232-a227-0204cd6bc4c2`, running;
-result `.local/s122-a6-qa-result.md`. No new control or defect is inferred from
+result `.local/s122-a6-qa-result.md`. No new control or defect is inferred from <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 the design search alone.
 
 Frontend consolidation and its source-comment relocation map are complete.
@@ -1708,11 +1708,11 @@ A6 dev reservation: `crates/cranelisp-intrinsics/src/drop/tests.rs`, plus a
 temporary scoped `drop.rs` mutation restored after the detection observation;
 Claude / Opus / high, session `d3774cee-0c66-4940-a659-389536da625c`, running.
 Only the allocated two module units run; no production change is authorized.
-Result: `.local/s122-a6-dev-result.md`.
+Result: `.local/s122-a6-dev-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 QA read-only assessment of the retained trait-head echo question: Claude /
 Fable / high, session `8047113b-c191-4bfd-90df-ded95012c66d`, running; result
-`.local/s122-trait-echo-qa-result.md`. It compares the current spec, source and
+`.local/s122-trait-echo-qa-result.md`. It compares the current spec, source and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 existing evidence before treating the old frontend question as unresolved.
 No concurrent tests or implementation are allocated.
 
@@ -1731,7 +1731,7 @@ QA's exact source-backed disposition. No user question or new test is needed.
 Final A6 QA verdict: adequate within the allocated debug-profile/module-seam
 limits; no further test or review needed. Claude / Fable / high, session
 `5bce35d7-23ae-477a-b486-8049d7562f01`, complete;
-`.local/s122-a6-adequacy-result.md`. This closes the allocated proof.
+`.local/s122-a6-adequacy-result.md`. This closes the allocated proof. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Continued architecture document reservation: `design/arch/**` excluding
 `fixmes/**`; source, specs and public baselines remain read-only. Claude / Fable /
@@ -1749,7 +1749,7 @@ not an inferred banner-scoped exemption.
 
 The completed four-surface batch reduces its Markdown burden by roughly
 14,800 lines and 19 documents. Integrated check after mechanical repairs:
-`.local/s122-next-repaired-documents.json` reported 1,597 findings; three new
+`.local/s122-next-repaired-documents.json` reported 1,597 findings; three new <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 identities were a pending local result link (removed until it exists) and an
 ambiguous typecheck citation (qualified). Architecture edits were beginning
 during that check; the next stable gate will supply the final count.
@@ -1790,7 +1790,7 @@ explicitly escalated/approved bounded invocations. Sequential reuse of one Pure
 refuses with the named runtime error; the fresh-Pure sequential control returns
 7. Both race probes return 7 in these single observations; the invalid-type
 control rejects. No rebuild or production change. Recorded in
-`.local/s122-r1-root-observation-result.md`; this is not an acceptance ruling.
+`.local/s122-r1-root-observation-result.md`; this is not an acceptance ruling. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Read-only specification-authority framing is running: Claude / Opus / high,
 session `33e098a1-9d61-4508-a96c-1f3c6742c258`. The conformance sentence still
@@ -1820,7 +1820,7 @@ the IO-reuse question for one-at-a-time review.
   and capture-cleanup detection proofs fail under mutation and pass restored.
 - **Final full suite:** `cargo nextest run --no-fail-fast` — **6,010 passed,
   one standing document-gate failure, one existing skip**; 114 seconds. No other
-  RED. Raw evidence: `.local/s122-ior6-proof-dev-logs/ior6-full-suite.log`.
+  RED. Raw evidence: `.local/s122-ior6-proof-dev-logs/ior6-full-suite.log`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   Mutation restoration is byte-exact; no test expectation was weakened.
 - **Document check:** 615 documents, **1,491 findings**; five prior identities
   removed against the 1,496-finding IO-review baseline, no new identity after
@@ -1875,7 +1875,7 @@ exemption. `audit` extracts remaining obligations before root retires reports.
 Other audit disposition questions (host-extern wiring, tracked local settings,
 and unwritten trails) remain recorded in the retained assessments. Typecheck
 owner handoffs and the next ownership-inference consolidation are recorded in
-`.local/s122-typecheck-doc-batch-result.md`; no behavior change is authorized
+`.local/s122-typecheck-doc-batch-result.md`; no behavior change is authorized <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 by those maintenance observations.
 
 Integrated batch check: **1,491 → 1,321 findings** (171 old identities removed;
@@ -1919,7 +1919,7 @@ source implementation or assertion changed in this retirement pass.
 
 ### Current document consolidation reservations
 
-Baseline: `.local/s122-audit-retired-documents.json`, 596 documents and 1,232
+Baseline: `.local/s122-audit-retired-documents.json`, 596 documents and 1,232 <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 findings. All three reservations are documentation-only; no compiler or test
 implementation change, new exception, commit, push or phase transition.
 
@@ -3597,7 +3597,7 @@ promotion. The fixing SHA is still pending a future user-requested checkpoint.
 
 C-B independent review passed; required rustdoc repair already applied. Reviewer
 noted final rustfmt reflow postdated evidence, so sprint ran the six affected
-resolution unit tests on the final file:6/6 GREEN (.local/s122-cb-final-unit.log).
+resolution unit tests on the final file:6/6 GREEN (.local/s122-cb-final-unit.log). <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 No full-suite rerun warranted by formatting-only change; prior594backend and
 133related integration results remain qualified evidence. Review's BUILD_ID
 advisory retained: it includes HEAD and changes at commit, not each edit;
@@ -3726,7 +3726,7 @@ decision records retired;14 residual review points retained in ACT-0990. The
 original checklist remains pending E1. Canonical contracts and label index
 retain current rationale. Net Markdown reduction approximately91,000 words.
 Final checker331→290 across554 corpus documents, zero introduced identities
-(.local/s122-retirement-final-check.json). The last2 reductions are the
+(.local/s122-retirement-final-check.json). The last2 reductions are the <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 exe-bundle memory's stale facade/heading references.
 Test dispatch completed: citation_drift discovery + planted-source fault
 checks2/2 PASS; overall no-baseline conformance gate remains red for known
@@ -3836,7 +3836,7 @@ allocation. R7 attribution limits and unmeasured reclaim limits remain explicit.
 The same-turn cache owner-drop limit remains at session-transaction6.1.
 
 Final integrated checker289→247 across539 corpus documents, zero introduced
-identities (.local/s122-int-qa-final-check.json). Net Markdown reduction about
+identities (.local/s122-int-qa-final-check.json). Net Markdown reduction about <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 33,300 words including destination growth. Source/test changes are citation
 and comment repairs only; no runtime/API/schema/spec change and no suite rerun
 needed. Diff whitespace clean; NOTES unchanged; .agents excluded. New work
@@ -4180,8 +4180,8 @@ No answer has yet been recorded.
 
 The integrated follow-on documentation check reports76→34 findings:42
 baseline identities resolved, zero new identities. Reports are the second-pass
-QA/backend/exemplar results and stdlib/test-cleanup results under `.local/`;
-the final observation is `.local/s122-doc-followon-final.json`. Eight obsolete
+QA/backend/exemplar results and stdlib/test-cleanup results under `.local/`; <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+the final observation is `.local/s122-doc-followon-final.json`. Eight obsolete <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 documents are retired in the working tree, with roughly73,000 net Markdown
 words removed. Current obligations remain in owned plans/designs; QA's L-B1
 corpus-extension disposition is explicitly retained in PLAN.
@@ -4291,7 +4291,7 @@ completed filings0917/0928 are retired with unresolved obligations retained in
 current designs/plans. Backend ACT-0964 item3 is complete; items1/2 stay open.
 The demo's citation to its retired verification record is removed.
 
-Verification: `.local/s122-doc-third-final.json`; `git diff --check` clean;
+Verification: `.local/s122-doc-third-final.json`; `git diff --check` clean; <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 16 backend Rust files have identical non-comment tokens and comment-only diff
 lines, independently rerun by root. The demo diff removes comments only.
 Backend's format check passed; no runtime tests were needed or run in this
@@ -4321,8 +4321,8 @@ integrated scope. Independent review, Claude Opus5.5/high session
 rendering. Integrated verification: 27 shared unit tests and 21 consumer CLI
 acceptance tests pass; the ordinary checker reports 12→9 findings, three
 removed identities and none added. Explicit-link, adjacent-line and orphan
-checks remain active. Evidence: `.local/s122-literal-final.json` and
-`.local/s122-literal-review-result.md`. No compiler runtime behavior changed;
+checks remain active. Evidence: `.local/s122-literal-final.json` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-literal-review-result.md`. No compiler runtime behavior changed; <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 the known-red citation-drift gate is not claimed green.
 
 Review's low-risk advisory remains: an HTML-comment terminator inside a reason
@@ -4349,8 +4349,8 @@ one removed identity and none added; three other silent wrong-document
 associations are also removed. Existing supported section citations remain
 checked. HTML comment terminators in annotation reasons are now rejected and
 the remaining cosmetic contract reflow is repaired. These shared changes are
-uncommitted after 52d7e20. Evidence: `.local/s122-section-final.json` and
-`.local/s122-section-review-result.md`. No compiler runtime suite was run.
+uncommitted after 52d7e20. Evidence: `.local/s122-section-final.json` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+`.local/s122-section-review-result.md`. No compiler runtime suite was run. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 The user asks whether source can be recognized reliably and excluded. Fenced
 examples are already excluded; source-file inputs already use comment/docstring
@@ -4369,7 +4369,7 @@ examples. Nine physical lines in six documents now carry the annotation;
 example spellings and requirements are unchanged. The integrated checker exits
 0 across 508 documents, with zero findings, no baseline matches, no configured
 reference-exception matches and no stale entries. Evidence:
-`.local/s122-annotations-final.json`; `git diff --check` passes. Existing
+`.local/s122-annotations-final.json`; `git diff --check` passes. Existing <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 historical-record policy is unchanged. ACT-0991 records the future migration;
 the bare-path heuristic remains unchanged. This clears the checker findings,
 not the separate compiler defects or every substantive document obligation.
@@ -4380,12 +4380,12 @@ Follow-on changes remain uncommitted and NOTES.md remains untouched.
 The user approved a bounded final QA reconciliation and fresh test run, not
 carry acceptance, Phase6 advancement or publication. QA Claude Opus5.5/high
 session `4caf3e09-2fd9-49a4-804b-d056f620140e` reports that Phase5 is not yet
-ready. Its read-only assessment is `.local/s122-final-qa-result.md`.
+ready. Its read-only assessment is `.local/s122-final-qa-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Fresh evidence at consumer293534ee with local packagec339fa7:
 
 - Default nextest: 6,060 executed, 6,049 pass, 11 fail, one intentionally ignored
-  contention benchmark; 109.2 seconds. `.local/s122-final-nextest.log` and
+  contention benchmark; 109.2 seconds. `.local/s122-final-nextest.log` and <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   `.exit` retain the run. Seven failures concern qualified-reference cache
   invalidation/restoration, one is fresh-compile type-only module loading,
   and three concern the approved REPL IO display. All match existing recorded
@@ -4398,10 +4398,10 @@ Fresh evidence at consumer293534ee with local packagec339fa7:
   default suite. This is maintenance evidence, not proof of substantive coverage.
 - Refreshed isolated agent integration lane:81/81 pass. Feature-gated agent
   module selection:137/137 pass, 3,544 outside the selection. Logs are
-  `.local/s122-final-agent-lane.log` and `.local/s122-final-agent-modules.log`.
+  `.local/s122-final-agent-lane.log` and `.local/s122-final-agent-modules.log`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   The latter supplies current evidence but does not repair ACT-0982's launcher
   routing. Offline eval self-check:18/18 cases agree, recorded in
-  `.local/s122-final-eval-self-check/report.json`. This refreshes the harness
+  `.local/s122-final-eval-self-check/report.json`. This refreshes the harness <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   evidence that was stale at QA's assessment. No live model rerun was requested
   or performed.
 
@@ -4777,7 +4777,7 @@ finding. Root refreshed LD8 against the final binary (SHA recorded in the
 local evidence log): all legs pass, including the exact r-unsettled deferral
 trace, unchanged-source warm hit and rebuilt99/warm99 after export change.
 This supersedes the earlier one-off trace's imprecise source-hash header.
-Evidence: .local/s122-lookup-ld8-final-trace.log. Arch final classification
+Evidence: .local/s122-lookup-ld8-final-trace.log. Arch final classification <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 `5af21fa4-e127-4ba7-8a1c-6d1161a2cd6f` checks root-only helper signatures;
 int design reconciliation `2ce8741c-f9b2-4083-8025-65682088257e` updates records.
 
@@ -4787,7 +4787,7 @@ int design reconciliation `2ce8741c-f9b2-4083-8025-65682088257e` updates records
 - Final arch (`5af21fa4-e127-4ba7-8a1c-6d1161a2cd6f`, Claude Opus 5.5/high) confirmed the approved three-line types API delta and classified the root cluster helpers as having no inter-crate consumer or additional gate.
 - Design(int) record (`2ce8741c-f9b2-4083-8025-65682088257e`, Claude Opus 5.5/high) reconciled the delivered design; root applied its mechanical QA-status handoff and QA's citation correction.
 - Root independently regenerated the types public API into a temporary file: byte-for-byte equality with the baseline. This supersedes the role reports' earlier regeneration limitation.
-- Final-binary LD-8 replay passed every leg and observed the required deferred-entry trace; provenance and output are in `.local/s122-lookup-ld8-final-trace.log`. No executable source changed after the full run.
+- Final-binary LD-8 replay passed every leg and observed the required deferred-entry trace; provenance and output are in `.local/s122-lookup-ld8-final-trace.log`. No executable source changed after the full run. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Remaining user gate: confirm the generated baseline additions. This does not imply Phase-5 acceptance, commit or closure. Follow-up reproductions remain allocated in the QA plan.
 - Final mechanical checks: standing-document checker 508 documents / zero findings; `git diff --check` clean; NOTES hash unchanged. The separate test-citation checker cleared the repaired LB-1 citation but still reports 18 mis-cited and five malformed citations elsewhere. These remain documentation-maintenance intake; the standing-document check does not cover them.
 
@@ -5932,7 +5932,7 @@ Fresh acceptance smoke uses the final binary and the documented test-add
 example in a new temporary project, `CRANELISP_LIB` pointing to this tree's
 stdlib and `--no-cache`: passing case exits 0, failure case exits 1, empty
 case prints `No tests found` and exits 0. Evidence:
-`.local/s122-test-runner-acceptance.log`. QA
+`.local/s122-test-runner-acceptance.log`. QA <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 `2874eb2a-d2b3-48ec-b839-89020c2999fd` is restoring supported coverage and
 making the final adequacy judgment. User confirmation of the exact delivered
 public diff remains pending; no commit or phase transition.
@@ -6008,7 +6008,7 @@ No compiler implementation changed and no commit was made.
   as the P1 refusal. Type-error reloads preserve the edit. Test requests a
   specification disposition before adding a P2 acceptance assertion.
 
-Evidence: `.local/s122-persistence-residual-test-result.md` and the focused
+Evidence: `.local/s122-persistence-residual-test-result.md` and the focused <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 logs it names. QA attribution/reclassification and design handoffs remain;
 no carry or implementation mechanism is inferred from these results.
 
@@ -6018,7 +6018,7 @@ retains that authority. A question is pending for the actual conflict:
 redefinition in place can put a use before a macro introduced later. The user
 is asked about moving only the using form after its required macros. Other
 normative questions remain unapproved; no spec edits were made. Assessment:
-`.local/s122-persistence-order-spec-result.md`.
+`.local/s122-persistence-order-spec-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 ### Four reproduced persistence failures — fix-now direction (2026-09-28)
 
@@ -6058,7 +6058,7 @@ implemented.
 
 Sprint ran the design-authored D1–D7 probe script, unchanged, against the
 existing debug binary after inspecting its scratch-only operations. Log:
-`.local/s122-persistence-four-design-scratch/probe-observed.log`.
+`.local/s122-persistence-four-design-scratch/probe-observed.log`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 D1/D2/D3/D5 reloads report the origin/lifecycle refusal; D4 leaves removed `h`
 callable; D6 accepts the live Int-to-String field change; D7 rejects a live
 field-count change. These are diagnostic observations for QA/arch, not new
@@ -6080,7 +6080,7 @@ arch. Known P1 and hang failures stay explicit; full-suite green cannot be
 claimed until the combined correction and dispositions are complete.
 
 Arch P1 assessment completed (`c9a14c39…`), exact proposal in
-`.local/s122-p1-reload-arch-result.md`. Item 1 adds
+`.local/s122-p1-reload-arch-result.md`. Item 1 adds <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 `StagedPublicationDecision::SupersedeType { type_name: FQTypeName }`; expected
 public baseline: variant and field only, no serde/cache/ABI change. The user
 has been asked to approve item 1; it is pending. Item 2 (widening the absent-key
@@ -6109,7 +6109,7 @@ change. Independent review, Claude Opus 5.5/high, session
 
 Sprint executed the developer's archived P2 setup and P2 section in its
 scratch (no changed assertions or source). Log:
-`.local/s122-persistence-records-dev-scratch/p2-observed.log`; binary digest
+`.local/s122-persistence-records-dev-scratch/p2-observed.log`; binary digest <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 `d9a1ebd426996ab96b707ac89f65864e3f04862c686485d6d61abcfe96f02ec1`.
 All three failed reload shapes (origin refusal, type error, parse error) are
 followed by an accepted definition turn which writes the last published source,
@@ -6151,7 +6151,7 @@ owner handoffs, not newly approved behavior.
 
 Fresh final acceptance: the five repaired `repl_persist` cells pass **5/5**
 on the final tree, through nextest's fresh REPL sessions, in 0.973 s. Log:
-`.local/s122-persistence-records-acceptance.log`. Document checker: 518
+`.local/s122-persistence-records-acceptance.log`. Document checker: 518 <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 documents, zero findings; whitespace check clean; NOTES digest unchanged.
 The known P1 and ACT-1006 REDs remain. No commit, phase transition or public
 API approval occurred. The user's P1 request is discussion first.
@@ -6319,7 +6319,7 @@ permanent regression tests. QA records nothing open for this correction
 except adding the commit sha to fixed annotations when a commit is authorized.
 The cache-restored dependency residual is now explicit in the canonical design.
 Fresh final acceptance on the final implementation: **71/71** persistence/watch
-cases pass (6.124 s), log `.local/s122-restart-boundary-final-acceptance.log`.
+cases pass (6.124 s), log `.local/s122-restart-boundary-final-acceptance.log`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 Binary SHA-256: `dcfab1aef5c2de6c31ee2e7148856a5a457ad13307d52fcacc24e7e0d69f17c3`.
 NOTES digest is unchanged. No commit or phase transition occurred.
 
@@ -6937,7 +6937,7 @@ design nevertheless selects file-derived aliases for the existing deterministic
 walk contract. Dev followup `dc575945-9c20-4f9a-b381-7eb90b52a2cd`
 (Claude Opus 5.5/high) owns that scoped realization, helper-end evidence and
 source formatting/memory repairs. Root rustdoc succeeds with three warnings;
-log is .local/s122-reload-tails-rustdoc.log. Source and Cargo remain with dev.
+log is .local/s122-reload-tails-rustdoc.log. Source and Cargo remain with dev. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Followup dev completes at `d056842f…74ef53`: alias unit proved RED then GREEN,
 source fmt clean; bounded run 1223/1224 passes. The allocated helper-side reload
@@ -7062,7 +7062,7 @@ no commit or phase transition occurred.
 
 - `dev`(src) completes K1 on source diff `fefd41e8c863c92d93212f7abd774ab612a0611516ee9119c9b90974516113d5`: 997 library and 114 focused integration checks pass. ACT-0976 remains an intended carried RED. No full-suite claim. Source and Cargo released.
 - `review`(src), Claude Opus 5.5/high session `68157932-c03b-4995-bed2-aa4d6c5b4358`, independently checks the bounded K1/K3 delta.
-- `arch` session `a367c10b-4ab2-4e08-a025-e13d3ec3c918` proposes a uniform consuming extern-primary-entry contract and typed backend convention derivation. Related `string-identity` leak observations require QA intake. Proposal is not approved yet; exact assessment is in `.local/s122-0974-prevention-arch-result.md`.
+- `arch` session `a367c10b-4ab2-4e08-a025-e13d3ec3c918` proposes a uniform consuming extern-primary-entry contract and typed backend convention derivation. Related `string-identity` leak observations require QA intake. Proposal is not approved yet; exact assessment is in `.local/s122-0974-prevention-arch-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - User review is pending for that cross-crate semantic contract and the grouped carry of 0934 cancellation, 0694 Class I and ACT-1018. No implementation of the proposed contract has started.
 
 ### 2026-09-30 — ACT-0974 contract approved
@@ -7118,17 +7118,17 @@ no commit or phase transition occurred.
 
 - User approves fixing ACT-1024 this sprint. Backend design assesses it alongside the pending ACT-1021 amendment; source implementation remains sequential because both touch the COW ownership seam. Existing evidence and scope are in ACT-1024 and the QA delta; no cross-crate semantic change is implied.
 
-- Test `a6254628-02e5-49c2-bc0b-0607cf214eab` establishes C-C1c RED (one leaked block; correct result8) and C-IR GREEN (five reuse hits over five steps). HEAD confirms C-C1c's unsafe face. Cargo released; detailed evidence is `.local/s122-tail-cow-red-test-result.md`.
+- Test `a6254628-02e5-49c2-bc0b-0607cf214eab` establishes C-C1c RED (one leaked block; correct result8) and C-IR GREEN (five reuse hits over five steps). HEAD confirms C-C1c's unsafe face. Cargo released; detailed evidence is `.local/s122-tail-cow-red-test-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Dev(backend) `097a2633-efe4-482d-a121-2e067cb65bce` implements the ACT-1021 amendment, sole source/Cargo owner. Design(backend) `a9b11982-e8b5-482e-bb5e-ace28ea23a4d` assesses approved ACT-1024 with source read-only. Both Claude Opus 5.5/high. No commit or phase transition.
 
 ### 2026-09-30 — ACT-1021 amendment delivered, alias gate held
 
-- Dev `097a2633-efe4-482d-a121-2e067cb65bce`: tail family12/12; C-C2 and C-C1c fixed, detection plant fired and reverted, public API+0/−0. Backend614/615 is held by the existing match-alias control. Full suite6495/6502; exact failures and source provenance are in `.local/s122-tail-cow-dev-result.md`. No acceptance claim.
+- Dev `097a2633-efe4-482d-a121-2e067cb65bce`: tail family12/12; C-C2 and C-C1c fixed, detection plant fired and reverted, public API+0/−0. Backend614/615 is held by the existing match-alias control. Full suite6495/6502; exact failures and source provenance are in `.local/s122-tail-cow-dev-result.md`. No acceptance claim. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Design `a19c9fa1-0baf-41b2-8d33-f565131f0553` resolves that concrete alias conflict. QA `d0c17294-2ee9-46c3-a295-d6f9a89f22b0` attributes additional golden frames, the mode-origin guard and the single worker failure, and consolidates the next evidence visit.
 - ACT-1024 design `a9b11982-e8b5-482e-bb5e-ace28ea23a4d` is ready. QA `ad661c02-05cd-400e-8112-179bcb0ea1f9` allocates V1/V2. Arch `269ab375-d354-4ab9-834a-fe9af3b14e7c` confirms private realization only: no API or contract gate, no extra cache-schema bump. The old escape-gated realization is superseded by exact consuming-site ownership; R14's governing statement stays unchanged.
 - All roles Claude Opus5.5/high. Dev releases source/Cargo. No commit or phase transition.
 
-- User clarifies the security context: these are authorized local reproductions and corrections in our own Cranelisp compiler/runtime, intended to eliminate memory-safety defects. Subsequent role briefs include `.local/s122-owned-software-debugging-context.md`; command permissions remain handled through the approved execution route. Current work continues without interruption.
+- User clarifies the security context: these are authorized local reproductions and corrections in our own Cranelisp compiler/runtime, intended to eliminate memory-safety defects. Subsequent role briefs include `.local/s122-owned-software-debugging-context.md`; command permissions remain handled through the approved execution route. Current work continues without interruption. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 ### 2026-09-30 — alias correction green; V1 underway
 
@@ -7144,8 +7144,8 @@ no commit or phase transition occurred.
 
 ### 2026-09-30 — concrete match scope decision ready
 
-- V1b test `a9cece25-a2b5-4038-9de8-03dd5f3ef9f1` confirms D1-M/D1-L leak one block, D2-C/D2-R fail with unsafe faces, all controls balanced, and repaired W-M passes by cancellation. Source/Cargo released; `.local/s122-backend-v1b-test-result.md`.
-- Design `8acdf5cc-8b5a-4152-91a2-83c6590936af` supplies the coherent ACT-1024 co-change: retire the match COW exception and treat the result as an ordinary owned temporary. This addresses ACT-1027 with the approved producer repair; exact proposal is `.local/s122-1024-r3-design-result.md`; the standing rule is [backend ownership codegen](../design/backend/ownership-codegen.md#137-cow-mutate-and-grow-branches--the-settled-contract).
+- V1b test `a9cece25-a2b5-4038-9de8-03dd5f3ef9f1` confirms D1-M/D1-L leak one block, D2-C/D2-R fail with unsafe faces, all controls balanced, and repaired W-M passes by cancellation. Source/Cargo released; `.local/s122-backend-v1b-test-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
+- Design `8acdf5cc-8b5a-4152-91a2-83c6590936af` supplies the coherent ACT-1024 co-change: retire the match COW exception and treat the result as an ordinary owned temporary. This addresses ACT-1027 with the approved producer repair; exact proposal is `.local/s122-1024-r3-design-result.md`; the standing rule is [backend ownership codegen](../design/backend/ownership-codegen.md#137-cow-mutate-and-grow-branches--the-settled-contract). <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - User decision queued: fix the unsafe paths with this co-change and carry ACT-1026's wider ordinary leak, or include ACT-1026 provenance redesign this sprint. Recommendation is the bounded unsafe-path correction plus explicit leak carry. No implementation of ACT-1024/R3 or ACT-1026 before that answer; no new scope is presumed approved.
 - All dispatches identify authorized local debugging to secure our own software. No commit or phase transition. NOTES and `.agents` remain preserved.
 
@@ -7162,13 +7162,13 @@ no commit or phase transition occurred.
 
 ### 2026-09-30 — unsafe-path fix implemented; independent gates active
 
-- Dev `0958e343-ca93-4132-8760-dcd4de72521c` delivers ACT-1024+optionA/ACT-1027: two-state Borrowed/Owned source ownership, exact-site consuming claims, ordinary match temporary plan, deleted retain/reconciliation machinery. Backend617/617; affected168/170 with D1-M/D1-L accepted REDs at1; W1/W-P/W-L/W-LOOP/W-M/D2-C/D2-R GREEN. Public APIs+0/−0, schema unchanged, checkpoint A goldens unchanged. Source/Cargo released; `.local/s122-1024-dev-result.md`.
+- Dev `0958e343-ca93-4132-8760-dcd4de72521c` delivers ACT-1024+optionA/ACT-1027: two-state Borrowed/Owned source ownership, exact-site consuming claims, ordinary match temporary plan, deleted retain/reconciliation machinery. Backend617/617; affected168/170 with D1-M/D1-L accepted REDs at1; W1/W-P/W-L/W-LOOP/W-M/D2-C/D2-R GREEN. Public APIs+0/−0, schema unchanged, checkpoint A goldens unchanged. Source/Cargo released; `.local/s122-1024-dev-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - L8's predicted runtime path is refuted: that shadowed site is copy-only and never reads classification. Site identity is still structurally pinned; design/QA reconcile this evidence claim. U-R3a's pre-fix failure was the arm release without a later protect. These are evidence/design corrections, not new scope.
 - Independent review `8a97fb2b-62ff-4576-8ebd-957edfab3240` inspects the combined backend fixes. Test V2 `b3dbf551-5587-4ee8-802d-aa8ca38b6f22` owns executing evidence/Cargo with production source frozen. Design(backend) `af97536b-8049-4122-8ac7-78d58ef845f2` updates owned standing claims only. All Claude Opus5.5/high. No commit/phase transition.
 
 ### 2026-09-30 — independent unsafe-path verification passed
 
-- V2 test `b3dbf551-5587-4ee8-802d-aa8ca38b6f22`: 178/180, only approved D1-M/D1-L REDs at1; all unsafe-path conditions GREEN, W-M exact1, SI10/10, publicAPI+0/−0, checkpointA goldens identical. Production source unchanged; logs and exact provenance retained in `.local/s122-backend-v2-test-result.md`.
+- V2 test `b3dbf551-5587-4ee8-802d-aa8ca38b6f22`: 178/180, only approved D1-M/D1-L REDs at1; all unsafe-path conditions GREEN, W-M exact1, SI10/10, publicAPI+0/−0, checkpointA goldens identical. Production source unchanged; logs and exact provenance retained in `.local/s122-backend-v2-test-result.md`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Combined review `8a97fb2b-62ff-4576-8ebd-957edfab3240`: no blocking introduced defect; R1 existing unmeasured alias-map face goes to QA, R2 grade corrected without runtimechange. Arch `22b18f97-6c7e-4964-8949-8957cd86af31` reconciles R14/R22/R1 using V2; producer Borrowed state structural, claimissuerrestriction asserted with namedfalsifier.
 - Dev `498629e9-f7d8-4c4b-831c-7e4fd7c5ee0a` resolves false alias-map/U-R3a comments and ownedguidance; evidence shows comment-only diff, source released. Coordinator's `cargo fmt --all -- --check` passes through the local execution route after delegated formatting was unavailable.
 - QA `158ac458-0c2f-4cfa-8fa7-7e4ad7992010` performs final adequacy/remainingK4 allocation. Typecheck design `2481e000-242f-475b-a61e-3ec1abc117ce` repairs retired escape-retain linkage; backend owned grade/currentness follows in its separate narrow deployment. No commit or phase transition.
@@ -7241,7 +7241,7 @@ recommended a commit, one carry decision and advancement. The user answered
   suite on the committed tree: 6,515 run, 6,510 pass, one skipped. The five
   failures are the accepted ACT-0976, ACT-1018 and ACT-1026 D1-M/D1-L guards,
   plus the ACT-1030 guard `vec_push_match_binder_same_name_shadow`.
-  Log: `.local/s122-checkpoint-suite/nextest.log`. The filing retirements
+  Log: `.local/s122-checkpoint-suite/nextest.log`. The filing retirements <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   coupled to the fixes (ACT-0974/1021/1023/1024/1027, 0914) now hold.
 - **Carries to S123, as proposed in the checkpoint table:** 0934
   cancellation evidence; 0694 Class I with ACT-1025; ACT-1018 and ACT-1022
@@ -7268,7 +7268,7 @@ recommended a commit, one carry decision and advancement. The user answered
 ### 2026-09-30 — Phase 6a assessment complete; checkpoint pending
 
 All roles ran on Claude Opus 5.5/high. The Fable-allocated roles ran under
-the per-run exception; results are in `.local/s122-6a/`.
+the per-run exception; results are in `.local/s122-6a/`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 - **qa:** recorded the S123 carries and filed ACT-1032 (test-cache
   isolation). Took intake of later leads: ACT-1033 (dead catalog entry and
@@ -7400,7 +7400,7 @@ Review(src) found three required items in the first session-lock build. design(i
 ### 2026-10-02 — W4 verification on the final Phase-6b tree
 
 This is the coordinator's run (local route), from provenance HEAD 88bbbd12 plus
-the working-tree diff recorded in `.local/s122-w4b/provenance.txt`.
+the working-tree diff recorded in `.local/s122-w4b/provenance.txt`. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - **Full suite:** 6,633 run, 6,608 pass, 1 skipped. The 25 failures are all filed defect guards: ACT-0976, ACT-1018, ACT-1026 ×2, ACT-0985, ACT-1030, ACT-1034 ×4, ACT-1035, ACT-1036, ACT-1038 ×2, ACT-1039, and the ACT-1040, ACT-1041 and ACT-1042 panic cells ×10. No regression. In an earlier run the same day, two concurrency wall-clock witnesses failed under load; qa classified that as budget overrun under load, and both pass in this run.
 - **Agent lane:** 81/81.
 - **REPL discovery replay:** exit 0 armed and unarmed; output matches K4 apart from timings.

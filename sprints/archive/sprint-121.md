@@ -618,7 +618,7 @@ was moved out of the test suite to the run's `interrupted-driver.rs` artifact;
 the existing regression-test file hash is unchanged. Compiler, specification
 and golden files remain frozen. The bounded
 brief and result are under `/tmp/cranelisp-s121-fable-qa-Vt0n9y`, with the
-standard closed dispatch row in `.local/subagents.jsonl` records an error
+standard closed dispatch row in `.local/subagents.jsonl` records an error <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 outcome. Fable independently reran the existing minimal regression successfully
 (run `8aa9de99-c9bd-4771-b622-19663f5f0d39`, one pass), but returned no completed
 crash attribution. The user subsequently authorized broad local investigative

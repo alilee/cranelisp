@@ -222,7 +222,7 @@ a concurrency-host artifact going forward. Evidence:
   stretch"). The exemplar's default `--run`/`--link` showcase path is web-free.
 - **The ONLY consumer of the real `(platform web)` is `tests/exemplar_web.rs`** — a
   non-ignored e2e that spawns `--run exemplar/main.cl` against the DEFAULT-host binary
-  (`target/debug/cranelisp`, built without `concurrency`), exercising the **v6 serial
+  (`target/debug/cranelisp`, built without `concurrency`), exercising the **v6 serial <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   serve loop** (the exact "permanent serial baseline" Chunk A ships). `tests/exemplar.rs`
   uses its OWN inline `main.cl` fixtures (`.file("main.cl", …)`), NOT `exemplar/main.cl`
   — it does not load web. No other default test loads web.

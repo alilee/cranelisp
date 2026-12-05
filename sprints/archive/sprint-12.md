@@ -12,7 +12,7 @@ Priority order:
 
 1. **Fix prelude loading** — The root cause: `parse_and_build_module` calls `process_forms_sequentially` (which compiles macros) BEFORE `register_imports` runs. So when `prelude.cl`'s `(defmacro vec [&elems] (SexpBracket elems))` compiles, the `(import [macros [...]])` hasn't been registered yet. Fix: move import registration into `parse_and_build_module` or before macro compilation in `process_forms_sequentially`.
 
-2. **Stdlib remediation** — Restructure `stdlib/prelude.cl` monolith into the modular tree specified by `plan-stdlib.md` §3.2: domain modules (`control.cl`, `defs.cl`, `fn/threading.cl`, `fn/option.cl`, `collections/list.cl`) with prelude as pure re-exports. Add trait definitions (Num, Eq, Ord, Display) in stdlib modules.
+2. **Stdlib remediation** — Restructure `stdlib/prelude.cl` monolith into the modular tree specified by `plan-stdlib.md` §3.2: domain modules (`control.cl`, `defs.cl`, `fn/threading.cl`, `fn/option.cl`, `collections/list.cl`) with prelude as pure re-exports. Add trait definitions (Num, Eq, Ord, Display) in stdlib modules. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 3. **Test harness** — Verify prelude loads reliably in both REPL and batch. Ensure test infrastructure can exercise prelude/stdlib features. Fix or justify all 20 ignored tests.
 
@@ -51,7 +51,7 @@ This is a `/int` task — small, localized fix in `pipeline.rs`.
 | `src/marshal.rs:15` | /arch | Duplicated marshal tag constants across crates | **resolved** — shared in `cranelisp-types/src/marshal.rs` |
 | `src/pipeline.rs:589` | /int | Function still named `discover_lib_dir` — rename to `discover_stdlib_dir` | **resolved** |
 | `repl/spec.md:7` | /repl | Specify CLI invocation modes (--run, --version, --help) | **resolved** |
-| `spec/appendix-a-builtins.md:99` | /spec | U1.1 — 11 missing string primitives for stdlib text/string.cl | **deferred** (3x — `text/string.cl` not scheduled; needs user approval) |
+| `spec/appendix-a-builtins.md:99` | /spec | U1.1 — 11 missing string primitives for stdlib text/string.cl | **deferred** (3x — `text/string.cl` not scheduled; needs user approval) | <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 | `spec/08-modules.md:1` | /spec | lib/ renamed to stdlib/ — references need updating | **resolved** |
 | `spec/09-macros.md:1` | /spec | lib/ renamed to stdlib/ — reference needs updating | **resolved** |
 | `tests/plan/ring0.md:3` | /qa | U0.2 — /learn tutorial engine requires REPL work | **resolved** — deferred to Ring 4+ |
@@ -332,7 +332,7 @@ Two specified behaviors have no test coverage — demos found them, but /qa shou
 ### Deferred
 
 - **Stdlib modular structure** — prelude remains monolith; modular tree blocked by FIXME #1 (submodule primitive seeding). Correct for now.
-- **U1.1 string primitives** — 3x deferred (user approved). `text/string.cl` not scheduled.
+- **U1.1 string primitives** — 3x deferred (user approved). `text/string.cl` not scheduled. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - **12 macro/prelude bugs** found by demos — all have FIXMEs filed (see Notes). Require /frontend, /backend, /int investigation.
 - **Stale FIXME text** in stdlib files — /stdlib to update prelude.cl, CLAUDE.md, plan-stdlib.md to reflect bugs #2/#3 fixed
 

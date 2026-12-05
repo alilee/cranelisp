@@ -45,7 +45,7 @@ Phase 5 (pipeline integration) touches batch + REPL and depends on all four prio
 |------|-------------|-------|-----------|------------|
 | `design/arch/roadmap.md:7` | /arch | U0.1 — batch hello-world needs IO | 0 | deferred to Ring 4 |
 | `design/arch/roadmap.md:39` | /qa | REPL non-conformance 12/12 fixed — **stale FIXME** | 0 | **in scope** #7 — update to reflect 12/12 |
-| `design/arch/roadmap.md:56` | /backend | U1.1 — 11 missing string primitives | 1 (S9→S10) | deferred — not needed for macro infra; needed for `text/string.cl` in Sprint 11+ |
+| `design/arch/roadmap.md:56` | /backend | U1.1 — 11 missing string primitives | 1 (S9→S10) | deferred — not needed for macro infra; needed for `text/string.cl` in Sprint 11+ | <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 | `repl/spec.md:5` | /repl | CLI invocation modes | 0 | deferred to Ring 4 |
 | `tests/plan/ring0.md:3` | /qa | U0.2 — /learn tutorial engine | 0 | deferred to Ring 4 |
 | `crates/cranelisp-typecheck/plan-typecheck.md:478` | /typecheck | Borrow-splitting doc — **stale** (Sprint 6 noted deletion) | 1 | **in scope** #7 — delete stale comment |

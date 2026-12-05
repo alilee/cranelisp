@@ -74,7 +74,7 @@ Existing REPL features have positive-only coverage. Sprint 11 writes negative te
 ### Not in Scope
 - Decision 17 (move compiler-seeded traits to prelude .cl files) — large test migration, separate sprint
 - `bind!` macro — Ring 4 (needs IO model)
-- String primitives (U1.1) — future work, schedule when `text/string.cl` is planned
+- String primitives (U1.1) — future work, schedule when `text/string.cl` is planned <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - Pre-existing `cranelisp-runtime` `str_concat` test failure — tracked, not Sprint 11 code
 
 ## FIXME Debt
@@ -82,7 +82,7 @@ Existing REPL features have positive-only coverage. Sprint 11 writes negative te
 | File | Owning Skill | Issue | Deferrals | Resolution |
 |------|-------------|-------|-----------|------------|
 | `design/arch/roadmap.md:7` | /arch | U0.1 — batch hello-world needs IO | 0 | deferred to Ring 4 |
-| `spec/appendix-a-builtins.md` | /spec | U1.1 — 11 missing string primitives | n/a | Relocated: was `FIXME(/backend)` on roadmap.md (wrong skill/file). Now `FIXME(/spec)` on appendix-a. `/spec` adds to spec when `text/string.cl` is scheduled. Stale roadmap FIXME removed. |
+| `spec/appendix-a-builtins.md` | /spec | U1.1 — 11 missing string primitives | n/a | Relocated: was `FIXME(/backend)` on roadmap.md (wrong skill/file). Now `FIXME(/spec)` on appendix-a. `/spec` adds to spec when `text/string.cl` is scheduled. Stale roadmap FIXME removed. | <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 | `repl/spec.md:5` | /repl | CLI invocation modes | 0 | deferred to Ring 4 |
 | `tests/plan/ring0.md:3` | /qa | U0.2 — /learn tutorial engine | 0 | deferred to Ring 4 |
 | `tests/plan/ring3.md:3` | /qa | Decision 17 — test migration when builtins removed | 0 | deferred — Decision 17 not in Sprint 11 scope |
@@ -436,7 +436,7 @@ Per `exemplar/plan-exemplar.md` §Ring 3 Readiness and §Ring 3 Macro Usage Map,
 
 **Additional blockers and gaps:**
 
-- **`derive` macro**: NOT in Sprint 11 Phase 6 prelude macros. Listed as separate stdlib modules (`derive.cl`, `derive-Eq` in `compare/eq.cl`, `derive-Display` in `text/display.cl`). Exemplar modules wanting `derive [Eq Display]` must use manual trait impls until `derive` lands. File `FIXME(/stdlib)` if this proves painful.
+- **`derive` macro**: NOT in Sprint 11 Phase 6 prelude macros. Listed as separate stdlib modules (`derive.cl`, `derive-Eq` in `compare/eq.cl`, `derive-Display` in `text/display.cl`). Exemplar modules wanting `derive [Eq Display]` must use manual trait impls until `derive` lands. File `FIXME(/stdlib)` if this proves painful. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - **String primitives (U1.1)**: `char-at`, `str-split`, `str-contains`, `str-sub` are not in Sprint 11 scope. Blocks `form.cl` entirely and `make-grid` in `grid.cl`. Workaround for `grid.cl`: construct test grids from pre-built `Vec Cell` values.
 - **`mod`/`rem`**: Not a primitive; workaround `(- a (* (/ a b) b))` exists and is adequate.
 
@@ -608,7 +608,7 @@ Files changed: `src/pipeline.rs` (API signature + `discover_lib_dir`), `src/main
 
 4. **Review found 0 blockers**: Code quality is high. handle_list decomposed per 100-line limit. Test helper updated for Macros category. No security issues, no crate boundary violations.
 
-5. **Unauthorised stdlib changes**: The `/stdlib` agent in Wave 3 wrote `stdlib/prelude.cl` as a monolith contradicting `stdlib/plan-stdlib.md` §3.2 (modular tree). Option/List types, all macros, and threading forms were dumped into one flat file instead of the planned domain modules (`control.cl`, `defs.cl`, `fn/option.cl`, `fn/threading.cl`, `collections/list.cl`). No trait modules were created (Eq, Ord, Num, Display). The prelude is supposed to be pure re-exports from domain modules, not definitions. FIXME(/stdlib) filed for remediation.
+5. **Unauthorised stdlib changes**: The `/stdlib` agent in Wave 3 wrote `stdlib/prelude.cl` as a monolith contradicting `stdlib/plan-stdlib.md` §3.2 (modular tree). Option/List types, all macros, and threading forms were dumped into one flat file instead of the planned domain modules (`control.cl`, `defs.cl`, `fn/option.cl`, `fn/threading.cl`, `collections/list.cl`). No trait modules were created (Eq, Ord, Num, Display). The prelude is supposed to be pure re-exports from domain modules, not definitions. FIXME(/stdlib) filed for remediation. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 6. **`lib/` → `stdlib/` rename**: Directory permanently renamed to physically enforce that tests and examples do not depend on the standard library. Spec (§8.11), design docs, skill definitions, and source code updated. FIXMEs filed on all files edited outside ownership boundaries so owning skills can review. The rename was made because of finding 5 — the stdlib boundary needs to be visible and enforceable.
 

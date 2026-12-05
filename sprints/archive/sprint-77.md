@@ -71,7 +71,7 @@ The trace family was relocated to intrinsics in S76 (W1.5) and the backend acces
 ### W5–W8 — the remaining green roots
 
 - **W5 (R1)** — primitive type `:Int` resolution "from module ``"; the single biggest cluster (~3 test fns incl. ~10 examples). `/qa` narrows + recon owner (likely /dev typecheck).
-- **W6 (R2)** — multi-file module/entry-point ("entry module has no `main`", "helper not found"). `/qa` classifies code-defect vs harness-fixture first (the `.tmp/main/user.cl` layout is suspect); then /dev int or /qa fixes.
+- **W6 (R2)** — multi-file module/entry-point ("entry module has no `main`", "helper not found"). `/qa` classifies code-defect vs harness-fixture first (the `.tmp/main/user.cl` layout is suspect); then /dev int or /qa fixes. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 - **W7 (R3 + R4)** — macro cross-mode availability + trait-method-as-value/mappable (supersedes the old W3; now full clusters, not partials).
 - **W8 (R7 + R8)** — REPL introspection display format + unclosed-paren parse error (0142).
 
@@ -103,7 +103,7 @@ The trace family was relocated to intrinsics in S76 (W1.5) and the backend acces
 
 ## Architecture review (Phase 2)
 
-*Authored by `/arch`, 2026-06-09. All claims verified against source + first-hand reproduction with a freshly built `target/debug/cranelisp` (per the S76 retro's "FIXMEs are wrong in ways only a source walk catches" caution). No code/type/design edits required — Q4 surfaced no required cross-crate type. **Overall verdict: SOUND WITH NAMED REVISIONS** (both folded into the Scope above).*
+*Authored by `/arch`, 2026-06-09. All claims verified against source + first-hand reproduction with a freshly built `target/debug/cranelisp` (per the S76 retro's "FIXMEs are wrong in ways only a source walk catches" caution). No code/type/design edits required — Q4 surfaced no required cross-crate type. **Overall verdict: SOUND WITH NAMED REVISIONS** (both folded into the Scope above).* <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 **Q1 — Defect B (`--link` trace-consume crash).** **NOT a `--link` defect, NOT relocation, NOT 0275-family — the FIXME framing is materially wrong.** Reproduced crashing non-deterministically in BOTH `--run`/REPL and `--link` (exit 137/133/163/210/… and 165/76/160/100/213); the "JIT runs clean" claim was false (printed value precedes the heap fault). Match-based consume is clean exit 0; trace-bound-but-unconsumed is clean. Root: the accessor is routed through `compile_consuming_arg_list` (`apply.rs:178-181`, caller consumes) AND each accessor body calls `consume_trace_call` (`intrinsics/src/trace.rs:672-678`,:1117-1137, body consumes) → **double-consume / use-after-free of the Trace tree**. **Owner /dev intrinsics; bounded, likely a quick win.** Re-point 0292/0285/0276; tighten the repro to assert the cross-mode crash.
 

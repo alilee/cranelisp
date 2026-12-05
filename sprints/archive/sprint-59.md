@@ -6,7 +6,7 @@
 
 ## Scope
 
-Phase 5 of pipeline-v4 convergence closed the data-model. Sprint 58 §Findings identified **dual-path persistence** — divergent code paths between in-process REPL state and `.cranelisp-cache/` artifacts, leading to heisenbug-shaped cache/link failures — as "the next structural debt" and "warranted before Ring 4 release". Three of Sprint 58's six carried failing tests (`cache_repl_loads_on_startup`, `persist_import_survives_restart`, and a third flake-adjacent failure) all trace to this root cause. Sprint 58 /review I-3 also commissioned a stub design doc to be opened in Sprint 59.
+Phase 5 of pipeline-v4 convergence closed the data-model. Sprint 58 §Findings identified **dual-path persistence** — divergent code paths between in-process REPL state and `.cranelisp-cache/` artifacts, leading to heisenbug-shaped cache/link failures — as "the next structural debt" and "warranted before Ring 4 release". Three of Sprint 58's six carried failing tests (`cache_repl_loads_on_startup`, `persist_import_survives_restart`, and a third flake-adjacent failure) all trace to this root cause. Sprint 58 /review I-3 also commissioned a stub design doc to be opened in Sprint 59. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 Five workstreams:
 

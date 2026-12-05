@@ -15,7 +15,7 @@ owns technical contracts, and the [test plan](../tests/plan/PLAN.md) owns assura
 | E | Ring 2 — Abstraction: traits, modules, constrained polymorphism | COMPLETE |
 | F | Ring 3 — Meta: macros, derive, standard library | COMPLETE |
 | G | Ring 4 — Effects: IO, platforms, parallelism, REPL, caching | COMPLETE (S80 closeout; pre-H mainline cleared through S83; **full IO auto-parallelism wired + witnessed S85** — FIXME 0367 resolved, the deferral closed) |
-| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S125 closed 2026-11-28, S126 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
+| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S126 closed 2026-12-04, S127 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
 
 ## Sprints
 
@@ -32,34 +32,43 @@ roadmap.
 
 ## Forward Plan
 
-### Next sprint — S126
+### Next sprint — S127
 
-S125 closed on 2026-11-28 ([record](archive/sprint-125.md)). The binary was
-its focus module, and it closed clean and green less 1087 and 1090, with 89
-failing tests, each a reproduction of a carried defect. The defect register is
-[the S125 evidence delta §31](../tests/plan/s125-evidence-delta.md). Phase 1
-of S126 chooses the focus module and the scope. Candidates:
+S126 closed on 2026-12-04 ([record](archive/sprint-126.md)). Its focus module,
+`cranelisp-primitives` with `cranelisp-intrinsics`, closed clean and green:
+primitives report failure through their types and no runtime panic source
+remains. 83 tests fail, each a reproduction of a carried defect; the register
+is [the S126 evidence delta §34.5 and §35](../tests/plan/s126-evidence-delta.md).
+Phase 1 of S127 chooses the focus module and the scope. Candidates:
 
-1. **Robust primitives**
-   ([ACT-1054](actions/ACT-1054-primitive-arithmetic-checked-unchecked-pairs-and-ub.md)),
-   the user's ruling of 2026-11-28 (appendix D S125-Q12). Every primitive the
-   language offers reports failure through its type, and panics are removed.
-   Stack exhaustion and allocation failure get a zero-cost diagnostic, which
-   retargets T-STACK. Graceful platform failure belongs to the platform
-   designer. Unchecked primitives and their warning are future work.
-2. **The poll-leaf reuse contract** (T-POLL-REUSE, `arch`). It fits with
-   item 1's change to what the platform contract says.
-3. **Typecheck's carries**: the 68 failing tests attributed to typecheck in
-   delta §31.
+1. **Typecheck's carries**: 14 defects over 73 cells (4 grade A), with
+   [ACT-1098](actions/ACT-1098-typecheck-maintenance-economy-findings-from-the-s124-audit.md) and
+   [ACT-1122](actions/ACT-1122-typecheck-import-seed-helpers-model-exports.md).
+2. **The definition/export restriction** (condition 48, user ruling
+   2026-12-04, spec §8.6.4): a module may not define `f` and export a
+   different `f`. Grade C, provisionally `src/`; `design`(int) places the gate
+   and counts the stdlib, examples and exemplar modules it would refuse.
+3. **Private names and submodules** (user, 2026-12-05, spec §8.7.3):
+   condition 49's three grade C defects, typecheck and `src/`.
+4. **Clean-up step**, now standing (`METHOD.md`): first item
+   [ACT-1124](actions/ACT-1124-coverage-annotations-out-of-spec-headings.md),
+   coverage annotations out of spec headings.
+5. [ACT-1123](actions/ACT-1123-dotted-member-through-a-re-exporting-module.md)
+   intake to `qa`.
+
+Scheduled for S127 whatever its focus module (user, 2026-12-03, "carry it
+but note it for next sprint regardless of focus module. diagnostics are
+critical to maintain."):
+- Defect 1018: platform frees bypass the host allocator's accounting, so
+  `CRANELISP_ALLOC_PARITY`, `RC_STATS` and `/mem` misreport correct programs
+  (grade B, `cranelisp-platform`; evidence plan
+  [§2](../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
 
 Carried without a date:
 - [ACT-0995](actions/ACT-0995-repl-later-submodule-declaration-resolution.md)
   (S125-Q10);
 - [ACT-1009](actions/ACT-1009-repl-restore-last-known-good.md) (S125-Q11);
-- [ACT-1113](actions/ACT-1113-intrinsics-trampoline-duplication-and-dormant-recording.md);
-- [ACT-1114](actions/ACT-1114-primitives-marshal-derives-adt-layout-locally.md);
 - [ACT-1115](actions/ACT-1115-reanchoring-fallback-when-nothing-expanded.md);
-- [ACT-1116](actions/ACT-1116-s125-close-maintenance-residue.md);
 - [ACT-1112](actions/ACT-1112-move-race-from-built-in-to-library.md).
 
 LLVM stays excluded by user direction.
@@ -232,6 +241,11 @@ Delivered scope, evidence, accepted limitations and carries are retained in
 
 Delivered scope, evidence, rulings and carries are retained in
 [the Sprint 123 record](archive/sprint-123.md).
+
+### Robust primitives, and the runtime boundary clean and green — S126 CLOSED 2026-12-04
+
+Delivered scope, evidence, rulings and carries are retained in
+[the Sprint 126 record](archive/sprint-126.md).
 
 ### The binary clean and green, and debt paydown — S125 CLOSED 2026-11-28
 

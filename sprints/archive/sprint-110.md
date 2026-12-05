@@ -184,7 +184,7 @@ so Phase 4 pins an order. R-2 is not here — it folds into the centrepiece (§1
 | 0607 | /design (int) | open | R-3 — design/int/ currency pass (int.md, agent.md §2.2, doc sprawl) |
 | 0608 | /dev (src/) | open | R-4 — over-budget function batch worst-first + narrative relocation |
 | 0609 | /dev (src/) + /qa/design (typecheck) | open | R-5 — S87 residue batch + phantom-shim reachability verdict |
-| 0610 | /dev (src/) | open | R-6 — gitignore agent_trace.txt/user.cl; refresh lib.rs comments |
+| 0610 | /dev (src/) | open | R-6 — gitignore agent_trace.txt/user.cl; refresh lib.rs comments | <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 | 0589 | /design (frontend) | open | qualified-lowercase annotation mint hole — backstop landed, no live bug (low-pri) |
 | 0595 | /design (typecheck) | open | rigid-unify structural hardening (W6 residual, low-pri) |
 | 0553 | /dev (typecheck) | carry | ownership instantiation entry point — Phase-H theme |
@@ -765,7 +765,7 @@ covered by existing `operator_as_first_class_value` (verify-first).
   (exclude `derive`). Gate lands RED per the "report, don't skip" directive.
 - **SG-2** (`agent_flag_errors_on_non_agent_build` build-interleave) → FLAGGED,
   not actioned. The interleave (an `--features agent` build clobbering the
-  non-agent `target/debug/cranelisp` mid-suite) does not reproduce under a
+  non-agent `target/debug/cranelisp` mid-suite) does not reproduce under a <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   single-profile `cargo nextest run` (the standard suite compiles only the
   non-agent lane; the agent-feature tests are `#[cfg(feature = "agent")]`).
   Fixing/validating a nextest-profile/target-dir isolation needs the dual-build
@@ -807,7 +807,7 @@ blindness.
 
 **SG-2 (`agent_flag` interleave): build-artifact provenance race — `/testing`
 infra, FIX in-sprint (rides the planned W-GATE lane). FIXME 0615.** The
-harness hardcodes `target/debug/cranelisp` (`e2e.rs:368–371`); the agent lane
+harness hardcodes `target/debug/cranelisp` (`e2e.rs:368–371`); the agent lane <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 rebuilds that SAME path, so an interleaved `--features agent` build swaps the
 binary mid-suite and feature-OFF guards exec a feature-ON binary. Deterministic
 in binary provenance — not an assertion flake (forbidden dispositions don't

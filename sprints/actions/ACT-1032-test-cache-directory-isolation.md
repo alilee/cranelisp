@@ -19,7 +19,7 @@ refers_to:
 
 Remove every write the suite makes under a checked-in path. `tests/AGENTS.md`
 §Fresh temp directory per test forbids it. The writes observed are git-ignored
-`.cranelisp-cache/` directories.
+`.cranelisp-cache/` directories. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
 
 ## Observation
 
@@ -41,7 +41,7 @@ hold the earlier evidence.
   - Test files that set a working directory and name those trees are
     candidates only, not attributed: `examples.rs`, `exemplar_*.rs` and
     `regression.rs`.
-  - A repository-root `.cranelisp-cache/` dated 2026-09-24 has no identified
+  - A repository-root `.cranelisp-cache/` dated 2026-09-24 has no identified <!-- doc-check: literal reason="Untracked working path recorded as history" -->
     writer.
 - **Risk.** An in-place run can restore objects compiled by an earlier
   binary. Its result can then describe that binary rather than the source
@@ -63,7 +63,7 @@ First deferral.
   directory, for example through `fixture_tree`, or passes `--no-cache` where
   the cache is not under test.
 - Starting from a tree with the ignored caches purged, one full run leaves no
-  `.cranelisp-cache/` under `tests/fixtures/`, `examples/`, `exemplar/` or
+  `.cranelisp-cache/` under `tests/fixtures/`, `examples/`, `exemplar/` or <!-- doc-check: literal reason="Untracked working path recorded as history" -->
   the repository root. Record the listing before and after that run. The
   caches the checkpoint run wrote at 20:54 already show that such a listing
   detects the writes.
