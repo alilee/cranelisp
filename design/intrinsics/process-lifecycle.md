@@ -79,6 +79,7 @@ take the same process-wide claim, so one report is ever written.
 | Runtime defect | the supervised-strand boundary's `catch_unwind` (`reactor.md` §2.12) | `error: runtime defect: `, then the Rust panic payload | status 1 |
 | `OneShot` backstop expiry | the reactor drive (`reactor.md` §8.2) | the backstop diagnostic | status 70 |
 | Switch-install misuse | the switch install entry (§2.1) | a located configuration message | status 1 |
+| Unknown release key | the platform `release` callback ([platform host](platform-host.md) §6) | the key a platform released a block under, unregistered | status 1 |
 | Stack exhaustion | the trap handler ([§1.9](#19-stack-exhaustion-row-sd-1)) | `error: stack exhausted` | the trapping signal |
 
 There is no language-panic kind (row PN-1). Every raiser it served is gone with
@@ -112,7 +113,7 @@ The terminator reads no mode and no host state.
 **How a supervisor tells endings apart.** The compiler test runner classifies
 an ended child by its exit status or signal and its last stderr line
 ([test runner §6.5](../int/test-runner.md#65-the-test-child)); it names no
-item of this crate once row PN-1 is built. Status 1 is shared by three kinds,
+item of this crate once row PN-1 is built. Status 1 is shared by four kinds,
 so no consumer may classify by status alone.
 
 **Every report is one line.** Each piece of text the terminator inserts — a

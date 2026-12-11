@@ -54,6 +54,8 @@ Out of scope here: reactor scheduling and executor lifetime
    environment (§6.4).
 7. Releasing a `Sexp` or `SList` value uses stack that does not grow with the
    value's nesting depth (§5.1).
+8. A word is a tag or a block by one predicate, `handle::is_tag_word`, which
+   compares unsigned as emitted code does (§2.1).
 
 ## 2. The typed handle vocabulary
 
@@ -160,6 +162,51 @@ The primitives half of the pair — its produced-owner adapter, its
 parent-lifetime child borrow and its owner-into-raw-storage exits — is designed
 in `design/primitives/` against the same cross-pair contract and is not
 redefined here.
+
+### 2.1 The tag-or-block test
+
+Every word this crate holds for a counted value is either a field-less
+variant's tag or a heap block's base. One crate-private predicate,
+`handle::is_tag_word`, decides which: the word, read as unsigned, is below
+`cranelisp_types::NULLARY_TAG_THRESHOLD`. `Owned::is_nullary_tag` and every raw
+seam that skips a tag call it — the consuming entries of `drop` and `rc`
+(`consume_shallow` among them), `rc_inc`, the liveness check in `rc`, `trace`
+and `trace_format` — and the crate's source keeps no other comparison against
+the threshold. Row TP-1 of the
+[S128 architecture review §12.2](../../sprints/s128-architecture-review.md#122-row-tp-1-one-unsigned-tag-or-block-test-approved)
+approved this form; it is built, uncommitted (read 2026-12-11).
+
+- **Why unsigned.** Emitted code's guard and the generated releases compare
+  with `icmp ult` (`crates/cranelisp-backend/src/heap.rs`, `drop_glue.rs`), and
+  the platform wrapper's view compares unsigned
+  ([platform design §4.5](../platform/platform.md#45-adt-words-a-tag-or-a-block)).
+  One fact stated in two forms across the runtime is what
+  [Principle 07](../arch/principles/07-single-source-of-truth.md) forbids.
+- **What it decides on a corrupt word.** Signed and unsigned forms differ only
+  on a negative word, and no tag or user-space base is negative, so no program
+  observes the choice. On such a word, which only corruption produces, a
+  signed form would class it a tag and skip it: a count silently not taken or
+  not released. The unsigned form classes it a block, so a debug build's
+  liveness check reports it
+  ([diagnostic modes §5](diagnostic-modes.md#5-seam-checks-a1a5)), and
+  otherwise the first header access faults and the process ends on the signal.
+  Failing stopped is the crate's rule for a broken precondition
+  ([platform host §6](platform-host.md#6-failure-behaviour)).
+- **Public meaning.** `Owned::is_nullary_tag`, which the binary's macro
+  marshalling reads, and the public consuming entries skip a word that, read
+  as unsigned, is below the threshold; their rustdoc says so. The public-API
+  baseline carries no line for it.
+- *Rejected: a signed form.* It is cheaper by a handful of casts, and leaves
+  two forms of one test across the runtime and a silent skip on corruption.
+- *Rejected: a public predicate in `cranelisp-types` beside the constant.*
+  Emitted code cannot call it, and primitives and the platform already read
+  the constant. It becomes worth an `arch` row when a third Rust crate needs the
+  test.
+
+**Grade.** *Asserted, with a named falsifier:* a comparison against the
+threshold in this crate's non-test source outside the predicate, found by a
+source search (`review` runs it on the change-set). The predicate's own
+verdict is measured by a module cell (§8).
 
 ## 3. `rc_inc` — the blessed inc entry point
 
@@ -708,6 +755,13 @@ Module-tier evidence and its detection limits:
   is silent and balanced, and an unrelated unwind stays survivable;
 - the trusted-base allow-list guard (§2), armed by a same-count move of an
   approved adoption into an unauthorized helper;
+- the tag-or-block predicate (§2.1), in `handle/tests.rs`
+  (`a_word_is_a_tag_exactly_when_unsigned_below_the_threshold`): zero and a
+  word one below the threshold are tags; the threshold itself, `-1` and
+  `i64::MIN` are blocks; and `Owned::is_nullary_tag` gives the predicate's
+  verdict on the negative word. *Detection proof, reported by `dev` (S128
+  Wave 3):* the predicate planted in its signed form classes the negative word
+  a tag and fails the cell;
 - the `Sexp` decode-coverage, declared-field, `Annotated`, nullary-half,
   scalar-tag and unknown-tag rows in `drop/tests.rs`, with the balance walk in
   `drop/rc_balance.rs`;

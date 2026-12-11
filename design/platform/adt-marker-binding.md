@@ -3,7 +3,8 @@
 **Status:** adopted and implemented. `arch` approved the selected mechanism
 (§4) because it touches the crate's public surface; `CLAdtType` itself is
 unchanged, `cranelisp-types` is untouched, and the host load path and artifact
-grammar are unchanged.
+grammar are unchanged. The release row of §1.1 and the witness row describe ABI
+13, which is built; `platform.md` §6.1 records where the witness is narrower.
 
 Scope is exactly one question: how a platform DLL binds a Rust marker type to a
 cranelisp fully-qualified type name. It reopens no settled platform
@@ -27,16 +28,18 @@ compared them until runtime. That is the whole of the defect surface.
 | Path | Consults `TYPE_NAME`? | Effect of a wrong name |
 |---|---|---|
 | `read_field` / `own_field` | yes — the field lookup keys the schema by it | panic on lookup miss |
-| nested-ADT field witness | yes — compared against the declared field type | panic on witness mismatch |
-| `read_tag` | **no** — fixed offset, no schema | none |
-| `construct` | **no** — tag and fields come from the author | **none, ever** |
+| nested-ADT field witness | yes — compared with the declared field type's schema key (`platform.md` §6.1) | panic on witness mismatch |
+| the last release of a block | yes — passed to the host as the release key (`platform.md` §4.6) | the host ends the process with a report naming the key |
+| `read_tag`, `view` | **no** — the word or a fixed offset, no schema | none |
+| `construct` | **no** — tag and fields come from the author | none at construction |
 | `from_raw`, `Debug` | no / display only | none |
 
 Two consequences follow, and neither is obvious:
 
-1. **A marker used only for construction is never validated at all.** A wrong
-   name on such a marker is undetectable at runtime by construction — "accept
-   runtime failure" is not even an available position for it.
+1. **A marker used only for construction is validated only at the value's last
+   release**, and there by ending the process. A wrong name on such a marker
+   passes every read-free path, so "accept runtime failure" means a process
+   ending far from the mistake.
 2. **The layout-hash gate does not cover this.** That gate proves the artifact
    matches the host's live tables; it says nothing about whether a hand-written
    marker string names an entry the artifact declares. The two gates compose and
@@ -119,7 +122,7 @@ legal.
 
 - **Proves:** every marker emitted through `adts:` names a type the embedded
   artifact declares, at build time, for every consuming path — *including
-  construct-only markers, which runtime never checks*.
+  construct-only markers, which runtime checks only at their last release*.
 - **Does not prove** that the artifact is current. That is the layout-hash gate's
   job: `adts:` is name agreement at build time, the layout hash is layout
   agreement at load time.
@@ -129,10 +132,10 @@ legal.
 
 `CLAdtType` remains a public, hand-implementable trait with an unchanged
 contract; `adts:` is additive sugar over what an author can still write by hand,
-so no out-of-tree DLL breaks. Two in-tree sites keep the hand-written form and
-that is correct: the ABI-refusal fixture hand-rolls its manifest and embeds no
-schema, and the crate's own test fixtures install synthetic schemas per test
-binary rather than embedding an artifact.
+so no out-of-tree DLL breaks. One in-tree site keeps the hand-written form and
+that is correct: the crate's own test fixtures install synthetic schemas per
+test binary rather than embedding an artifact. (The ABI-refusal fixture, which
+once hand-rolled a marker, no longer depends on this crate; `platform.md` §4.3.)
 
 ---
 

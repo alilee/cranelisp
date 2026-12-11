@@ -31,7 +31,7 @@ This memory establishes one collection:
 
 | Collection | Purpose | Boundary |
 |---|---|---|
-| `intrinsics-current-designs` | Current intrinsics interior designs for runtime heap layout and ownership, node disposal, IO execution, intrinsic registration, the trace runtime and diagnostics. | The seven named current Markdown products directly under `design/intrinsics/`. |
+| `intrinsics-current-designs` | Current intrinsics interior designs for runtime heap layout and ownership, node disposal, IO execution, intrinsic registration, the trace runtime and diagnostics. | The eight named current Markdown products directly under `design/intrinsics/`. |
 
 `intrinsics-current-designs` is established and retains live reference checking.
 
@@ -43,6 +43,7 @@ This memory establishes one collection:
 | [`diagnostic-modes.md`](diagnostic-modes.md) | The M1/M2/M3 allocator modes, the A1–A4 seam checks and their precheck ordering, and the test-only fault-plant protocol with its arming discipline |
 | [`process-lifecycle.md`](process-lifecycle.md) | The runtime switch source and its link-time baking; the one terminator that ends the process on a fault, the trap handler, and the stack-exhaustion report; the program driver's quiescent return |
 | [`heap-layout.md`](heap-layout.md) | The one defining module for each runtime heap layout, and the constants the backend, primitives and binary read |
+| [`platform-host.md`](platform-host.md) | The host side of the platform boundary: the one door into a platform behind its version stamp, the release map with its `release` callback entered at zero and its two registration fronts, and the layout-hash reader |
 | [`trace-runtime.md`](trace-runtime.md) | The trace form's bracket (begin, swap, collect) and its recorded and unrecorded roots; the recording-thread predicate and the strict trace extent: spark admission declines on that thread, values are formatted only on it |
 
 Section numbers in `reactor.md` and `diagnostic-modes.md` are cited from

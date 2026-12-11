@@ -23,9 +23,12 @@ object files for linking, and the cache pair for re-use across sessions.
 
 Three properties shape everything else:
 
-- **One emission path.** `compile_to_module` is the only place CLIF is emitted.
-  Mode is a property of the `Module` the caller supplies, never a parameter, and
-  the emitted CLIF is identical either way (`jit-object-convergence.md` §1).
+- **One emission path.** `compile_to_module` is the only place a callable's
+  CLIF is emitted, and the drop-glue registry the only place a release body's
+  is. The one other entry, a platform's release unit, drives that registry and
+  emits no callable ([platform releases](platform-releases.md) §3). Mode is a
+  property of the `Module` the caller supplies, never a parameter, and the
+  emitted CLIF is identical either way (`jit-object-convergence.md` §1).
 - **No cadence, no locks.** Compilations run concurrently over disjoint inputs.
   See [Concurrency](#4-concurrency) for the crate-local locking rule.
 - **It decides nothing it could be told.** Name resolution, type identity,
@@ -122,6 +125,19 @@ on the last reference, and release by type through `emit_typed_rc_dec`. What
 differs is real: capture glue builds in its own context before the enclosing
 builder can reach the registry, and Vec release is a runtime teardown behind
 an rc gate. A shared skeleton would carry a mode for each.
+
+**Heap layouts are intrinsics'.** The owner and the rule "one defining module
+per layout" are [heap layout owners](../intrinsics/heap-layout.md) §1–§2. The
+backend defines no ADT, closure or Vec layout: its readers name
+`cranelisp_intrinsics::alloc::{HeapAdt, HeapClosure}` and
+`vec_runtime::{LEN_OFFSET, CAP_OFFSET, DATA_PTR_OFFSET}`. The Vec offsets are
+`usize`, and `heap.rs` converts each once, in a constant context, to the `i32`
+codegen offset `compiler/vec_codegen.rs` reads. A constant composed from these
+layouts, such as `compiler/apply.rs`'s `PURE_GLUE_ABS_OFFSET`
+([release contract](non-concrete-release-contract.md) §5.5), keeps its
+composition and reads the intrinsics items. *Residual:* a literal offset
+against an ADT, closure or Vec base evades a census of named constants; the
+falsifier is intrinsics' ([heap layout owners](../intrinsics/heap-layout.md) §4).
 
 **Cost of the condition.** Review cost in these files is dominated by
 re-establishing the invariants of the surrounding thousands of lines, not by
@@ -252,12 +268,11 @@ category, and a defect may end the process on its signal
 share is rows [RP-1](../arch/interfaces.md#robust-primitive-schemes-row-rp-1)
 and [PN-1](../arch/interfaces.md#the-panic-entry-removed-row-pn-1).
 
-**Status.** Rows RP-1 (§7.1–§7.2) and PN-1 (§7.4–§7.6) are both in the
-uncommitted S126 Phase 5 working tree (read 2026-12-02). Division goes
-through its slot, the Vec forms return their failure value, the match
-fallthrough is a bare trap, and the operator spelling map and the `raise`
-module are gone. Intrinsics no longer exports `runtime/panic`. §7.8 holds the
-evidence and the one module row still owed.
+**Status.** Rows RP-1 (§7.1–§7.2) and PN-1 (§7.4–§7.6) are in source
+(`d9f9515a`). Division goes through its slot, the Vec forms return their
+failure value, the match fallthrough is a bare trap, and the operator spelling
+map and the `raise` module are gone. Intrinsics no longer exports
+`runtime/panic`. §7.8 holds the evidence.
 
 | § | Topic |
 |---|---|
@@ -268,7 +283,7 @@ evidence and the one module row still owed.
 | 7.5 | The operator spelling map goes |
 | 7.6 | What leaves the crate |
 | 7.7 | Arithmetic emitted inline |
-| 7.8 | Build order, cache and evidence |
+| 7.8 | Evidence |
 | 7.9 | Stack probes |
 
 ### 7.1 Division: one realisation, through its slot
@@ -487,14 +502,9 @@ fault, and a faulting case is reported through the result type.
   an `Option` result, or an inline form that reads its result's constructors
   as §7.2 does.
 
-### 7.8 Build order, cache and evidence
+### 7.8 Evidence
 
-**Order.** Built in the order of architecture review §7: row B18's Vec
-entries, then RP-1 (division, `vec-get`, then `vec-set` after §7.3 passed),
-then the backend's PN-1 step with its own `CACHE_SCHEMA_VERSION` bump, then
-intrinsics' removal of the export. All are in the uncommitted working tree.
-
-**Module rows `dev` writes, each seen to fail first.**
+**Module rows**, each seen to fail before its change:
 
 - Division: the CLIF of a static `div-i64` call is a slot call with no `sdiv`;
   in the JIT, `Int.MIN / -1` and a zero divisor give the failure value and an
@@ -509,13 +519,13 @@ intrinsics' removal of the export. All are in the uncommitted working tree.
   (`reuse_hit`); at count 2 it copies and the original is unchanged.
 - Match: the fallthrough block is a trap with no call (§7.4, in source).
 - §7.5's row (in source).
-- **Owed:** no compile declares `runtime/panic`. Compile, through the
-  production entry and in both module modes, a body that reaches every
-  former raise site: a match, a static `div-i64` call, and a `vec-get` and a
-  `vec-set` with their guards. Then read every function declaration in the
-  finished module and assert that none is named `runtime/panic`.
-  *Detection proof:* declare `runtime/panic` as an import in the same module
-  before the read, and the assertion fails naming it.
+- No compile declares `runtime/panic`
+  (`crates/cranelisp-backend/src/intrinsic_call/tests.rs`, `no_compile_declares_runtime_panic`): a body that
+  reaches every former raise site (a match, a static `div-i64` call, and a
+  guarded `vec-get` and `vec-set`) compiles through the production entry in
+  both module modes, and no function declaration in either module is named
+  `runtime/panic`. *Detection proof:* the `_neg` twin declares
+  `runtime/panic` as an import before the read, and the check fails naming it.
 
 The end-to-end cells are `qa`'s
 ([S126 evidence delta](../../tests/plan/s126-evidence-delta.md)).
@@ -538,7 +548,7 @@ safety register row R23, [§4](../arch/safety-invariants.md#4-the-foundational-i
 It is separate from the exhaustion diagnostic: row SD-1 neither needs nor
 reads it.
 
-**Status: in source, uncommitted (S126 Phase 5 Wave 1, 2026-12-01).**
+**Status: in source (`d9f9515a`).**
 `cache/object.rs::build_isa` sets the three flags below, and
 `cache/object/stack_probe_tests.rs` carries the module rows and the planted
 detection proof. The flags are named explicitly because Cranelift 0.116.1
@@ -616,22 +626,12 @@ entirely inside it.
 - The bound is structural: it follows from the probe-count rule above, and
   no benchmark gates it.
 
-**Cache.** One `CACHE_SCHEMA_VERSION` bump in this change-set
-([module caching](module-caching.md) §14.2, a safety property of every
-frame). Without a bump, an unprobed cached object could restore under the
+**Cache.** The probe setting is a property of every frame, so a change to it
+steps `CACHE_SCHEMA_VERSION` ([module caching](module-caching.md) §14.2).
+Without the step, an unprobed cached object could restore under the
 empty-fingerprint residual of [module caching](module-caching.md) §12.
 
-**Sequencing.** This is its own change-set. It carries, together, the
-setting in `build_isa`, the bump, R23's detection proof (the module rows
-below), and the bounded-contexts §3 invariant, whose text `arch` applies.
-None of these lands without the others. It has no code dependency on the
-B18 cascade, RP-1 or PN-1 (§9), and every evidence run after it, including
-row SD-1's T-STACK cells, measures the shipping frame shape. Its bump is its
-own unless the change-set lands together with another backend change-set
-(§9, Cache).
-
-**Module rows `dev` writes.** The positive rows are seen to fail against the
-current `build_isa` first:
+**Module rows** (`cache/object/stack_probe_tests.rs`):
 
 - `build_isa(false)` and `build_isa(true)` each report `enable_probestack`
   true, `probestack_strategy` inline and `probestack_size_log2` 12.
@@ -686,7 +686,7 @@ also appears is row SD-1's cell, not this one.
 |---|---|---|
 | Uniform reference counting | `uniform-counting.md` | **Built (S123 W2); W2 evidence adequate.** Reading U′: every binder owns, last-use move and in-place update at count 1 are the only retained rules, one ownership plan per body. The backend's one counting design. |
 | S122 delivery record | `s122-closure.md` | Retired: anchors only, each pointing at its rule's current home; the record is in Git history. |
-| Compilation entry shape | `compile-to-module.md` | The one entry's contract and phase order, constructor codegen, GOT emission, finalisation and publication, and its error contract. §8 and §11, per-function artefacts and the slot-checked disassembly (row PF-1): built in the uncommitted Phase 5 working tree. §18, intrinsic calls (one catalog-driven declaration per entry, values converted at the call, the Vec scalar and counted entries, the poll leaf as an address; row B18): S126 design, in the uncommitted Phase 5 working tree. |
+| Compilation entry shape | `compile-to-module.md` | The one entry's contract and phase order, constructor codegen, GOT emission, finalisation and publication, and its error contract. §8 and §11, per-function artefacts and the slot-checked disassembly (row PF-1). §18, intrinsic calls (one catalog-driven declaration per entry, values converted at the call, the Vec scalar and counted entries, the poll leaf as an address; row B18). Both in source (`d9f9515a`). |
 | JIT/object convergence | `jit-object-convergence.md` | The convergence invariant, what may differ at the fixup boundary, and the falsifier that has no executing guard. §3: the JIT compiles every call far (built, row B13, `790f4c9a`). |
 | Per-module GOT | `per-module-got.md` | The two-GOT model as emitted, and why it is shaped that way. |
 | Module caching | `module-caching.md` | Cache keys, serialisation, invalidation, the load path. |
@@ -694,66 +694,16 @@ also appears is row SD-1's cell, not this one.
 | RC discipline | `ring2-rc.md` | The calling convention as emitted, extern consumption, the IO extern's balance and the RC emission primitives. |
 | Ownership codegen | `ownership-codegen.md` | The mechanisms that read ownership facts without deciding a count, and each one's disposition under Principle 27 (§0): confined atomicity retired at S123 W4, stack placement at S124 B1, value flattening at S124 B5 and the spark density axis at S124 B9. The borrowed-sibling carrier left at S124 B8 (§9). Also the reuse counters, the redefinition slots and the supporting contracts. |
 | Transitive drop glue | `transitive-drop-glue.md` | One named drop function per concrete owning type; declaration-first construction; no depth cutoff, no shallow fallback. |
+| Platform releases | `platform-releases.md` | **Built in S128** (row HR-1). The release unit: canonical glue for each owning entry of a platform's schema, keyed by the schema's own key text, compiled at the settle before execution and at link and never cached; why successive units for one platform do not collide; why `CACHE_SCHEMA_VERSION` does not step. |
 | Non-concrete release | `non-concrete-release-contract.md` | Category before operation, no fabricated concreteness, the IO node's release, and the S124 structural close: the census with its frame record, the constructor field channel, concrete binder types and the narrowings B4 left (B4′), all built (§7.3–§7.4, landed order §7.7). The lifecycle disposition and refusal frame stay open. |
 | Binder identity | `binding-scope.md` | A binder is its slot, never its name. Delivered. |
 | Binding-indirection consume | `binding-indirection-consume.md` | Retired (S123 W2); a stub kept for cited section numbers until those citations move. |
 | S115 carrier and RC record | `s115-carrier-and-rc-sweep.md` | Retained S115 carrier-attribution and RC-leak evidence, the auto-curry emission totality table and the R4 mangle-family census. |
 | Failed-member attribution | `s117-failed-member-attribution.md` | Retired: anchors only; the contract is `compile-to-module.md` §15. |
-| IO trampoline / scheduling | `io-trampoline.md`, `io-scheduling.md` | The IO node and effect machinery, including `pure` codegen and `IO` as an ABI layout in the platform schema (`io-trampoline.md` §2.1, §1.5). |
+| IO trampoline / scheduling | `io-trampoline.md`, `io-scheduling.md` | The IO node family and its codegen: `bind` and `pure`, the poll, launch and select nodes, the platform stamp and `IO` as an ABI layout in the platform schema; the `Par` node and the bind-chain parallelism. |
 | Lenient evaluation | `lenient-eval.md` | Spark admission (M-static default), the create-gate budget and depth decline, the IVar runtime contract, emission and IVar disposal; the S124 trace-extent decline (§2.3). Open depth/contention work is in `design/arch/backlog/performance.md`. |
-| Trace codegen | `trace-codegen.md` | The backend's interior decisions for `(trace …)`: the traced set fixed by slot claims over the modules a form covers, carried per target (§1), an instance frame's name (§1.4), the trace extent (§2), constructor field types by declared parameter (§3) and the root's result (§4), all built; the S126 sequence of rows B18, TR-2, TR-1 and TR-3 (§5), with its cache-hit loader change (§5.1.1), in the uncommitted Phase 5 working tree. |
+| Trace codegen | `trace-codegen.md` | The backend's interior decisions for `(trace …)`: the traced set fixed by slot claims over the modules a form covers, carried per target (§1), an instance frame's name (§1.4), the trace extent (§2), constructor field types by declared parameter (§3) and the root's result (§4), all built; rows B18, TR-2, TR-1 and TR-3 (§5), with the cache-hit loader change (§5.1.1), in source (`d9f9515a`). |
 | IO trace contract | `archive/io-trampoline-trace.md` | The IO event taxonomy and its off-path performance bound — a live contract despite its location. |
-
-## 9. S126 open work and its order
-
-Designed in S126 Phase 3. Every row is in the uncommitted Phase 5 working
-tree (read 2026-12-02). A row leaves when its change is committed. The cascades and their order are `arch`'s
-(the S126 architecture review §7, and the rows' build orders in
-[interfaces](../arch/interfaces.md#approved-changes-not-yet-in-source-s124)).
-
-| Item | Authority | Design | Waits on |
-|---|---|---|---|
-| Inline stack probes at 4 KiB, set in `build_isa`; lands first | Row SP-1; register row R23 | §7.9 | nothing |
-| Catalog-driven declarations, register classes at the call, Vec scalar and counted entries, the spark gate's truth value, the poll leaf as an address | Row B18 parts 1, 3, 4 | [compile-to-module](compile-to-module.md) §18 | `dev`(intrinsics)'s step of the B18 cascade |
-| The trace form's begin, typed trace entries, the `Io` marker | Rows B18 part 2, TR-2, TR-1 | [trace codegen](trace-codegen.md) §5 | the same cascade; one bump with the row above |
-| Division through its slot; robust `vec-get` and `vec-set` | Row RP-1; S126-Q1, Q2 | §7.1–§7.2 | `vec-set`: §7.3's measurement |
-| The match fallthrough trap, the operator map and the `raise` module removed | Row PN-1; S126-Q5; review risk 3 | §7.4–§7.6 | §7.8's owed module row |
-
-**Cache.** `CACHE_SCHEMA_VERSION` is 41 in the working tree (read 2026-12-02;
-read the constant, not this line). Each S126 backend change-set above bumps it
-once; two share a bump only when they land together (architecture review risk
-7).
-
-**Notes for `dev` from the S126 reading of source.**
-
-- `compiler/trace_codegen.rs`: the wrapper's doc comment (around
-  `compile_trace_wrapper_fn`) is attached to `emit_ro_data`, and it says the
-  original pointer is an `iconst`; it is loaded from the originals buffer.
-  The module comment's §"Nested-trace guard" describes the guard row TR-2
-  removes. `compile_trace`'s `_modules` parameter is unread. All three go with
-  [trace codegen](trace-codegen.md) §5.
-- The design does not restate S124's landed record; it is in Git history at
-  the S125 close (`cfb2eae1`).
-
-### 9.1 Heap layouts are intrinsics'
-
-Built at `e83adaf0` (S124 rows R10-9 and R10-10). The owner and the rule "one
-defining module per layout" are
-[heap layout owners](../intrinsics/heap-layout.md) §1–§2.
-
-- The backend defines no ADT, closure or Vec layout. Its readers name
-  `cranelisp_intrinsics::alloc::{HeapAdt, HeapClosure}` and
-  `vec_runtime::{LEN_OFFSET, CAP_OFFSET, DATA_PTR_OFFSET}`.
-- The Vec offsets are `usize`. `heap.rs` converts each once, in a constant
-  context, to the `i32` codegen offset that `compiler/vec_codegen.rs` reads.
-- Constants composed from these layouts keep their compositions and pins and
-  read the intrinsics items, for example `compiler/apply.rs`'s
-  `PURE_GLUE_ABS_OFFSET` ([release contract](non-concrete-release-contract.md)
-  §5.5). The IVar count offset reads `HeapHeader::RC_OFFSET`.
-- No layout value changed, so emission was byte-identical.
-- **Residual.** A literal offset against an ADT, closure or Vec base evades a
-  census of named constants. The falsifier is intrinsics'
-  ([heap layout owners](../intrinsics/heap-layout.md) §4).
 
 ## 10. Cross-references
 

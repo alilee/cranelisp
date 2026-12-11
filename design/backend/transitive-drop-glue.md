@@ -129,8 +129,16 @@ call, never another body.
 
 Forbidden alternatives: a GOT slot for glue (it is neither language-callable nor
 redefinable), arbitrary public JIT-symbol lookup, a persisted address or
-artefact map, a second compile entry, JIT-only helpers, a type-erased generic
-releaser, or a heap-header or C-ABI change.
+artefact map, a second path that emits a glue body outside this registry,
+JIT-only helpers, a type-erased generic releaser, or a heap-header or C-ABI
+change.
+
+**A second root set: a platform's schema.** The release unit of
+[platform releases](platform-releases.md) §3 requests glue for a platform's
+schema entries from this registry, in its own module, and shares
+`compile_to_module`'s fence, finalisation and projection. It is the same body
+under the same identity; intrinsics enters it at a restored count of one. A
+change to this section's call contract returns to that design.
 
 ### 3.4 Settled seam decisions
 

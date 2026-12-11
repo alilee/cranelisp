@@ -983,8 +983,9 @@ In addition to [transitive-drop-glue.md](transitive-drop-glue.md) §11:
     process's standard streams.
 15. **A borrowing position, or an RC action selected by a declared `Mode` or
     `ParamFlow`** ([uniform counting](uniform-counting.md) §1).
-16. **A golden re-baseline outside the change-sets that declare one**
-    ([backend](backend.md) §9), or one taken without scoped attribution.
+16. **A golden re-baseline outside the change-set that changes emission**
+    ([ownership codegen](ownership-codegen.md) §13.1), or one taken without
+    scoped attribution.
 17. **After §7.4 step 2: an optional or `Type`-typed binder record or RC entry
     point**, a parameter type read off an occurrence, or any field-type read
     for classification, release or glue that does not go through the step 1

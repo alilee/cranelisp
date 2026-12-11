@@ -81,7 +81,7 @@ the program can match. There is no other way for a leaf to say "this failed".
 
 - **`Poll` has two outcomes, `Ready` and `Pending`.** Unlike the blocking path,
   whose DLL-local catch turns a panic into an `EffectOutcome` fault for the
-  dispatch guard (`platform.md` §4.2, §5 invariant 10), the poll path carries no
+  dispatch guard (`platform.md` §4.2, §5 *Attributed faults*), the poll path carries no
   fault value, and the host does not wrap the call in the trap guard
   ([the trap guard](../intrinsics/process-lifecycle.md#18-the-trap-guard-one-disposition-armed-per-thread)
   wraps the effect thunk only).
@@ -242,7 +242,7 @@ blocking and poll:
 The handle types are ordinary `.cl` ADTs in `exemplar/web.cl`
 (`(deftype Connection [:primitives/Int fd])`), not platform declarations. The
 manifest signatures are fully qualified, as every manifest signature must be
-(`platform.md` §5, invariant 8). Per-effect truth — the descriptors, the
+(`platform.md` §5, *Concrete signatures*). Per-effect truth — the descriptors, the
 parameter names and the leaf bodies — is the platform crate's own source and its
 crate-root rustdoc.
 

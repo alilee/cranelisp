@@ -16,6 +16,13 @@ invariants and predictably decay.
 `poll-leaf-authoring.md` (the poll-shape contract), `adt-marker-binding.md` (the
 marker mechanism decision).
 
+**Status: built at ABI 13.** The user approved rows TB-1, HR-1 and VA-1 as one
+ABI step, 12 → 13, on 2026-12-11, and the S128 change-sets build them: an ADT
+word is read as a tag or a block (§4.5), a last ADT reference is released
+through the host (§4.6), and both loaders compare the stamp before the entry
+is called (§4.3, §4.7). The source matches this document except for one
+narrowing, recorded where it applies (§6.1, 2026-12-11).
+
 ---
 
 ## 1. Bounded context
@@ -28,23 +35,28 @@ no thread, runs no state machine, and makes no scheduling decision.
 
 - **ABI value wrappers** — the `CLType` trait and `CLInt`/`CLBool`/`CLFloat`/
   `CLString`, `CLIO<T>`, `CLOwned<T>`, the `CLHeap` trait.
-- **ADT marshalling** — `CLAdt<T>`, the `CLAdtType` marker trait,
+- **ADT marshalling** — `CLAdt<T>` and its tag-or-block view
+  (`CLAdtView<T>`, `CLAdtBlock<T>`), the `CLAdtType` marker trait,
   `CLTypeWitness`/`ExpectedFieldType`, and name-keyed field access over the
   embedded schema.
 - **C-ABI contract types** — `PlatformManifest`, `PlatformFn`, `HostCallbacks`,
-  `EffectOutcome`, all `#[repr(C)]`.
+  `EffectOutcome`, all `#[repr(C)]`, and `PlatformManifestEntry`, the one
+  statement of the entry point's type.
 - **Host-reactor C-ABI** — `HostCtx`, `Waker`, `WakerVTable`, `PollFn`, plus the
   `cranelisp_types` re-exports they need. Core and ungated.
 - **Layout constants** — `ABI_VERSION`, the `IO_TAG_*` family, `HEAP_HEADER_SIZE`,
   `STRING_HEADER_BYTES`, and the payload offsets in §4.
-- **The DLL-author macro** — `declare_platform!`, the single three-exports
-  emitter, plus the const scanners it depends on.
+- **The DLL-author macro** — `declare_platform!`, the single writer of a
+  platform's exports (its ABI stamp, GOT, manifest entry and, with a schema, its
+  layout hash; §4.7), plus the const scanners it depends on.
 - **The schema parser** — a small S-expression reader over the compiler-generated
   `/platform-schema` artifact, total and frontend-independent (Principle 3).
 - **Leaf-author ergonomics** — the `poll_support` scaffolds.
-- **Per-DLL globals set at DLL load** — one slot per host allocator entry
-  (`GLOBAL_ALLOC`, `GLOBAL_ALLOC_WITH_TAG` and the free slot of §4.6) and the
-  schema `OnceLock` (`GLOBAL_SCHEMA`), bounded by invariant 6 below.
+- **Per-DLL globals set at DLL load** — one slot per host heap entry
+  (`GLOBAL_ALLOC`, `GLOBAL_ALLOC_WITH_TAG` and the free and release slots of
+  §4.6) and the schema `OnceLock` (`GLOBAL_SCHEMA`), bounded by the no-unload
+  invariant ([bounded contexts §5](../arch/bounded-contexts.md#5-platform-cratescranelisp-platform)
+  invariant 6).
 
 **Does not own**
 
@@ -73,17 +85,18 @@ exception.
 The facade *is* the source rustdoc — the standalone facade document retired at
 S71, the third instance of that pattern. The shape:
 
-- **Marshalling layer.** `CLType` is sealed by convention: the four primitive
-  wrappers and `CLAdt<T>` implement it, and **`CLIO<T>` deliberately does not**.
-  That exclusion is load-bearing, not an oversight — it is what makes a nested
-  `pure(pure(…))` unconstructable through the facade, so every DLL-minted IO node
-  reaches the host as a platform call's return value (§4.1). `CLHeap: CLType +
+- **Marshalling layer.** The four primitive wrappers and `CLAdt<T>` implement
+  `CLType`; `CLIO<T>` does not. What that exclusion guarantees, and what it does
+  not, is stated once, in the `CLType` and `CLIO` rustdoc. `CLHeap: CLType +
   Copy` marks the RC-participating subset: `CLString` and `CLAdt<T>`.
+- **The ADT view.** A `CLAdt<T>` word is a tag or a block's base, and
+  `view()` says which; only the block offers field reads (§4.5).
 - **Ownership vocabulary.** `CLHeap::own(&self)` increments (a borrowed read
   becomes an owned reference); `CLHeap::into_owned_consuming(self)` does not (a
   transferred reference becomes the `CLOwned`'s). `CLOwned<T>` decrements on
-  drop. There is deliberately no `into_inner`: an owned reference leaves only by
-  being dropped or by being handed on as a value.
+  drop. `CLOwned::into_raw(self)` is the inverse of `into_owned_consuming`: it
+  gives up the wrapper without releasing, so the returned word carries the
+  reference, as a value handed back to the program must.
 - **Manifest layer.** `PlatformManifest` + `PlatformFn` + `HostCallbacks` +
   `EffectOutcome`, layout-stable contracts governed by `ABI_VERSION`.
   `manifest_to_descriptors` is the host-side conversion into the owned,
@@ -121,8 +134,9 @@ exposes.
 
 Unsafe work is concentrated at the ABI and heap-wrapper seams and carries
 explicit safety contracts. There is no internal cadence and no second path for
-anything: one manifest type, one macro, one GOT export, one loader path, one
-schema parser, one host-callback builder.
+anything: one manifest type, one entry type, one macro, one GOT export, one
+schema parser, one host-callback builder, one host function through which both
+loaders enter a platform (§4.3), and one decrement (§4.6).
 
 ---
 
@@ -136,11 +150,11 @@ Per spec §10.10.1 every value crosses the boundary as a single `i64`.
 | `Bool` | 0 / 1 | `CLBool` |
 | `Float` | `f64::to_ne_bytes` reinterpreted | `CLFloat` |
 | `String` | base pointer to a heap allocation | `CLString` |
-| ADT | base pointer to a tagged heap allocation | `CLAdt<T>` |
+| ADT | a tag, for a field-less variant; otherwise the base pointer of a tagged heap block (§4.5) | `CLAdt<T>` |
 | `IO a` | base pointer to a heap IO node | `CLIO<T>` |
 
 `Fn a b` has no row and will not gain one: there is **no closure-callback
-capability across this boundary** (§5, invariant 3).
+capability across this boundary** (bounded contexts §5 invariant 3).
 
 ### 4.1 IO node layout
 
@@ -166,7 +180,7 @@ constant. The payload stays at field 0.
 **Two writers, both before publication — the write authority at this seam.** A
 DLL cannot supply a real glue address: those are host-process, per-concrete-type
 values, and `HostCallbacks` has no channel to fetch one and will not gain one
-(§5, invariant 3). The authority is therefore split:
+(bounded contexts §5 invariant 3). The authority is therefore split:
 
 | Stage | Who | What |
 |---|---|---|
@@ -237,10 +251,11 @@ its destructor — reached through the trait object's drop entry — is
 monomorphised into the DLL and caught by the DLL's own runtime; unwinding drop
 glue still drops the remaining captures. The caught payload is leaked rather
 than dropped, so a payload whose own destructor panics cannot escape either;
-that leak is bounded like the fault-cause bytes (§5 invariant 6). Nothing is
-reported to the host: the effect's result has already been delivered, there is
-no outcome channel at discharge, and `HostCallbacks` carries the allocator's
-entries and will not gain one (§5 invariant 3). The DLL's panic hook has already printed the message. What the
+that leak is bounded like the fault-cause bytes (bounded contexts §5 invariant
+6). Nothing is reported to the host: the effect's result has already been
+delivered, there is no outcome channel at discharge, and `HostCallbacks` carries
+the heap's entries and will not gain a reporting one (bounded contexts §5
+invariant 3). The DLL's panic hook has already printed the message. What the
 panicking destructor failed to release stays leaked.
 
 *Grade: asserted, with a named falsifier — not structural.* Building the holder
@@ -296,24 +311,56 @@ rustdoc states:
 
 So `Pure` and `Effect` are governed — `CLIO::*` builds them inside the DLL — and
 `EffectPoll`/`Launch`/`Select` are not, because they are host-built and
-host-interpreted and never cross the boundary. Adding those three tags was
-correctly no bump; widening `Pure` is one, and so is changing what `Effect`'s
-thunk word denotes (a repeatable borrowed thunk, ABI 11), because the layout
-does not move but the pointer's contract does. Appending `free` to
-`HostCallbacks` is one too (ABI 12, §4.6): the struct is a layout contract, and
-a v11 DLL reads a two-field table.
+host-interpreted and never cross the boundary. A change to what a word denotes
+is governed even when no offset moves, as the repeatable `Effect` thunk was. So
+is any constant a platform compiles in that fixes a shared layout or the meaning
+of a crossing word: for example `GOT_TABLE_SIZE`, which sizes the exported table
+the host wraps in place, and `NULLARY_TAG_THRESHOLD`, which the ADT view reads
+(§4.5). The enumerated bump rules and the per-version history are the
+`ABI_VERSION` rustdoc's alone.
 
-Mismatch is an unconditional load failure surfaced as
-`PlatformError::AbiVersionMismatch` — the host refuses to call anything in an
-ABI-mismatched DLL. The refusal is a safety property, not bookkeeping: a
-stale-layout node read by a current host can produce a garbage word that the
-teardown walker would call as a function pointer.
+**The stamp is read before anything is exchanged** (row VA-1). Each platform
+exports the `ABI_VERSION` it was built with as data (§4.7). A loader reads those
+four bytes first and refuses a platform whose stamp is absent or different;
+only on a match does the host build its callbacks and call the entry. Both
+loaders, the compiler's and the linked executable's start, do this through one
+host function, intrinsics' `load_platform_manifest`, so neither can call the
+entry first: the check and the call are one function. The manifest carries no
+copy of the version, because it does not exist until the version is settled.
 
-`platforms/shapes-badabi` is the standing refusal fixture. It hand-rolls its
-manifest so it can bake a stale version, and by convention that version is the
-one immediately preceding the current — a literal, never computed from the
-const, since computing it would make the fixture track the host and stop being a
-mismatch. **Re-pointing it is a standing obligation of every bump.**
+The refusal is a safety property, not bookkeeping. A mismatched platform's
+entry would read a `HostCallbacks` of another length and write a
+`PlatformManifest` of another size into the host's storage, and a stale-layout
+node read by a current host can produce a garbage word that the teardown walker
+would call as a function pointer. A refused platform contributes nothing. A
+different stamp is `PlatformError::AbiVersionMismatch`; an absent one is a load
+failure whose guidance is to rebuild, which is how every platform built at ABI 12
+or earlier is refused. There is one ABI and no accepted range
+([platform interface §6.8.0](../arch/platform-interface.md#680-one-platform-abi)).
+
+**What the stamp does not cover.** Opening a dynamic library runs its
+initialisers before any symbol is read. The stamp aligns layouts between
+cooperating builds; it is not a defence against a hostile library.
+
+**The refusal fixture.** One dependency-free fixture stands for refusal, in two
+platforms under `platforms/abi-refusal/`
+([evidence delta §6.1](../../tests/plan/s128-evidence-delta.md#61-fixtures)).
+Neither depends on this crate or declares a manifest type; each exports its
+entry symbol, whose body writes a sentinel and exits, so a test shows the entry
+was never called. A third platform beside them, the compatible control, is an
+ordinary `declare_platform!` platform of the same name.
+
+- *The newer-stamp platform* also exports the stamp symbol holding the literal
+  999. The literal is above any version the project will reach and is never
+  computed from `ABI_VERSION`, since computing it would make the fixture track
+  the host and stop being a mismatch. No bump re-points it, so a bump carries no
+  fixture obligation.
+- *The unstamped platform* exports no stamp. It stands for every platform built
+  at ABI 12 or earlier.
+
+Packaging, names and the cells are `test`'s and `qa`'s; this crate fixes only
+that the fixture shares nothing with it, so no change here can make it compile
+or load differently.
 
 ### 4.4 Post-call stamps are tag-licensed
 
@@ -324,26 +371,104 @@ at base+32 (valid at ABI ≥ 10 only), and any other tag takes no write at all.
 
 The Pure arm is what closes the DLL's inability to name a glue address. The
 backend knows the payload's concrete type from the platform entry's
-`(Fn […] (IO T))` scheme — which invariant 8 guarantees is concrete — and adopts
+`(Fn […] (IO T))` scheme — concrete by §5, *Concrete signatures* — and adopts
 the node at the crossing with the same canonical `drop<T>` every release site
 calls. No second release identity is minted, and no DLL-minted `Pure` escapes the
-seam, because `CLIO<T>` is not a `CLType` and therefore cannot be another node's
-payload (§2).
+seam inside another node, because none of the crate's typed constructors accepts
+an IO node as a payload (the `CLType` rustdoc states what that does and does not
+guarantee).
 
-Before S121 the fn-name stamp was selected by the call target's *kind* and stored
-at base+40 unconditionally — an out-of-bounds heap write for any `Pure`-returning
-platform fn, latent only because no shipped platform returns one. The rule of
-record is `arch`'s (`design/arch/total-concreteness.md` §3.4, "the platform-return
+A stamp selected by the call target's *kind* would store the fn-name at base+40
+in a `Pure` node, out of bounds; selection by tag is what rules that out. The
+rule of record is `arch`'s (`design/arch/total-concreteness.md` §3.4, "the platform-return
 seam"; register row R19 in `design/arch/safety-invariants.md` §4). This crate owns
 the layout, the constant, the compile-time pin that fixes `HEAP_HEADER_SIZE +
 IO_PURE_GLUE_OFFSET` at absolute byte 32, and the version gate that makes the
 Pure arm's offset true — and owns no part of the emission. The backend owns its
 independent absolute-offset pin and the tag-dispatched emission.
 
-### 4.5 Tagged ADT heap layout
+### 4.5 ADT words: a tag or a block
 
-The one heap shape a DLL *asks the host to build* rather than building itself.
-`CLAdt::<T>::construct` calls the `alloc_with_tag` host callback, which allocates
+An ADT value crosses as one word, and the word is one of two things
+([spec §12.1.4](../../spec/12-runtime.md#1214-algebraic-data-types)): a
+field-less variant is a bare tag, and a variant with fields is the base of a
+tagged heap block. The word says which. A word below
+`cranelisp_types::NULLARY_TAG_THRESHOLD` is a tag. Emitted code, the generated
+release and intrinsics' count entries all decide by that constant, and the
+wrapper reads the same constant from `cranelisp-types` and never restates it
+([Principle 07](../arch/principles/07-single-source-of-truth.md)).
+
+**The view compares unsigned.** It treats the word as a `u64` and asks whether
+it is below the threshold, as emitted code's one guard does (`icmp ult` in
+`crates/cranelisp-backend/src/heap.rs`). Intrinsics' count entries compare
+signed (`crates/cranelisp-intrinsics/src/drop.rs`). The two forms differ only on
+a negative word, which no program holds: a tag is small and non-negative, and a
+block's base is a user-space address. The view takes the unsigned form because
+a word it calls a tag then always fits `Tag(u32)` exactly, so the conversion
+cannot truncate and needs no second check, whereas a signed test would class
+every negative word as a tag and leave the narrowing to be guarded separately
+([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
+Aligning intrinsics' form is not this crate's; the difference is noted for
+`design`(intrinsics).
+
+**The wrapper's type carries both cases** (row TB-1). `CLAdt<T>` holds the word,
+and `view()` is the one place the comparison is made. It answers
+`CLAdtView::Tag(tag)` or `CLAdtView::Block(block)`. A `CLAdtBlock<T>` exists only
+inside that answer: its fields are private, it has no public constructor, and it
+is not a `CLType`, so it cannot cross as a value or be read as a field. The field
+readers live on the block alone, so a field read on a tag has no receiver and
+does not compile
+([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
+What works on either case stays on `CLAdt<T>`:
+
+| Operation | On a tag | On a block |
+|---|---|---|
+| `read_tag` | the word itself | the `u32` at payload+0 |
+| `inc_rc` / `dec_rc` | nothing: a tag is not counted | the count at base+8; the last decrement releases (§4.6) |
+| `construct(tag, fields)` | no fields: returns the tag, never calls the host | fields: one `alloc_with_tag` call, below |
+| `from_raw` | takes the word | takes the word |
+
+`construct` with no fields refuses a tag at or above the threshold, with a panic
+naming the tag and the type. Such a word would read back as a block's base, and
+every count operation on it would write through a wild address. The check costs
+one comparison on a path that otherwise does no work.
+
+The check guards only what an author builds. The premise that every field-less
+variant's word is below the threshold is falsified: a type with a parameter
+numbers its constructors with no bound, so a field-less constructor at position
+1,024 or later is emitted as a word at or above the threshold, and a match or
+release in emitted code reads it as a block's base
+([safety register R25](../arch/safety-invariants.md), measured in
+[S128 evidence delta §18](../../tests/plan/s128-evidence-delta.md)). Such a word
+can reach a platform from the host as an argument or a field. `view()` would
+then answer `Block` and its readers and count operations would dereference the
+word; this follows from the comparison above and has not been probed. What holds
+is narrower: a type without a parameter stays below the threshold because its
+module's slot table is no larger than the threshold, and the field-less tags a
+platform builds are refused at the threshold by `construct`. The bound itself is
+open with the user, and until it lands R25 carries no grade, so this design
+claims none for it.
+
+`own_field` hands back a `CLOwned` of a field that may itself be a tag; its
+increment and decrement then do nothing, which is why the count operations
+belong to `CLAdt<T>` and consult the view rather than the block.
+
+A product's author still writes the tag arm of the view, which is unreachable for
+a type with no field-less variant. Removing it is the marker extension in §8.
+
+- *Rejected: a threshold test inside the existing methods.* It stops the crash
+  but leaves a field read on a tag as a runtime refusal
+  ([platform interface §5.6](../arch/platform-interface.md#56-the-calling-convention-and-the-value-encodings)).
+  A helper that returns the block or panics is the same refusal under another
+  name.
+- *Rejected: the host converts at the crossing.* It gives a value a second
+  representation and cannot reach a field-less variant held in a field of the
+  value that crosses
+  ([platform interface §5.6](../arch/platform-interface.md#56-the-calling-convention-and-the-value-encodings)).
+
+**The block.** A block is the one heap shape a DLL *asks the host to build*
+rather than building itself. `CLAdt::<T>::construct` with fields calls the
+`alloc_with_tag` host callback, which allocates
 `HEAP_HEADER_SIZE + 8 + 8 × field_count` bytes, writes the header, writes the
 variant tag as a `u32` at payload+0 (four bytes of pad follow, so fields stay
 8-byte aligned), writes the `i64` fields from payload+8 upward, and returns the
@@ -360,8 +485,8 @@ Two properties are load-bearing, and both are asymmetries an author trips over:
 - **`alloc_with_tag` returns the base; `alloc` returns the payload.** Every
   scalar, string and IO constructor subtracts the header size from what `alloc`
   hands back; `CLAdt::construct` passes `alloc_with_tag`'s result straight
-  through. All heap `CL*` wrappers store base pointers, and `read_tag` /
-  `read_field` add `HEAP_HEADER_SIZE` to reach the payload.
+  through. Every heap `CL*` wrapper stores a base pointer, and a block's
+  readers add `HEAP_HEADER_SIZE` to reach the payload.
 - **The tag is four bytes, the fields eight.** A field index is not a payload
   offset; the pad word is what keeps field 0 at payload+8.
 
@@ -372,142 +497,249 @@ alloc_with_tag` rustdoc, which is this layout's canonical statement.
 
 ### 4.6 Release through the host
 
-The crate's side of row HF-1, approved by the user on 2026-12-05 and built at
-ABI 12. It closes defect 1018, in which `CLHeap::dec_rc`
-deallocated with Rust's allocator and so bypassed the host's ledger. The
-contract, with each side's obligations, is [platform interface §6.6](../arch/platform-interface.md#66-host-callbacks-and-retired-surface);
-the change is [row HF-1](../arch/interfaces.md#the-host-free-callback-row-hf-1).
-This section is how the crate meets its side.
-
 **The crate counts; the host releases.** Every wrapper release reaches one
-method, `CLHeap::dec_rc`: `CLOwned`'s drop, whichever of `own` or
-`into_owned_consuming` made it, including a capture dropped when the host
-discharges an `Effect` thunk. `dec_rc` keeps its `SeqCst` decrement. When the
-decrement takes the count from 1 to 0 it reads the free slot and calls it once
-with the base the wrapper holds, and touches the block no further. The host
-reads the block's size from its header, so the crate no longer does. At any
-other count it does nothing more. The trait method's signature does not change,
-so no wrapper and no platform author's source changes.
+decrement: `CLOwned`'s drop, whichever of `own` or `into_owned_consuming` made
+it, including a capture dropped when the host discharges an `Effect` thunk. The
+decrement is `SeqCst`, as emitted code's is. When it takes a count from 1 to 0
+the wrapper hands the block to the host once and touches it no further. Where it
+hands it depends on what the block can refer to:
 
-**The slot.** `free` is the third allocator entry and takes the shape the other
-two have: `HostContext::init` copies it from the callbacks into a per-DLL
-`AtomicPtr` slot, `SeqCst`, beside the two allocation slots, and `dec_rc` reads
-that slot. No other code in the crate releases a cranelisp heap block, so the
-crate holds one release path and the host one free.
+| Wrapper | The last reference goes to | Because |
+|---|---|---|
+| `CLString` | `free(base)` | a string refers to nothing, so one block is the whole value (row HF-1, ABI 12) |
+| `CLAdt<T>`, a block | `release(base, T::TYPE_NAME)` | a block can hold strings and other values; the host's generated release for that concrete type releases them and frees the block (row HR-1, ABI 13) |
+| `CLAdt<T>`, a tag | nowhere | a tag is not counted (§4.5) |
 
-**Before a host is installed** the slot is null and reads as a crate-private
-fallback that panics, naming the uninitialized host and the remedy, as
-`null_alloc_with_tag` does. The fallback is `extern "C"`, so the panic ends the
-process rather than unwinding through a drop. Production cannot reach it: a
-DLL's manifest entry point runs `init` before the host calls anything, and no
-cranelisp heap block exists in a DLL before a host does. Only a unit test that
-drops a last reference without wiring a host reaches it, and the abort names
-the omission.
+`CLAdt<T>` overrides `CLHeap`'s default count methods; the default remains
+`free`'s. One crate-private decrement serves both and reports whether it took
+the count to zero, so the count's offset, its ordering and the 1→0 test are
+written once and the two wrappers differ only in where the last reference goes.
+The defaults read the word through `CLType::to_raw`, since `CLHeap::raw_ptr`
+goes (row TB-1).
+
+**The contract of `release` is the boundary's.** The caller's precondition, the
+host's obligations and the ending on an unknown key are
+[platform interface §6.6](../arch/platform-interface.md#66-host-callbacks-and-retired-surface)
+and the row. The crate's side is narrow: it passes the key its marker names,
+which is the schema key its field reads already use, and it never walks the
+schema or frees a block that can refer to others.
+
+- *Rejected: the platform walks its schema to release a block's fields.* It is a
+  second releaser beside the host's generated one, and it would need the
+  host's per-type knowledge of which fields are counted.
+- *Rejected: the author releases the fields.* Every platform would repeat it by
+  hand, and a missed field is a silent leak.
+- *Rejected: `release` falls back to `free` when it cannot be served.* That was
+  the ABI 12 behaviour, which leaked what a block refers to.
+
+**The key must be the schema's key, exactly.** The host maps the key text it
+regenerates from its own tables, so a marker's `TYPE_NAME` that is not a key of
+the platform's schema ends the process at the value's last release, with a
+report naming the key. A macro-written marker cannot reach that ending: `adts:`
+checks its key against the embedded artifact at build time, and the layout hash
+binds the artifact to the host's tables. A hand-written marker can be wrong in
+two ways:
+
+- *A misspelled key.* Field reads already refuse it with a type-key miss. A
+  marker used only for construction is refused at its last release.
+- *A head-only key on an applied field type,* such as a marker for
+  `core/Option` used to own a field declared `(core/Option shapes/Rectangle)`.
+  The field witness compares the whole type (§6.1), so `own_field` refuses the
+  marker where the mistake is made, before a release could end the process.
+
+**The slots.** `free` and `release` are the third and fourth host entries and
+take the shape of the two allocation entries: `HostContext::init` copies each
+into a per-DLL `AtomicPtr` slot, `SeqCst`, and the last-reference paths read the
+slot. No other code in the crate releases a cranelisp heap block, so the crate
+holds one decrement and hands every last reference to the host.
+
+**Before a host is installed** each slot is null and reads as a crate-private
+fallback that panics, naming the uninitialised host and the remedy, as
+`null_alloc_with_tag` does. The fallbacks are `extern "C"`, so the panic ends the
+process rather than unwinding through a drop. Production cannot reach them: a
+DLL's entry runs `init` before it returns its manifest, and no cranelisp heap
+block exists in a DLL before a host does. Only a unit test that drops a last
+reference without wiring a host reaches one, and the abort names the omission.
 
 - *Rejected: falling back to Rust's deallocator.* It keeps a second release
-  path in the crate, the shape of the defect, and it is correct only while
+  path in the crate, the shape of defect 1018, and it is correct only while
   platform and host share one allocator. Its only users would be tests, which
   would then pass without exercising the host route.
 - *Rejected: a fallback that does nothing.* A silent leak hides a missed
   wiring, where the panic reports it at the first release.
 
+**Release can re-enter, so the decrement holds nothing across it.** A released
+value can hold an `IO` whose effect node discharges a platform thunk, and that
+thunk's captures are dropped in this DLL and release in turn. The decrement
+reads the slot before the call and holds no lock, no borrow of crate state and
+no reference into the block across it, so nested releases, on this thread or
+another, are independent calls. The host holds no lock of its own across a
+release for the same reason (row HR-1).
+
 **Captures are not heap blocks.** The boxes holding an `Effect` closure are
 Rust allocations the host frees by Rust's allocator (§4.2, "Allocator
-pairing"). Row HF-1 does not change them, and their pairing stays asserted
-with its falsifier.
+pairing"). Neither row changes them, and their pairing stays asserted with its
+falsifier.
 
-**Unit tests at the seam**, in `crates/cranelisp-platform/src/tests.rs`:
+**Unit tests at the seam**, in `crates/cranelisp-platform/src/tests.rs`. A
+recording entry records the bases, and for `release` the keys, it receives, and
+asserts on its own block, so a test sharing the process cannot confuse it:
 
-- A wired recording free observes that a last-reference drop calls it once
-  with the base, and that a drop above a count of 1 does not call it. This is
-  row HF-1's seam test. It records the bases it receives and asserts on its own
-  block, so a test sharing the process cannot confuse it.
-- Every crate test that drops a last reference wires a test free that releases
-  the mock block through the size its header records, the inverse of the mock
-  allocator. A hand-built `HostCallbacks` literal that never reaches a last
-  drop carries a free that is never called.
+- a last `CLString` drop calls `free` once with the base and never `release`;
+- a last `CLAdt` block drop calls `release` once with the base and the marker's
+  `TYPE_NAME`, and never `free`;
+- a drop above a count of 1 calls neither;
+- the count operations on a tag call neither and touch no memory: the tag is a
+  small integer, so any access through it faults;
+- `construct` with no fields returns the tag without calling `alloc_with_tag`
+  (wired to an entry that fails the test if called), and refuses a field-less
+  tag at the threshold.
 
-The free slot is process-global, like the allocation slots, so the seam test's
-assertions hold only while no other test re-wires the slot between its wiring
-and its drop. The suite runs each test in its own process (root `AGENTS.md`
-§Testing), which is what keeps them sound; a re-wiring in a shared process
-would surface as a missing release, a false failure rather than a false pass.
+Every crate test that drops a last reference wires test entries that release
+the mock block through the size its header records, the inverse of the mock
+allocator. The crate's sum fixtures stop allocating blocks for field-less
+variants and stop freeing by hand, which is what hid the two defects.
 
-**Grade: measured for the mechanism**, which `qa` has ruled adequate
+The slots are process-global, so the seam tests' assertions hold only while no
+other test re-wires a slot between its wiring and its drop. The suite runs each
+test in its own process (root `AGENTS.md` §Testing), which keeps them sound; a
+re-wiring in a shared process would surface as a missing release, a false
+failure rather than a false pass.
+
+**Grade.** For strings, *measured*
 ([evidence delta §19.37](../../tests/plan/s127-evidence-delta.md#1937-defect-1018-adequate-the-deep-release-repro-classified)):
-the crate's seam test with its two plants, the four print-balance cells seen
-red and then green, and an alloc-parity run. The application-scale workload is
-graded apart: it read 0 retained, once, by hand, on a library copy without test
-discovery; the committed cell is masked until the standard library's runner is
-fixed, and its first unmasked reading is the falsifier. That the host side is
-wired is *structural*: a `HostCallbacks` literal does not compile without
-`free`, and its one production builder is `cranelisp_intrinsics::host_callbacks`.
-That the crate holds no second release path is *asserted, with a named
-falsifier*: a call to a Rust deallocator on a cranelisp heap block in the
-crate's production source. The cells observe that only on the wrappers their
-programs drop.
+the crate's seam test with its two plants, four print-balance cells seen red
+and then green, and an alloc-parity run. The application-scale workload is
+measured too: its cell reads 0 retained, unmasked
+([§19.63](../../tests/plan/s127-evidence-delta.md#1963-the-run-after-the-runner-move-read-against-1942-three-cells-asked-too-much)).
+For ADTs, *measured* once row HR-1 is built: the two parent-with-heap-child
+cells of `tests/s127_platform_adt_boundary.rs` and their two controls
+([§19.67](../../tests/plan/s127-evidence-delta.md#1967-audit-leads-r1-and-r2-reproduced-attribution)).
+The unknown-key ending needs a planted cell of its own. That the host side is
+wired is *structural*: a `HostCallbacks` literal does not compile without each
+entry, and its one production builder is intrinsics'. That the crate holds no
+second release path is *asserted, with a named falsifier*: a call to a Rust
+deallocator on a cranelisp heap block in the crate's production source, or a
+`CLHeap` implementation other than `CLString`'s that reaches `free`.
+
+### 4.7 The data exports: the stamp and the layout hash
+
+`declare_platform!` is the one writer of a platform's exports. Two of them are
+data the host reads without calling the platform, and both are C layouts:
+
+| Export | Representation | Written by | Read |
+|---|---|---|---|
+| `__cranelisp_abi_version_<name>` | one `u32`, native byte order, at the symbol's address | every arm, from `ABI_VERSION` | first, by both loaders, through intrinsics' one function (§4.3) |
+| `__cranelisp_layout_hash_<name>` | the artifact's hash text followed by one NUL byte | the schema arm, from `extract_layout_hash` | after the stamp matches, by the compiler loader and by the linked start's check |
+
+**The stamp's form is outside `ABI_VERSION`.** Its name pattern and its
+representation never change, so a platform of any version can be read safely;
+a later change to how alignment is established adds a symbol and keeps this
+one. The stamp follows the boundary's rule that new capability rides an
+exported symbol, never manifest growth
+([platform interface §1](../arch/platform-interface.md#1-overview)).
+`platform_abi_version_symbol` states the name for consumers. The macro spells it
+with `concat!`, because an export name must be a literal, and a unit test pins
+the two equal, as one already does for the manifest symbol.
+
+**The layout hash is bytes, not a Rust `&str`.** A `&'static str` is a fat
+reference whose layout belongs to the Rust toolchain, which would leave one
+boundary datum outside
+[Principle 14](../arch/principles/14-ffi-layout-discipline.md)'s C discipline
+([platform interface §5.5.4](../arch/platform-interface.md#554-the-layout-hash--bind-the-artifact-to-the-live-tables));
+ABI 12 exported it that way. The macro's expansion computes the hash text's
+length as a constant, declares a byte array one longer, copies the text in and
+leaves the last byte NUL, all in const evaluation, using only
+`extract_layout_hash`. It adds no public item. A const assertion refuses a hash
+text containing a NUL byte, so a reader that stops at the first NUL reads the
+whole hash. An artifact without a header yields an empty hash, a lone NUL, which
+the gate compares as an empty hash. The stamp is checked first, so neither
+reader ever meets an ABI 12 fat reference. The two readers are in the binary and
+in intrinsics' start-time check; their interiors are theirs.
+
+- *Rejected: a `#[repr(C)]` pointer-and-length struct.* A second C type and a
+  public line, for a value whose length a terminator already gives.
+- *Rejected: an array sized to the generator's hash width.* It ties the symbol
+  to the hash function and loses the empty-hash case.
+
+**The entry's type is stated once.** The macro binds its generated entry
+function to a constant of type `PlatformManifestEntry`, so the alias and the
+emitted function cannot disagree without a compile error, and the two loaders
+use the alias in place of their local copies. The manifest the entry returns no
+longer carries `abi_version` (§4.3).
+
+**The entry does nothing before it is called.** Everything the entry does —
+installing the callbacks, parsing the embedded schema, filling the GOT — happens
+inside the call, and the stamp and the layout hash are constant data. So a
+platform the host refuses has run none of the crate's code; only the library's
+own initialisers have run (§4.3).
 
 ---
 
 ## 5. Bounded-context invariants
 
-`design/arch/bounded-contexts.md` §5 is authoritative; the load-bearing ones for
-a reader of this crate:
+[Bounded contexts §5](../arch/bounded-contexts.md#5-platform-cratescranelisp-platform)
+states the platform's contracts and its numbered invariants, and it is the only
+place they are stated. This section does not restate them. It records, by name,
+what the crate's interior does to keep each one that it carries, and two rules
+other owners set that this crate must not weaken. Cite an invariant by its
+bounded-contexts number; cite an item here by its name.
 
-1. **Dispatch is GOT-indirect.** `got_slot = manifest index`. The macro emits the
-   GOT as a const-init table populated by the linker; the host's `GotTable` wraps
-   the dlsym'd table **in place, with no copy**. There is no per-entry function
-   pointer, no name-based JIT dispatch, and no platform registry. Under the
-   unified symbol lifecycle a platform effect is born
-   `Concrete { slot: manifest-order mint, realization: Dll }`, so "slot *i* =
-   descriptor *i*" is a mint-order invariant the load-boundary uniqueness scan
-   surfaces.
-2. **Stable C ABI**, governed by `ABI_VERSION` (§4.3).
-3. **No closure-callback capability.** The boundary is **poll-in / wake-out**
-   only. A cranelisp closure never crosses it; a continuation is the trampoline's
-   own suspended state, not a handle a platform holds and calls. `HostCallbacks`
-   is the host allocator's surface and nothing else: `alloc`, `alloc_with_tag`
-   and `free` (§4.6). It carries no other capability — the
-   earlier forward commitment to `rc_inc`/`rc_dec`/`invoke_closure` is retired
-   (S98 user ruling), and the reference count stays on the platform side. The residual case it was meant to serve — an un-invertible
-   synchronous C dispatcher such as a comparator or a GUI loop — is handled one
-   layer lower, with the callback written in the platform's own language and only
-   a poll-shaped effect exposed.
-4. **Marshalling tags shared with intrinsics** — one `i64` representation per
-   `CLType`, agreed by this crate's documented layout, with the header size
-   derived from `cranelisp_types::HeapHeader` rather than restated.
-5. **`HostContext` initialised once per session**, by the host, with the callbacks
-   valid for the session's lifetime.
-6. **No DLL unloading mid-session.** This is what makes GOT slot pointers valid
-   for the session, and what bounds the crate's deliberate leaks (the per-fn
-   manifest allocations; the fault-cause bytes of a caught panic).
-7. **Concurrency facts are declared by the DLL and consumed by the host.** The
-   loader lifts the scheduling class and the poll-shape bit onto the callable;
-   at runtime all permit scheduling flows through the trampoline-owned `HostCtx`
-   vtable, never on values.
-8. **A manifest signature is fully qualified and fully concrete.** A bare
-   lowercase leaf parses as a type variable, and the load refuses with a located
-   error naming the leaf and the function. A platform fn is a hand-written C-ABI
-   body; a polymorphic platform signature is a declared contract nothing can
-   check. The refusal lives at the load boundary (int), over the settlement
-   funnel's structural check — **this crate adds no second predicate.**
-9. **Post-call stamps are tag-licensed, and the DLL writes no glue.** Every store
-   the host makes into a returned IO node is selected by that node's tag and is
-   in-bounds for that tag's layout (§4.4). The DLL's only write to the `Pure`
-   glue word is the `0` sentinel; the host adopts the node at the crossing. A
-   DLL-side write of any other value is a second release mechanism, and a
-   callback added to supply one would reopen invariant 3.
-10. **Attributed dispatch faults end the process.** A platform-fn fault at the
-    force site is reported against the fully qualified function and then ends
-    the process; it is never returned for recovery, and it is never an
-    unattributed abort (`spec/12-runtime.md` §12.7.6;
-    `design/arch/bounded-contexts.md` §4b (invariant 14)). Three coordinates: the
-    fn-name travels *with* the Effect node (a thread-local cannot work — the
-    node is forced far from where it was produced); the panic catch is
-    DLL-local and transports the cause as an `EffectOutcome` value (§4.2);
-    intrinsics' force guard is the sole consumer and hands every fault to its
-    terminator, which prints the one report. This crate carries no error
-    value for a dispatch fault — `PlatformError` is load-time only.
+- **GOT-indirect dispatch** (invariant 1). The macro emits the GOT as a
+  const-initialised table filled in manifest order inside the entry, so slot *i*
+  is descriptor *i* by construction; the host wraps the exported table **in
+  place, with no copy**. There is no per-entry function pointer the host
+  dispatches through, no name-based JIT dispatch and no platform registry. A
+  platform effect is born `Concrete { slot: manifest-order mint, realization:
+  Dll }`, so "slot *i* = descriptor *i*" is a mint-order invariant the
+  load-boundary uniqueness scan surfaces.
+- **Aligned before use** (invariant 2). The stamp is constant data read before
+  the entry is called, and the entry is the first and only crate code a loader
+  runs (§4.3, §4.7).
+- **The heap's surface, and no closure** (invariant 3). `HostCallbacks` holds
+  `alloc`, `alloc_with_tag`, `free` and `release`, and nothing else. `free` and
+  `release` take a block whose count the platform has already taken to zero;
+  neither raises or lowers a count the platform holds, so the count stays on the
+  platform's side (§4.6). `release` runs the host's generated release, which
+  calls no program closure; it re-enters a platform only by discharging an
+  `IO` field's effect thunk, as the host's own teardown does. An un-invertible
+  synchronous C dispatcher, such as a comparator or a GUI loop, is handled one
+  layer lower, with the callback written in the platform's own language and only
+  a poll-shaped effect exposed.
+- **One word per wrapper** (invariant 4). §4 gives each type's word, and §4.5
+  the ADT's two cases. The header size is derived from
+  `cranelisp_types::HeapHeader` and the tag threshold read from
+  `cranelisp_types::NULLARY_TAG_THRESHOLD`; neither is restated.
+- **Installed once** (invariant 5). `HostContext::init` runs inside the entry and
+  fills each per-DLL slot once; nothing in the crate writes a slot afterwards.
+- **No unloading** (invariant 6). It keeps GOT slot pointers valid and bounds
+  the crate's deliberate leaks: the per-function manifest allocations and the
+  fault-cause bytes of a caught panic.
+- **Concrete signatures.** A manifest signature is fully qualified and fully
+  concrete, and the load refuses a bare lowercase leaf with a located error
+  naming it and the function
+  ([total concreteness §3.5](../arch/total-concreteness.md)). The refusal lives
+  at the load boundary, over the settlement funnel's structural check; **this
+  crate adds no second predicate.**
+- **Tag-licensed stamps, and no glue from the DLL.** Every store the host makes
+  into a returned IO node is selected by that node's tag and is in bounds for
+  its layout (§4.4). The DLL's only write to the `Pure` glue word is the `0`
+  sentinel. A DLL-side write of any other value is a second release mechanism,
+  and an entry added to supply one would reopen invariant 3.
+- **Attributed faults on the blocking path** (invariant 9). A fault in a
+  blocking effect is reported against the fully qualified function and ends
+  the process; it is never returned for recovery
+  ([spec §12.7.6](../../spec/12-runtime.md);
+  [bounded contexts §4b](../arch/bounded-contexts.md) invariant 14). The
+  fn-name travels *with* the Effect node, because the node is forced far from
+  where it was produced; the panic catch is DLL-local and carries the cause as
+  an `EffectOutcome` value (§4.2); intrinsics' force guard hands every fault to
+  its terminator, which prints the one report. A defect in a poll function, a
+  panic or a trap, ends the process without attribution: the poll path carries
+  no fault value and runs outside the trap guard
+  ([poll-leaf authoring §2.1](poll-leaf-authoring.md#21-failure-is-a-value-the-poll-path-has-no-fault-channel)).
+  This crate carries no error value for a dispatch fault; `PlatformError` is
+  load-time only.
 
 ### 5.1 No capability vocabulary
 
@@ -537,7 +769,7 @@ The companion claim on the other side of the boundary — that the DLL never
 writes a non-zero glue word (§4.1) — carries the same grade, with its falsifier
 being any write to `IO_PURE_GLUE_OFFSET` in this crate or a `platforms/*` fixture
 other than `CLIO::pure`'s `0` sentinel, or a `HostCallbacks` entry that returns
-a value a DLL could write there. `free` returns nothing.
+a value a DLL could write there. `free` and `release` return nothing.
 
 ---
 
@@ -548,7 +780,8 @@ modules, and its signatures reference them by fully-qualified name. A DLL that
 marshals ADT values embeds the compiler-generated artifact via `include_str!`;
 the macro parses it once into the per-DLL `Schema`, and field access resolves
 `(offset, FieldType)` **by name**, callback-free — no host round trip per read.
-Only construction touches host state, through `alloc_with_tag`.
+Only constructing a block and releasing its last reference touch host state,
+through `alloc_with_tag` and `release`.
 
 Two independent gates, which compose and neither of which subsumes the other:
 
@@ -566,6 +799,48 @@ impls is the more expensive option — a mismatch on the poll path is an
 unattributable process abort, because poll frames carry no fault containment — is
 `adt-marker-binding.md`.
 
+### 6.1 What a field read checks
+
+A block's field read resolves the field's offset and declared type from the
+schema, by the marker's key and the field's name. Before it reads, it checks two
+things the schema already knows:
+
+- **The block's constructor.** A sum's field is named with its constructor
+  (`"Some.val"`), and the schema records each constructor's tag. The read
+  compares the tag in the block with the named constructor's tag and refuses a
+  mismatch, with a report naming the type, the field, the constructor asked for
+  and the one the block holds. Without the check, a read against another
+  constructor's block reads a word that is not that field: past the block's end
+  when the other constructor has fewer fields, or a word of another type, which
+  `own_field` then increments as though it were a reference. That is a wild
+  write from an author's mistake that compiles. The check is one four-byte load
+  and one comparison on a path that already resolves a name against the schema.
+  A product has one constructor and always passes.
+- **The whole field type.** The witness compares the type the caller expects
+  with the field's declared type. For an ADT field it compares the marker's key
+  with the declared type rendered by the renderer the parser already uses to
+  produce the schema's keys, so a marker passes exactly when it is the schema key
+  of the field's type. A head-only marker on an applied field is refused here,
+  where the mistake is made, rather than at its last release (§4.6).
+
+  *As built, narrower (2026-12-11).* The whole-key comparison runs only when the
+  declared field is an ADT. The crate has no `Vec` witness, so a field declared
+  as a `Vec`, including one whose element is an ADT, matches no witness and
+  every read of it is refused. No in-tree platform declares such a field. A
+  `Vec` witness is the extension, triggered by the first platform that must
+  read one.
+
+Both refusals are panics, like a field-name miss. On a blocking thunk they end
+the process with an attributed report; on a poll leaf they abort unattributed
+(`adt-marker-binding.md` §2). Neither changes a public line. Each has a module
+cell and a control in the crate's tests: the right constructor reads and the
+wrong one refuses; the full key passes and the head-only key refuses.
+
+- *Considered: a block view typed by constructor,* so that a read against the
+  wrong constructor does not compile. It needs a marker per constructor and a
+  compile-time schema reader that knows constructors and fields, the same growth
+  as compile-time field-name checking. It is recorded in §8 with that trigger.
+
 ---
 
 ## 7. Quality attributes
@@ -575,9 +850,9 @@ unattributable process abort, because poll frames carry no fault containment —
 | **Simplicity** | Strong, and structurally bounded: the crate's purpose is "stable contract", so its complexity is capped by the C-ABI surface. Six modules, six concerns, no internal cadence, no second path for any operation. |
 | **Maintainability** | Strong. One version gate protects layout; the dependency story is one crate, no `libloading`, no frontend. Blast radius for a change is the boundary itself, which is exactly where the version gate sits. |
 | **Testability** (Principle 5) | Strong. Nothing in the crate requires a live DLL: `manifest_to_descriptors` takes a reference and returns owned data, the schema parser is a total function over `&str`, and the const scanners are pure. The `#[repr(C)]` layout pins make a field-order change conspicuous. |
-| **Observability** | Adequate, and improving where it matters. Load failures carry `PlatformError` with a location rather than a bare string; a dispatch fault carries its cause and the effect's name to the terminator's one report (§5 invariant 10). The remaining weak axis is field-name misses, which are runtime panics. |
-| **Concurrency-safety** | The crate has no threads. Its invariants: the allocator slots and the callbacks pointer are `AtomicPtr`/`SeqCst`; RC is `SeqCst` deliberately, because `Relaxed` is unsound here (a dec reordering before a field read is a read-after-free), and the last decrement hands the block to the host's free from whatever thread drops the wrapper (§4.6); DLL handles are session-global (invariant 6), which is what justifies the `unsafe impl Send + Sync` on `PlatformFn`. |
-| **Performance** | `i64` passthrough where possible; only strings, ADTs and IO nodes allocate. An owned wrapper is one atomic increment on construct and one decrement on drop — the deliberate cost of RC compatibility with a concurrent runtime. A last drop adds one call into the host's free, the same counted free emitted code makes. |
+| **Observability** | Adequate. Load failures carry `PlatformError` with a location rather than a bare string, and a mismatched platform is refused with both versions before it runs (§4.3); a dispatch fault carries its cause and the effect's name to the terminator's one report (§5, *Attributed faults*). The weak axis is field reads: a field-name miss, a wrong constructor and a wrong marker are runtime panics, unattributed on the poll path (§6.1). |
+| **Concurrency-safety** | The crate has no threads. Its invariants: the host-entry slots and the callbacks pointer are `AtomicPtr`/`SeqCst`; RC is `SeqCst` deliberately, because `Relaxed` is unsound here (a dec reordering before a field read is a read-after-free); the last decrement hands the block to the host from whatever thread drops the wrapper, and holds nothing across that call, which may re-enter the crate (§4.6); DLL handles are session-global (bounded contexts §5 invariant 6), which is what justifies the `unsafe impl Send + Sync` on `PlatformFn`. |
+| **Performance** | `i64` passthrough where possible; only strings, ADTs with fields and IO nodes allocate, and a field-less variant is a tag that is never counted. An owned wrapper is one atomic increment on construct and one decrement on drop — the deliberate cost of RC compatibility with a concurrent runtime. A last drop adds one call into the host, the same counted release emitted code makes. A field read adds one tag comparison to its schema lookup. |
 
 ---
 
@@ -588,8 +863,9 @@ scheduled.
 
 | Extension | Trigger |
 |---|---|
-| Compile-time field-name checking for `read_field` | a reported field-string mismatch, or a platform exceeding roughly a dozen distinct field names |
-| Marker support for applied instantiation keys | the first production marker that needs one; today all are bare `module/Type` |
+| Compile-time field-name checking for `read_field`, and with it a block view typed by constructor (§6.1) | a reported field-string mismatch or wrong-constructor read, or a platform exceeding roughly a dozen distinct field names |
+| A marker that states at compile time that its type has no field-less variant, checked against the embedded schema, so a product's view needs no tag arm (§4.5) | the rewritten platforms showing the unreachable arm to be a real cost; it grows the compile-time schema reader and is an `arch` row |
+| Marker support for applied instantiation keys in `adts:` | the first production marker that needs one; today all are bare `module/Type`, and a hand-written marker's key must equal the schema's key exactly, which §6.1 checks at the first field read and the host at the last release (§4.6). No ABI change |
 | A build-time concreteness check on manifest signatures | a second class of manifest-sig error surfacing only at load, or the load-time refusal's distance from the declaration proving to be the real cost |
 | Removing `PlatformFn.ptr` (redundant with the GOT) | a consumer that needs the field gone. The removal is a layout change with its own `arch` row and its own `ABI_VERSION` bump; it never rides a bump taken for another cause, so each refusal has one explanation ([row HF-1](../arch/interfaces.md#the-host-free-callback-row-hf-1)) |
 | Renaming `inc_rc`/`dec_rc` to match the intrinsics spelling | a consumer cascade being paid for another reason |

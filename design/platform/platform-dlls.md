@@ -7,6 +7,8 @@ what the host does with the result, and why each mechanism is the one chosen.
 Canonical per-item truth is the source rustdoc. Struct fields, constructor
 signatures and constant values are named here only where a shape is being
 explained; the source is authoritative and this document does not mirror it.
+This document describes ABI 13, which is built; the status paragraph at the
+head of `platform.md` records where the source is narrower.
 
 ## Architectural context
 
@@ -36,28 +38,17 @@ is its purpose. It depends only on `cranelisp-types` — notably not on
 
 ## 1. The version gate
 
-The host checks `manifest.abi_version == ABI_VERSION` before it calls anything,
-and refuses a mismatch with `PlatformError::AbiVersionMismatch`. A refused DLL
-contributes nothing.
+A platform is built against one `ABI_VERSION`, and `declare_platform!` exports
+that number as a data symbol beside the platform's other exports. The host reads
+it before it calls anything in the platform or passes it anything, and refuses a
+platform whose stamp is absent or different. A refused platform contributes
+nothing, and none of this crate's code has run in it. An author does nothing to
+earn this but use the macro and rebuild against the current crate.
 
-**What obliges a bump** is stated as a property, not a list, in `platform.md`
-§4.3: any field added, removed, reordered or retyped in a `#[repr(C)]` boundary
-struct; any change to a constant a DLL reads by hard-coded offset; and any layout
-change to **a node a DLL constructs or reads** — `Pure` and `Effect`, not the
-host-built `EffectPoll`/`Launch`/`Select`. The bump trail itself is canonical in
-the `ABI_VERSION` rustdoc.
-
-Two historical append-in-place widenings of the `Effect` node did **not** bump,
-correctly: no out-of-tree DLL had shipped against the then-current stamp, so host
-and DLLs rebuilt together. **That latitude ends the moment a platform ships
-externally against a stamp**, and it never applied to a change that moves an
-existing offset.
-
-`platforms/shapes-badabi` is the standing refusal fixture. It hand-rolls its
-manifest so it can bake a stale version — by convention the one immediately
-preceding the current, as a literal rather than a computation, since computing it
-would make the fixture track the host and stop being a mismatch. **Re-pointing it
-is a standing obligation of every bump.**
+How the stamp is represented, why it is read first and what it does not cover
+are `platform.md` §4.3 and §4.7. What obliges a bump is stated as a property in
+`platform.md` §4.3; the enumerated rules and the history are the `ABI_VERSION`
+rustdoc's. The standing refusal fixture is `platform.md` §4.3's.
 
 ---
 
@@ -67,15 +58,17 @@ Four `#[repr(C)]` types carry the boundary, all governed by `ABI_VERSION`:
 
 | Type | Carries |
 |---|---|
-| `PlatformManifest` | the platform's name, version, ABI stamp and its array of function descriptors |
+| `PlatformManifest` | the platform's name, version and its array of function descriptors; the ABI stamp is a separate export, read first (§1) |
 | `PlatformFn` | one function: its cranelisp name, its JIT symbol name, its fully-qualified type signature, parameter names, docstring and scheduling facts |
-| `HostCallbacks` | the host allocator's entries, and no other service: `alloc`, `alloc_with_tag` and `free` (`platform.md` §4.6, §5 invariant 3) |
+| `HostCallbacks` | the host heap's entries, and no other service: `alloc`, `alloc_with_tag`, `free` and `release` (`platform.md` §4.6; bounded contexts §5 invariant 3) |
 | `EffectOutcome` | a forced thunk's result, or the fault a DLL-local panic catch converted into a value |
 
 Strings ride as raw pointer + length pairs for C compatibility. The manifest and
 everything it points at must stay valid for the process lifetime, which
 `declare_platform!` achieves with leaked allocations — bounded by the no-unload
-invariant (`platform.md` §5, invariant 6).
+invariant (bounded contexts §5 invariant 6). The entry point's type is
+`PlatformManifestEntry`, stated once and bound to the macro's generated entry
+(`platform.md` §4.7).
 
 `jit_name` is derived from the cranelisp name mechanically: prepend `cranelisp_`
 and replace `-` with `_`, so `read-line` becomes `cranelisp_read_line`.
@@ -84,7 +77,7 @@ and replace `-` with `_`, so `read-line` becomes `cranelisp_read_line`.
 S-expression rather than a structured type is what keeps this crate free of a
 dependency on the typechecker's vocabulary; the host parses it. Every signature
 must be fully qualified and fully concrete, and the load refuses one that is not
-(`platform.md` §5, invariant 8).
+(`platform.md` §5, *Concrete signatures*).
 
 ### Scheduling facts
 
@@ -97,22 +90,23 @@ author to do is `poll-leaf-authoring.md` §3.
 
 ### The marshalling trap
 
-**The two callbacks do not agree on what they return.** `alloc` returns the
-**payload** pointer, so every scalar, string and IO constructor subtracts the
-header size to recover the base; `alloc_with_tag` returns the **base** already
-and `CLAdt::construct` passes it through (`platform.md` §4.5). All heap `CL*`
-wrappers store base pointers. This is the crate's sharpest trap, and the crate's
-own `AGENTS.md` carries the citation-level detail.
+**The two allocation callbacks do not agree on what they return.** `alloc`
+returns the **payload** pointer, so every scalar, string and IO constructor
+subtracts the header size to recover the base; `alloc_with_tag` returns the
+**base** already and `CLAdt::construct` passes it through (`platform.md` §4.5).
+Every heap `CL*` wrapper stores a base pointer. This is the crate's sharpest
+trap, and the crate's own `AGENTS.md` carries the citation-level detail.
 
-**Why the allocator and nothing else?** A cranelisp heap block is allocated and
-released by the host's allocator, which counts both. The platform crate counts
-references with the atomicity emitted code uses, and when a wrapper's drop takes
-a count to 0 it hands the block to the host's `free` (`platform.md` §4.6;
+**Why the heap and nothing else?** A cranelisp heap block is allocated and
+released by the host, which counts both. The platform crate counts references
+with the atomicity emitted code uses, and when a wrapper's drop takes a count to
+0 it hands the block back: a string to `free`, an ADT block to `release` with its
+type, so the host's generated release disposes of what the block refers to
+(`platform.md` §4.6;
 [platform interface §6.6](../arch/platform-interface.md#66-host-callbacks-and-retired-surface)).
-No platform code deallocates a block itself; that is row HF-1, built at ABI 12,
-and it closes defect 1018, in which the crate deallocated directly. Nothing else the boundary needs is a host service, and an entry beyond the
-allocator's is how a closure-callback capability would re-enter, which invariant
-3 forbids.
+No platform code deallocates a block itself. Nothing else the boundary needs is
+a host service, and an entry beyond the heap's is how a closure-callback
+capability would re-enter, which bounded contexts §5 invariant 3 forbids.
 
 ---
 
@@ -127,14 +121,26 @@ encapsulated in this crate.
 | `CLBool` | `0` / `1` | |
 | `CLFloat` | `f64` bit pattern | |
 | `CLString` | base pointer to `[header][len: i64][bytes…]` | RC-participating |
-| `CLAdt<T>` | base pointer to a tagged allocation (`platform.md` §4.5) | RC-participating; `T` is the marker |
+| `CLAdt<T>` | a tag, or the base pointer of a tagged block (`platform.md` §4.5) | RC-participating when a block; `T` is the marker; `view()` tells the cases apart |
 | `CLIO<T>` | base pointer to a heap IO node | **not** a `CLType` |
 
-`CLType` is sealed by convention, and `CLIO<T>`'s exclusion from it is
-load-bearing rather than an oversight: it is what makes `pure(pure(…))`
-unconstructable through the facade, so no IO node can hide inside another node's
-payload and every DLL-minted node reaches the host as a platform call's return
-value (`platform.md` §2, §4.4).
+`CLIO<T>` is not a `CLType`. What that exclusion guarantees, and what it does
+not, is stated once, in the `CLType` and `CLIO` rustdoc.
+
+### Reading and building an ADT
+
+An author reads an ADT argument by matching its view: `CLAdtView::Tag` carries a
+field-less variant's tag, and `CLAdtView::Block` carries a block whose
+`read_field` and `own_field` read fields by name. A field read on a tag does not
+compile. A read names a sum's field with its constructor (`"Tint.v"`), and a
+read against a block of another constructor is refused at runtime
+(`platform.md` §6.1). `read_tag` answers for either case.
+
+`CLAdt::construct(tag, fields)` with no fields returns the tag and allocates
+nothing; with fields it asks the host for a block. Either way the result is an
+owned value; a platform hands it back to the program with `CLOwned::into_raw`,
+which gives up the wrapper without releasing, so the word carries the
+reference.
 
 ### Constructing an IO node
 
@@ -194,11 +200,16 @@ pub extern "C" fn print_string(s: CLString) -> CLIO<CLInt> {
 }
 ```
 
+When the `CLOwned` holds the last reference, its drop releases the whole value:
+a string's one block, or an ADT block together with everything it refers to,
+through the host's release for that type (`platform.md` §4.6). A field-less
+variant is a tag and releases nothing.
+
 `CLHeap::own(&self)` increments, so its `CLOwned` holds a reference of its own.
 It is correct only for a reference the function does not own, such as a heap
-field read out of a borrowed structure (`CLAdt::own_field`). On a transferred
-parameter it leaks one reference per call. There is deliberately no
-`into_inner`: an owned reference leaves only by being dropped or by being handed
+field read out of a borrowed structure (`CLAdtBlock::own_field`). On a
+transferred parameter it leaks one reference per call. An owned reference leaves
+the wrapper only by being dropped or through `CLOwned::into_raw`, which hands it
 on as a value.
 
 **Rule:** a closure captures a transferred heap parameter only as the
@@ -214,8 +225,8 @@ is *asserted*: `own()` on a transferred parameter compiles. Candidate falsifier:
 an M3 alloc/free parity run ([diagnostic modes](../intrinsics/diagnostic-modes.md)
 §3) over a program that calls a capturing platform function repeatedly, showing
 allocations exceeding deallocations by the call count. The run can discriminate
-because the crate releases through the host's `free` (`platform.md` §4.6), so a
-correct capture's release is counted.
+because the crate releases through the host (`platform.md` §4.6), so a correct
+capture's release is counted.
 
 **Rejected: `own()` plus an explicit release before return.** It balances, but
 only while every author remembers the release; `into_owned_consuming` makes the
@@ -237,13 +248,13 @@ the risk exists.
 
 Each DLL has one static `HostContext` holding the host callbacks. The macro's
 generated entry point initialises it before anything else, which is what makes
-the per-DLL allocator slots valid. Each loaded DLL gets its own copy of those
-slots because it is a separate compilation unit — and that is correct: every
-DLL's allocation and release goes through the *host* allocator, not its own.
+the per-DLL heap slots valid. Each loaded DLL gets its own copy of those slots
+because it is a separate compilation unit — and that is correct: every DLL's
+allocation and release goes through the *host*, not its own allocator.
 
-`declare_platform!` emits the three exports the boundary needs — the manifest
-entry point, the GOT slab and, where a schema is embedded, the layout hash — from
-one declaration. It has two arms, with and without an embedded schema; the
+`declare_platform!` emits every export the boundary needs from one declaration:
+the ABI stamp, the manifest entry point, the GOT slab and, where a schema is
+embedded, the layout hash (`platform.md` §4.7). It has two arms, with and without an embedded schema; the
 schema arm additionally accepts the `adts:` marker key (`adt-marker-binding.md`).
 The macro's own rustdoc is the authority on its keys.
 
@@ -265,7 +276,7 @@ Two shapes are deliberate:
 | `platforms/stdio` | the reference console platform: a blocking `print` and a poll-shape `read-line` in one manifest — the mixed-shape witness |
 | `platforms/test-capture` | the general-purpose behavioural fixture: buffers substituted for stdio, effects across all three scheduling classes, and the `Pure`-returning pair that gives the platform-return adoption stamp its only in-tree traffic |
 | `platforms/shapes` | the reference ADT platform — one marker, read on a blocking thunk |
-| `platforms/shapes-badabi` | the standing ABI-refusal fixture (§1); hand-rolled manifest, never dispatched |
+| the ABI-refusal fixture | two dependency-free platforms, one stamped with the literal 999 and one unstamped, whose entries write a sentinel if called (`platform.md` §4.3); never entered. They live under `platforms/abi-refusal/` beside a compatible control |
 | `platforms/pool-demo` | the capacity carrier on **blocking** effects: pool sizing, first-writer-wins reconciliation, parking |
 | `platforms/async-demo`, `platforms/poll-pool` | the poll-shape leaves — see `poll-leaf-authoring.md` §7 |
 | `exemplar/platforms/web` | the full shape: typed handles, `Produce`/`Consume` leaves, an embedded schema |
@@ -292,35 +303,29 @@ all, which is what the `Pure`-returning pair exists for.
 
 ## 7. Loading
 
-The host loads platform DLLs through `libloading`. The sequence, on a
-`(platform <name>)` declaration in the entry module:
+The load sequences are the boundary's:
+[platform interface §7.2](../arch/platform-interface.md#72-repl----run-load-sequence)
+for a live session and
+[§7.3](../arch/platform-interface.md#73---link-sequence) for a linked executable.
+The binary owns the compiler loader and the bundle the linked start
+(`src/platform.rs`, `crates/cranelisp-exe-bundle/`). What a platform can rely on
+at load, from its own side:
 
-1. **Resolve** the DLL path (§8).
-2. **`dlopen`** the library and **`dlsym`** the manifest entry point.
-3. **Call the entry point**, handing it the `HostCallbacks` wired to the
-   `cranelisp-intrinsics` allocator. This initialises the DLL's host context and
-   returns its manifest.
-4. **Check the ABI version** and refuse a mismatch before anything else is read.
-5. **Lift the descriptors** — `manifest_to_descriptors` UTF-8-validates the raw
-   pointers into owned Rust values.
-6. **Register a synthetic `platform.<name>` module**, one entry per function,
-   each born concrete with a manifest-order slot and a DLL realization. The
-   module's `GotTable` **wraps the DLL's exported GOT slab in place, with no
-   copy**; dispatch is GOT-indirect and there is no name-based JIT dispatch and
-   no platform registry (`platform.md` §5, invariant 1).
-7. **Retain the library handle** for the session. The no-unload invariant is what
-   makes the wrapped slab's pointers valid for the session's lifetime.
+1. The stamp and, where a schema is embedded, the layout hash are read as
+   constant data. Nothing in the platform runs to produce them (`platform.md`
+   §4.7).
+2. Its entry point is called once, through intrinsics' one function, only after
+   the stamp matched, with a `HostCallbacks` of the layout it was built against.
+   The entry installs the callbacks, parses and installs the embedded schema,
+   fills the GOT in manifest order and returns the manifest.
+3. The host then lifts the descriptors into owned values with
+   `manifest_to_descriptors`, wraps the GOT in place, and keeps the library
+   loaded for the session (bounded contexts §5 invariant 6).
 
-Where a schema is embedded, the host also regenerates the schema from its live
-tables and compares the canonical layout hash against the DLL's exported one:
-`--run` and `--link` refuse a mismatch, the REPL warns and loads
-(`platform.md` §6).
-
-Failures are `PlatformError` values carrying a location, not bare strings:
-`LoadFailed`, `ManifestNotFound`, `AbiVersionMismatch` and `LayoutHashMismatch`.
-The variants and their payloads are `cranelisp-types`' to define. There is no
-dispatch-time variant: a fault while forcing an effect ends the process with
-one report naming the function (`platform.md` §5, invariant 10).
+Load failures are `PlatformError` values carrying a location, not bare strings;
+the variants are `cranelisp-types`' to define. There is no dispatch-time variant:
+a fault while forcing an effect ends the process with one report naming the
+function (`platform.md` §5, *Attributed faults*).
 
 Only the entry module may carry a `(platform …)` declaration (spec §10.9.1).
 Other modules reach the effects by importing `platform.<name>`.
@@ -329,20 +334,11 @@ Other modules reach the effects by importing `platform.<name>`.
 
 ## 8. Finding the DLL
 
-If the name looks like a filesystem path — it contains a separator or ends in a
-platform library extension — it is used directly and no search happens.
-
-Otherwise three tiers are searched in order, first match winning:
-
-1. `platforms/` under the project root;
-2. `platforms/` under each configured library directory;
-3. each extra platform directory supplied by configuration or environment.
-
-Every tier tries two filename conventions: the plain `<name>.<ext>`, and Cargo's
-`libcranelisp_<name>.<ext>` with hyphens replaced by underscores. The second is
-what lets a workspace-member platform be found straight out of the build
-directory during development. The extension is the host OS's — `.dylib`, `.so`
-or `.dll`.
+The search order is required behaviour:
+[spec §8.11.3](../../spec/08-modules.md#8113-platform-dll-resolution-search-order).
+It includes Cargo's `libcranelisp_<name>` file name, which lets a
+workspace-member platform be found straight out of the build directory. The
+binary realises it in `src/platform.rs`.
 
 ---
 
@@ -371,7 +367,7 @@ version check, and no way to validate that the DLL provides what was expected.
 - `crates/cranelisp-platform/AGENTS.md` — the code's own voice: marshalling
   traps, layout invariants, the submodule seam map
 - `design/arch/bounded-contexts.md` §5 — the platform bounded context
-- `design/arch/platform-interface.md` — the three-exports model and the
+- `design/arch/platform-interface.md` — the exports, the load sequences and the
   generated schema
 - `design/arch/interfaces.md` — `PlatformEffect`, `PlatformDecl`, the IO tag
   constants
@@ -379,3 +375,4 @@ version check, and no way to validate that the DLL provides what was expected.
   representation
 - `src/platform.rs` — the integration-side load, path resolution and
   type-signature parsing
+- `spec/08-modules.md` §8.11.3 — the platform DLL search order

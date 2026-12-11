@@ -28,8 +28,8 @@ git history carries them.
 
 | File | Carries |
 |---|---|
-| `platform.md` | The master: bounded context, public surface shape, internal shape, the ABI and node layouts, the context invariants, quality attributes, triggered extensions. |
-| `platform-dlls.md` | Authoring and loading mechanics — the C-ABI types, the wrappers, the capture-RC protocol, loading, the search path, the reference platforms. |
+| `platform.md` | The master: bounded context, public surface shape, internal shape, the ABI and node layouts, the ADT view, release through the host, the data exports, how the interior keeps the bounded-context invariants, field-read checks, quality attributes, triggered extensions. |
+| `platform-dlls.md` | Authoring mechanics — the C-ABI types, the wrappers, the capture-RC protocol, what a platform relies on at load, the reference platforms. It cites the load sequences and the search order rather than restating them. |
 | `poll-leaf-authoring.md` | The ctx-vtable poll-leaf contract and the `poll_support` scaffolds. |
 | `adt-marker-binding.md` | The marker-binding mechanism decision, `arch`-approved. |
 
@@ -61,4 +61,6 @@ the document that owns the fact, and the visit record goes.
   vocabulary, the DLL writes no glue word — the claim carries its falsifier and
   says what grade it holds (root `AGENTS.md` §Assurance).
 - **Cite, do not restate.** When a fact belongs to `arch`, `spec` or a
-  neighbouring crate, cite it in that owner's language.
+  neighbouring crate, cite it in that owner's language. The bounded-context
+  invariants are numbered in `design/arch/bounded-contexts.md` §5 only; cite
+  them by that number, and cite `platform.md` §5's items by name.

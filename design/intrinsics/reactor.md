@@ -712,10 +712,10 @@ The reactor, `HostCtx`, waker, pool, supervisor and bridge join are built once,
 in `block_on_reactor`, reached through `cranelisp_run_io` in every mode. The
 binary and `cranelisp-exe-bundle` must never grow a parallel builder.
 
-The platform-DLL `HostCallbacks` value is a separate, hand-mirrored surface.
-It carries only `alloc` and `alloc_with_tag` and does not widen
-(bounded-context §4b). A poll-fn receives `HostCtx` and a waker at poll time,
-so the reactor adds no host callback.
+The platform-DLL `HostCallbacks` value is a separate surface, the host heap's,
+built once inside `load_platform_manifest`
+([platform host](platform-host.md) §2). A poll-fn receives `HostCtx` and a
+waker at poll time, so the reactor adds no host callback.
 
 Principles: 7 (single source of truth), 3 (dependency flows toward stability),
 8 (no mode divergence).

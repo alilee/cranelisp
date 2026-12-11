@@ -5,6 +5,17 @@ loading. The runtime seam is `design/intrinsics/reactor.md` §0. Result
 ownership and exit codes are [result-owner.md](result-owner.md). The platform
 contract is `design/arch/platform-interface.md`.
 
+§2.3, §2.4 and §2.6–§2.11 carry rows VA-1 and HR-1, designed and built in
+S128 (2026-12-11). The loaders read a platform's stamp before anything is
+exchanged (§2.3). A load checks its platform's table aside and publishes it
+only together with the retained library, so a refusal leaves nothing in the
+session (§2.4). Releases are owed when a platform loads and are registered
+before compiled code that can call the platform runs (§2.7). The linked start
+does both before `main` (§2.8). The lines are `arch`'s
+([S128 architecture review §11.1](../../sprints/s128-architecture-review.md#111-the-lines));
+the backend's release entry, row HR-1c, was approved by the user at the S128
+Phase 3 → 4 checkpoint.
+
 ## 1. Running a program
 
 - **One driver.** `--run`, the REPL, the test runner and the linked stub all
@@ -557,28 +568,115 @@ shape of the module's name
 Each directory accepts `{name}.{ext}` and the Cargo name
 `libcranelisp_{name}.{ext}`.
 
-### 2.3 Load and ABI gate
+The `--link` archive is resolved separately, by `src/exe.rs::find_platform_rlibs`,
+through the same tiers. Each directory accepts `libcranelisp_{name}.rlib` and
+`{name}.rlib`. The compiler loads the dynamic library and the linker takes the
+archive, so the two can come from different builds. The linked start's stamp
+check (§2.8) exists for that skew.
 
-`load_platform_dll` opens the DLL, reads its manifest through the
-`cranelisp_platform_manifest_<name>` export with the host callbacks, and
-finds its GOT slab and optional layout hash.
+### 2.3 Load: the stamp before the entry
 
-- **ABI gate.** `check_abi_version` refuses a manifest whose ABI version
-  differs from `cranelisp_platform::ABI_VERSION` with
-  `PlatformError::AbiVersionMismatch`. Int propagates the refusal and never
-  loads such a DLL.
+`load_platform_dll` (`src/platform.rs`) establishes compatibility before it
+calls anything, as
+[platform design §4.3](../platform/platform.md#43-version-discipline) requires
+(row VA-1, built in S128):
+
+1. Open the library.
+2. Resolve the stamp, `platform_abi_version_symbol(name)`, and read its four
+   bytes. If the symbol is absent, refuse with `PlatformError::LoadFailed`. The
+   cause names the platform and the missing symbol and says to rebuild the
+   platform against the current `cranelisp-platform`. Every platform built at
+   ABI 12 or earlier is refused here.
+3. Resolve the entry, `platform_manifest_symbol(name)`, as a
+   `PlatformManifestEntry`. If it is absent, refuse with
+   `PlatformError::ManifestNotFound`.
+4. Call intrinsics' `load_platform_manifest(stamp, entry)`
+   ([platform host §2](../intrinsics/platform-host.md#2-entering-a-platform-load_platform_manifest)).
+   `None` means the entry was not called; refuse with
+   `PlatformError::AbiVersionMismatch`, carrying `ABI_VERSION` as expected
+   and the stamp as found.
+5. Lift the manifest's descriptors, then resolve the GOT slab and the layout
+   hash. The hash is read as the NUL-terminated bytes at its
+   symbol's address ([platform design §4.7](../platform/platform.md#47-the-data-exports-the-stamp-and-the-layout-hash)).
+
+- **The comparison is intrinsics'.** Int holds no version comparison and no
+  entry alias of its own, and builds no host callbacks. The manifest carries
+  no version.
+- **Every refusal names the platform.** `AbiVersionMismatch` and `LoadFailed`
+  carry the library's path, which names the platform in both search forms
+  (§2.2). An explicit-path declaration shows the path the user wrote. No
+  `PlatformError` variant changes.
+- **One function, every mode.** `--run`, `--link`, the REPL and a cache restore
+  all reach `load_platform_dll` through `load_platform_checked`
+  ([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md)).
+  A REPL turn reports the refusal as the turn's error. Unlike the layout-hash
+  gate (§2.5), no mode warns and loads.
+- **What it does not cover.** Opening a library runs its initialisers before
+  any symbol is read ([platform design §4.3](../platform/platform.md#43-version-discipline)).
 - **Name check.** `load_platform_checked` also checks that the declared name
-  matches.
+  matches the manifest's.
 
-### 2.4 Registration
+### 2.4 Registration: checked aside, published with the library
 
-`register_platform_in_tc` wraps the DLL's GOT slab in place, without copying.
-It then installs each function through `SymbolTable::install_platform`, with
-the manifest index as the GOT slot, so calls are GOT-indirect.
+A platform's functions live in the `platform.<name>` table. Its GOT is the
+library's exported slab, wrapped in place without copying, and each function
+is installed through `SymbolTable::install_platform` with the manifest index as
+its GOT slot, so calls are GOT-indirect.
 
 - A signature that does not return `IO` is refused.
 - A checked type with a free type variable is refused as a load error naming
   the platform and function (`int.md` §16.0).
+
+**Why the table is checked aside (cell 22's defect, corrected in S128).**
+Before S128 the load installed into the session's `platform.<name>` table
+first and ran the layout-hash gate (§2.5) afterwards. A refusal by the gate,
+or by a signature check partway through the install, returned before the
+handle was retained, so the library closed while the session's table still
+wrapped its slab. A priority worker linking a cached module reads the slots
+of every table in the session, so a `--run` that loaded a cached module after
+the refusal ended in signal 11 and never reported it
+([S128 evidence delta §13.2](../../tests/plan/s128-evidence-delta.md#132-the-defect-a-refused-platform-leaves-its-table-behind)).
+The gate cannot simply move first: its roots are read from the platform's
+installed functions.
+
+A load therefore puts nothing in the session until every check has passed:
+
+1. **Check aside.** Lift each descriptor into a platform table that is not
+   in the session's tables. Each signature is parsed and checked against the
+   session's tables, refused as above, and installed in the staged table. A
+   platform signature names only fully qualified types of other modules
+   ([platform interface §5.3](../arch/platform-interface.md#53-the-symbol-table-the-host-builds)),
+   so the check needs nothing from the platform's own table.
+2. **Gate the staged table.** The layout-hash gate takes its roots from the
+   staged table through `platform_effect_roots`, so the roots keep one source
+   ([Principle 07](../arch/principles/07-single-source-of-truth.md)).
+3. **Retain and publish in one step.** Only an accepted load reaches §2.6's
+   retain step. It pushes the handle onto `kept_dlls`, wraps the slab as the
+   staged table's GOT, inserts that table into the session's tables in place
+   of any earlier one, and marks the releases owed (§2.7). A table never
+   enters the session without the library its GOT points into
+   ([Principle 22](../arch/principles/22-published-pointers-have-retention-owners.md)).
+
+- **A refusal leaves the session as it was.** Any refusal after the entry is
+  called drops the staged table and then the library. A first load leaves no
+  `platform.<name>` table, not even an empty one. A refused reload leaves the
+  earlier table and its retained library. §2.1's rule, that a refused form
+  loads nothing, then holds for every refusal and not only those before the
+  load.
+- **Both load paths take the step.** `handle_platform`, through
+  `admit_platform` (`src/process_form/platform.rs`), and the restore's
+  `load_and_stage_platform` (§2.5) stage, check and publish alike through
+  `StagedPlatform::retain`. A restore that refuses is then a miss that leaves
+  no platform table, as
+  [int §16.0](int.md#160-open-binaryint-obligations-verified-against-source-2026-09-21)'s
+  *Restore after platform failure* requires.
+- **Not a withdrawal on refusal.** Removing the table after a refusal is a
+  compensating branch that every later refusal point must remember, and a
+  worker can read the table between its registration and its withdrawal.
+- *Grade:* structural for the session's tables. The only insertion of a
+  platform table is the retain step, and that step takes the handle.
+  *Falsifier for `qa`'s mechanism:* cell 22 still ending in a signal with
+  this order built. That returns the attribution to `qa`.
 
 ### 2.5 Layout-hash gate
 
@@ -590,16 +688,426 @@ the two modes act differently (`layout_hash_gate`):
 
 An empty host hash is accepted.
 
+**The gate runs on cold and warm runs alike.** It runs in `handle_platform`,
+on the staged table (§2.4). The entry module is registered from source at
+session start, so its `platform` form reaches `handle_platform`, and the gate,
+on every run. The restore's platform leg, `reresolve_cached_platforms`, runs
+no gate, but it is reached only by a dependency's restore, and a dependency
+whose table records a platform is a miss (§2.1). `qa` probed warm `--run`,
+`--link` and REPL starts and found that the gate ran on each
+([S128 evidence delta §13.1](../../tests/plan/s128-evidence-delta.md#131-the-lead)).
+That the restore leg is never entered with a platform is a source reading and
+those probes, not a measurement. *Falsifier:* a run that enters
+`reresolve_cached_platforms` with a non-empty list. Such a run means the leg
+needs the gate; a measurement that it is never entered with a platform means
+the leg can be removed.
+
+A platform library rebuilt without a source edit does not invalidate the
+cache ([int §7.6](int.md#76-dependency-record-and-validity), *Known gaps* 5;
+[ACT-1139](../../sprints/actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md)).
+The gate on the entry's fresh form bounds that gap for layout.
+
 ### 2.6 Retention and cache
 
 The session keeps each loaded DLL handle in `kept_dlls`, so the wrapped GOT
-stays mapped for the life of the session. A cache hit re-runs the same load
-from the persisted declarations, and a failure is a cache miss
+stays mapped for the life of the session. A restore re-runs the same load
+from the persisted declarations, and a failure is a cache miss; the leg is
+reached only by a dependency's restore (§2.5)
 ([int.md §7.1](int.md#71-cache-hit-flow-inside-register_module)).
+
+Both paths retain a loaded platform through one step, which pushes the handle onto `kept_dlls`, publishes the
+platform's table (§2.4) and marks its releases owed (§2.7). A load that fails
+or blocks for a dependency retains, publishes and owes nothing.
+
+### 2.7 Releases: owed at load, registered before execution
+
+Row HR-1, built in S128 (`src/platform/releases.rs`). A platform that takes an ADT
+block's count to zero hands it to the host's `release` with its schema key
+([platform design §4.6](../platform/platform.md#46-release-through-the-host)).
+Intrinsics serves the key from a process-wide map
+([platform host §3](../intrinsics/platform-host.md#3-the-release-map-and-its-registration)).
+Backend compiles the map's entries, the canonical release of each owning
+schema entry, into one release unit per platform
+([platform releases §3](../backend/platform-releases.md#3-the-release-unit)).
+Int decides when the unit is compiled, who retains it and when it is
+replaced.
+
+**The contract is order.** A platform's releases are registered before any
+compiled code that can call the platform runs
+([S128 architecture review §11.4.1](../../sprints/s128-architecture-review.md#1141-ints-timing-one-settle-before-execution-approved)).
+The session meets it with one settle before execution; the linked start meets
+it before `main` (§2.8).
+
+**The owed set.** `SharedState` holds the platforms whose releases are owed.
+Each entry is the platform's name and the span of the `platform` form whose
+load completed last. The retain step of §2.6 inserts the entry. A load that
+runs again (a cluster retry, the entry's whole-file rebuild, a cache restore)
+replaces the entry, so the set never holds a platform twice.
+
+**The settle.** The session settles the owed set after every load in flight
+has settled and before it next runs compiled code through the driver (§1).
+For each owed platform, in turn:
+
+1. Build a fresh session JIT and call backend's
+   `compile_platform_releases` with the platform's module path
+   `platform.<name>`, the session's tables and the JIT. The entry reads the
+   roots itself, as `platform_effect_roots` of that module's table, so the
+   layout-hash gate's roots and the release set have one source
+   ([Principle 07](../arch/principles/07-single-source-of-truth.md)). Int
+   passes no roots and holds no table guard across the call.
+2. Wrap the finalised JIT as the backend's `Code`, its `Send` and `Sync`
+   retention handle, in an `Arc`. Register each returned key, with its
+   artefact's release address and a clone of that `Arc` as owner, through
+   intrinsics' `platform_host::register_platform_release`
+   ([platform host §3.2](../intrinsics/platform-host.md#32-registration)).
+   `Arc<Jit>` alone is not `Sync`; `Code` already carries the post-finalise
+   read-only assertion, so no int type is added.
+3. Remove the platform from the owed set.
+
+The registration call is `unsafe`: the address must be the canonical release
+for the key, and the key the generator's text unaltered. Int meets both by
+passing each pair exactly as one returned map entry holds it, and the owner
+is the module the address was finalised in.
+
+An empty result registers nothing, and the JIT drops at once. A refusal from
+the release entry, the existing `CompilationError::ModuleFailed` naming the
+key ([platform releases §5](../backend/platform-releases.md#5-failure-behaviour)),
+becomes an error located at the stored span. It refuses that run: the REPL
+turn, the `--run` process or the test process. The platform stays owed, so
+every later run refuses until a load replaces the entry. Platforms already
+settled stay settled. A schema entry whose key holds the `_` placeholder is
+such a refusal: the platform loads, and every run then refuses at its form.
+[Platform interface §5.5.2](../arch/platform-interface.md#552-the-schema-shape)'s key grammar does not admit the placeholder, so
+only a defective generator reaches it.
+
+**Why one settle, and not registration at load.** The release unit reads the
+type definitions every schema entry names, and the two load paths do not have
+them at the same moment.
+
+- *The restore leg could not compile at load.* It re-resolves its platforms
+  before it installs the restored table and before the modules that table
+  reaches are restored. The fresh path's pre-resolve of the type modules a
+  signature names (`handle_platform`) has no counterpart there, so a unit
+  compiled at that point would miss every schema type defined in a module
+  not yet loaded. The leg is believed unreached with a platform (§2.5), so
+  this reason is weaker than it was stated; the two below decide the settle
+  without it.
+- *After the readiness wait every table is settled.* Both load paths
+  therefore reach one settle, which compiles from finalised state
+  ([Principle 26](../arch/principles/26-record-from-settled-state.md)).
+  Registering at load on the fresh path and at the settle on the restore
+  would be two timings for one fact
+  ([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md)).
+- *A platform re-processed by cluster retries compiles once.* Its retries
+  replace one owed entry, and the settle runs after the last.
+
+This is the owed-work shape of the trace recompile drain
+([S125 binary clean §6.2](s125-binary-clean.md#62-1087-the-owed-trace-recompile)),
+with the same refusal semantics.
+
+**One readiness step for every run path.** The REPL turn
+(`pipeline::execute_compiled_expr`), the test runner (`prepare`) and `--run`
+(`trampoline`) each run compiled code through the driver. One int step,
+`SharedState::ready_to_execute` (`src/readiness.rs`), produces the
+`ExecutionReady` all three require: it calls `wait_execution_ready` and then
+settles. The scheduler's wait stays the wait, but its token is not the one a
+run path takes, so a path cannot run without the settle
+([Principle 18](../arch/principles/18-enforce-invariants-structurally.md)).
+The step runs on the thread that then calls the driver. In the REPL that is
+after the trace drain, which stays on the compile thread. *Grade:* structural
+for the three driver paths, since a driver run without the settle does not
+compile. Before S128 `--run` took no readiness at all.
+
+**Retention and replacement.** The registered entries hold the release unit's
+JIT; int keeps no copy
+([Principle 22](../arch/principles/22-published-pointers-have-retention-owners.md)).
+
+- *The map is the retention structure.* A later settle for the same platform
+  registers its keys again. The map's move drops the earlier unit's handle
+  from every replaced key, and the earlier JIT unmaps when no key still maps
+  into it. A key that the new roots no longer reach keeps the earlier unit
+  alive. That is harmless, and its release stays correct for the session.
+- *A release in flight holds its own handle*
+  ([platform host §3.2](../intrinsics/platform-host.md#32-registration)). A
+  settle that runs while a detached strand from an earlier turn is releasing
+  a platform block therefore cannot unmap the code that release is
+  executing.
+- *The map outlives the session.* An entry stays registered after the session
+  drops, and its unit stays mapped until the key is replaced or the process
+  ends. The unit calls only its own glue and intrinsics, never session state.
+
+**Can a session replace a type a loaded platform names? No.** A live type is
+re-established only with an identical structure, and a changed structure takes
+effect at restart
+([session transaction §2.6](session-transaction.md#26-type-re-establishment-repl-185-148)).
+An identical re-establishment changes nothing a registered release reads,
+because the unit holds its own glue. The only code that holds a release is
+the unit, and it is replaced only when the platform's load runs again in the
+session. That happens on the entry's whole-file rebuild
+([session transaction §7.3.1](session-transaction.md#731-the-whole-file-rebuild)),
+which re-processes its `platform` form, on a cluster retry, and on a cache
+restore. A rebuilt platform library can bring new signatures, and so new
+keys. The next settle registers them, and an unchanged key is replaced by an
+equivalent release.
+
+**The unit path.** Each settle compiles `platform.<name>` into a new JIT
+module. No body is ever compiled under a platform's module path, so within a
+JIT module the path is unique. Successive units for one platform use the same
+path, but each in its own JIT module, and glue symbols in distinct JIT modules
+do not collide
+([platform releases §3.1](../backend/platform-releases.md#31-one-path-across-jit-modules)).
+
+**Residual: a macro clause.** A macro clause runs compiled code outside the
+driver, during compilation, while loads are in flight. A clause that calls a
+platform function with an ADT argument and drops the resulting `IO` unforced
+would release a block before the platform has settled. The process then ends
+at that release, and the report names the key. Nothing is freed wrongly; at
+ABI 12 the same program leaked silently. No in-tree program does this.
+*Grade:* asserted. *Falsifier:* an unknown-key report for a key the
+platform's schema contains. `arch` puts it to the user as an untested
+residual and to `qa` for a cell that pins the ending
+([S128 architecture review §11.4.1](../../sprints/s128-architecture-review.md#1141-ints-timing-one-settle-before-execution-approved)).
+*Trigger:* a program that needs that expansion. The remedy is a settle at
+clause invocation after the clause's reach has loaded. It returns here.
+
+**The REPL's warn-and-load residual is backend's**
+([platform releases §5](../backend/platform-releases.md#5-failure-behaviour)).
+A platform loaded across a layout-hash mismatch has keys from its stale
+artifact. The settle registers the host's keys, and a stale key ends the
+process at its first release.
+
+### 2.8 The linked start
+
+Rows VA-1 and HR-1, built in S128. A linked executable
+has no loader and no session. Its startup stub
+(`src/exe.rs::generate_startup_object`) does for each platform what §2.3 and
+§2.7 do, before `main`. It calls two `extern "C"` doors: the bundle's
+`cranelisp_init_platform`, and intrinsics' `cranelisp_register_platform_release`,
+which the bundle only force-links
+([S128 architecture review §11.2](../../sprints/s128-architecture-review.md#112-row-hr-1b-intrinsics-registration-approved)).
+
+**What `link_by_name` prepares.** `linked_platform_inputs`
+(`src/session_v4/lifecycle.rs`) derives the per-platform link inputs from the
+deduplicated names on `kept_dlls`, one record per linked platform. The record holds the platform's
+name, its layout check if it exported a hash, and its releases: each owning
+key with the symbol of its release. The stub reads one record per platform,
+so a platform's stamp, initialisation, check and registrations cannot be
+misaligned across parallel lists. For each platform, `link_by_name`:
+
+1. calls backend's `compile_platform_releases` with the platform's module
+   path `platform.<name>`, the session's tables and an object module built
+   for the stub's ISA. The entry reads the same roots the settle's call does
+   (§2.7, step 1), and the path is unique in the link;
+2. takes each returned key with its artefact's symbol for the record. An
+   object module yields no `jit_address`, and the stub needs none: it imports
+   each release by symbol;
+3. writes the object beside `__startup.o` in the cache directory and adds it
+   to the link inputs. It is never a cached module artefact. An empty result
+   writes no object.
+
+A refusal from the release entry is a link error located at the platform's
+form, which the session's retained load records.
+
+**The stub's order.** Before the driver, the stub:
+
+1. installs the runtime switches, then populates the primitives GOT;
+2. for each platform, imports the stamp `platform_abi_version_symbol(name)` as
+   data and loads its `u32` value. It passes that value, the entry's address
+   and the platform's baked name to
+   `cranelisp_init_platform(manifest_fn, abi_version, name)`;
+3. for each platform with a layout hash, calls `cranelisp_check_layout_hash`
+   with the imported NUL-terminated hash, the baked expected hash and the
+   baked name;
+4. for each platform, and each owning key, passes the key's baked bytes, their
+   length and the imported release's address to
+   `cranelisp_register_platform_release(key, key_len, release)`, imported as
+   the stub imports `cranelisp_check_layout_hash`;
+5. runs `main` through the driver, as
+   [result owner §3.3](result-owner.md#33-linked-startup) states.
+
+Step 2 precedes step 3 because a platform built at ABI 12 exports its hash as
+a fat reference, which the NUL reader must never meet
+([platform host §5](../intrinsics/platform-host.md#5-the-layout-hash-reader)).
+Step 4 follows step 3, so a refused layout registers nothing. One baked name
+per platform serves steps 2 and 3. Step 2 is per platform: when a later
+platform is refused, an earlier one's entry has already run. That is
+harmless, because the process ends before `main`.
+
+**The stub passes the archive's stamp, not the compiler's.** The value is
+loaded from the linked archive's data symbol at start. Nothing the compiler
+read from the dynamic library is baked. The two artifacts can come from
+different builds (§2.2), and the check exists for exactly that case.
+
+**The doors** (`crates/cranelisp-exe-bundle`, and intrinsics'
+`platform_host`):
+
+- `cranelisp_init_platform(manifest_fn, abi_version, name)` populates the
+  primitives GOT, then calls `load_platform_manifest(abi_version,
+  manifest_fn)`. On `None` it writes one line to standard error and aborts,
+  as the layout-hash refusal does. The line names the platform, the stamp
+  found and the version the executable expects, and says to rebuild the
+  platform and relink. On a manifest it discards the manifest: a linked
+  program needs no descriptors, and the entry has populated the GOT.
+- `cranelisp_register_platform_release(key, key_len, release)` is
+  intrinsics' C door to the one release map
+  ([platform host §3.2](../intrinsics/platform-host.md#32-registration)). It
+  takes no owner: the release is in the executable's text, which is never
+  unmapped. The owner-less case exists only behind this symbol, so no Rust
+  caller can register a JIT address without one
+  ([Principle 22](../arch/principles/22-published-pointers-have-retention-owners.md)).
+  The bundle's `pub use cranelisp_intrinsics::platform_host;` keeps
+  the symbol in the archive and adds no logic. *Falsifier for the
+  force-link:* an undefined `cranelisp_register_platform_release` at `ld`
+  time in `qa`'s linked parent cells.
+- The bundle defines no releaser and interprets no key. The release objects
+  call only glue and the runtime symbols the bundle already force-links for
+  result glue ([result owner §3.3](result-owner.md#33-linked-startup)). A
+  release unit adds no new class of callee. *Falsifier:* an undefined runtime
+  symbol from a release object at `ld` time.
+
+### 2.9 Failure behaviour
+
+| Failure | Mode | Where | Outcome |
+|---|---|---|---|
+| Stamp absent | `--run`, REPL, `--link` | compiler loader, step 2 | `LoadFailed` located at the form, with rebuild guidance. Nothing is linked |
+| Stamp differs | `--run`, REPL, `--link` | compiler loader, step 4 | `AbiVersionMismatch` located at the form. The entry is not called |
+| A signature or the layout hash refused | `--run`, `--link`; a signature also in the REPL | `handle_platform`, on the staged table (§2.4) | the located refusal. No `platform.<name>` table is published and no handle retained; a reload leaves the earlier table and library |
+| Archive's stamp differs from the library's | linked start | `cranelisp_init_platform` | a guidance line naming the platform and both versions, then `abort`, before `main`. The entry is not called |
+| Archive has no stamp, library has one | `--link` | system linker | the link fails on the undefined `__cranelisp_abi_version_<name>`. The linker's message carries the symbol, and no executable is written |
+| Release entry refuses a key | `--run`, REPL, test runner | the settle | an error located at the form refuses that run. The platform stays owed |
+| Release entry refuses a key | `--link` | `link_by_name` | a link error located at the form. No executable is written |
+| A key the map lacks | any | intrinsics' `release` | the terminator, naming the key ([platform host §6](../intrinsics/platform-host.md#6-failure-behaviour)) |
+
+**A stamp-less archive under a stamped library is a link error, not a located
+refusal.** Weak import would let the stub test for absence, but Cranelift's
+module linkage has no weak import, and the bundle door takes a value, not an
+address. A pre-link scan of the archive's symbol table could locate the
+refusal, but it would be a second stamp reader for a case that only mixed
+builds reach, and the link already fails safe. Nothing runs, and the
+linker's message names the platform through the symbol. *Trigger for the
+scan:* users meeting this error in practice.
+
+### 2.10 Evidence
+
+The cells this design needs, for `qa` to allocate. Each names what
+discriminates.
+
+**Module cells, in `src/`:**
+
+1. **The settle registers what is owed, once.** A platform marked owed is
+   registered by the settle and leaves the set. A second settle with nothing
+   owed compiles nothing.
+2. **Replacement drops the earlier unit.** Two loads of one platform, each
+   followed by a settle. A weak reference to the first unit's JIT is live
+   after the first settle and dead after the second. *Control:* with no
+   second settle it stays live.
+3. **A refusal is located and stays owed.** A release entry that refuses
+   (backend §7 cell 4's placeholder root) yields an error at the stored span,
+   and the platform is still owed afterwards.
+4. **The stub's order.** For a record with a layout hash and two keys, the
+   emitted function calls, in order: the init door with a loaded stamp, the
+   layout check, `cranelisp_register_platform_release` twice, then
+   `cranelisp_run_program`.
+   The stamp is imported as data, never baked. *Control:* a record with no
+   hash and no keys emits only the init.
+5. **The bundle's init door.** In a child process, a stamp other than
+   `ABI_VERSION` ends the process. Its standard error names the platform and
+   both versions, and an entry that records its calls was not called.
+   *Control:* the matching stamp calls the entry once and returns.
+6. **A refused load publishes nothing** (§2.4; cell 22's defect). Beside
+   `handle_platform`: load the `shapes` fixture library, out of REPL mode,
+   against session tables whose `shapes/Rectangle` has a field the library's
+   schema lacks. The load returns `LayoutHashMismatch`; the session's tables
+   hold no `platform.shapes`; `kept_dlls` is unchanged. A second leg runs the
+   same refusal after an accepted load: the earlier table's GOT is the same
+   `Arc` and the earlier handle is still retained. *Control:* the matching
+   `Rectangle` publishes the table, its GOT backed by the library's slab,
+   and retains one handle. The pre-S128 order failed the first leg on the
+   table being present.
+
+**End to end.** Beside `qa`'s cells 3 to 13
+([S128 evidence delta §6.2](../../tests/plan/s128-evidence-delta.md#62-cells)):
+
+- *The REPL runs the parent cells through its own call site.* The readiness
+  step (§2.7) converges the sites, but each still calls it, so one parent cell
+  in the REPL observes that site.
+- *Replacement.* In a REPL session that loaded the platform, run a parent
+  release, then rebuild the entry from its saved file unchanged, then run it
+  again. The second run returns its result with the ledger balanced. It
+  discriminates an implementation in which int releases the earlier unit
+  itself rather than through the map's replacement: the second release would
+  then enter unmapped code.
+- *A warm run.* The parent cells pass on a second `--run` that restores the
+  type's module from the cache, and the cache hit is recorded (`qa`'s
+  cell 15). The entry's `platform` form runs fresh on that run (§2.5), so the
+  cell discriminates a settle that misses restored type definitions, not
+  registration on the restore leg.
+- *A refusal with a cached module loaded* (`qa`'s cell 22). A module imported
+  before the `platform` form is restored from the cache, and the layout hash
+  has drifted. The run ends with a located refusal and a non-zero status, not
+  a signal. It discriminates a session table left wrapping a closed
+  library's GOT (§2.4).
+- *The macro-clause residual (§2.7), for `qa` to allocate.* A macro clause
+  calls a platform function with a heap ADT argument and drops the `IO`
+  unforced. The process ends during compilation, its standard error names
+  the key, and the ledger shows no wrong free. It pins the ending the
+  residual accepts. If the settle at clause invocation is built, the cell's
+  expected outcome changes with it.
+
+**Fixtures for the linked start (`qa`'s held items).** The compiler opens the
+dynamic library, and the link takes the archive found by the same name in the
+same tiers (§2.2). A test therefore produces skew by placing two different
+builds under one platform name `P`, the name the refusal fixture's exports
+use, in a temporary project's `platforms/`:
+
+- `P.<dylib extension>`, a compatible platform declared as `P` with the
+  current `declare_platform!`. It has no schema and no functions, or one
+  scalar function, so the stub has no layout check and the program references
+  no GOT;
+- `P.rlib`, from the refusal fixture. Its crate must build an `rlib` beside
+  its `cdylib`.
+
+Both plain names resolve in the first tier, ahead of any Cargo-named
+artifact.
+
+The program declares `(platform P)` and calls nothing from it. `main` returns
+`(pure 0)`.
+
+| Held item | Archive | Observation | Control |
+|---|---|---|---|
+| Linked-start refusal | the newer-stamp fixture (999) | the link succeeds; the executable exits non-zero and not 97, with no sentinel; standard error names `P`, 999 and the host's version | the compatible archive in its place: the executable exits 0. Before S128 the stub imported no stamp and called the entry, so the cell was red on the sentinel |
+| Unstamped archive, consistent build | `--link` with both artifacts from the unstamped fixture | a located refusal at compile time, as cell 11 under `--link`: non-zero exit, no sentinel, standard error names the platform and says to rebuild, and no executable is written | — |
+| Unstamped archive under a stamped library | the unstamped fixture's archive, the compatible library | `--link` exits non-zero, standard error contains `__cranelisp_abi_version_P`, and no executable is written | the compatible archive: the link succeeds |
+
+### 2.11 Lines this interior needs
+
+`arch` states the exact lines. The binary crate has no baseline. This interior
+consumes:
+
+| Crate | Line | Row |
+|---|---|---|
+| platform | `platform_abi_version_symbol`, `PlatformManifestEntry`, `PlatformManifest` without `abi_version` | VA-1, stated |
+| intrinsics | `load_platform_manifest`; `host_callbacks` leaving the surface | VA-1, stated |
+| intrinsics | `pub mod platform_host` | HR-1b, approved |
+| intrinsics | `platform_host::register_platform_release(key: &str, release: extern "C" fn(i64), owner: Arc<dyn Send + Sync>)`, `unsafe`; the settle's owner is an `Arc` of the backend's `Code` | HR-1b, approved |
+| intrinsics | `platform_host::cranelisp_register_platform_release(key: *const u8, key_len: usize, release: extern "C" fn(i64))`, imported by the stub | HR-1b, approved |
+| intrinsics | `cranelisp_check_layout_hash`, line unchanged, `linked` read as NUL-terminated | VA-1, change of meaning |
+| backend | `compile_platform_releases(platform: &ModuleFullPath, tables, module) -> Result<BTreeMap<String, DropGlueArtifact>, CompilationError>`, for a JIT module and an object module | HR-1c, approved by the user |
+| backend | `Code`, `DropGlueArtifact`, `drop_glue_symbol_name`, `platform_effect_roots` (the layout-hash gate), `PlatformLayoutCheck`, `build_isa` | unchanged |
+| bundle | `cranelisp_init_platform(manifest_fn: i64, abi_version: u32, name: *const u8)` | VA-1, stated; one changed line |
+| bundle | `pub use cranelisp_intrinsics::platform_host;`, the force-link of the registration door | HR-1d, approved; +1 |
+
+The owed set, the settle, the readiness step, the staged platform table and
+its publication, the per-platform link record and the release objects are
+int-private and add no line.
 
 ## 3. Open gaps
 
-None is open.
+- **The restore's platform leg runs no layout-hash gate (§2.5).** It is
+  believed unreached with a platform: the entry's form runs the gate on a
+  warm run, and a dependency recording a platform is a miss. The falsifier and
+  the remedy are in §2.5. A platform rebuilt without a source edit leaving the
+  cache valid is int §7.6 *Known gaps* 5, carried by ACT-1139.
 
 The S126 gap that refuted the REPL leg of §1.3 is closed by row DQ-2
 ([int §7.1](int.md#71-cache-hit-flow-inside-register_module), *No load in

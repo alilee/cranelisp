@@ -1,7 +1,8 @@
 # `cranelisp-primitives` — design
 
 **Status.** The current interior design of the primitives surface, in source
-as of Sprint 126. The cross-surface contract is [BC §4a](../arch/bounded-contexts.md#4a-primitives--cratescranelisp-primitives).
+as of Sprint 126, except the SList walk of §2.4 and invariant 17, which are
+Sprint 128 design not yet in source. The cross-surface contract is [BC §4a](../arch/bounded-contexts.md#4a-primitives--cratescranelisp-primitives).
 The Rust surface is the crate-root and item rustdoc plus
 `crates/cranelisp-primitives/public-api.txt`. The shared typed-handle contract
 is `design/runtime/s119-typed-consume-funnel.md`; this document states how
@@ -254,6 +255,25 @@ type alone:
 - SList and Sexp reads take child views through intrinsics'
   `Borrowed::field`, tied to the parent borrow (B18). Quoting never consumes
   its source views.
+- **An SList walk ends at `SNil`, not at the tag threshold.** Reading an
+  SList's items follows `SCons` nodes until the word equals `TAG_SNIL`, the
+  list type's one field-less constructor. The walk asks the list's own
+  question rather than whether the word is a tag or a block. So primitives'
+  production source holds no comparison against `NULLARY_TAG_THRESHOLD` and
+  no local copy of it. Every other skip of a field-less tag happens inside
+  intrinsics, behind `Borrowed::to_owned` and the consume funnel, on its one
+  unsigned predicate
+  ([ownership and disposal §2.1](../intrinsics/ownership-and-disposal.md#21-the-tag-or-block-test)).
+  At `7f59af95` the walk compares signed against a local copy of the
+  threshold, the one primitives site whose form differs from emitted code,
+  the platform view and intrinsics.
+  - *What changes.* Nothing a program holds: on a well-typed SList both
+    guards stop at `SNil`. A corrupt word other than `TAG_SNIL`, negative or
+    small, is taken as a node, and the first field read faults. The process
+    stops, as the unsigned form does on a negative word, and where the
+    unsigned form would silently end the walk on a small one.
+  - *No public line.* The guard reads a types constant primitives already
+    imports and an intrinsics method it already calls.
 - Raw field accessors and pre-initialisation allocator outputs stay raw
   representation seams. Typing adds no general panic-cleanup regime.
 
@@ -608,6 +628,18 @@ arithmetic.
     and the empty-separator cases of `split` and `replace` add no empty piece
     or insertion at either end (S126-Q9 to Q11); `qa`'s conditions and the
     units below measure both.
+17. **Primitives holds no tag-or-block test.** A walk over a closed type
+    ends at that type's field-less constructor tag, taken from
+    `cranelisp-types`; any general skip of a field-less tag is intrinsics'
+    (§2.4). The absence is *measured*: a token census in
+    `crates/cranelisp-primitives/src/abi_facts/tests.rs`, beside
+    `no_body_names_an_intrinsics_panic_item`, refuses `NULLARY_TAG_THRESHOLD`
+    in production source. Its detection proof is in the change-set: red on a
+    planted reference in `marshal.rs`, green once it is removed. It is a
+    token census, so a literal threshold or another spelling would pass it.
+    The walk's premise, that every SList word is `TAG_SNIL` or an `SCons`
+    base, is *asserted with a named falsifier*: a second field-less
+    constructor of SList in `cranelisp_types::marshal`.
 
 ## 5. Test strategy
 
@@ -642,7 +674,12 @@ Tests mirror the module composition (Principles 5 and 23):
   through `HeapAdt`;
 - marshal units assert the structural-embedding rule across sizes: one mint
   per embed, one per copied item. They also assert that every node built
-  through the ADT node constructor reads back at `HeapAdt`'s offsets;
+  through the ADT node constructor reads back at `HeapAdt`'s offsets. The
+  SList walk is measured by the existing `sconcat` units over an empty and a
+  non-empty `xs`, each ending at `SNil`;
+- the tag-threshold token census of invariant 17. Test helpers are outside
+  it: a helper that asks whether a raw word is a tag compares unsigned, as
+  emitted code does, and a helper that walks a chain stops at `SNil`;
 - `string.rs` units cover the shared index step and the String bodies on
   one-, two-, three- and four-byte scalars and the empty string:
   - `str-len` counts scalars;
@@ -706,6 +743,7 @@ carrier or diagnostic hook made only to turn a test red remains excluded.
 | Two realisations of one operation disagreeing | `div-i64` has one body and no inline lowering; `checked-quot` removed |
 | A primitive's type stated in three places (row, typecheck seed, backend lowering) disagreeing | one cascade per primitive, closed on its end-to-end cells (architecture review risk 2); the seed copies the row's scheme and docstring |
 | Host-built ADT layout drifting from the backend's | one ADT node constructor on intrinsics' `HeapAdt`; no local offsets; the addressing census confines memory addressing to `adt.rs` (§2.4) |
+| Primitives' tag test differing in form from emitted code and intrinsics | no tag-or-block test in production; the SList walk ends at `TAG_SNIL`; the token census (invariant 17) |
 | The local `Some` tag drifting from the bootstrap's seeding | matched-`Some` conformance cells in every mode (§5) |
 | Vec or String layout drift in String code | purpose-specific intrinsics boundary and one intrinsics String reader; no primitive-side offsets |
 | Partial Vec construction leak or double release | the intrinsics constructor guards owners from entry |
@@ -777,6 +815,15 @@ until complete.
 - **Grapheme clusters in primitives** — the user ruled scalar values; cluster
   boundaries change between Unicode versions, and cluster functions are
   library material.
+- **Consuming intrinsics' predicate through a new `Borrowed::is_nullary_tag`**
+  — a public line, and a widening of intrinsics' closed handle vocabulary,
+  for one walk whose type already answers the question. Trigger to
+  reconsider: a primitives body that must classify a word of a type with
+  more than one field-less constructor, or of a type it does not know. That
+  line returns to `arch`.
+- **A local unsigned tag-or-block test** — a fourth statement of one fact
+  ([Principle 07](../arch/principles/07-single-source-of-truth.md)), kept in
+  agreement only by reading it.
 - **Recovering from an unknown Sexp tag** — no well-typed value reaches it;
   making it a typed failure would put a fictitious state into `quote-sexp`'s
   type.
@@ -795,6 +842,8 @@ until complete.
 - `design/runtime/s118-structural-embedding-ownership.md` — invariant 13
 - `design/runtime/s119-typed-consume-funnel.md` — handle vocabulary and trusted
   base (invariants 7 and 14)
+- `design/intrinsics/ownership-and-disposal.md` §2.1 — the one unsigned
+  tag-or-block predicate (invariant 17)
 - `design/backend/non-concrete-release-contract.md` §7.6 — value-position
   wrapper discharge
 - `crates/cranelisp-primitives/src/lib.rs` crate and item rustdoc
