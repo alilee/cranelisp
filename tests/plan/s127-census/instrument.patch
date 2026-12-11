@@ -1,0 +1,188 @@
+diff --git a/src/main.rs b/src/main.rs
+index 3907af20..40671398 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -415,6 +415,17 @@ fn run(spec: LaunchSpec) -> Result<(), BatchError> {
+         // code is the inner Int value when main is `IO Int`; any other inner
+         // IO result yields exit code 0.
+         Action::Run => {
++            let census_startup_err = startup.as_ref().err().map(|e| format!("{e:?}"));
++            if let Ok(path) = std::env::var("CENSUS_DUMP") {
++                let waited = if census_startup_err.is_none() { s.wait_inmem_complete().err().map(|e| format!("{e:?}")) } else { None };
++                s.census_dump(&path);
++                if let Some(e) = census_startup_err.or(waited) {
++                    eprintln!("CENSUS-COMPILE-FAILED: {e}");
++                    process::exit(3);
++                }
++                eprintln!("CENSUS-OK");
++                process::exit(0);
++            }
+             startup?;
+             s.wait_inmem_complete().map_err(CranelispError::from)?;
+             // `design/int/result-owner.md` §4.3 — the binding order is
+diff --git a/src/session_v4/lifecycle.rs b/src/session_v4/lifecycle.rs
+index 8d9abcc1..0c912a91 100644
+--- a/src/session_v4/lifecycle.rs
++++ b/src/session_v4/lifecycle.rs
+@@ -4741,3 +4741,108 @@ mod cache_owner_tests {
+         );
+     }
+ }
++
++// ---- S127 census instrument (scratch copy only; never in the repository) ----
++impl CompilerSession {
++    pub fn census_dump(&self, path: &str) {
++        use cranelisp_types::{Decl, PrimitiveNaming, VarNaming, render_type, type_var_names};
++        use std::fmt::Write as _;
++        let mut out = String::new();
++        let modules: Vec<ModuleFullPath> = self
++            .shared
++            .symbol_tables
++            .iter()
++            .map(|e| e.key().clone())
++            .collect();
++        let mut terminals: BTreeSet<(String, String)> = BTreeSet::new();
++        for m in &modules {
++            let fallback = self
++                .shared
++                .prelude_fallback
++                .get(m)
++                .map(|b| *b)
++                .unwrap_or(false);
++            let _ = writeln!(out, "M\t{}\t{}", m, fallback as u8);
++            let Some(table) = self.shared.symbol_tables.get(m) else { continue };
++            for i in &table.imports {
++                let _ = writeln!(out, "I\t{}\timport\t{}\t{:?}\t{:?}", m, i.module_path, i.alias, i.names);
++            }
++            for i in &table.exports {
++                let _ = writeln!(out, "I\t{}\texport\t{}\t{:?}\t{:?}", m, i.module_path, i.alias, i.names);
++            }
++            for (spelling, cand) in table.all_name_candidates() {
++                let _ = writeln!(
++                    out,
++                    "X\t{}\t{}\t{}\t{}\t{:?}",
++                    m, spelling, cand.source.module, cand.source.symbol, cand.visibility
++                );
++                terminals.insert((cand.source.module.to_string(), cand.source.symbol.to_string()));
++            }
++        }
++        let scheme_fields = |s: &cranelisp_types::Scheme| -> String {
++            let names = type_var_names(&s.ty);
++            let rendered = render_type(&s.ty, PrimitiveNaming::Qualified, VarNaming::Lettered(&names));
++            let mut ids = Vec::new();
++            cranelisp_types::collect_var_ids_ordered(&s.ty, &mut ids);
++            let free = ids.iter().any(|id| !s.type_vars.contains(id));
++            let mut cons: Vec<String> = s
++                .constraints
++                .iter()
++                .filter(|(_, v)| !v.is_empty())
++                .map(|(id, v)| {
++                    let mut ts: Vec<String> = v.iter().map(|t| format!("{:?}", t)).collect();
++                    ts.sort();
++                    format!("{}:{}", names.get(id).cloned().unwrap_or_else(|| format!("t{id}")), ts.join("+"))
++                })
++                .collect();
++            cons.sort();
++            format!("{}\t{}\t{}\t{}", ids.len(), cons.join(";"), free as u8, rendered)
++        };
++        for (tm, ts) in &terminals {
++            let module = ModuleFullPath::from(tm.as_str());
++            let Some(table) = self.shared.symbol_tables.get(&module) else {
++                let _ = writeln!(out, "T\t{}\t{}\tMISSING-TABLE", tm, ts);
++                continue;
++            };
++            let Some(b) = table.get(ts) else {
++                let _ = writeln!(out, "T\t{}\t{}\tMISSING-BINDING", tm, ts);
++                continue;
++            };
++            let (cat, origin, sch) = match &b.declaration {
++                Decl::Callable(c) => {
++                    let o = format!("{:?}", c.origin);
++                    let o = o.split(|ch: char| !ch.is_alphanumeric()).next().unwrap_or("").to_string();
++                    let cat = match &c.origin {
++                        cranelisp_types::CallableOrigin::Ctor { type_def: Some(_), .. } => "ctor+type",
++                        cranelisp_types::CallableOrigin::Ctor { .. } => "ctor",
++                        cranelisp_types::CallableOrigin::Accessor { .. } => "accessor",
++                        _ => "fn",
++                    };
++                    (cat, o, scheme_fields(&c.arm.scheme))
++                }
++                Decl::Overloaded(o) => (
++                    "fn-multi",
++                    format!("arms={}", o.arms.len()),
++                    format!(
++                        "0\t\t0\t{}",
++                        o.arms
++                            .iter()
++                            .map(|a| scheme_fields(&a.callable.scheme).replace('\t', "|"))
++                            .collect::<Vec<_>>()
++                            .join(" && ")
++                    ),
++                ),
++                Decl::Macro(_) => ("macro", String::new(), "0\t\t0\t".to_string()),
++                Decl::TraitMethod(r) => ("trait-method", format!("{:?}", r.trait_name), scheme_fields(&r.scheme)),
++                Decl::Type(_) => ("type", String::new(), "0\t\t0\t".to_string()),
++                Decl::Trait(_) => ("trait", String::new(), "0\t\t0\t".to_string()),
++                Decl::ImplShell(_) => ("impl-shell", String::new(), "0\t\t0\t".to_string()),
++                Decl::SpecialForm(_) => ("special-form", String::new(), "0\t\t0\t".to_string()),
++                #[allow(unreachable_patterns)]
++                _ => ("other", String::new(), "0\t\t0\t".to_string()),
++            };
++            let _ = writeln!(out, "T\t{}\t{}\t{}\t{}\t{:?}\t{}", tm, ts, cat, origin, b.visibility, sch);
++        }
++        std::fs::write(path, out).expect("census dump write");
++    }
++}
+diff --git a/crates/cranelisp-types/src/resolve.rs b/crates/cranelisp-types/src/resolve.rs
+index b90d279a..644cb849 100644
+--- a/crates/cranelisp-types/src/resolve.rs
++++ b/crates/cranelisp-types/src/resolve.rs
+@@ -445,7 +445,7 @@ where
+     L: LinkerStore,
+ {
+     if let Some((module_part, symbol_part)) = split_qualified(name) {
+-        return resolve_qualified_candidates(
++        let r = resolve_qualified_candidates(
+             symbol_tables,
+             module_aliases,
+             first_hop,
+@@ -454,6 +454,10 @@ where
+             &symbol_part,
+             span,
+         );
++        if let Ok(cs) = &r {
++            census_log('Q', current_module, name, span, cs.iter().map(|c| &c.canonical));
++        }
++        return r;
+     }
+ 
+     let mut candidates = match resolve_unqualified_candidates(
+@@ -496,10 +500,28 @@ where
+     if candidates.is_empty() {
+         Err(not_found(name, current_module, span))
+     } else {
++        census_log('U', current_module, name, span, candidates.iter().map(|c| &c.canonical));
+         Ok(candidates)
+     }
+ }
+ 
++fn census_log<'a>(
++    kind: char,
++    module: &ModuleFullPath,
++    name: &str,
++    span: Span,
++    canon: impl Iterator<Item = &'a FQSymbol>,
++) {
++    use std::io::Write as _;
++    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
++    let Some(path) = PATH.get_or_init(|| std::env::var("CENSUS_USES").ok()) else { return };
++    let cs: Vec<String> = canon.map(|c| format!("{}/{}", c.module, c.symbol)).collect();
++    let line = format!("{kind}\t{module}\t{name}\t{}:{}\t{}\n", span.start, span.end, cs.join(" "));
++    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++        let _ = f.write_all(line.as_bytes());
++    }
++}
++
+ fn resolve_unqualified_candidates<C, L>(
+     symbol_tables: &SymbolTables<C, L>,
+     view: &View<'_, C, L>,

@@ -115,7 +115,7 @@ filings are recoverable as `git show 4c844f62:<path>`.
 | ACT-1003 contested-type listing | No cache. `Qtok`, then `Qwrap (Qtok …)`, then bare `Qtok`: no `; match:` section. Reversed order: the `deftype Qtok` echo itself omits it. Control `Qwrap2 (Qother …)` lists `Qa Qb`. The cache is not the cause | **In the focus band** (sprint). Evidence: T-1003 |
 | ACT-1004 missing-entry diagnostic | `tests/cli_missing_entry.rs` (`b89cc7cc`): the `--run`, `--link` and `--test` cells and controls pass | **Closed.** Deleted once `design/int/int.md` drops its link |
 | ACT-1015 declared child and in-flight prelude | The reduction as filed, with a public child: 30 of 30 cold `--run`, a warm run and the REPL give 42. Control: with `helper` removed from the prelude, `undefined variable: helper` | **Closed: does not reproduce.** Deleted once `design/int/int.md` drops its link. *Reopened if* a fresh load of that shape refuses a name a reload accepts |
-| ACT-1022 match-arm push leak | The original program was never committed. A reconstruction, P1 against the same program without the `match`, both `keep` values, under `CRANELISP_RC_STATS`: balanced in all four, `--run` and the REPL | **Closed: stale.** Residual: the S122 program is not reproduced exactly. Deleted once `audits/cranelisp-backend-s122.md` drops its link |
+| ACT-1022 match-arm push leak | The original program was never committed. A reconstruction, P1 against the same program without the `match`, both `keep` values, under `CRANELISP_RC_STATS`: balanced in all four, `--run` and the REPL | **Closed: stale.** Residual: the S122 program is not reproduced exactly. Deleted once [backend audit, S122](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md) drops its link |
 | ACT-1036 located refusals (carried defect) | Probe: `m.cl` holds a macro whose expansion, at line 3, defines a function referencing `discover-tests`; `p.cl` imports it. Cold `--run`: `m.cl:3:1 … at 87..91`. After a REPL session caches `m`: `m.cl:4:1 … at 1000060..1000060`, a line past the file's end and a synthetic offset | **User, 2026-11-26: reproduce and carry as a defect.** T-1036, RED. Attribution in §6. Deleted when the cell lands |
 | ACT-1081 a cycle through a declared child | **User, 2026-11-26:** a `mod` declaration alone is not a dependency edge; importing from the child is. Every REPRO-1081 route accepts (exit 11). Probe of the twin where `P` imports from `P.c`: refused as a cycle by `--run` from each of the three entries and in both REPL orders | **Outcome ruled.** T-1081 adds the outcome clause, the importing twin and the save and restart legs. Deleted when they pass. `spec` scribes the ruling |
 | ACT-1085 cache-owner lock | No lock in `src/cache.rs`, `src/cache/` or `src/session_v4/`. [Int §7.7](../../design/int/int.md#77-one-generation-beside-an-entry-act-1083) designs it | **In the focus band** (sprint). Evidence: E-1085, T-OWNER |
@@ -421,7 +421,7 @@ by a capitalised or dotted name, or a bare capitalised or dotted name.
   deleted.
 - **`design`(int):** `design/int/int.md` links ACT-1004 (line 508) and
   ACT-1015 (line 2394), both closed.
-- **`audit`:** `audits/cranelisp-backend-s122.md` line 38 links ACT-1022,
+- **`audit`:** [backend audit, S122](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md) line 38 links ACT-1022,
   closed.
 - **`dev`(`stdlib/`):** `stdlib/plan-stdlib.md` §6.2's gate (FIXME 0907) is
   open; its cases are written with `primitives/pure`.
@@ -558,7 +558,7 @@ or the `.cl` fixtures, except comments.
   marker for an unreadable string; no specification names its text. One
   classifier now produces it.
 - **Bare-name `Vec` recognition outside `src/`:** not defect intake.
-  `crates/cranelisp-typecheck/src/resolve.rs:383` compares the module too.
+  `crates/cranelisp-typecheck/src/resolve.rs` compared the module too (at line 383 when written; the file has since shrunk).
   `compiler/vec_codegen.rs:265`, `control_flow/fn_as_value.rs:42`,
   `heap.rs:546`, `compiler/trace_codegen.rs:427` (backend) and
   `crates/cranelisp-types/src/heap.rs:208` compare the bare spelling, the
@@ -800,7 +800,7 @@ Over every committed and untracked file outside `repl/demos/runs/` and <!-- doc-
   subjects and patterns, and the forbidden-envelope check),
   `tests/spec_12_runtime.rs` (the two legs W5 retires, §9.3).
 - **Records and prose, not programs:** the W1 ledgers (since deleted);
-  `qa`'s plans; `audits/cranelisp-typecheck-s124.md`
+  `qa`'s plans; [typecheck audit, S124](https://github.com/alilee/cranelisp/blob/8d983bae5a32e83c7ca6ebcd6a53cee92ad86854/audits/cranelisp-typecheck-s124.md)
   (a dated assessment); the sprint packets; and design prose in
   `design/backend/` (4 files), `design/int/` (3) and `design/typecheck/` (2),
   which their owners align with W5's change-set.
@@ -1504,11 +1504,11 @@ shutdown (§21.2 (d)), the two-process mixed-generation falsifier (§22),
 |---|---|---|
 | ACT-0979 | T-0979 passes (8 cells) | `arch`: `design/arch/symbol-table-lifecycle.md:131` |
 | ACT-1081 | T-1081 passes | `design`(int): `design/int/int.md:1682`; `spec`: `spec/appendix-d-open-questions.md:416` |
-| ACT-1022 | Closed, stale (§2.1) | `audit`: `audits/cranelisp-backend-s122.md:38` |
+| ACT-1022 | Closed, stale (§2.1) | `audit`: [backend audit, S122](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md#L38), line 38 |
 | ACT-1036 | Carried by `spec_09_macros::s125_1036_cached_written_location` | Nothing; its `refers_to` names FIXME 0915, which stays |
 | ACT-1003 | T-1003 passes | Nothing |
 | FIXME 0761 | T-0761 passes | Nothing |
-| FIXME 0785 | T-0785 passes | `audit`: `audits/cranelisp-frontend-s123.md:331` |
+| FIXME 0785 | T-0785 passes | `audit`: [frontend audit, S123](https://github.com/alilee/cranelisp/blob/640d2ec729cf828839515de7ec689d47d1aa5af3/audits/cranelisp-frontend-s123.md#L331), line 331 |
 | FIXME 0929 | T-NC2 (`concrete_boundary_census`, 3 cells) passes with both detection legs; one allow-listed site remains | `arch`: row R18 of `design/arch/safety-invariants.md` still reads `unasserted` and "once landed"; the filing's closure is that row recording the census |
 
 **Kept, with reasons recorded:** ACT-0962 (carried by the user without a
@@ -1604,8 +1604,8 @@ when the cells pass.
   ACT-1015, ACT-1036, ACT-1081, ACT-1085, FIXME 0761. Recoverable as
   `git show 4c844f62:<path>`.
 - **Closed, deletion waits on `audit`'s links** (Phase 6a): ACT-1022
-  (`audits/cranelisp-backend-s122.md:38`), FIXME 0785
-  (`audits/cranelisp-frontend-s123.md:331`).
+  ([backend audit, S122](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md#L38), line 38), FIXME 0785
+  ([frontend audit, S123](https://github.com/alilee/cranelisp/blob/640d2ec729cf828839515de7ec689d47d1aa5af3/audits/cranelisp-frontend-s123.md#L331), line 331).
 - **FIXME 0929:** narrowed to its one site,
   `crates/cranelisp-types/src/mono_expr.rs::lenient_from_expr`, and
   re-targeted to `arch` (types) per row R18. The census's allow-list entry
@@ -1729,7 +1729,7 @@ states one:
 
 **Authority:** the user's decisions at the 6a → 6b checkpoint
 ([sprint plan](../../sprints/archive/sprint-125.md), *Phase 6a outcome*); S125-Q10-R1;
-the [intrinsics audit](../../audits/cranelisp-intrinsics-s125.md) F1–F3; the
+the [intrinsics audit](https://github.com/alilee/cranelisp/blob/64d7b7d8b48a543c27da3f496c14fce78fed3665/audits/cranelisp-intrinsics-s125.md) F1–F3; the
 [exemplar plan](../../exemplar/plan-exemplar.md), whose Phase 6b corrections
 section `dev` removed on delivery;
 the [examples plan](../../examples/plan-examples.md) §4.7.

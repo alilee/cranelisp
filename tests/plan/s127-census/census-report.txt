@@ -1,0 +1,111 @@
+modules assessed by corpus: {'examples': 44, 'builtin': 7, 'stdlib': 66, 'exemplar': 10, 'probe': 39}
+unassessed runs: [('exemplar_serve', 'serve.cl', 'CENSUS-COMPILE-FAILED: ModuleError { message: "module \'serve\' failed: module \'platform.web\' not found (imported by \'serve\')", location: ErrorLocation { span: Span { start: 625, end: 685 }, file: Some(')]
+cross-run inconsistencies: 0 []
+overlapping pairs in total: 4
+
+== all distinct-terminal overlaps (any category) ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  1 pairs=   2 spellings=   2  usage={'qualified-only': 2}
+  exemplar  modules=  1 pairs=   2 spellings=   2  usage={'unused': 2}
+  combined  modules=  2 pairs=   4
+
+== A: definition beside an export of a different terminal (condition 48) ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== A?: derived member beside an export (not clearly "defines f") ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== B additional: identical unconstrained schemes ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== B additional beyond A ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== B unassessed: constraint-bearing, group or unresolved scheme in a value pair ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== R: the rule as ruled (inferred schemes unify, bounds disregarded, any constituent pair) ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== R additional beyond A ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== R unassessed: a value pair with no scheme in the dump ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+== C: share a syntactic category ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  1 pairs=   2 spellings=   2  usage={'qualified-only': 2}
+  exemplar  modules=  1 pairs=   2 spellings=   2  usage={'unused': 2}
+  combined  modules=  2 pairs=   4
+
+== C additional beyond A ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  1 pairs=   2 spellings=   2  usage={'qualified-only': 2}
+  exemplar  modules=  1 pairs=   2 spellings=   2  usage={'unused': 2}
+  combined  modules=  2 pairs=   4
+
+== cross-category only (not refused by C as stated) ==
+  stdlib    modules=  0 pairs=   0 spellings=   0  usage={}
+  examples  modules=  0 pairs=   0 spellings=   0  usage={}
+  exemplar  modules=  0 pairs=   0 spellings=   0  usage={}
+  combined  modules=  0 pairs=   0
+
+category pairs: {('examples', 'ctor×ctor'): 2, ('exemplar', 'accessor×accessor'): 2}
+
+origin pairs: {('examples', 'derived-member | derived-member'): 2, ('exemplar', 'derived-member | derived-member'): 2}
+
+controls (same terminal reached twice, deduplicated, never a pair): {('examples', 'same-terminal own+prelude'): 25, ('exemplar', 'same-terminal own+prelude'): 0, ('stdlib', 'same-terminal own+prelude'): 174}
+
+== access routes ==
+Q1 child imports/exports a name its ancestor only imported: 0 []
+Q2 import/export naming a private submodule from outside its declarer subtree: 0 Counter() []
+Q2 qualified references reaching a private submodule terminal from outside: 0 []
+private submodules declared: 27 of which loaded: 27
+Q3 private submodule loaded while its declaring parent is not: 0
+Q4 glob specs (corpus, module, kind, source, public members now, private definitions added if broadened, ancestor import-exposures added if Q1 also allowed):
+    ('stdlib', 'collections.list', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'collections.vec', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'compare.eq', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'compare.ord', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'core.syntax', 'import', 'macros', 23, 0, 0)
+    ('stdlib', 'core.trace', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'defs', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'derive', 'import', 'macros', 23, 0, 0)
+    ('stdlib', 'derive.helpers', 'import', 'macros', 23, 0, 0)
+    ('stdlib', 'derive.helpers', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'num.float', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'num.int', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'num.num', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'seq.lazy', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'text.display', 'import', 'primitives', 83, 0, 0)
+    ('stdlib', 'text.string', 'import', 'primitives', 83, 0, 0)
+  totals: {('stdlib', 'import', 'specs'): 16, ('stdlib', 'import', 'public'): 1148, ('stdlib', 'import', 'priv_def'): 0, ('stdlib', 'import', 'priv_imp'): 0}
+examples	35-ctor-disambiguation	Addr	35-ctor-disambiguation/Customer.Addr [ctor;derived-member;plain] (Fn [primitives/Int] 35-ctor-disambiguation/Customer)	35-ctor-disambiguation/Network.Addr [ctor;derived-member;plain] (Fn [primitives/Int] 35-ctor-disambiguation/Network)	A=False B=kept C=True R=kept qualified-only bare=0 qual=3
+examples	35-ctor-disambiguation	Some	35-ctor-disambiguation/Maybe.Some [ctor;derived-member;plain] (Fn [a] (35-ctor-disambiguation/Maybe a))	35-ctor-disambiguation/Perhaps.Some [ctor;derived-member;plain] (Fn [a] (35-ctor-disambiguation/Perhaps a))	A=False B=kept C=True R=kept qualified-only bare=0 qual=3
+exemplar	web	body	web/Request.body [accessor;derived-member;plain] (Fn [web/Request] primitives/String)	web/Response.body [accessor;derived-member;plain] (Fn [web/Response] primitives/String)	A=False B=kept C=True R=kept unused bare=0 qual=0
+exemplar	web	fd	web/Connection.fd [accessor;derived-member;plain] (Fn [web/Connection] primitives/Int)	web/Listener.fd [accessor;derived-member;plain] (Fn [web/Listener] primitives/Int)	A=False B=kept C=True R=kept unused bare=0 qual=0

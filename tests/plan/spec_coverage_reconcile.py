@@ -71,6 +71,7 @@ CLEARED_RE = re.compile(
 # Heading line with a numeric/appendix anchor.
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 HEADING_NUM_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)*[a-z]?)\.?\s")
+COVERAGE_COMMENT_RE = re.compile(r"^<!-- coverage:\s*(.*?)\s*-->\s*$")
 
 # RFC-2119 keywords for true-gap detection (MUST / SHOULD clauses).
 RFC2119_RE = re.compile(r"\b(MUST(?: NOT)?|SHALL(?: NOT)?|REQUIRED|SHOULD(?: NOT)?)\b")
@@ -944,8 +945,7 @@ def main() -> int:
         return 0
 
     if args.mode in ("stale", "apply-stale"):
-        # Stale-pending detector: heading lines tagged [S{M}] / [R{N} S{M}]
-        # whose §anchor HAS a covering test. These are covered-but-mislabelled.
+        # Section coverage lives in the comment immediately after its heading.
         changed = set()
         proposals = []  # (md, lineno, anchor, tag, cover_TestFn)
         for md in spec_files:
@@ -953,8 +953,11 @@ def main() -> int:
             lines = md.read_text().splitlines(keepends=True)
             for ln, raw in enumerate(lines, start=1):
                 hm = HEADING_RE.match(raw)
-                pm = PENDING_RE.search(raw)
-                if not (hm and pm):
+                if not hm or ln == len(lines):
+                    continue
+                cm = COVERAGE_COMMENT_RE.fullmatch(lines[ln])
+                pm = PENDING_RE.search(cm.group(1)) if cm else None
+                if not pm:
                     continue
                 anchor, kind = heading_anchor(hm.group(2))
                 if kind != "num":
@@ -972,7 +975,7 @@ def main() -> int:
                 elif covers:
                     pick = covers[0]
                 if pick:
-                    proposals.append((md, ln, anchor, pm.group(0), pick))
+                    proposals.append((md, ln + 1, anchor, pm.group(0), pick))
         if args.mode == "stale":
             print(f"# STALE-PENDING [S]/[R S] sections WITH a covering test "
                   f"({len(proposals)})\n")

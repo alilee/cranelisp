@@ -7793,12 +7793,13 @@ twin differing only in the missing `-`.
   `crates/cranelisp-typecheck/src/checker.rs::resolve_constructor_entry`.
   **Refuted if** the constructor entry is found and `visibility_check` is
   what refuses it; the module is then `cranelisp-types`.
-- **D2, read in source.** `src/imports.rs::collect_name` serves `import` and
+- **D2, read in source.** `collect_name`, then in `src/imports.rs` (the function was removed by S127 wave 3), serves `import` and
   `export` and admits a private candidate whenever the current module is in
   the source's subtree. An export then publishes it. The qualified face
   refuses because resolution follows the chain to `p` and checks there.
 - **D3, read in source.**
-  `src/process_form/dependency.rs::check_private_submodule_import` runs for
+  `check_private_submodule_import`, then in
+  `src/process_form/dependency.rs` (the function was removed by S127 wave 3), runs for
   an `import` only; a qualified reference has no such check. The same
   function returns without checking when the declaring parent is not
   loaded: `main` importing `[p.internal [leaf]]` with nothing naming `p`
@@ -7820,6 +7821,10 @@ compiles and runs when it imports a private name of an ancestor or writes
 it qualified. Without an import the bare name is undefined there. A module
 outside the subtree is refused on both routes, and no export makes the name
 importable. A private submodule's names follow the same rule.
+
+- **Withdrawn in part** (user ruling, 2026-12-05): "no export makes the name
+  importable" and wrong implementation 4. The current statement is
+  [S127 condition 49](s127-evidence-delta.md#49-c-private-subtree-restated).
 
 - **Risk and harm:** a private name is either unusable where the ruling
   permits it, or leaves the subtree.
@@ -7871,8 +7876,8 @@ importable. A private submodule's names follow the same rule.
 ### 35.4 Heading anchors
 
 - The user asked for coverage annotations to leave spec headings
-  ([ACT-1124](../../sprints/actions/ACT-1124-coverage-annotations-out-of-spec-headings.md),
-  S127). Until then a heading's rendered anchor contains its annotation,
+  (ACT-1124, closed at the S127 clean-up step; its record is in Git
+  history and in the S127 evidence delta). Until then a heading's rendered anchor contains its annotation,
   and every annotation edit renames it.
 - **No inbound link fails the document checker.** Six links target the six
   headings: five to `#873-private-name-semantics` and one to

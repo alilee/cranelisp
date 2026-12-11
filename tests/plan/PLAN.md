@@ -309,9 +309,14 @@ the fine-grained forward/back trace; this plan does not duplicate every name.
 
 ## Active allocation and unresolved evidence
 
-[S126 evidence](s126-evidence-delta.md) owns the current sprint's opening
-reading, the attribution of defects 1018 and 1067, the risk-1 measurement,
-defect intake and the allocation for the robust-primitives band.
+[S127 evidence](s127-evidence-delta.md) owns the current sprint's opening
+reading, the carry by module and grade, the attribution of the import and
+qualified-reference rules and of ACT-1123, the ACT-1125 census and its
+count for the rule as ruled, the Phase 3 defect intake, the reassessment
+of tests and annotations under the user's rulings, and conditions 48 to 55.
+[S126 evidence](s126-evidence-delta.md) owns S126's opening reading, the
+attribution of defects 1018 and 1067, the risk-1 measurement, defect intake
+and the allocation for the robust-primitives band.
 [S125 evidence](s125-evidence-delta.md) owns S125's opening reading,
 hygiene-band dispositions and allocation.
 [S124 evidence](s124-evidence-delta.md) owns S124's allocation and the

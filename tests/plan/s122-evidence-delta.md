@@ -2132,8 +2132,8 @@ condition and the ACT-1024 scope are unchanged. The QA report is
 - **The exposure is in-place runs** against git-ignored `.cranelisp-cache/` <!-- doc-check: literal reason="Runtime working path named on purpose" -->
   directories. Their restored objects carry the base `BUILD_ID`.
   - During `dev`'s full run at 12:54, caches were written under
-    `tests/fixtures/web_fanout/`, `examples/`, `examples/16-modules/`,
-    `examples/37-method-import/` and `exemplar/`'s sub-libraries.
+    `tests/fixtures/web_fanout/`, `examples/`, `examples/25-modules/`,
+    `examples/26-method-import/` and `exemplar/`'s sub-libraries.
   - `concurrency_fanout_web.rs` runs `--run tests/fixtures/web_fanout/main.cl`
     from the repository root. `launch_grid_corrupt.rs` runs in its fixture
     directory, and that fixture's cache was last written on 2026-09-25.
@@ -4871,7 +4871,7 @@ more.
   The `// defect:` tags on IOR-1, IOR-2, IOR-4 and both IOR-5 cells carry
   `fixed=S122/57253cf2`, and no "Attribution provisional" line remains. A RED
   on any of those cells is a regression and returns to `qa`. The ABI guard is
-  `tests/concurrency_poll_edge_guards.rs::poll_capacity_rides_node_convention_and_abi_is_v11`.
+  `tests/concurrency_poll_edge_guards.rs::poll_capacity_rides_node_convention_and_abi_is_v12`.
   The stamp and rename pass changed no assertion and is itself uncommitted.
 - **IOR-6 trace, confirmed.** The cell cites `spec/12-runtime.md` §12.3.1 for
   the release and `spec/10-io.md` §10.8 for the unforced effect performing

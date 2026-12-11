@@ -38,7 +38,7 @@ or named observation seam, and no ambiguity blocks evidence.
 ### 1.1 The stdlib runner carries no panic isolation
 
 - **Ruling** ([S123 sprint plan](../../sprints/archive/sprint-123.md), user rulings at the
-  Phase 3 → 4 checkpoint): the in-language runner `stdlib/testing/runner.cl`
+  Phase 3 → 4 checkpoint): the in-language runner `stdlib/test-runner.cl` (under `testing` until S127)
   drops panic isolation. `cranelisp --test`'s supervisor, which restarts its
   child after a panic, is the isolation (T-1 to T-6). The P1 change-set is
   unblocked.
@@ -46,8 +46,8 @@ or named observation seam, and no ambiguity blocks evidence.
   process like any other panic (§12.7.4): the tests after it do not run and
   no tally prints. T-7 evidences it.
 - **Language-facing rewrites.** P1 removes `catch-runtime-error`, which
-  `stdlib/fn/result.cl`, `stdlib/testing/runner.cl`, `exemplar/main.cl`,
-  `examples/32-concurrency-combinators.cl` and `tests/fixtures/web_fanout/main.cl`
+  `stdlib/fn/result.cl`, `stdlib/test-runner.cl`, `exemplar/main.cl`,
+  `examples/40-concurrency-combinators.cl` and `tests/fixtures/web_fanout/main.cl`
   import. Between P1's landing and the W1 `stdlib/`, `exemplar/` and
   `examples/` rewrites, `stdlib_conformance::stdlib_all_public_modules_compile_and_run`,
   the exemplar tests and `examples` fail on the unbound name. That failure is
@@ -351,7 +351,7 @@ not a language panic and has its own report shape (P-7).
   runner that survives the panic, through a retained catch or an in-process
   recovery; `c` running. **RED now.** *Class:* acceptance. *Owner:* `test`.
 - **T-8 — the rewritten stdlib runner** (`dev`, stdlib). The runner's
-  self-tests (`stdlib/testing/runner/test.cl`) pass with no panicked
+  self-tests (`stdlib/test-runner/test.cl`, under `testing` until S127) pass with no panicked
   outcome, and `stdlib_conformance::stdlib_all_public_modules_compile_and_run`
   is green at W1 close. *Class:* acceptance at the module layer for the
   rewrite.

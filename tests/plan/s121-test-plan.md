@@ -454,7 +454,7 @@ census and remaining closure streams.
 
 Example 33's batch source follows `spec/05-definitions.md` §5.13: one
 definition per canonical name, with forward references inside the cluster.
-`examples/33-definition-ordering.cl` contains six binary pass counts and returns
+`examples/23-definition-ordering.cl` contains six binary pass counts and returns
 6 only when its direct, forward and chained function/trait calls all succeed.
 `tests/examples.rs::every_example_runs_with_documented_exit` maintains the
 renamed file's exact exit expectation and complete on-disk file-set check;
