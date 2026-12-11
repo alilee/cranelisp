@@ -193,7 +193,7 @@ where
         // inferred `Fn` type rides along so the vec-query wrapper arm can
         // recover the per-site element type (§12.7). S110 W2 (S12): the gate is
         // now a keyed `is_callable_target` read off the Var's carrier.
-        if self.is_known_function(name, resolved_target) {
+        if self.is_known_function(resolved_target) {
             return self.compile_fn_as_value(name, span, inferred_type, resolved_target);
         }
 

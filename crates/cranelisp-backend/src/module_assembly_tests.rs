@@ -239,8 +239,7 @@ fn test_compile_with_default_method_defns() {
     let mut check = empty_check();
     check.default_method_defns.push(default_defn);
     // W1 (KC-W0-6): `main`'s plain `(default-ne 1 2)` call reads the callee Var's
-    // carrier — the default method's own home `user/default-ne` (resolves to the
-    // FuncId tail, byte-identical).
+    // carrier — the default method's own home `user/default-ne`.
     check.resolved_targets.insert(
         Span::new(10, 20),
         cranelisp_types::FQSymbol {
@@ -1549,12 +1548,20 @@ fn decision_36_function_naming_is_bare_for_every_module() {
         )
         .expect("compile_to_module should succeed");
 
-        // The Cranelift module's declaration table records the bare name.
-        // (Decision 36: even for non-user/main, the FQ form must be absent.)
+        // The declaration table records the label's reserved local name,
+        // never a module-qualified one (Decision 36; compile-to-module §7).
         let fq = format!("{module_path_str}/helper");
         let m = jit.jit_module();
-        let has_fq = m.get_name(&fq).is_some();
-        let has_bare = m.get_name("helper").is_some();
+        let has_fq = m.get_name(&fq).is_some()
+            || m.get_name(&crate::compiler::local_function_name(
+                crate::compiler::LocalFunction::Target(&fq),
+            ))
+            .is_some();
+        let has_bare = m
+            .get_name(&crate::compiler::local_function_name(
+                crate::compiler::LocalFunction::Target("helper"),
+            ))
+            .is_some();
         assert!(
             !has_fq,
             "module '{module_path_str}': bare-only contract violated — module-qualified name '{fq}' should NOT be a declaration"
@@ -1587,7 +1594,9 @@ fn decision_36_function_linkage_is_local_uniformly() {
         .expect("compile_to_module should succeed");
 
         let m = jit.jit_module();
-        let func_id = match m.get_name("f") {
+        let func_id = match m.get_name(&crate::compiler::local_function_name(
+            crate::compiler::LocalFunction::Target("f"),
+        )) {
             Some(FuncOrDataId::Func(id)) => id,
             other => panic!(
                 "module '{module_path_str}': expected FuncOrDataId::Func for 'f', got {other:?}"
@@ -1881,9 +1890,14 @@ fn decision_36_no_cross_module_function_imports() {
     }
 
     // Sanity: `caller` is declared bare-Local (compiled this batch).
-    let _ = &result; // CompilationArtifacts carries CLIF/size, not func_ids
+    let _ = &result;
     assert!(
-        matches!(m.get_name("caller"), Some(FuncOrDataId::Func(_))),
+        matches!(
+            m.get_name(&crate::compiler::local_function_name(
+                crate::compiler::LocalFunction::Target("caller"),
+            )),
+            Some(FuncOrDataId::Func(_))
+        ),
         "bare 'caller' must be a function declaration"
     );
 }

@@ -178,13 +178,15 @@ fn test_compile_module_to_object_simple() {
         .or_else(|| obj.section_by_name(".text"));
     assert!(text.is_some(), "should have a text section");
 
-    // Verify the function symbol is exported
+    // The function symbol is present under its reserved local name.
+    let answer =
+        crate::compiler::local_function_name(crate::compiler::LocalFunction::Target("answer"));
     let has_answer = obj.symbols().any(|sym| {
         sym.name()
-            .map(|n| n.strip_prefix('_').unwrap_or(n) == "answer")
+            .map(|n| n == answer || n.strip_prefix('_') == Some(answer.as_str()))
             .unwrap_or(false)
     });
-    assert!(has_answer, "should export 'answer' symbol");
+    assert!(has_answer, "should define the 'answer' symbol");
 }
 
 // spec: design/backend/module-caching.md §13.2 — compile module with params

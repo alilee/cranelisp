@@ -113,7 +113,7 @@ pub mod serialize;
 ///
 /// A bump refuses every older sidecar and its paired object wholesale; there
 /// is no translation path. The reason for each past bump is in Git history.
-pub const CACHE_SCHEMA_VERSION: u32 = 42;
+pub const CACHE_SCHEMA_VERSION: u32 = 43;
 
 /// Compile-time build identifier (Sprint 60 Workstream C).
 ///
@@ -326,13 +326,15 @@ pub fn load_cached_object(
 
     linker.load_object(cached.symbol_table.path.as_ref(), &obj_bytes)?;
 
-    // The emitted spelling remains backend-private. Only the semantic target
-    // crosses back to integration, so cache restore cannot depend on the label
-    // grammar used by JIT/ObjectModule.
+    // The emitted spelling remains backend-private: only the semantic target
+    // crosses back to integration. Each target is found under the name its
+    // declaration used (compile-to-module §10, §19.4).
     let mut fn_addrs = std::collections::HashMap::new();
     for (target, _) in cached.symbol_table().codegen_targets() {
         if let Some(label) = crate::callable_target_label(&target)
-            && let Ok(addr) = linker.get_symbol(label.as_ref())
+            && let Ok(addr) = linker.get_symbol(&crate::compiler::local_function_name(
+                crate::compiler::LocalFunction::Target(label.as_ref()),
+            ))
         {
             fn_addrs.insert(target, addr);
         }

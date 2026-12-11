@@ -335,8 +335,10 @@ where
         guarded: bool,
         span: Span,
     ) -> Result<cranelift_module::FuncId, CranelispError> {
-        let suffix = if guarded { "mixed" } else { "heap" };
-        let name = format!("runtime/vec_elem_inc_{suffix}");
+        let name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::VecElemInc {
+                guarded,
+            });
 
         // Check if this function was already built (e.g., by a previous module).
         // declare_function is idempotent — it returns the existing FuncId if the

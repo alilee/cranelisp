@@ -77,12 +77,12 @@ where
         // compiled across create-gate arms or monomorphic instances stays
         // unique — `inner_fn_discriminator`).
         let body_span = val_expr.span();
-        let inner_name = format!(
-            "__dep_thunk_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            body_span.start,
-            body_span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let inner_name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::DependentThunk {
+                disc: &disc,
+                span: body_span,
+            });
 
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(types::I64)); // env_ptr
@@ -304,11 +304,9 @@ where
         // dec and glue is always emitted.
         debug_assert!(dep_count >= 1, "dependent thunk must have ≥1 dependency");
 
-        let glue_name = format!(
-            "runtime/dep_thunk_drop_glue_{}{}_{}",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
+        let disc = self.inner_fn_discriminator();
+        let glue_name = crate::compiler::local_function_name(
+            crate::compiler::LocalFunction::DependentThunkGlue { disc: &disc, span },
         );
 
         let mut sig = self.module.make_signature();

@@ -37,6 +37,14 @@ fn defn(name: &str, params: &[&str], body: Expr) -> Defn {
 /// report whether the code of the function whose symbol starts with `body`
 /// calls the canonical `String` glue: the one release of a `String`. A glue
 /// body the registry defined but no function calls does not count.
+/// The module-level name of the unit function labelled `label`.
+fn target_body(label: &str) -> String {
+    crate::compiler::local_function_name(crate::compiler::LocalFunction::Target(label))
+}
+
+/// The prefix every lambda body's module-level name begins with.
+const LAMBDA_BODY: &str = "__cranelisp_local$lambda";
+
 fn body_releases_a_string(defn: &Defn, params: &[Type], body: &str) -> bool {
     let mut table = SymbolTable::new(user());
     insert_user_fn_stub_typed(&mut table, defn.name.as_ref(), params, Type::Int);
@@ -77,13 +85,13 @@ fn an_unused_heap_defn_parameter_is_released_at_introduction() {
     assert!(body_releases_a_string(
         &unused,
         &[Type::String],
-        "binder_unused_param"
+        &target_body("binder_unused_param")
     ));
     let scalar = defn("binder_unused_scalar", &["s"], int(0, 10));
     assert!(!body_releases_a_string(
         &scalar,
         &[Type::Int],
-        "binder_unused_scalar"
+        &target_body("binder_unused_scalar")
     ));
 }
 
@@ -101,8 +109,12 @@ fn an_unused_heap_lambda_parameter_is_released_at_introduction() {
         inferred_type: Some(Box::new(Type::Fn(vec![param], Box::new(Type::Int)))),
     };
     let heap = defn("binder_unused_lambda", &[], lambda(Type::String));
-    assert!(body_releases_a_string(&heap, &[], "__lambda_"));
-    assert!(!body_releases_a_string(&heap, &[], "binder_unused_lambda"));
+    assert!(body_releases_a_string(&heap, &[], LAMBDA_BODY));
+    assert!(!body_releases_a_string(
+        &heap,
+        &[],
+        &target_body("binder_unused_lambda")
+    ));
     let scalar = defn("binder_unused_lambda_scalar", &[], lambda(Type::Int));
-    assert!(!body_releases_a_string(&scalar, &[], "__lambda_"));
+    assert!(!body_releases_a_string(&scalar, &[], LAMBDA_BODY));
 }

@@ -546,9 +546,12 @@ impl Jit {
         let mut func_ids = HashMap::new();
         for defn in defns {
             let sig = self.build_sig(defn.params().len());
+            let local = crate::compiler::local_function_name(
+                crate::compiler::LocalFunction::Target(&defn.name),
+            );
             let func_id = self
                 .module_mut()
-                .declare_function(&defn.name, Linkage::Export, &sig)
+                .declare_function(&local, Linkage::Export, &sig)
                 .map_err(|e| CranelispError::CodegenError {
                     message: format!("failed to declare function '{}': {e}", defn.name),
                     location: ErrorLocation::from_span(defn.span),
@@ -575,13 +578,8 @@ impl Jit {
     ) -> Result<(), CranelispError> {
         for (name, param_count) in imports {
             let sig = self.build_sig(*param_count);
-            let func_id = self
-                .module_mut()
-                .declare_function(name, Linkage::Import, &sig)
-                .map_err(|e| CranelispError::CodegenError {
-                    message: format!("failed to declare imported function '{}': {e}", name),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                })?;
+            let func_id =
+                crate::compiler::declare_import(self.module_mut(), name, &sig, Span::SYNTHETIC)?;
             func_ids.insert(name.clone(), func_id);
         }
         Ok(())
@@ -624,37 +622,41 @@ impl Jit {
         param_count: usize,
     ) -> Result<*const u8, CranelispError> {
         self.finalize()?;
-
-        // Re-declare with same signature to get the existing FuncId.
-        let sig = self.build_sig(param_count);
-        let func_id = self
-            .module_mut()
-            .declare_function(name, Linkage::Export, &sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to look up function '{}': {e}", name),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
-
-        Ok(self.module().jit.get_finalized_function(func_id))
+        self.get_ptr_by_name(name, param_count)
     }
 
-    /// Look up a finalized function pointer by name and param count.
-    ///
-    /// Must be called after `finalize()`. Re-declares the function with
-    /// the same signature to obtain the FuncId, then returns the code pointer.
+    /// The finalized code of the unit function labelled `name`, read under
+    /// its reserved local name. Must be called after `finalize()`; a
+    /// function without `param_count` parameters is refused.
     pub(crate) fn get_ptr_by_name(
         &mut self,
         name: &Symbol,
         param_count: usize,
     ) -> Result<*const u8, CranelispError> {
-        let sig = self.build_sig(param_count);
-        let func_id = self
-            .module_mut()
-            .declare_function(name, Linkage::Export, &sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to look up function '{}': {e}", name),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
+        let local =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::Target(name));
+        let missing = |detail: &str| CranelispError::CodegenError {
+            message: format!("failed to look up function '{name}': {detail}"),
+            location: ErrorLocation::from_span(Span::SYNTHETIC),
+        };
+        let Some(cranelift_module::FuncOrDataId::Func(func_id)) =
+            self.module().jit.get_name(&local)
+        else {
+            return Err(missing("not declared"));
+        };
+        let declared = self
+            .module()
+            .jit
+            .declarations()
+            .get_function_decl(func_id)
+            .signature
+            .params
+            .len();
+        if declared != param_count {
+            return Err(missing(&format!(
+                "it takes {declared} parameters, not {param_count}"
+            )));
+        }
         Ok(self.module().jit.get_finalized_function(func_id))
     }
 
@@ -749,12 +751,7 @@ pub(crate) fn declare_intrinsics_generic<M: Module>(
             .extend(entry.params.iter().copied().map(abi_param));
         sig.returns.extend(entry.result.map(abi_param));
 
-        let func_id = module
-            .declare_function(entry.name, Linkage::Import, &sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare intrinsic '{}': {e}", entry.name),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
+        let func_id = crate::compiler::declare_import(module, entry.name, &sig, Span::SYNTHETIC)?;
 
         // The poll leaf is an address, never a call target (§18.5).
         if let Some(leaf) = crate::intrinsic_call::PollLeaf::claim(entry.name, func_id) {

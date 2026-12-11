@@ -13,18 +13,10 @@
 //!           keyed read — §1.1 pinned invariant). A regression that treated
 //!           None-on-a-local as a hard miss would break every closure body.
 //!
-//! REACHABILITY NOTE (test-authoring finding, S111 — reported to /sprint, NOT a
-//! silent-fallback gap): the `emit_wrapper_call` GOT hard-miss
-//! (`fn_as_value.rs:608`) is NOT reachable through a BARE value-position `Var`.
-//! `compile_var` gates that path behind `is_known_function` (carrier callable OR
-//! name in the current-unit `func_ids`), and `emit_wrapper_call` serves any
-//! current-unit name from the direct-FuncId fast path (`func_ids.get`) — so a
-//! bare same-unit ref never reaches the GOT read, and a bare cross-unit ref with
-//! a missing carrier surfaces as `undefined variable` upstream. The GOT hard-miss
-//! is reachable via the AUTO-CURRY wrapper (`(bar 1)` partial application), which
-//! has no `is_known_function` gate and threads the Apply-span carrier straight
-//! into `emit_wrapper_call`. KC-N3/N4 drive it that way — the same seam, its
-//! genuinely-reachable input. The bare-value GOT read is a defensive backstop.
+//! KC-N3/N4 drive the GOT read through the auto-curry wrapper (`(bar 1)`),
+//! which threads the Apply-span carrier straight into `emit_wrapper_call`.
+//! A bare value-position `Var` reaches the same read once its carrier names a
+//! callable (compile-to-module §19.6); its cells follow KC-N6.
 //!
 //! KC-N3/N4/N5 pin ALREADY-CORRECT hard-fail behaviour (should pass on write);
 //! KC-N6 pins that the fence does NOT over-fire (a clean compile).
@@ -370,5 +362,136 @@ fn kc_varref_local_scope_stack_miss_is_hard_invariant_failure_with_binder() {
             && msg.contains("ghost"),
         "the hard-fail MUST name the binder identity (§2.7.2 unit obligation 4), \
          not surface a silent `undefined variable`; got: {msg}"
+    );
+}
+
+// --- compile-to-module §19.3: the value position reads the carrier -------
+
+/// `(defn <name> [p0 … pN-1] 0)`, all `Int`.
+fn int_fn(name: &str, arity: usize) -> Defn {
+    Defn {
+        name: Symbol::from(name),
+        docstring: None,
+        variants: vec![DefnVariant {
+            params: (0..arity)
+                .map(|i| (Symbol::from(format!("p{i}")), None))
+                .collect(),
+            body: Expr::IntLit {
+                value: 0,
+                span: Span::new(10, 11),
+                inferred_type: None,
+            },
+            span: Span::new(0, 20),
+        }],
+        visibility: Visibility::Public,
+        span: Span::new(0, 20),
+    }
+}
+
+/// Compile `[<local>, useit]` in `user`, where `useit`'s body is the value
+/// `name` whose carrier is `carrier`; `other` installs what it fetches.
+fn compile_value_beside_local(
+    name: &str,
+    local_arity: usize,
+    carrier: FQSymbol,
+    other: impl FnOnce(&DashMap<ModuleFullPath, SymbolTable>),
+) -> (
+    Result<CompilationArtifacts, String>,
+    cranelift_object::ObjectModule,
+) {
+    let ref_span = Span::new(800, 801);
+    let useit = value_ref_defn(name, ref_span);
+    let user = ModuleFullPath::from("user");
+    let tables = empty_tables();
+    other(&tables);
+    {
+        let mut st = SymbolTable::new(user.clone());
+        install_def_entry(&mut st, int_fn(name, local_arity));
+        let targets = HashMap::from([(ref_span, carrier)]);
+        install_def_entry_with_targets(&mut st, useit.clone(), &targets);
+        tables.insert(user.clone(), st);
+    }
+    let mut obj = make_object_module();
+    let names = [Symbol::from(name), useit.name.clone()];
+    let outcome = compile_names_to_module(user, &names, &tables, &mut obj, true)
+        .map_err(|e| format!("{e:?}"));
+    (outcome, obj)
+}
+
+// spec: design/backend/compile-to-module.md §19.3 — the value form of the
+// keyed miss: a carrier naming a template in another module reaches the
+// template backstop, although the unit compiles a `f` of the same spelling.
+// Detection proof: RED at 66561a42, where the gate admitted `f` by its
+// spelling and the wrapper failed at the GOT read instead.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/control_flow/fn_as_value.rs::is_known_function found=S127 owner=/dev
+#[test]
+fn a_value_whose_carrier_names_a_template_reaches_the_template_backstop() {
+    let carrier = FQSymbol {
+        module: ModuleFullPath::from("m"),
+        symbol: Symbol::from("f"),
+    };
+    let (outcome, _) = compile_value_beside_local("f", 1, carrier, |tables| {
+        let m = ModuleFullPath::from("m");
+        let mut st = SymbolTable::new(m.clone());
+        st.install_template(
+            Symbol::from("f"),
+            Scheme {
+                type_vars: vec![0u32],
+                constraints: HashMap::new(),
+                ty: Type::Fn(vec![Type::Var(0)], Box::new(Type::Var(0))),
+            },
+            vec![Symbol::from("a")],
+            None,
+            0,
+            cranelisp_types::CallableOrigin::Plain,
+            cranelisp_types::TemplateBody::Ast(int_fn("f", 1).variants.remove(0)),
+            cranelisp_types::TemplateKind::Parametric,
+            vec![],
+            Visibility::Public,
+        )
+        .expect("install the template m/f");
+        tables.insert(m, st);
+    });
+    let Err(message) = outcome else {
+        panic!("the template value is refused");
+    };
+    assert!(
+        message.contains("without a mono instance"),
+        "the template backstop fires, not the GOT refusal; got: {message}"
+    );
+}
+
+// spec: design/backend/compile-to-module.md §19.3 — a wrapper for a carrier
+// in another module takes that callee's arity, never the arity of the unit's
+// same-spelled function. Observed on the wrapper's declared signature: env
+// plus two parameters for `m/g`, where the unit's `g` takes one.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-backend/src/compiler/control_flow/fn_as_value.rs::compile_fn_as_value found=S127 owner=/dev
+#[test]
+fn a_wrapper_takes_its_carriers_arity_not_a_local_namesakes() {
+    let carrier = FQSymbol {
+        module: ModuleFullPath::from("m"),
+        symbol: Symbol::from("g"),
+    };
+    let (outcome, obj) = compile_value_beside_local("g", 1, carrier, |tables| {
+        let m = ModuleFullPath::from("m");
+        let mut st = SymbolTable::new(m.clone());
+        install_def_entry(&mut st, int_fn("g", 2));
+        tables.insert(m, st);
+    });
+    outcome.expect("the value compiles");
+    use cranelift_module::Module;
+    let local_arities: Vec<usize> = obj
+        .declarations()
+        .get_functions()
+        .filter(|(_, decl)| decl.linkage == cranelift_module::Linkage::Local)
+        .map(|(_, decl)| decl.signature.params.len())
+        .collect();
+    // The unit's `g` (1), `useit` (0) and the wrapper (env + the callee's 2).
+    let mut sorted = local_arities.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted,
+        vec![0, 1, 3],
+        "the wrapper is built at m/g's arity; local signatures: {local_arities:?}"
     );
 }

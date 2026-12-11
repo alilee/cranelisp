@@ -805,13 +805,8 @@ fn ctor_meta_at_keyed_read_hits_real_def_and_misses_are_loud() {
     let module = ModuleFullPath::from("user");
     let mut jit = crate::jit::Jit::new_with_symbols(&[]).unwrap();
     let iid = crate::jit::declare_intrinsics_generic(jit.jit_module()).unwrap();
-    let func_ids: std::collections::HashMap<Symbol, cranelift_module::FuncId> =
-        std::collections::HashMap::new();
-    let func_arities: std::collections::HashMap<Symbol, usize> = std::collections::HashMap::new();
     let ctx = crate::compiler::CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: module.clone(),
@@ -860,14 +855,9 @@ fn with_bake_compiler<R>(
 
     let mut jit = crate::jit::Jit::new_with_symbols(&[]).unwrap();
     let intrinsic_ids = crate::jit::declare_intrinsics_generic(jit.jit_module()).unwrap();
-    let func_ids: std::collections::HashMap<Symbol, cranelift_module::FuncId> =
-        std::collections::HashMap::new();
-    let func_arities: std::collections::HashMap<Symbol, usize> = std::collections::HashMap::new();
 
     let ctx = crate::compiler::CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: ModuleFullPath::from("user"),

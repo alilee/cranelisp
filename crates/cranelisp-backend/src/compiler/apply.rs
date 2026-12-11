@@ -1108,11 +1108,14 @@ where
         Ok(Some(forced))
     }
 
-    /// Compile a call to a named function.
+    /// Compile a call to the function `resolved_target` names, fetched once
+    /// by that key (compile-to-module §19.2). `name` is the written spelling
+    /// and appears only in a diagnostic.
     ///
-    /// When GOT slots are present: loads the function pointer from the GOT slot
-    /// and emits a `call_indirect` instruction.
-    /// Otherwise: emits a direct `call` instruction via FuncId.
+    /// A concrete callee is called through its GOT slot, or built into a poll
+    /// node when it is a poll-shape platform effect; a host-promised primitive
+    /// is imported by its key. Every other callee is refused with a located
+    /// error naming the carrier, never answered by another function.
     pub(crate) fn compile_direct_call(
         &mut self,
         name: &Symbol,
@@ -1147,137 +1150,80 @@ where
                 location: ErrorLocation::from_span(span),
             })?;
 
-        // Whether the fetched entry is a platform effect (drives S6 poll + S8
-        // stamp). Read once off the ONE fetched entry.
-        let platform_effect_poll: Option<(usize, Vec<cranelisp_types::Type>)> =
-            entry.callable().and_then(|callable| {
-                let CallableOrigin::PlatformEffect {
-                    poll_shape: true, ..
-                } = &callable.origin
-                else {
-                    return None;
-                };
-                let slot = entry.callable_got_slot()?;
-                // The effect's param types (for the state-closure capture-dec
-                // glue). A platform effect's scheme is a concrete `Fn`.
-                let params = match &callable.arm.scheme.ty {
-                    cranelisp_types::Type::Fn(ps, _ret) => ps.clone(),
-                    _ => Vec::new(),
-                };
-                Some((slot, params))
-            });
-        let is_platform_effect = entry.callable().is_some_and(|callable| {
-            matches!(callable.origin, CallableOrigin::PlatformEffect { .. })
-        });
+        let refuse = |fault: &str| CranelispError::CodegenError {
+            message: format!(
+                "internal compiler error: the call to '{fq}' cannot be compiled: {fault}"
+            ),
+            location: ErrorLocation::from_span(span),
+        };
+        let callable = entry
+            .callable()
+            .ok_or_else(|| refuse("the recorded callee is not a function"))?;
 
-        // --- S6: Poll-construction arm (FIXME 0457 / S94 R1, byte-identical-off) ---
-        // A poll-shape platform effect (`DefKind::PlatformEffect { poll_shape:
-        // true }`) is NOT called at the site; instead the backend loads its
-        // poll-fn from the GOT and builds an `IO_TAG_EFFECT_POLL` node over a
-        // host-built state-closure (`design/backend/io-trampoline.md §12`). Keyed
-        // on the fetched entry's data field, no cargo feature; a blocking effect
-        // (every v6 platform) is `None` here and takes the unchanged call path
-        // below, so the default build constructs no poll node and is
-        // byte-identical. `scheduling_class` gates only the producer-side
-        // injection, not this consumer.
-        if let Some((slot, param_types)) = platform_effect_poll {
-            return self.compile_poll_effect(&home, slot, &param_types, arg_vals, span);
-        }
-
-        // --- S7: Unified GOT path (target: works for both JIT and object codegen) ---
-        // Uses global_value(DataId) which Cranelift lowers to:
-        //   JIT (is_pic=false): movz+movk (absolute address)
-        //   Object (is_pic=true): ADRP+ADD (PC-relative relocation)
-        //
-        // The GOT slot is read off the ONE fetched entry via `callable_got_slot()`
-        // (the same accessor `resolve_got_target`'s read closure used); the GOT
-        // data symbol keys on the entry's STORAGE module (`home == fq.module`), so
-        // the emitted (symbol, slot) pair is byte-identical to the pre-W1 scan.
-        if let Some(slot) = entry.callable_got_slot() {
-            let got_sym = crate::compiler::got_data_symbol_name(&home);
-            let data_id = self
-                .module
-                .declare_data(&got_sym, cranelift_module::Linkage::Import, false, false)
-                .map_err(|e| CranelispError::CodegenError {
-                    message: format!("failed to declare GOT data '{}': {e}", got_sym),
-                    location: ErrorLocation::from_span(span),
-                })?;
-            let node_val = self.emit_got_indirect_call_via_data_id(data_id, slot, arg_vals)?;
-            // --- S8: platform fn-name stamp ---
-            // Step 2/4 of the fault-guarded dispatch funnel (S81 / FIXME 0327;
-            // BC §3 + §5 invariant 9 Option A). When this GOT-indirect dispatch
-            // resolved a `DefKind::PlatformEffect`, the call returned an
-            // `IO_TAG_EFFECT` node whose field-3 the DLL initialised to null.
-            // Bake the statically-known FQ fn-name and stamp the baked pointer
-            // into field-3 so the intrinsics fault guard (step 3) can surface
-            // `DispatchError { fn_name }` — including on the FAULT path, because
-            // the stamp lands at node-construction time (immediately after the
-            // `crash()`-style constructor returns), BEFORE the force, so it
-            // survives a thunk panic at force time.
-            //
-            // The stamp lives HERE — at the single GOT-indirect dispatch chokepoint
-            // every platform call flows through (the `ResolvedCall::BuiltinFn` arm
-            // AND the plain `compile_var_apply` path both route into
-            // `compile_direct_call`). A bare imported platform fn `(crash)` carries
-            // `resolved_call: None`, so it reaches dispatch via `compile_var_apply`
-            // → `compile_direct_call`, NOT the `BuiltinFn` arm — siting the stamp
-            // here closes the fault-path `<unknown>` gap (FIXME 0337 residual) and
-            // unifies the happy path (which was ALSO `<unknown>` for bare imports).
-            // ONLY a `DefKind::PlatformEffect` target stamps — user fns / primitives
-            // / trait methods reach `compile_direct_call` too and must not be
-            // written to (their result is not an Effect node). The FQ name is
-            // composed from the ONE fetched entry's storage identity
-            // (`home`/`fq.symbol`) — byte-identical to the pre-W1
-            // `resolve_platform_effect_target` `(eff_module, bare)`.
-            if is_platform_effect {
-                let fq_name = format!("{}/{}", home, fq.symbol);
-                let callable = entry
-                    .callable()
-                    .ok_or_else(|| CranelispError::CodegenError {
-                        message: format!("platform target '{fq}' is not callable at codegen"),
-                        location: ErrorLocation::from_span(span),
-                    })?;
-                let payload_type = platform_io_payload_type(&callable.arm.scheme.ty, span)?;
-                self.stamp_platform_return(node_val, &fq_name, &payload_type, span)?;
+        // compile-to-module §19.2: the call reaches the function the carrier
+        // names or is refused. Exhaustive over `Life`, so a new life decides
+        // how a call reaches it before it compiles.
+        let slot = match &callable.arm.life {
+            Life::Concrete { slot, .. } => slot.index(),
+            Life::HostPromised => {
+                return match callable.origin {
+                    // The entry key is the host symbol's name (§12.1).
+                    CallableOrigin::RustPrimitive => {
+                        self.compile_extern_call(fq.symbol.as_ref(), arg_vals, span)
+                    }
+                    _ => Err(refuse("a host-promised callee that is not a primitive")),
+                };
             }
-            return Ok(node_val);
+            Life::Template { .. } => {
+                return Err(refuse(
+                    "the recorded callee has no compiled instance for this call",
+                ));
+            }
+            Life::Declared { .. } => {
+                return Err(refuse("the recorded callee is not settled"));
+            }
+            Life::Inline { .. } => {
+                return Err(refuse(
+                    "an inline primitive reached slot dispatch, so its inline lowering was missed",
+                ));
+            }
+        };
+
+        // A poll-shape platform effect is not called at the site: its poll
+        // function is loaded from the slot into a poll node
+        // (`design/backend/io-trampoline.md` §12).
+        if let CallableOrigin::PlatformEffect {
+            poll_shape: true, ..
+        } = &callable.origin
+        {
+            let params = match &callable.arm.scheme.ty {
+                cranelisp_types::Type::Fn(params, _) => params.clone(),
+                _ => Vec::new(),
+            };
+            return self.compile_poll_effect(&home, slot, &params, arg_vals, span);
         }
 
-        // --- S9: Kind-driven `PrimitiveExtern` arm (test-discovery.md §6; BC §3
-        // invariant 8 / §7 types). A host-promised extern (`discover-tests`)
-        // carries no GOT slot, so the S7 arm above misses it; it has no `FuncId`
-        // in `func_ids` either (no codegen body). Lower it as a `Linkage::Import`
-        // against the entry key — the symbol-table key IS the ABI name — identical
-        // in shape to the platform-effect / intrinsic import path. The body is
-        // settled at JIT-finalize via `Jit::define_symbol` (int's session-init
-        // promise) or surfaces as an unresolved-symbol link error in `--link`.
-        if entry.callable().is_some_and(|callable| {
-            matches!(callable.origin, CallableOrigin::RustPrimitive)
-                && matches!(callable.arm.life, Life::HostPromised)
-        }) {
-            return self.compile_extern_call(fq.symbol.as_ref(), arg_vals, span);
-        }
-
-        // Non-resolver tail: a direct `call` via a `FuncId` from the compilation
-        // unit's `func_ids` map. This is NOT a name-resolver (a direct map lookup
-        // by name — no import-chain walk, no precedence, no `symbol_tables` scan),
-        // so it is Rev-2-compliant. It is reached only when the fetched entry
-        // carries no dispatch mechanism (no GOT slot, not extern, not poll) — in
-        // the live session path every callable carries a GOT slot, so the S7 arm
-        // wins and this is effectively the batch/test-harness tail.
-        let func_id = self
-            .ctx
-            .func_ids
-            .get(name)
-            .ok_or_else(|| CranelispError::CodegenError {
-                message: format!("undefined function: {name}"),
+        // GOT-indirect through the callee's slot in its storage module's GOT
+        // (§5.1), the same shape in JIT and object code.
+        let got_sym = crate::compiler::got_data_symbol_name(&home);
+        let data_id = self
+            .module
+            .declare_data(&got_sym, cranelift_module::Linkage::Import, false, false)
+            .map_err(|e| CranelispError::CodegenError {
+                message: format!("failed to declare GOT data '{}': {e}", got_sym),
                 location: ErrorLocation::from_span(span),
             })?;
-        let local_func = self
-            .module
-            .declare_func_in_func(*func_id, self.builder.func);
-        let call = self.builder.ins().call(local_func, arg_vals);
-        Ok(self.builder.inst_results(call)[0])
+        let node_val = self.emit_got_indirect_call_via_data_id(data_id, slot, arg_vals)?;
+        // A platform effect's node carries its statically known name, stamped
+        // at construction so the fault guard can report it even when the
+        // thunk panics at force time (S81 / FIXME 0327). No other callee's
+        // result is an effect node, so only a platform effect is stamped.
+        if matches!(callable.origin, CallableOrigin::PlatformEffect { .. }) {
+            let fq_name = format!("{}/{}", home, fq.symbol);
+            let payload_type = platform_io_payload_type(&callable.arm.scheme.ty, span)?;
+            self.stamp_platform_return(node_val, &fq_name, &payload_type, span)?;
+        }
+        Ok(node_val)
     }
 
     /// Adopt the node returned by a blocking platform function according to its
@@ -1730,12 +1676,12 @@ where
             return Ok(None);
         }
 
-        let glue_name = format!(
-            "runtime/poll_state_drop_glue_{}{}_{}",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let glue_name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::PollStateGlue {
+                disc: &disc,
+                span,
+            });
 
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(types::I64)); // state-closure ptr
@@ -1946,13 +1892,7 @@ where
         }
         sig.returns.push(AbiParam::new(types::I64));
 
-        let func_id = self
-            .module
-            .declare_function(name, cranelift_module::Linkage::Import, &sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare extern function '{name}': {e}"),
-                location: ErrorLocation::from_span(span),
-            })?;
+        let func_id = crate::compiler::declare_import(self.module, name, &sig, span)?;
 
         let local_func = self.module.declare_func_in_func(func_id, self.builder.func);
         let call = self.builder.ins().call(local_func, arg_vals);
@@ -2052,40 +1992,42 @@ where
 ///   intercept in `compile_builtin_fn_call` first; one that reaches this arm by
 ///   its intrinsic name is consumed, which matches each of the five.
 pub(crate) fn is_extern_primitive(name: &str) -> bool {
-    matches!(
-        name,
-        "str-concat"
-            | "str-eq"
-            | "str-len"
-            | "string-identity"
-            | "int-to-string"
-            | "float-to-string"
-            | "bool-to-string"
-            | "parse-int"
-            | "sconcat"
-            | "quote-sexp"
-            | "substring"
-            | "char-at"
-            | "split"
-            | "join"
-            | "replace"
-            | "trim"
-            | "starts-with?"
-            | "ends-with?"
-            | "contains?"
-            | "to-upper"
-            | "to-lower"
-            // Named intrinsics, not extern shims (§4b invariant 6). Each
-            // consumes its Trace argument on the Rust side via
-            // `consume_trace_call`; the field accessors return the heap field
-            // they read with its own reference.
-            | "cranelisp_trace_name"
-            | "cranelisp_trace_params"
-            | "cranelisp_trace_result"
-            | "cranelisp_trace_children"
-            | "cranelisp_trace_nanos"
-    )
+    EXTERN_PRIMITIVES.contains(&name)
 }
+
+/// The names [`is_extern_primitive`] admits. Each is imported by name when
+/// its entry carries no slot, so the import census reads this list.
+pub(crate) const EXTERN_PRIMITIVES: &[&str] = &[
+    "str-concat",
+    "str-eq",
+    "str-len",
+    "string-identity",
+    "int-to-string",
+    "float-to-string",
+    "bool-to-string",
+    "parse-int",
+    "sconcat",
+    "quote-sexp",
+    "substring",
+    "char-at",
+    "split",
+    "join",
+    "replace",
+    "trim",
+    "starts-with?",
+    "ends-with?",
+    "contains?",
+    "to-upper",
+    "to-lower",
+    // Named intrinsics, not extern shims (§4b invariant 6). Each consumes
+    // its Trace argument on the Rust side via `consume_trace_call`; the field
+    // accessors return the heap field they read with its own reference.
+    "cranelisp_trace_name",
+    "cranelisp_trace_params",
+    "cranelisp_trace_result",
+    "cranelisp_trace_children",
+    "cranelisp_trace_nanos",
+];
 
 /// Check if a builtin name is a Vec primitive (compiled inline by vec_codegen).
 /// The auto-curry emission seam's verdict over the CLOSED carrier sums
@@ -2140,8 +2082,12 @@ pub(crate) fn classify_auto_curry_target(
 }
 
 fn is_vec_primitive(name: &str) -> bool {
-    matches!(name, "vec-get" | "vec-set" | "vec-push" | "vec-len")
+    VEC_PRIMITIVES.contains(&name)
 }
+
+/// The Vec operations lowered inline. An arity the lowering declines is
+/// imported by name, so the import census reads this list.
+pub(crate) const VEC_PRIMITIVES: &[&str] = &["vec-get", "vec-set", "vec-push", "vec-len"];
 
 /// The inline IO combinators: the CLOSED set of host-promised `BuiltinFn`
 /// carriers whose lowering MINTS a new IO node inline at rc=1, rather than
@@ -2366,6 +2312,9 @@ pub(super) mod extern_entry_convention_tests;
 
 #[cfg(test)]
 mod keyed_miss_tests;
+
+#[cfg(test)]
+mod import_capture_tests;
 
 #[cfg(test)]
 mod macro_clause_guard_tests;

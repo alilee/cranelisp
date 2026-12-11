@@ -70,7 +70,15 @@ fn run_operator_named_global_as_value(op: &str) -> i64 {
     {
         let mut st = SymbolTable::new(module.clone());
         install_def_entry_at_slot(&mut st, op_defn.clone(), 0);
-        install_def_entry_at_slot(&mut st, consumer_defn.clone(), 1);
+        // The value `<op>` carries its storage identity, as typecheck records it.
+        let targets = HashMap::from([(
+            Span::new(100, 101),
+            cranelisp_types::FQSymbol {
+                module: module.clone(),
+                symbol: Symbol::from(op),
+            },
+        )]);
+        install_def_entry_at_slot_with_targets(&mut st, consumer_defn.clone(), 1, &targets);
         tables.insert(module.clone(), st);
     }
     let got_data_name = crate::compiler::got_data_symbol_name(&module);

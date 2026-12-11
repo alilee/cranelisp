@@ -428,14 +428,14 @@ fn sequence_io_recursive_bind_keeps_the_matched_io_owned_until_release() {
     let entry = entry_defn();
     let fixture = io_ownership_fixture(&sequence, &entry);
 
-    let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
+    let mut jit = Jit::new(&fixture.tables).expect("JIT construction");
     let clifs = compile_defns_in_module_with_pattern_ctors(
         &[&sequence, &entry],
         &[],
         &fixture.targets,
         &fixture.pattern_ctors,
         &fixture.tables,
-        fixture.module,
+        fixture.module.clone(),
         jit.jit_module(),
     );
     assert!(
@@ -444,8 +444,14 @@ fn sequence_io_recursive_bind_keeps_the_matched_io_owned_until_release() {
         clifs[0]
     );
 
+    crate::test_support::finalize_and_publish(
+        &mut jit,
+        &fixture.tables,
+        &fixture.module,
+        &[&sequence],
+    );
     let entry_ptr = jit
-        .finalize_and_get_ptr(&entry.name, 0)
+        .get_ptr_by_name(&entry.name, 0)
         .expect("finalize sequence entry");
     let entry_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(entry_ptr) };
     let generated_io = entry_fn();

@@ -2,8 +2,6 @@
 //! degrade silently in release builds now fail in every profile (S123 evidence
 //! U-9). Each pair plants a missing lookup against an intact control.
 
-use std::collections::HashMap;
-
 use cranelift_module::FuncId;
 use cranelisp_types::{FQSymbol, FQTypeName, ModuleFullPath, Span, Symbol, TypeDefInfo, TypeName};
 
@@ -12,12 +10,8 @@ use crate::test_support::option_type_tables;
 
 fn with_context<R>(read: impl FnOnce(&CompileContext<'_>) -> R) -> R {
     let tables = option_type_tables();
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: ModuleFullPath::from("main"),

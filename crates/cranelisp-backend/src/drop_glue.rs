@@ -254,7 +254,10 @@ impl DropGlueRegistry {
         span: Span,
     ) -> Result<FuncId, CranelispError> {
         let glue_symbol = drop_glue_symbol_name(&self.module_path, elem);
-        let name = format!("{}__vec_elem_adapter", glue_symbol.as_ref());
+        let name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::VecElemAdapter {
+                glue: glue_symbol.as_ref(),
+            });
         if let Some(cranelift_module::FuncOrDataId::Func(id)) = module.get_name(&name) {
             return Ok(id);
         }

@@ -325,7 +325,9 @@ fn test_compile_load_and_execute_cached_module() {
 
     // Step 4: Get function pointer and execute it
     let answer_ptr = linker
-        .get_symbol("answer")
+        .get_symbol(&crate::compiler::local_function_name(
+            crate::compiler::LocalFunction::Target("answer"),
+        ))
         .expect("should find 'answer' symbol");
     let func: extern "C" fn() -> i64 = unsafe { std::mem::transmute(answer_ptr) };
     let result = func();
@@ -378,4 +380,106 @@ fn test_imported_modules_extracts_deps() {
     let imported = cached.imported_modules();
     assert_eq!(imported.len(), 1);
     assert!(imported.contains(&ModuleFullPath::from("main.mid.leaf")));
+}
+
+/// Compile `compiled` (each `(name, value)` a zero-argument function returning
+/// `value`) in `user` to an object, then install `extra` in the table the
+/// object is restored against.
+fn restore(
+    compiled: &[(&str, i64)],
+    extra: &[(&str, i64)],
+) -> (
+    Linker,
+    std::collections::HashMap<cranelisp_types::CallableTarget, *const u8>,
+) {
+    use crate::test_support::{
+        compile_names_to_module, install_def_entry, make_int_defn, make_object_module,
+    };
+    use cranelisp_types::Symbol;
+
+    let user = ModuleFullPath::from("user");
+    let tables = dashmap::DashMap::new();
+    let mut st = SymbolTable::new(user.clone());
+    for (name, value) in compiled {
+        install_def_entry(&mut st, make_int_defn(name, *value));
+    }
+    tables.insert(user.clone(), st);
+    let mut obj = make_object_module();
+    let names: Vec<Symbol> = compiled.iter().map(|(n, _)| Symbol::from(*n)).collect();
+    compile_names_to_module(user.clone(), &names, &tables, &mut obj, false).expect("compile");
+    let bytes = obj.finish().emit().expect("emit");
+
+    let (_, mut table) = tables.remove(&user).expect("user table");
+    for (name, value) in extra {
+        install_def_entry(&mut table, make_int_defn(name, *value));
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let object_path = dir.path().join("user.o");
+    std::fs::write(&object_path, &bytes).expect("write the object");
+    let got = table.got.clone();
+    let cached = CachedModule {
+        symbol_table: table,
+        meta_path: dir.path().join("user.meta.json"),
+        object_path,
+        has_object: true,
+    };
+    let mut linker = Linker::new().expect("linker");
+    for entry in cranelisp_intrinsics::intrinsics_table() {
+        linker.register_symbol(entry.name, entry.ptr);
+    }
+    linker.register_symbol("__cranelisp_got_user", got.base_ptr());
+    let addrs = super::load_cached_object(&mut linker, &cached).expect("the object restores");
+    (linker, addrs)
+}
+
+fn user_target(name: &str) -> cranelisp_types::CallableTarget {
+    crate::test_support::binding_target(
+        &cranelisp_types::ModuleFullPath::from("user"),
+        &cranelisp_types::Symbol::from(name),
+    )
+}
+
+// spec: design/backend/compile-to-module.md §19.5 (cache restore), §7 —
+// every target of a unit compiled to an object is restored, and runs, under
+// the reserved spelling; no function symbol is left under its bare label,
+// including a label spelled like a catalog intrinsic.
+#[test]
+fn cache_restore_publishes_every_target_under_the_reserved_spelling() {
+    let compiled = [("answer", 42), ("vec-push-grow", 7)];
+    let (linker, addrs) = restore(&compiled, &[]);
+    for (name, value) in compiled {
+        let ptr = *addrs
+            .get(&user_target(name))
+            .unwrap_or_else(|| panic!("'{name}' is restored"));
+        let run: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+        assert_eq!(run(), value, "'{name}' runs its own body");
+    }
+    assert!(
+        linker.get_symbol("answer").is_err(),
+        "no function symbol is defined under the bare label"
+    );
+    assert!(
+        linker
+            .get_symbol(&crate::compiler::local_function_name(
+                crate::compiler::LocalFunction::Target("answer"),
+            ))
+            .is_ok(),
+        "the target is defined under its reserved spelling"
+    );
+}
+
+// spec: design/backend/module-caching.md §8 — a target the object does not
+// define is absent from the restored map (int turns the absence into a load
+// error); the targets it does define are present.
+#[test]
+fn cache_restore_omits_a_target_the_object_does_not_define() {
+    let (_, addrs) = restore(&[("answer", 42)], &[("missing", 1)]);
+    assert!(
+        addrs.contains_key(&user_target("answer")),
+        "the defined target"
+    );
+    assert!(
+        !addrs.contains_key(&user_target("missing")),
+        "a target with no symbol in the object is absent"
+    );
 }

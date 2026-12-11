@@ -156,11 +156,9 @@ where
         let captures: Vec<Symbol> = capture_entries.iter().map(|e| e.name.clone()).collect();
 
         // Declare the continuation function: (env_ptr, discarded_result) -> i64.
-        let cont_name = format!(
-            "__launch_cont_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
+        let disc = self.inner_fn_discriminator();
+        let cont_name = crate::compiler::local_function_name(
+            crate::compiler::LocalFunction::LaunchContinuation { disc: &disc, span },
         );
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(types::I64)); // env_ptr
@@ -372,7 +370,6 @@ mod tests {
             span: Span::new(46, 85),
         };
 
-        let mut jit = Jit::new_with_symbols(&[]).unwrap();
         let tables = empty_tables();
         // W1 (KC-W0-6): the continuation's `(keep$String h)` call reads the callee's
         // `resolved_target`. Seed a NotDetermined stub so `entry_at` resolves it (→
@@ -382,6 +379,7 @@ mod tests {
             insert_user_fn_stub(&mut st, "keep$String", 1);
             tables.insert(ModuleFullPath::from("user"), st);
         }
+        let mut jit = Jit::new(&tables).unwrap();
         let entry_targets = call_carriers(
             entry.body(),
             &ModuleFullPath::from("user"),
@@ -400,7 +398,13 @@ mod tests {
             ModuleFullPath::from("user"),
             jit.jit_module(),
         );
-        let entry_ptr = jit.finalize_and_get_ptr(&Symbol::from("entry"), 0).unwrap();
+        crate::test_support::finalize_and_publish(
+            &mut jit,
+            &tables,
+            &ModuleFullPath::from("user"),
+            &[&keep],
+        );
+        let entry_ptr = jit.get_ptr_by_name(&Symbol::from("entry"), 0).unwrap();
 
         // Run entry() → the Bind(Launch, cont) IO tree.
         let entry_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(entry_ptr) };

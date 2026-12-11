@@ -195,12 +195,8 @@ fn read(
     ctor: &str,
     scrutinee: Option<&Type>,
 ) -> Result<Vec<Type>, CranelispError> {
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: user(),
@@ -508,12 +504,8 @@ fn a_short_constructor_call_is_refused_at_any_arity_neg() {
 #[test]
 fn a_type_with_a_short_constructor_has_no_constructor_metadata_neg() {
     let tables = tables();
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: user(),
@@ -544,12 +536,8 @@ fn a_type_with_a_short_constructor_has_no_constructor_metadata_neg() {
 #[test]
 fn a_short_declaration_builds_no_constructor_record_neg() {
     let tables = tables();
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: user(),

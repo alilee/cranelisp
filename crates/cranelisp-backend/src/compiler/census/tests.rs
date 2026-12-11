@@ -676,12 +676,8 @@ fn a_short_constructor_declaration_is_recorded_in_the_shape() {
 #[test]
 fn a_field_read_at_a_residual_instantiation_records_the_residual_class() {
     let tables = tables_with(product_table(false));
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: user(),
@@ -990,12 +986,8 @@ fn census_file_child() {
         &pattern_ctors,
         &no_edit,
     );
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: user(),

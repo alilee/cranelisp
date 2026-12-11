@@ -754,10 +754,8 @@ where
         .into());
     }
 
-    // Step 2 (§3.1): declare all functions in the module (Pass 1). Seed with the
-    // intrinsic FuncIds, then the bare-name `Linkage::Local` module fns.
-    let mut func_ids: HashMap<Symbol, FuncId> = intrinsic_ids.by_name.clone();
-    declare_module_functions(module, &defns, &mut func_ids)?;
+    // Step 2 (§3.1): declare every target under its reserved local name (§7).
+    let func_ids = declare_module_functions(module, &defns)?;
     let unit_slots = unit_got_slots(&module_path, symbol_tables, targets, &defns)?;
 
     // Declare and define result-root glue before ordinary bodies. The registry
@@ -787,17 +785,6 @@ where
             .map_err(|error| attribute_body_codegen_error(&module_path, defn, error))?;
     }
 
-    // No cross-module function declarations: under all-GOT calling
-    // (Decision 31) cross-module calls are GOT-indirect against
-    // `__cranelisp_got_{other_M}`, never direct. Compile-time arity for
-    // those calls is read off the callee's keyed-fetched entry
-    // (`CompileContext::arity_at`; S110 W3 replaced the deleted
-    // `resolve_func_arity`) — see compiler/control_flow.rs auto-curry path.
-    let func_arities: HashMap<Symbol, usize> = defns
-        .iter()
-        .map(|d| (d.name.clone(), d.params().len()))
-        .collect();
-
     // Step 3 (§3.1): compile each function body (Pass 2), one record per body.
     let bodies = compile_module_bodies::<M, C, L>(
         module,
@@ -810,7 +797,6 @@ where
         &census_frames,
         &func_ids,
         &unit_slots,
-        &func_arities,
         &intrinsic_ids,
         capture_clif,
         &mut glue_registry,
@@ -1024,22 +1010,15 @@ where
     Ok((defns, bodies, param_types, census_frames))
 }
 
-/// Step 2 (S111 R5 §3.1): declare every module function with its bare
-/// symbol-table name and `Linkage::Local`, mutating `func_ids` (already seeded
-/// with the intrinsic FuncIds). Pure extraction — byte-identical.
-///
-/// Per `/arch` Decision 36: every user-defined function is declared with
-/// its bare symbol-table name and `Linkage::Local`, uniformly across all
-/// modules. The pre-Sprint-58 user/main vs FQ-Export discriminator is a
-/// defect (see Decision 36 rationale + design/backend/compile-to-module.md
-/// §7). Function symbols are intra-`.o`-only because all calls go through
-/// `__cranelisp_got_{M}` (Decision 31 redefinition correctness mandates
-/// GOT-indirect even for intra-module calls).
-fn declare_module_functions<M: Module>(
+/// Step 2 (§3.1): declare every target with `Linkage::Local` under its
+/// label's reserved local name (compile-to-module §7, §19.4), returning each
+/// label's id. Every call reaches a target through its module's GOT, so no
+/// function symbol is referenced across objects.
+pub(crate) fn declare_module_functions<M: Module>(
     module: &mut M,
     defns: &[Defn],
-    func_ids: &mut HashMap<Symbol, FuncId>,
-) -> Result<(), CranelispError> {
+) -> Result<HashMap<Symbol, FuncId>, CranelispError> {
+    let mut func_ids = HashMap::with_capacity(defns.len());
     for defn in defns {
         let mut sig = module.make_signature();
         for _ in defn.params() {
@@ -1047,15 +1026,16 @@ fn declare_module_functions<M: Module>(
         }
         sig.returns.push(AbiParam::new(types::I64));
 
+        let name = compiler::local_function_name(compiler::LocalFunction::Target(&defn.name));
         let func_id = module
-            .declare_function(defn.name.as_ref(), cranelift_module::Linkage::Local, &sig)
+            .declare_function(&name, cranelift_module::Linkage::Local, &sig)
             .map_err(|e| CranelispError::CodegenError {
                 message: format!("failed to declare function '{}': {e}", defn.name),
                 location: ErrorLocation::from_span(defn.span),
             })?;
         func_ids.insert(defn.name.clone(), func_id);
     }
-    Ok(())
+    Ok(func_ids)
 }
 
 /// Step 3 (S111 R5 §3.1): compile each function body (Pass 2), building the
@@ -1074,7 +1054,6 @@ fn compile_module_bodies<M, C, L>(
     census_frames: &[compiler::census::Frame],
     func_ids: &HashMap<Symbol, FuncId>,
     unit_slots: &HashMap<Symbol, usize>,
-    func_arities: &HashMap<Symbol, usize>,
     intrinsic_ids: &crate::jit::IntrinsicFuncIds,
     capture_clif: bool,
     glue: &mut drop_glue::DropGlueRegistry,
@@ -1097,9 +1076,7 @@ where
 
     for (index, (defn, body)) in defns.iter().zip(bodies.iter()).enumerate() {
         let compile_ctx = CompileContext {
-            func_ids,
             unit_slots,
-            func_arities,
             symbol_tables,
             trace_modules: targets[index].trace_modules(),
             current_module: module_path.clone(),

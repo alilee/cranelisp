@@ -60,12 +60,12 @@ where
         // instances share this lambda's span, so the enclosing-fn discriminator
         // keeps the N emitted symbols distinct (else the 2nd define_function
         // collides — `Duplicate definition of identifier: __lambda_…__`).
-        let inner_name = format!(
-            "__lambda_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let inner_name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::Lambda {
+                disc: &disc,
+                span,
+            });
 
         let inner_param_count = 1 + params.len(); // env_ptr + user params
         let mut sig = self.module.make_signature();
@@ -187,14 +187,13 @@ where
             }
         }
 
-        // Naming identity (FIXME 0350): span-derived AND mono-discriminated via
-        // the SAME `inner_fn_discriminator()` scheme as the lambda body name, so
-        // the body+drop-glue symbol pair stay paired per mono instance. The name
-        // is composed by the ONE naming fn (S111 R6 §4.1,
-        // `resolution::closure_drop_glue_name`); the envelope
-        // (`emit_capture_dec_glue`) owns idempotency + declare/build/define.
-        let glue_name =
-            crate::compiler::closure_drop_glue_name(&self.inner_fn_discriminator(), span);
+        // Keyed like the lambda body (FIXME 0350), so the body and its glue
+        // stay paired per instance; the envelope (`emit_capture_dec_glue`)
+        // owns idempotency and declare/build/define.
+        let disc = self.inner_fn_discriminator();
+        let glue_name = crate::compiler::local_function_name(
+            crate::compiler::LocalFunction::ClosureCaptureGlue { disc: &disc, span },
+        );
         self.emit_capture_dec_glue(&glue_name, span, &heap_captures)
     }
 

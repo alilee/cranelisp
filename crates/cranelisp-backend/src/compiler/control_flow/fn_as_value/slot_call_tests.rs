@@ -385,8 +385,11 @@ fn direct_calls_into(bytes: &[u8], unit: &[Symbol]) -> Vec<String> {
         let bare = name
             .strip_prefix('_')
             .filter(|_| file.format() == ::object::BinaryFormat::MachO);
-        unit.iter()
-            .find(|u| u.as_ref() == name || bare == Some(u.as_ref()))
+        unit.iter().find(|u| {
+            let local =
+                crate::compiler::local_function_name(crate::compiler::LocalFunction::Target(u));
+            local == name || bare == Some(local.as_str())
+        })
     };
     let mut found = Vec::new();
     for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
@@ -428,7 +431,9 @@ fn value_wrapper_object(plant: bool) -> (Vec<u8>, Vec<Symbol>) {
     )
     .expect("the value-wrapper unit compiles to an object");
     if plant {
-        let Some(FuncOrDataId::Func(af)) = obj.get_name("af") else {
+        let af_name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::Target("af"));
+        let Some(FuncOrDataId::Func(af)) = obj.get_name(&af_name) else {
             panic!("af is declared as a function");
         };
         let mut ctx = obj.make_context();

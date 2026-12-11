@@ -20,6 +20,7 @@ use crate::primitives_inline;
 use cranelisp_intrinsics::alloc::HeapClosure;
 
 use super::{CaptureRelease, CaptureReleaseKind, FnCompiler, emit_capture_inc_into};
+use crate::compiler::{LocalFunction, declare_import, local_function_name};
 
 #[cfg(test)]
 mod forwarding_template_tests;
@@ -137,20 +138,12 @@ where
 {
     // --- Named function as value ---
 
-    /// Check if a name is a known top-level function (eligible for wrapping).
-    ///
-    /// S110 W2 (S12): the resolver gate (`resolve_is_callable_target`) is replaced
-    /// by a keyed [`crate::compiler::CompileContext::is_callable_target_at`] read off the Var's
-    /// carrier, plus the current-unit `func_ids` fast-path (a local map, not a
-    /// resolver). `is_callable_target` (FIXME 0476) covers both slot-dispatched
-    /// callables AND inline-dispatched vec-query primitives (`PrimitiveBody::
-    /// Inline`, no slot), so a bare inline vec primitive as a value is still a
-    /// known function. A `None` carrier (a genuinely-unresolved name, or a
-    /// slot-less generic template) reports `false` — the caller falls to the 0585
-    /// backstop / undefined-variable arm (Rev-2, no scan fallback).
-    pub(crate) fn is_known_function(&self, name: &Symbol, target_fq: Option<&FQSymbol>) -> bool {
-        self.ctx.func_ids.contains_key(name)
-            || target_fq.is_some_and(|fq| self.ctx.is_callable_target_at(fq))
+    /// Whether the value's carrier names a function a wrapper can call: a
+    /// keyed read alone (compile-to-module §19.3), so a template or a missing
+    /// carrier falls to the caller's backstop whatever the unit holds under
+    /// the same spelling.
+    pub(crate) fn is_known_function(&self, target_fq: Option<&FQSymbol>) -> bool {
+        target_fq.is_some_and(|fq| self.ctx.is_callable_target_at(fq))
     }
 
     /// Wrap a named top-level function as a zero-capture closure.
@@ -179,15 +172,9 @@ where
                 location: ErrorLocation::from_span(span),
             })?;
 
-        // S110 W2 (S14): arity read off the carrier's fetched entry
-        // (`param_names.len()`), replacing `resolve_func_arity`. The current-unit
-        // `func_arities` map stays as the fast-path (a local map, not a resolver).
-        let arity = self
-            .ctx
-            .func_arities
-            .get(name)
-            .copied()
-            .or_else(|| target_fq.and_then(|fq| self.ctx.arity_at(fq)))
+        // The callee's own arity, read off the carrier (§19.3).
+        let arity = target_fq
+            .and_then(|fq| self.ctx.arity_at(fq))
             .ok_or_else(|| CranelispError::CodegenError {
                 message: format!("unknown arity for function: {name}"),
                 location: ErrorLocation::from_span(span),
@@ -196,12 +183,12 @@ where
         // Compile the wrapper function. Span-derived + mono-discriminated name
         // (FIXME 0347 defect 1) so monomorphic copies of the enclosing fn do not
         // collide on a shared fn-as-value wrapper symbol.
-        let wrapper_name = format!(
-            "__wrap_{name}_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let wrapper_name = local_function_name(LocalFunction::ValueWrapper {
+            target: name,
+            disc: &disc,
+            span,
+        });
         let wrapper_param_count = 1 + arity; // env_ptr + user params
         let mut sig = self.module.make_signature();
         for _ in 0..wrapper_param_count {
@@ -311,12 +298,12 @@ where
 
         // Compile the wrapper function: (env_ptr, arg_0..arg_{arity-1}) -> i64.
         // Mono-discriminated span name (FIXME 0347 defect 1).
-        let wrapper_name = format!(
-            "__wrap_tmv_{target_name}_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let wrapper_name = local_function_name(LocalFunction::TraitMethodValueWrapper {
+            target: &target_name,
+            disc: &disc,
+            span,
+        });
         let wrapper_param_count = 1 + arity; // env_ptr + user params
         let mut sig = self.module.make_signature();
         for _ in 0..wrapper_param_count {
@@ -525,12 +512,25 @@ where
         // Rev-2, no name-resolver fallback).
         target_fq: Option<&FQSymbol>,
     ) -> Result<Value, CranelispError> {
+        // Every read below is keyed by the carrier; a value use without one
+        // is refused rather than answered by its spelling (§19.3).
+        let Some(fq) = target_fq else {
+            return Err(CranelispError::CodegenError {
+                message: format!(
+                    "internal invariant violation: the value use of '{target_name}' \
+                     reached codegen with no GOT-slot carrier"
+                ),
+                location: ErrorLocation::from_span(span),
+            });
+        };
         // A target in this unit, including a user ADT constructor's compiled
-        // body (`(let [f Box] (f 7))`), is called through its own slot. The
-        // carrier's module decides whether the target is in this unit: a
-        // `primitives/div-i64` is not the unit's own `div-i64` (Principle 24).
-        let in_unit = target_fq.is_none_or(|fq| fq.module == self.ctx.current_module);
-        if in_unit && let Some(&slot) = self.ctx.unit_slots.get(target_name) {
+        // body (`(let [f Box] (f 7))`), is called through the slot that
+        // receives its code (§12.2). It is in this unit when the carrier's
+        // module is the compiling module: a `primitives/div-i64` is not the
+        // unit's own `div-i64` (Principle 24).
+        if fq.module == self.ctx.current_module
+            && let Some(&slot) = self.ctx.unit_slots.get(&fq.symbol)
+        {
             let module_path = self.ctx.current_module.clone();
             return self.emit_got_slot_call(builder, &module_path, slot, user_params, span);
         }
@@ -547,13 +547,10 @@ where
         // S110 W2 (S16): keyed `ctor_meta_at` read off the carrier, replacing the
         // `lookup_constructor` chain-follow — the recorder records the canonical
         // `member_key` for a ctor value ref (§1.1.2), so the direct read HITS.
-        let target_ctor = match target_fq {
-            Some(fq) => self
-                .ctx
-                .ctor_meta_at(fq)
-                .map_err(|short| short.refusal(fq, span))?,
-            None => None,
-        };
+        let target_ctor = self
+            .ctx
+            .ctor_meta_at(fq)
+            .map_err(|short| short.refusal(fq, span))?;
         if let Some((_, ctor_info)) = target_ctor {
             let alloc_id = self
                 .ctx
@@ -575,9 +572,7 @@ where
         // Inline Vec primitives (including vec-len) have no GOT slot. Their
         // wrappers own the incoming Vec, so release needs the per-site element
         // type. The resolved entry's kind selects this path, not its spelling.
-        if let Some(fq) = target_fq
-            && self.ctx.is_inline_primitive_at(fq)
-        {
+        if self.ctx.is_inline_primitive_at(fq) {
             let elem = vec_elem.cloned();
             return self.emit_vec_query_into(builder, fq, user_params, &elem, span);
         }
@@ -587,15 +582,16 @@ where
         // `resolve_got_entry`/`resolve_got_target`. A `None` carrier or an
         // entry-miss / slot-less entry here is a hard `CodegenError` (Rev-2, no
         // fall-through to the retired name-resolver scan; §1.2).
-        let (module_path, slot) = target_fq
-            .and_then(|fq| self.ctx.got_entry_at(fq))
-            .ok_or_else(|| CranelispError::CodegenError {
-                message: format!(
-                    "internal invariant violation: the value use of '{target_name}' \
+        let (module_path, slot) =
+            self.ctx
+                .got_entry_at(fq)
+                .ok_or_else(|| CranelispError::CodegenError {
+                    message: format!(
+                        "internal invariant violation: the value use of '{target_name}' \
                      has no GOT slot to call through"
-                ),
-                location: ErrorLocation::from_span(span),
-            })?;
+                    ),
+                    location: ErrorLocation::from_span(span),
+                })?;
         self.emit_got_slot_call(builder, &module_path, slot, user_params, span)
     }
 
@@ -991,12 +987,12 @@ where
             self.curry_host_promised_target(target_fq, trait_resolution)
         };
         // Mono-discriminated span name (FIXME 0347 defect 1).
-        let wrapper_name = format!(
-            "__curry_{target_name}_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let wrapper_name = local_function_name(LocalFunction::CurryWrapper {
+            target: target_name,
+            disc: &disc,
+            span,
+        });
 
         // Signature: (env_ptr, remaining_0..remaining_k) -> i64
         let param_count = 1 + remaining_count; // env_ptr + remaining args
@@ -1159,13 +1155,10 @@ where
             heap_indices.push((slot, CaptureRelease::ClosureBox));
         }
 
-        // Naming identity (ledger item 25): fold `inner_fn_discriminator()` +
-        // span IDENTICALLY to the sibling `__curry_…` wrapper so glue identity
-        // tracks wrapper identity (else two distinct monos of one span with
-        // different `arg_categories` collide on a span-only glue name and
-        // silently mis-drop captures). Composed by the ONE naming fn (S111 R6
-        // §4.1, `resolution::curry_drop_glue_name`).
-        let glue_name = crate::compiler::curry_drop_glue_name(&self.inner_fn_discriminator(), span);
+        // Keyed like the curry wrapper (ledger item 25), so two instances of
+        // one span with different capture categories never share glue.
+        let disc = self.inner_fn_discriminator();
+        let glue_name = local_function_name(LocalFunction::CurryCaptureGlue { disc: &disc, span });
         self.emit_capture_dec_glue(&glue_name, span, &heap_indices)
     }
 }
@@ -1187,12 +1180,7 @@ fn emit_extern_call_in_wrapper(
     }
     sig.returns.push(AbiParam::new(types::I64));
 
-    let func_id = module
-        .declare_function(name, Linkage::Import, &sig)
-        .map_err(|e| CranelispError::CodegenError {
-            message: format!("failed to declare extern function '{name}' in wrapper: {e}"),
-            location: ErrorLocation::from_span(span),
-        })?;
+    let func_id = declare_import(module, name, &sig, span)?;
 
     let local_func = module.declare_func_in_func(func_id, builder.func);
     let call = builder.ins().call(local_func, arg_vals);

@@ -214,7 +214,15 @@ fn constructor_as_value_falls_through_to_fn_as_value() {
                 &Default::default(),
             )),
         );
-        install_def_entry_at_slot(&mut st, consumer_defn.clone(), 2);
+        // The value `Some` carries its storage identity, as typecheck records it.
+        let targets = HashMap::from([(
+            Span::new(100, 104),
+            cranelisp_types::FQSymbol {
+                module: module.clone(),
+                symbol: Symbol::from("Some"),
+            },
+        )]);
+        install_def_entry_at_slot_with_targets(&mut st, consumer_defn.clone(), 2, &targets);
         tables.insert(module.clone(), st);
     }
 

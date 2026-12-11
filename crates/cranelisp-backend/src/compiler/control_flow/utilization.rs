@@ -625,13 +625,9 @@ mod tests {
 
         let mut jit = crate::jit::Jit::new_with_symbols(&[]).unwrap();
         let intrinsic_ids = crate::jit::declare_intrinsics_generic(jit.jit_module()).unwrap();
-        let func_ids: HashMap<Symbol, cranelift_module::FuncId> = HashMap::new();
-        let func_arities: HashMap<Symbol, usize> = HashMap::new();
 
         let ctx = crate::compiler::CompileContext {
-            func_ids: &func_ids,
             unit_slots: &std::collections::HashMap::new(),
-            func_arities: &func_arities,
             symbol_tables: &tables,
             trace_modules: &std::collections::BTreeSet::new(),
             current_module: module_path.clone(),

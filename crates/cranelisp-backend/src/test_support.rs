@@ -330,27 +330,18 @@ where
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    use cranelift::prelude::{AbiParam, FunctionBuilderContext, types};
-    use cranelift_module::{Linkage, Module};
+    use cranelift::prelude::FunctionBuilderContext;
 
     let intrinsic_ids =
         crate::jit::declare_intrinsics_generic(module).expect("probe: declare intrinsics");
 
-    // Declare every fn (Linkage::Local, bare name) — the Step-2 shape.
-    let mut func_ids: HashMap<Symbol, cranelift_module::FuncId> = HashMap::new();
-    let mut func_arities: HashMap<Symbol, usize> = HashMap::new();
-    for d in compile.iter().copied().chain(declare_only.iter().copied()) {
-        let mut sig = module.make_signature();
-        for _ in d.params() {
-            sig.params.push(AbiParam::new(types::I64));
-        }
-        sig.returns.push(AbiParam::new(types::I64));
-        let func_id = module
-            .declare_function(d.name.as_ref(), Linkage::Local, &sig)
-            .expect("probe: declare fn");
-        func_ids.insert(d.name.clone(), func_id);
-        func_arities.insert(d.name.clone(), d.params().len());
-    }
+    // Step 2, through the production declaration.
+    let declared: Vec<Defn> = compile
+        .iter()
+        .chain(declare_only.iter())
+        .map(|d| (*d).clone())
+        .collect();
+    let func_ids = crate::declare_module_functions(module, &declared)?;
 
     // The unit's slots, as `compile_to_module` collects them: every probed or
     // declared fn whose binding claims one.
@@ -401,9 +392,7 @@ where
                 });
         supply_site_facts(&mut body);
         let compile_ctx = crate::compiler::CompileContext {
-            func_ids: &func_ids,
             unit_slots: &unit_slots,
-            func_arities: &func_arities,
             symbol_tables,
             trace_modules: &covered,
             current_module: module_path.clone(),
@@ -1276,10 +1265,10 @@ fn collect_vec_query_value_carriers(e: &Expr, out: &mut HashMap<Span, cranelisp_
     }
 }
 
-/// Declare a minimal slotless callable through the lifecycle facade so the W1
-/// keyed read (`entry_at`) hits for a fixture whose callee exists only as a
-/// declaration and `FuncId`. `compile_direct_call` therefore reaches its
-/// `FuncId` tail; the table binding exists only to prevent a keyed-read miss.
+/// Install a callee the fixture calls but does not compile: a concrete,
+/// slotted binding whose body is never emitted (compile-to-module §19.6). A
+/// call to it is the production call, GOT-indirect through its slot; an
+/// executing fixture publishes that slot.
 pub(crate) fn insert_user_fn_stub(table: &mut SymbolTable, name: &str, arity: usize) {
     let params: Vec<Type> = (0..arity).map(|_| Type::Int).collect();
     insert_user_fn_stub_typed(table, name, &params, Type::Int);
@@ -1297,24 +1286,53 @@ pub(crate) fn insert_user_fn_stub_typed(
     param_types: &[Type],
     return_type: Type,
 ) {
-    use cranelisp_types::{CallableOrigin, Scheme};
-    let arity = param_types.len();
-    let scheme = Scheme {
+    let scheme = cranelisp_types::Scheme {
         type_vars: vec![],
         constraints: HashMap::new(),
         ty: Type::Fn(param_types.to_vec(), Box::new(return_type)),
     };
-    table
-        .declare(
-            Symbol::from(name),
-            scheme,
-            (0..arity).map(|i| Symbol::from(format!("p{i}"))).collect(),
-            None,
-            0,
-            CallableOrigin::Plain,
-            Visibility::Public,
-        )
-        .expect("declare test callable stub");
+    let stub = Defn {
+        name: Symbol::from(name),
+        docstring: None,
+        variants: vec![DefnVariant {
+            params: (0..param_types.len())
+                .map(|i| (Symbol::from(format!("p{i}")), None))
+                .collect(),
+            body: Expr::IntLit {
+                value: 0,
+                span: Span::SYNTHETIC,
+                inferred_type: None,
+            },
+            span: Span::SYNTHETIC,
+        }],
+        visibility: Visibility::Public,
+        span: Span::SYNTHETIC,
+    };
+    install_def_entry_scheme(table, stub, scheme, None, &HashMap::new(), &HashMap::new());
+}
+
+/// Finalize `jit` and publish each of `defns`' code into its binding's slot
+/// in `module_path`'s GOT, as `compile_to_module`'s publication does
+/// (compile-to-module §9.1.3), so a probed body's calls reach them. `jit`
+/// must resolve that GOT (`Jit::new` over `tables`).
+pub(crate) fn finalize_and_publish(
+    jit: &mut Jit,
+    tables: &DashMap<ModuleFullPath, SymbolTable>,
+    module_path: &ModuleFullPath,
+    defns: &[&Defn],
+) {
+    jit.finalize().expect("finalize");
+    let table = tables.get(module_path).expect("the module's table");
+    for defn in defns {
+        let ptr = jit
+            .get_ptr_by_name(&defn.name, defn.params().len())
+            .expect("a finalized function");
+        let slot = table
+            .get(defn.name.as_ref())
+            .and_then(cranelisp_types::Binding::callable_got_slot)
+            .unwrap_or_else(|| panic!("'{}' claims a slot", defn.name));
+        table.got.store_slot(slot, ptr);
+    }
 }
 
 /// Test helper: wrap an expression in a synthetic zero-arg defn, compile via

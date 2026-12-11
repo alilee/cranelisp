@@ -5,20 +5,15 @@ use crate::test_support::{empty_tables, probe_glue_registry};
 use cranelift::prelude::*;
 use cranelift_module::Module;
 use cranelisp_types::{ConcreteType, CranelispError, ModuleFullPath, Span};
-use std::collections::HashMap;
 
 /// Run `probe` against a body compiler whose builder sits in an open block.
 fn with_compiler(probe: impl FnOnce(&mut FnCompiler<'_, FarCallModule>)) {
     let mut jit = crate::jit::Jit::new_with_symbols(&[]).unwrap();
     let ids = crate::jit::declare_intrinsics_generic(jit.jit_module()).unwrap();
     let tables = empty_tables();
-    let func_ids = HashMap::new();
-    let func_arities = HashMap::new();
     let module_path = ModuleFullPath::from("user");
     let ctx = CompileContext {
-        func_ids: &func_ids,
         unit_slots: &std::collections::HashMap::new(),
-        func_arities: &func_arities,
         symbol_tables: &tables,
         trace_modules: &std::collections::BTreeSet::new(),
         current_module: module_path.clone(),
@@ -95,7 +90,11 @@ fn element_policy_requires_type_and_follows_the_category() {
             panic!("a String element takes the counted policy");
         };
         assert_eq!(
-            compiler.module.get_name("runtime/vec_elem_inc_heap"),
+            compiler
+                .module
+                .get_name(&crate::compiler::local_function_name(
+                    crate::compiler::LocalFunction::VecElemInc { guarded: false },
+                )),
             Some(cranelift_module::FuncOrDataId::Func(retain)),
             "a heap element's retain adapter is the unguarded increment"
         );
@@ -108,7 +107,9 @@ fn element_policy_requires_type_and_follows_the_category() {
         assert!(
             compiler
                 .module
-                .get_name("runtime/vec_elem_inc_mixed")
+                .get_name(&crate::compiler::local_function_name(
+                    crate::compiler::LocalFunction::VecElemInc { guarded: true },
+                ))
                 .is_none(),
             "a scalar element builds no retain adapter"
         );

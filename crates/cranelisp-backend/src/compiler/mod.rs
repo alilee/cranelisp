@@ -63,7 +63,8 @@ pub(crate) use fn_compiler::{FnCompiler, MatchContext, defn_param_types, is_self
 // two symbol-naming primitives (NOT resolvers — a fixed compile-time naming
 // scheme, no scan / no precedence walk).
 pub(crate) use resolution::{
-    closure_drop_glue_name, curry_drop_glue_name, got_data_symbol_name, inner_fn_discriminator_for,
+    LocalFunction, declare_import, got_data_symbol_name, inner_fn_discriminator_for,
+    local_function_name,
 };
 
 /// Information about a single function to be traced by `(trace ...)`.

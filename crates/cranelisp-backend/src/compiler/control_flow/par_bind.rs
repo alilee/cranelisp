@@ -154,12 +154,12 @@ where
         // Declare the continuation function.
         // Signature: (env_ptr: i64, results_ptr: i64) -> i64
         // Mono-discriminated span name (FIXME 0347 defect 1).
-        let cont_name = format!(
-            "__par_cont_{}{}_{}__",
-            self.inner_fn_discriminator(),
-            span.start,
-            span.end
-        );
+        let disc = self.inner_fn_discriminator();
+        let cont_name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::ParContinuation {
+                disc: &disc,
+                span,
+            });
         let mut sig = self.module.make_signature();
         sig.params.push(AbiParam::new(types::I64)); // env_ptr
         sig.params.push(AbiParam::new(types::I64)); // results_ptr
