@@ -7,8 +7,7 @@
 //! Also handles `(quote ...)` forms (pure structural quotation without
 //! unquote).
 //!
-//! Pub-at-root items ([`expand_quasiquotes`], [`expand_quote_template`],
-//! [`next_synthetic_span`]) are the **standing public quasiquote API**
+//! Pub-at-root items ([`expand_quasiquotes`], [`next_synthetic_span`]) are the **standing public quasiquote API**
 //! per the crate-root preamble §"Macro-resolver helpers" — used by
 //! user-authored macros at expansion time and by REPL `/expand`. Unlike
 //! the [`crate::defmacro`] helpers, these do NOT narrow back at FIXME
@@ -19,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use cranelisp_types::{CranelispError, ErrorLocation, QuoteHead, Sexp, Span, quote_head};
 
+use crate::nesting::Descent;
 use crate::synth;
 
 /// Global counter for unique synthetic spans. Starts well above any realistic
@@ -131,88 +131,261 @@ fn make_gensym_name(base: &str) -> String {
 /// reader's raw quote forms. (Post-S76 W-Macro the frontend no longer hosts an
 /// `expand` entry; quasiquote desugaring is its only syntactic-rewrite step.)
 ///
+/// Each lowered container carries the span of the written list, vector or
+/// annotated form it replaces, and a lowered quote's root the span of the
+/// quote form.
+///
+/// # Errors
+///
+/// Refuses, located per [`crate::COMPILATION_NESTING_LIMIT`], a form that
+/// nests past the limit as walked, or a quote whose lowered tree would.
+///
 /// Pub at the crate root per the standing quasiquote API (used by REPL
 /// `/expand` and by user-authored macros at expansion time).
 pub fn expand_quasiquotes(sexp: &Sexp) -> Result<Sexp, CranelispError> {
-    match sexp {
-        Sexp::List(children, span) if !children.is_empty() => {
-            match quote_head(children) {
-                Some(QuoteHead::Quasiquote) => {
-                    let mut gensyms = HashMap::new();
-                    let expanded = expand_qq_template(&children[1], 0, &mut gensyms)?;
-                    // Recurse into the result in case unquoted sub-expressions
-                    // contain their own quasiquotes.
-                    return expand_quasiquotes(&expanded);
-                }
-                Some(QuoteHead::Quote) => return Ok(expand_quote_template(&children[1])),
-                Some(QuoteHead::Unquote) | Some(QuoteHead::UnquoteSplicing) | None => {}
-            }
+    fold(sexp, Descent::ROOT).map(|folded| folded.sexp)
+}
 
-            // Recurse into children.
-            let expanded: Vec<Sexp> = children
-                .iter()
-                .map(expand_quasiquotes)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Sexp::List(expanded, *span))
+/// A tree the fold produced, with the depth the lowering itself emits, in
+/// the levels the AST build counts. Active expressions inside it count none.
+struct Lowered {
+    sexp: Sexp,
+    depth: usize,
+}
+
+impl Lowered {
+    /// A lowered atom: one constructor application over literals.
+    fn atom(sexp: Sexp) -> Lowered {
+        Lowered { sexp, depth: 1 }
+    }
+
+    /// An unquoted or spliced expression, emitted as written. It adds no
+    /// emitted depth (row NL-1): the descent holds its bracket nesting and
+    /// the gate its built nesting.
+    fn active(folded: Lowered) -> Lowered {
+        Lowered {
+            sexp: folded.sexp,
+            depth: 0,
         }
-        Sexp::List(children, span) => Ok(Sexp::List(children.clone(), *span)),
+    }
+}
+
+/// Lowers every quote and quasiquote in `sexp`, a child of the position
+/// `above`.
+fn fold(sexp: &Sexp, above: Descent) -> Result<Lowered, CranelispError> {
+    let here = above.enter(sexp)?;
+    match sexp {
+        Sexp::List(children, span) => match quote_head(children) {
+            Some(QuoteHead::Quasiquote) => {
+                let mut gensyms = HashMap::new();
+                expand_qq_template(&children[1], here, Some(*span), 0, &mut gensyms)
+            }
+            Some(QuoteHead::Quote) => lower_quote(&children[1], here, Some(*span)),
+            Some(QuoteHead::Unquote) | Some(QuoteHead::UnquoteSplicing) | None => {
+                let (items, depth) = fold_all(children, here)?;
+                Ok(Lowered {
+                    sexp: Sexp::List(items, *span),
+                    depth,
+                })
+            }
+        },
         Sexp::Bracket(children, span) => {
-            let expanded: Vec<Sexp> = children
-                .iter()
-                .map(expand_quasiquotes)
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Sexp::Bracket(expanded, *span))
+            let (items, depth) = fold_all(children, here)?;
+            Ok(Lowered {
+                sexp: Sexp::Bracket(items, *span),
+                depth,
+            })
         }
         Sexp::Annotated {
             annotation,
             subject,
             span,
-        } => Ok(Sexp::Annotated {
-            annotation: Box::new(expand_quasiquotes(annotation)?),
-            subject: Box::new(expand_quasiquotes(subject)?),
-            span: *span,
+        } => {
+            let annotation = fold(annotation, here)?;
+            let subject = fold(subject, here)?;
+            Ok(Lowered {
+                depth: 1 + annotation.depth.max(subject.depth),
+                sexp: Sexp::Annotated {
+                    annotation: Box::new(annotation.sexp),
+                    subject: Box::new(subject.sexp),
+                    span: *span,
+                },
+            })
+        }
+        Sexp::Symbol(..)
+        | Sexp::Int(..)
+        | Sexp::Float(..)
+        | Sexp::Bool(..)
+        | Sexp::Str(..)
+        | Sexp::Comment(..) => Ok(Lowered {
+            sexp: sexp.clone(),
+            depth: 0,
         }),
-        Sexp::Comment(_, _) => Ok(sexp.clone()),
-        other => Ok(other.clone()),
     }
+}
+
+/// Folds the children of a list or vector at `here`; returns them and the
+/// depth of the form that holds them.
+fn fold_all(children: &[Sexp], here: Descent) -> Result<(Vec<Sexp>, usize), CranelispError> {
+    let mut depth = 0;
+    let mut items = Vec::with_capacity(children.len());
+    for child in children {
+        let folded = fold(child, here)?;
+        depth = depth.max(folded.depth);
+        items.push(folded.sexp);
+    }
+    Ok((items, 1 + depth))
+}
+
+/// A lowered node takes the span of the written form it replaces.
+fn carrying(lowered: Lowered, span: Span) -> Lowered {
+    let sexp = match lowered.sexp {
+        Sexp::List(items, _) => Sexp::List(items, span),
+        other => other,
+    };
+    Lowered {
+        sexp,
+        depth: lowered.depth,
+    }
+}
+
+/// A lowered atom: synthetic, unless it is a quote's root.
+fn lowered_atom(sexp: Sexp, root: Option<Span>) -> Lowered {
+    let atom = Lowered::atom(sexp);
+    match root {
+        Some(span) => carrying(atom, span),
+        None => atom,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Containers: the emitted depth is checked before the chain is built
+// ---------------------------------------------------------------------------
+
+/// A run of a container's items: lowered elements, or a spliced expression.
+enum Segment {
+    Elements(Vec<Lowered>),
+    Spliced(Lowered),
+}
+
+impl Segment {
+    /// `(SCons e0 (SCons e1 … SNil))` nests one level for each element.
+    fn depth(&self) -> usize {
+        match self {
+            Segment::Elements(elements) => elements
+                .iter()
+                .rev()
+                .fold(0, |tail, element| 1 + element.depth.max(tail)),
+            Segment::Spliced(expr) => expr.depth,
+        }
+    }
+
+    fn build(self) -> Sexp {
+        match self {
+            Segment::Elements(elements) => {
+                make_slist(elements.into_iter().map(|e| e.sexp).collect())
+            }
+            Segment::Spliced(expr) => expr.sexp,
+        }
+    }
+}
+
+/// `(ctor chain)` in place of the written form spanning `span`, at `here`.
+/// The segments join as `(sconcat s0 (sconcat s1 …))`. Refused, before any
+/// chain is built, when the container would nest past the limit.
+fn container(
+    ctor: &str,
+    mut segments: Vec<Segment>,
+    span: Span,
+    here: Descent,
+) -> Result<Lowered, CranelispError> {
+    let Some(last) = segments.pop() else {
+        unreachable!("invariant: a container has at least one segment");
+    };
+    let chain_depth = segments
+        .iter()
+        .rev()
+        .fold(last.depth(), |tail, segment| 1 + segment.depth().max(tail));
+    let depth = 1 + chain_depth;
+    here.check_emitted(depth, span)?;
+    let mut chain = last.build();
+    while let Some(segment) = segments.pop() {
+        chain = make_sconcat(segment.build(), chain);
+    }
+    Ok(carrying(
+        Lowered {
+            sexp: make_sexp_container(ctor, chain),
+            depth,
+        },
+        span,
+    ))
+}
+
+/// `(macros/SexpAnnotated annotation subject)` in place of the written
+/// annotated form spanning `span`, at `here`.
+fn annotated(
+    annotation: Lowered,
+    subject: Lowered,
+    span: Span,
+    here: Descent,
+) -> Result<Lowered, CranelispError> {
+    let depth = 1 + annotation.depth.max(subject.depth);
+    here.check_emitted(depth, span)?;
+    Ok(carrying(
+        Lowered {
+            sexp: make_sexp_annotated(annotation.sexp, subject.sexp),
+            depth,
+        },
+        span,
+    ))
 }
 
 // ---------------------------------------------------------------------------
 // Quote expansion (pure structural quotation)
 // ---------------------------------------------------------------------------
 
-/// Expand a `(quote ...)` form into Sexp constructor calls.
-///
-/// Unlike quasiquote, quote is pure structural quotation — no unquote
-/// handling. Every node is converted to its `macros/Sexp*` constructor
-/// form.
-///
-/// Pub at the crate root per the standing quasiquote API.
-pub fn expand_quote_template(template: &Sexp) -> Sexp {
+/// Lowers `template`, a child of the position `above`. A quote's root
+/// carries the span of the quote form, given as `root`.
+fn lower_quote(
+    template: &Sexp,
+    above: Descent,
+    root: Option<Span>,
+) -> Result<Lowered, CranelispError> {
+    let here = above.enter(template)?;
+    let replaces = root.unwrap_or(template.span());
     match template {
-        Sexp::Symbol(s, _) => make_sexp_sym(s),
-        Sexp::Int(v, _) => make_sexp_int(*v),
-        Sexp::Float(v, _) => make_sexp_float(*v),
-        Sexp::Bool(v, _) => make_sexp_bool(*v),
-        Sexp::Str(s, _) => make_sexp_str(s),
-        Sexp::List(children, _) => {
-            let expanded: Vec<Sexp> = children.iter().map(expand_quote_template).collect();
-            make_sexp_container("macros/SexpList", make_slist(expanded))
-        }
-        Sexp::Bracket(children, _) => {
-            let expanded: Vec<Sexp> = children.iter().map(expand_quote_template).collect();
-            make_sexp_container("macros/SexpBracket", make_slist(expanded))
+        Sexp::Symbol(s, _) => Ok(lowered_atom(make_sexp_sym(s), root)),
+        Sexp::Int(v, _) => Ok(lowered_atom(make_sexp_int(*v), root)),
+        Sexp::Float(v, _) => Ok(lowered_atom(make_sexp_float(*v), root)),
+        Sexp::Bool(v, _) => Ok(lowered_atom(make_sexp_bool(*v), root)),
+        Sexp::Str(s, _) => Ok(lowered_atom(make_sexp_str(s), root)),
+        Sexp::List(children, _) | Sexp::Bracket(children, _) => {
+            let ctor = if matches!(template, Sexp::List(..)) {
+                "macros/SexpList"
+            } else {
+                "macros/SexpBracket"
+            };
+            let elements = children
+                .iter()
+                .map(|child| lower_quote(child, here, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            container(ctor, vec![Segment::Elements(elements)], replaces, here)
         }
         Sexp::Annotated {
             annotation,
             subject,
             ..
-        } => make_sexp_annotated(
-            expand_quote_template(annotation),
-            expand_quote_template(subject),
+        } => annotated(
+            lower_quote(annotation, here, None)?,
+            lower_quote(subject, here, None)?,
+            replaces,
+            here,
         ),
         // Comments are not meaningful in quoted forms; pass through as-is.
-        Sexp::Comment(_, _) => template.clone(),
+        Sexp::Comment(_, _) => Ok(Lowered {
+            sexp: template.clone(),
+            depth: 0,
+        }),
     }
 }
 
@@ -220,16 +393,22 @@ pub fn expand_quote_template(template: &Sexp) -> Sexp {
 // Quasiquote template expansion
 // ---------------------------------------------------------------------------
 
-/// Recursively expand a quasiquote template at the given nesting depth.
+/// Recursively expand a quasiquote template, a child of the position
+/// `above`, at quasiquote level `depth`. The template's root carries the
+/// span of the quasiquote form, given as `root`.
 ///
-/// At depth 0, `(unquote expr)` passes `expr` through and `(unquote-splicing expr)`
-/// generates `sconcat` calls. At depth > 0 (nested quasiquote), forms are
-/// structurally quoted with depth adjustments.
+/// At depth 0, `(unquote expr)` passes `expr` through, folded, and
+/// `(unquote-splicing expr)` generates `sconcat` calls. At depth > 0 (nested
+/// quasiquote), forms are structurally quoted with depth adjustments.
 fn expand_qq_template(
     template: &Sexp,
+    above: Descent,
+    root: Option<Span>,
     depth: usize,
     gensym_map: &mut HashMap<String, String>,
-) -> Result<Sexp, CranelispError> {
+) -> Result<Lowered, CranelispError> {
+    let here = above.enter(template)?;
+    let replaces = root.unwrap_or(template.span());
     match template {
         // Atoms -> constructor calls
         Sexp::Symbol(s, _) => {
@@ -239,68 +418,93 @@ fn expand_qq_template(
                     .entry(s.clone())
                     .or_insert_with(|| make_gensym_name(s))
                     .clone();
-                Ok(make_sexp_sym(&generated))
+                Ok(lowered_atom(make_sexp_sym(&generated), root))
             } else {
-                Ok(make_sexp_sym(s))
+                Ok(lowered_atom(make_sexp_sym(s), root))
             }
         }
-        Sexp::Int(v, _) => Ok(make_sexp_int(*v)),
-        Sexp::Float(v, _) => Ok(make_sexp_float(*v)),
-        Sexp::Bool(v, _) => Ok(make_sexp_bool(*v)),
-        Sexp::Str(s, _) => Ok(make_sexp_str(s)),
+        Sexp::Int(v, _) => Ok(lowered_atom(make_sexp_int(*v), root)),
+        Sexp::Float(v, _) => Ok(lowered_atom(make_sexp_float(*v), root)),
+        Sexp::Bool(v, _) => Ok(lowered_atom(make_sexp_bool(*v), root)),
+        Sexp::Str(s, _) => Ok(lowered_atom(make_sexp_str(s), root)),
 
         // Lists -- check for special forms first
-        Sexp::List(children, span) => {
-            expand_qq_list(children, depth, *span, "macros/SexpList", gensym_map)
-        }
+        Sexp::List(children, _) => expand_qq_list(
+            children,
+            here,
+            depth,
+            replaces,
+            "macros/SexpList",
+            gensym_map,
+        ),
 
         // Brackets -- same as lists but with macros/SexpBracket constructor
-        Sexp::Bracket(children, span) => {
-            expand_qq_list(children, depth, *span, "macros/SexpBracket", gensym_map)
-        }
+        Sexp::Bracket(children, _) => expand_qq_list(
+            children,
+            here,
+            depth,
+            replaces,
+            "macros/SexpBracket",
+            gensym_map,
+        ),
 
         Sexp::Annotated {
             annotation,
             subject,
             ..
-        } => Ok(make_sexp_annotated(
-            expand_qq_template(annotation, depth, gensym_map)?,
-            expand_qq_template(subject, depth, gensym_map)?,
-        )),
+        } => annotated(
+            expand_qq_template(annotation, here, None, depth, gensym_map)?,
+            expand_qq_template(subject, here, None, depth, gensym_map)?,
+            replaces,
+            here,
+        ),
 
         // Comments are not meaningful in quasiquoted forms; pass through as-is.
-        Sexp::Comment(_, _) => Ok(template.clone()),
+        Sexp::Comment(_, _) => Ok(Lowered {
+            sexp: template.clone(),
+            depth: 0,
+        }),
     }
 }
 
-/// Handle list/bracket forms within quasiquote expansion.
+/// Handle list/bracket forms within quasiquote expansion; `here` is the
+/// written form's own position and `span` the span its container carries.
 ///
 /// Checks for `unquote`, `unquote-splicing`, and nested `quasiquote` before
 /// falling through to the general children expansion.
 fn expand_qq_list(
     children: &[Sexp],
+    here: Descent,
     depth: usize,
     span: Span,
     ctor: &str,
     gensym_map: &mut HashMap<String, String>,
-) -> Result<Sexp, CranelispError> {
+) -> Result<Lowered, CranelispError> {
     if children.is_empty() {
-        return Ok(make_sexp_container(ctor, make_slist(vec![])));
+        return container(ctor, vec![Segment::Elements(vec![])], span, here);
     }
 
     // Only check for unquote/quasiquote special forms in true lists,
     // not brackets (brackets cannot contain these as head forms).
     if ctor == "macros/SexpList" {
+        let quoted_head = |name: &str, inner: Lowered| {
+            container(
+                ctor,
+                vec![Segment::Elements(vec![
+                    Lowered::atom(make_sexp_sym(name)),
+                    inner,
+                ])],
+                span,
+                here,
+            )
+        };
         match quote_head(children) {
             Some(QuoteHead::Unquote) => {
                 if depth == 0 {
-                    return Ok(children[1].clone());
+                    return fold(&children[1], here).map(Lowered::active);
                 }
-                let inner = expand_qq_template(&children[1], depth - 1, gensym_map)?;
-                return Ok(make_sexp_container(
-                    ctor,
-                    make_slist(vec![make_sexp_sym("unquote"), inner]),
-                ));
+                let inner = expand_qq_template(&children[1], here, None, depth - 1, gensym_map)?;
+                return quoted_head("unquote", inner);
             }
             Some(QuoteHead::UnquoteSplicing) => {
                 if depth == 0 {
@@ -310,110 +514,69 @@ fn expand_qq_list(
                         location: ErrorLocation::from_span(span),
                     });
                 }
-                let inner = expand_qq_template(&children[1], depth - 1, gensym_map)?;
-                return Ok(make_sexp_container(
-                    ctor,
-                    make_slist(vec![make_sexp_sym("unquote-splicing"), inner]),
-                ));
+                let inner = expand_qq_template(&children[1], here, None, depth - 1, gensym_map)?;
+                return quoted_head("unquote-splicing", inner);
             }
             Some(QuoteHead::Quasiquote) => {
-                let inner = expand_qq_template(&children[1], depth + 1, gensym_map)?;
-                return Ok(make_sexp_container(
-                    ctor,
-                    make_slist(vec![make_sexp_sym("quasiquote"), inner]),
-                ));
+                let inner = expand_qq_template(&children[1], here, None, depth + 1, gensym_map)?;
+                return quoted_head("quasiquote", inner);
             }
             Some(QuoteHead::Quote) | None => {}
         }
     }
 
     // General case: expand children, handling splicing
-    expand_qq_children(children, depth, ctor, gensym_map)
+    let segments = expand_qq_children(children, here, depth, gensym_map)?;
+    container(ctor, segments, span, here)
+}
+
+/// The spliced expression of a child `(unquote-splicing expr)` at quasiquote
+/// level 0.
+fn spliced(child: &Sexp, depth: usize) -> Option<&Sexp> {
+    let Sexp::List(items, _) = child else {
+        return None;
+    };
+    match quote_head(items) {
+        Some(QuoteHead::UnquoteSplicing) if depth == 0 => Some(&items[1]),
+        Some(QuoteHead::UnquoteSplicing)
+        | Some(QuoteHead::Quote)
+        | Some(QuoteHead::Quasiquote)
+        | Some(QuoteHead::Unquote)
+        | None => None,
+    }
 }
 
 /// Expand children of a list/bracket form within quasiquote.
 ///
-/// If no child uses `~@`, produces `(Ctor (SCons qq(c0) (SCons qq(c1) ... SNil)))`.
-/// If any child uses `~@`, segments into groups and chains with `sconcat`.
+/// Without `~@` the children are one run of elements. With it, the elements
+/// between splices are grouped into runs and each spliced expression is its
+/// own segment, folded in place.
 fn expand_qq_children(
     children: &[Sexp],
+    here: Descent,
     depth: usize,
-    ctor: &str,
     gensym_map: &mut HashMap<String, String>,
-) -> Result<Sexp, CranelispError> {
-    let has_splice = depth == 0
-        && children.iter().any(|child| {
-            let Sexp::List(items, _) = child else {
-                return false;
-            };
-            match quote_head(items) {
-                Some(QuoteHead::UnquoteSplicing) => true,
-                Some(QuoteHead::Quote)
-                | Some(QuoteHead::Quasiquote)
-                | Some(QuoteHead::Unquote)
-                | None => false,
-            }
-        });
-
-    if !has_splice {
-        // Simple case: no splicing, recurse on each child.
-        let expanded: Vec<Sexp> = children
-            .iter()
-            .map(|c| expand_qq_template(c, depth, gensym_map))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(make_sexp_container(ctor, make_slist(expanded)))
-    } else {
-        // Splicing case: segment into groups.
-        expand_qq_spliced(children, depth, ctor, gensym_map)
-    }
-}
-
-/// Handle the splicing case where at least one child uses `~@`.
-///
-/// Non-splice elements are grouped into `(SCons ...)` segments. Splice elements
-/// contribute their expression directly. All segments are chained with `sconcat`.
-fn expand_qq_spliced(
-    children: &[Sexp],
-    depth: usize,
-    ctor: &str,
-    gensym_map: &mut HashMap<String, String>,
-) -> Result<Sexp, CranelispError> {
-    let mut segments: Vec<Sexp> = Vec::new();
-    let mut current_group: Vec<Sexp> = Vec::new();
+) -> Result<Vec<Segment>, CranelispError> {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut current_group: Vec<Lowered> = Vec::new();
 
     for child in children {
-        if let Sexp::List(items, _) = child {
-            let is_splice = match quote_head(items) {
-                Some(QuoteHead::UnquoteSplicing) => true,
-                Some(QuoteHead::Quote)
-                | Some(QuoteHead::Quasiquote)
-                | Some(QuoteHead::Unquote)
-                | None => false,
-            };
-            if is_splice && depth == 0 {
-                if !current_group.is_empty() {
-                    segments.push(make_slist(std::mem::take(&mut current_group)));
-                }
-                segments.push(items[1].clone());
-                continue;
+        if let Some(expr) = spliced(child, depth) {
+            if !current_group.is_empty() {
+                segments.push(Segment::Elements(std::mem::take(&mut current_group)));
             }
+            segments.push(Segment::Spliced(Lowered::active(fold(
+                expr,
+                here.enter(child)?,
+            )?)));
+            continue;
         }
-        current_group.push(expand_qq_template(child, depth, gensym_map)?);
+        current_group.push(expand_qq_template(child, here, None, depth, gensym_map)?);
     }
-    // Flush remaining group.
-    if !current_group.is_empty() {
-        segments.push(make_slist(current_group));
+    if !current_group.is_empty() || segments.is_empty() {
+        segments.push(Segment::Elements(current_group));
     }
-
-    // Chain segments with sconcat: sconcat(s0, sconcat(s1, sconcat(s2, ...)))
-    let Some(mut result) = segments.pop() else {
-        unreachable!("invariant: at least one segment must exist when splicing is present");
-    };
-    while let Some(seg) = segments.pop() {
-        result = make_sconcat(seg, result);
-    }
-
-    Ok(make_sexp_container(ctor, result))
+    Ok(segments)
 }
 
 // ---------------------------------------------------------------------------

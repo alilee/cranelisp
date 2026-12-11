@@ -123,7 +123,7 @@
 //! | [`module_extract`] | [`extract_module_declarations`], [`ExtractedDeclarations`] — structural-decl peeling | yes |
 //! | [`preamble`] | [`capture_module_preamble`] — leading comment-block module preamble (spec §8.16) | yes |
 //! | [`defmacro`] | [`parse_defmacro`], [`is_defmacro`], [`is_begin`], [`flatten_begin`], [`synthesize_macro_clause_defn`] plus the [`DefmacroInfo`] / [`MacroClause`] re-exports from `cranelisp-types` | yes |
-//! | [`quasiquote`] | [`expand_quasiquotes`], [`expand_quote_template`], [`next_synthetic_span`] | yes |
+//! | [`quasiquote`] | [`expand_quasiquotes`], [`next_synthetic_span`] | yes |
 //!
 //! The qualified `module::` paths are the canonical homes; the crate-root
 //! re-exports exist so the boundary entry point reads as
@@ -147,8 +147,7 @@
 //! compilation:
 //! [`parse_defmacro`], [`is_defmacro`], [`is_begin`], [`flatten_begin`],
 //! [`synthesize_macro_clause_defn`] (in [`defmacro`]);
-//! [`expand_quasiquotes`], [`expand_quote_template`],
-//! [`next_synthetic_span`] (in [`quasiquote`]).
+//! [`expand_quasiquotes`] and [`next_synthetic_span`] (in [`quasiquote`]).
 //!
 //! These are pub at the crate root (and from `defmacro::` / `quasiquote::`
 //! respectively). They are **internal-but-exposed** — not part of the
@@ -334,6 +333,7 @@
 pub mod ast_builder;
 pub mod defmacro;
 pub mod module_extract;
+pub(crate) mod nesting;
 pub mod preamble;
 pub mod quasiquote;
 pub mod reader;
@@ -363,7 +363,22 @@ pub use defmacro::{
     synthesize_macro_clause_defn,
 };
 pub use preamble::capture_module_preamble;
-pub use quasiquote::{expand_quasiquotes, expand_quote_template, next_synthetic_span};
+pub use quasiquote::{expand_quasiquotes, next_synthetic_span};
+
+/// The compilation nesting limit (spec appendix C §C.7): the deepest level a
+/// form may nest, counted as the frontend counts it.
+///
+/// A list, a vector and an annotated form each take one level below the form
+/// that holds them; an atom takes none; the form an entry receives is at
+/// level 1. [`parse`], the quote lowering and the AST build
+/// ([`build_form`], [`build_forms`], [`build_expr`]) refuse a node above this
+/// level with a located `ParseError` whose message names the limit. The AST
+/// build counts the tree it builds, after expansion and lowering, so code a
+/// macro wrote is held to the same limit as written code.
+///
+/// A walk outside this crate that recurses on a form before the AST build
+/// bounds its own recursion with this constant, counting the same way.
+pub const COMPILATION_NESTING_LIMIT: usize = 512;
 
 /// Parse source text into a sequence of S-expressions.
 ///
@@ -372,6 +387,9 @@ pub use quasiquote::{expand_quasiquotes, expand_quote_template, next_synthetic_s
 /// consumers continue with [`extract_module_declarations`]; REPL slash
 /// commands, comment-preserving variants, and test fixtures use the
 /// flat result directly.
+///
+/// A form nesting past [`COMPILATION_NESTING_LIMIT`] is refused on the
+/// opening byte of the first form past it.
 #[must_use = "parsing produces a result that should be checked for errors"]
 pub fn parse(source: &str) -> Result<Vec<Sexp>, CranelispError> {
     reader::parse(source)

@@ -8,6 +8,8 @@
 
 use cranelisp_types::{CranelispError, ErrorLocation, Sexp, Span};
 
+use crate::COMPILATION_NESTING_LIMIT;
+
 // ---------------------------------------------------------------------------
 // Parser state
 // ---------------------------------------------------------------------------
@@ -16,6 +18,9 @@ use cranelisp_types::{CranelispError, ErrorLocation, Sexp, Span};
 struct Reader<'a> {
     src: &'a str,
     pos: usize,
+    /// The level of the innermost compound form being read; the form a
+    /// top-level read starts is level 1.
+    level: usize,
     preserve_comments: bool,
     /// Comments consumed inside an annotation fold. The enclosing output
     /// sequence drains these immediately before the completed Annotated node.
@@ -27,6 +32,7 @@ impl<'a> Reader<'a> {
         Reader {
             src,
             pos: 0,
+            level: 0,
             preserve_comments: false,
             hoisted_comments: Vec::new(),
         }
@@ -36,6 +42,7 @@ impl<'a> Reader<'a> {
         Reader {
             src,
             pos: 0,
+            level: 0,
             preserve_comments: true,
             hoisted_comments: Vec::new(),
         }
@@ -73,6 +80,23 @@ impl<'a> Reader<'a> {
             message: message.to_string(),
             location: ErrorLocation::from_span(Span::new(pos, pos)),
         }
+    }
+
+    /// Reads one compound form, whose opening byte is next, one level below
+    /// the form being read. A form past the compilation nesting limit is
+    /// refused on its opening byte before it is read.
+    fn nested(
+        &mut self,
+        read: fn(&mut Reader<'a>) -> Result<Sexp, CranelispError>,
+    ) -> Result<Sexp, CranelispError> {
+        if self.level == COMPILATION_NESTING_LIMIT {
+            let pos = self.pos as u32;
+            return Err(crate::nesting::refusal(Span::new(pos, pos + 1)));
+        }
+        self.level += 1;
+        let form = read(self);
+        self.level -= 1;
+        form
     }
 
     /// Create a ParseError spanning [start, end).
@@ -285,14 +309,14 @@ fn is_digit(b: u8) -> bool {
 fn read_form(r: &mut Reader) -> Result<Sexp, CranelispError> {
     match r.peek() {
         None => Err(r.error("unexpected end of input")),
-        Some(b'(') => read_list(r),
-        Some(b'[') => read_bracket(r),
+        Some(b'(') => r.nested(read_list),
+        Some(b'[') => r.nested(read_bracket),
         Some(b'"') => read_string(r),
-        Some(b':') => read_colon_prefix(r),
-        Some(b'\'') => read_quote(r),
-        Some(b'`') => read_quasiquote(r),
-        Some(b'~') => read_unquote(r),
-        Some(b'#') => read_hash_dispatch(r),
+        Some(b':') => r.nested(read_colon_prefix),
+        Some(b'\'') => r.nested(read_quote),
+        Some(b'`') => r.nested(read_quasiquote),
+        Some(b'~') => r.nested(read_unquote),
+        Some(b'#') => r.nested(read_hash_dispatch),
         Some(b'%') => read_percent_param(r),
         Some(b'$') => read_gensym(r),
         Some(b'&') => read_ampersand(r),
@@ -973,7 +997,7 @@ fn read_hash_dispatch(r: &mut Reader) -> Result<Sexp, CranelispError> {
     r.advance(1); // skip '#'
     match r.peek() {
         Some(b'(') => {
-            let inner = read_list(r)?;
+            let inner = r.nested(read_list)?;
             let end = r.pos as u32;
             let span = Span::new(start, end);
             Ok(Sexp::List(

@@ -1263,3 +1263,110 @@ mod ra_dangling_qualifier {
         assert_symbol(&parse_one("main.shell.inner"), "main.shell.inner");
     }
 }
+
+/// The reader's nesting bound (spec appendix C §C.7; row NL-1;
+/// `design/frontend/reader.md` §Nesting bound).
+mod nesting_bound {
+    use super::*;
+    use crate::COMPILATION_NESTING_LIMIT as LIMIT;
+    use crate::nesting::on_compile_stack;
+
+    /// `levels` copies of `open`, a leaf, then `levels` copies of `close`.
+    fn nested(open: &str, leaf: &str, close: &str, levels: usize) -> String {
+        format!("{}{leaf}{}", open.repeat(levels), close.repeat(levels))
+    }
+
+    fn assert_refused_at(source: &str, opener_offset: u32) {
+        let err = parse(source).expect_err("a form past the limit is refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("nesting limit") && message.contains(&LIMIT.to_string()),
+            "the refusal names the limit and its value: {message}"
+        );
+        assert_eq!(
+            err.location().span,
+            Span::new(opener_offset, opener_offset + 1),
+            "the refusal is located on the opening byte of the form past the limit"
+        );
+    }
+
+    // spec: appendix-c-nfr §C.7 — a list, vector, sigil and annotation each
+    // take one level; the form at the limit reads and the next is refused on
+    // its opening byte.
+    #[test]
+    fn every_compound_opener_counts_one_level() {
+        on_compile_stack(|| {
+            for (open, close) in [("(", ")"), ("[", "]"), ("'", ""), ("`", ""), ("~", "")] {
+                assert!(
+                    parse(&nested(open, "x", close, LIMIT)).is_ok(),
+                    "{open} nested to the limit reads"
+                );
+                assert_refused_at(&nested(open, "x", close, LIMIT + 1), LIMIT as u32);
+            }
+            // An annotation `:T x` takes a level for the annotated form, and its
+            // type expression `(Vec …)` a level for each list.
+            assert!(parse(&format!(":{} x", nested("(Vec ", "Int", ")", LIMIT - 1))).is_ok());
+            let source = format!(":{} x", nested("(Vec ", "Int", ")", LIMIT));
+            assert_refused_at(&source, 1 + 5 * (LIMIT as u32 - 1));
+            // Stacked annotations each take a level.
+            assert!(parse(&nested(":T ", "x", "", LIMIT)).is_ok());
+            assert_refused_at(&nested(":T ", "x", "", LIMIT + 1), 3 * LIMIT as u32);
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — `#(…)` reads as `(anon-fn (…))`, two levels.
+    #[test]
+    fn anonymous_function_shorthand_counts_two_levels() {
+        on_compile_stack(|| {
+            assert!(
+                parse(&format!(
+                    "{}#(x){}",
+                    "(".repeat(LIMIT - 2),
+                    ")".repeat(LIMIT - 2)
+                ))
+                .is_ok()
+            );
+            let source = format!("{}#(x){}", "(".repeat(LIMIT - 1), ")".repeat(LIMIT - 1));
+            // `#` opens level LIMIT, its list level LIMIT + 1.
+            assert_refused_at(&source, LIMIT as u32);
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — a refusal far past the limit is the same
+    // located refusal, not a stack exhaustion: the reader stops descending.
+    #[test]
+    fn far_past_the_limit_is_refused_without_descending() {
+        on_compile_stack(|| {
+            assert_refused_at(&nested("(", "x", ")", 200_000), LIMIT as u32);
+            assert_refused_at(&nested("'", "x", "", 200_000), LIMIT as u32);
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — the comment-preserving entry holds the same
+    // bound, and the count closes with each form: siblings do not accumulate.
+    #[test]
+    fn preserving_parse_shares_the_bound_and_siblings_do_not_accumulate() {
+        on_compile_stack(|| {
+            let deep = nested("(", "x", ")", LIMIT);
+            let siblings = format!("({deep} {deep})\n{deep}");
+            assert!(parse(&format!("{deep} {deep}")).is_ok());
+            let err = parse(&format!("({deep})")).expect_err("one more level is refused");
+            assert!(err.to_string().contains("nesting limit"));
+            assert!(parse_preserving_comments(&format!("; c\n{deep}")).is_ok());
+            let err =
+                parse_preserving_comments(&format!("; c\n{}", nested("(", "x", ")", LIMIT + 1)))
+                    .expect_err("the preserving entry refuses too");
+            assert_eq!(
+                err.location().span,
+                Span::new(4 + LIMIT as u32, 5 + LIMIT as u32)
+            );
+            // Two sibling forms at the limit inside one list are each one level
+            // deeper, so that list is refused, but at its first deep sibling.
+            let err = parse(&siblings).expect_err("the wrapping list adds a level");
+            assert_eq!(
+                err.location().span,
+                Span::new(LIMIT as u32, LIMIT as u32 + 1)
+            );
+        });
+    }
+}

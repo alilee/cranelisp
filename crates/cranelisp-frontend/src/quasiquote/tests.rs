@@ -348,3 +348,275 @@ fn extract_sexp_sym_value(sexp: &Sexp) -> String {
     }
     panic!("expected (macros/SexpSym \"...\"), got {:?}", sexp);
 }
+
+/// The quote fold's two bounds (spec appendix C §C.7; row NL-1;
+/// `design/frontend/quasiquote-fold.md` §8).
+mod nesting {
+    use super::*;
+    use crate::COMPILATION_NESTING_LIMIT as LIMIT;
+    use crate::nesting::on_compile_stack;
+
+    /// The depth of a tree in the levels the AST build's gate counts.
+    fn depth(sexp: &Sexp) -> usize {
+        match sexp {
+            Sexp::List(items, _) | Sexp::Bracket(items, _) => {
+                1 + items.iter().map(depth).max().unwrap_or(0)
+            }
+            Sexp::Annotated {
+                annotation,
+                subject,
+                ..
+            } => 1 + depth(annotation).max(depth(subject)),
+            _ => 0,
+        }
+    }
+
+    fn assert_refused_at(err: &CranelispError, at: Span) {
+        let message = err.to_string();
+        assert!(
+            message.contains("nesting limit") && message.contains(&LIMIT.to_string()),
+            "the refusal names the limit and its value: {message}"
+        );
+        assert_eq!(err.location().span, at, "{message}");
+    }
+
+    fn flat_quoted_list(elements: usize) -> String {
+        format!("'({})", vec!["a"; elements].join(" "))
+    }
+
+    fn nested_quoted_list(levels: usize) -> String {
+        format!("'{}a{}", "(a ".repeat(levels), ")".repeat(levels))
+    }
+
+    // spec: appendix-c-nfr §C.7 — a flat quoted list of n elements lowers
+    // n + 2 deep; the lowering emits up to the limit and refuses past it,
+    // located at the quote.
+    #[test]
+    fn flat_quoted_list_is_bounded_by_its_emitted_depth() {
+        on_compile_stack(|| {
+            let at_limit = parse_one(&flat_quoted_list(LIMIT - 2));
+            assert_eq!(depth(&expand_quasiquotes(&at_limit).unwrap()), LIMIT);
+            let past = parse_one(&flat_quoted_list(LIMIT - 1));
+            let err = expand_quasiquotes(&past).expect_err("one level past the limit");
+            assert_refused_at(&err, past.span());
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — a written level of quoted nesting costs
+    // three emitted levels: the container and two cons cells. The innermost
+    // `(a a)` lowers four deep.
+    #[test]
+    fn nested_quoted_list_costs_three_levels_a_level() {
+        on_compile_stack(|| {
+            let levels = (LIMIT - 1) / 3;
+            let at_limit = parse_one(&nested_quoted_list(levels));
+            assert_eq!(
+                depth(&expand_quasiquotes(&at_limit).unwrap()),
+                3 * levels + 1
+            );
+            let past = parse_one(&nested_quoted_list(levels + 1));
+            let err = expand_quasiquotes(&past).expect_err("past the limit");
+            assert_refused_at(&err, past.span());
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — a refusal far past the limit does not
+    // build, walk or drop the deep tree: a flat list of 100,000 elements is
+    // the same located refusal on a test thread's stack.
+    #[test]
+    fn long_flat_list_is_refused_without_building_its_chain() {
+        on_compile_stack(|| {
+            let past = parse_one(&flat_quoted_list(100_000));
+            let err = expand_quasiquotes(&past).expect_err("far past the limit");
+            assert_refused_at(&err, past.span());
+            let qq = parse_one(&format!("`({})", vec!["a"; 100_000].join(" ")));
+            let err = expand_quasiquotes(&qq).expect_err("far past the limit");
+            assert_refused_at(&err, qq.span());
+        });
+    }
+
+    /// `k` nested `let`s, each in the binding-value position of the next:
+    /// two bracket levels a `let`, one built level.
+    fn nested_lets(k: usize) -> String {
+        format!("{}0{}", "(let [v ".repeat(k), "] 0)".repeat(k))
+    }
+
+    // spec: appendix-c-nfr §C.7 — an unquoted or spliced expression adds no
+    // emitted depth (row NL-1). A quasiquote near the top of a form whose
+    // unquoted code holds fixed-shape brackets close to the limit builds:
+    // the descent holds its bracket nesting, the gate its built nesting.
+    #[test]
+    fn active_expression_with_fixed_shape_brackets_builds() {
+        on_compile_stack(|| {
+            // The innermost `let`'s binding vector sits at level 512 of the
+            // written form; built, the innermost `let` is at level 260.
+            for splice in ["~", "~@"] {
+                let source = format!("`(a (b {splice}{}))", nested_lets(254));
+                let form = parse_one(&source);
+                if let Err(e) = crate::build_forms(std::slice::from_ref(&form)) {
+                    panic!("`{splice}`: the gate builds it, so no walk refuses it: {e}");
+                }
+            }
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — what the lowering itself emits is still
+    // bounded: an active expression ending a chain adds no level, and a chain
+    // one element too long is refused at the quasiquote.
+    #[test]
+    fn chain_too_long_is_refused_beside_an_active_expression() {
+        on_compile_stack(|| {
+            let chain = |atoms: usize| parse_one(&format!("`({} ~x)", vec!["a"; atoms].join(" ")));
+            // n elements lower n + 1 deep when the last is active.
+            assert_eq!(
+                depth(&expand_quasiquotes(&chain(LIMIT - 2)).unwrap()),
+                LIMIT
+            );
+            let past = chain(LIMIT - 1);
+            let err = expand_quasiquotes(&past).expect_err("one element too many");
+            assert_refused_at(&err, past.span());
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — the refusal is at the innermost written
+    // container whose emitted depth passes the limit, not at the root.
+    #[test]
+    fn refusal_names_the_innermost_container_past_the_limit() {
+        on_compile_stack(|| {
+            let inner = flat_quoted_list(LIMIT).replacen('\'', "", 1);
+            let source = format!("'(b {inner})");
+            let form = parse_one(&source);
+            let err = expand_quasiquotes(&form).expect_err("the inner list is past the limit");
+            let inner_offset = source.find("(a").unwrap() as u32;
+            assert_eq!(err.location().span.start, inner_offset);
+            assert_refused_at(&err, Span::new(inner_offset, source.len() as u32 - 1));
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — the fold bounds its own descent through any
+    // tree, including one no reader bounded.
+    #[test]
+    fn descent_through_unquoted_structure_is_bounded() {
+        on_compile_stack(|| {
+            let mut node = Sexp::Int(0, Span::new(1, 2));
+            for i in 0..100_000u32 {
+                node = Sexp::Bracket(vec![node], Span::new(10 + 2 * i, 11 + 2 * i));
+            }
+            let err = expand_quasiquotes(&node).expect_err("far past the limit");
+            let message = err.to_string();
+            assert!(message.contains("nesting limit"), "{message}");
+            // Released iteratively so the test thread's stack is not the subject.
+            while let Sexp::Bracket(mut items, _) = node {
+                node = items.pop().unwrap();
+            }
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — each lowered container carries the span of
+    // the written list, vector or annotated form it replaces, and the root
+    // carries the quote's; cons cells and atoms stay synthetic.
+    #[test]
+    fn lowered_containers_carry_their_written_span() {
+        let source = "'(a [b] :T c)";
+        let form = parse_one(source);
+        let Sexp::List(quote_children, quote_span) = &form else {
+            panic!("a quote form")
+        };
+        let Sexp::List(written, _) = &quote_children[1] else {
+            panic!("a quoted list")
+        };
+        let lowered = expand_quasiquotes(&form).unwrap();
+        assert_eq!(
+            lowered.span(),
+            *quote_span,
+            "the root carries the quote's span"
+        );
+
+        let Sexp::List(root, _) = &lowered else {
+            panic!("a container")
+        };
+        // (SexpList (SCons a (SCons [b] (SCons :T c SNil))))
+        let mut cell = &root[1];
+        let mut elements = Vec::new();
+        while let Sexp::List(cons, span) = cell {
+            assert!(span.start >= 1_000_000, "cons cells stay synthetic");
+            elements.push(&cons[1]);
+            cell = &cons[2];
+        }
+        assert_eq!(elements.len(), 3);
+        assert!(
+            elements[0].span().start >= 1_000_000,
+            "atoms stay synthetic"
+        );
+        assert_eq!(
+            elements[1].span(),
+            written[1].span(),
+            "the vector's container"
+        );
+        assert_eq!(
+            elements[2].span(),
+            written[2].span(),
+            "the annotated form's container"
+        );
+        assert!(contains_symbol(elements[1], "macros/SexpBracket"));
+        assert!(contains_symbol(elements[2], "macros/SexpAnnotated"));
+    }
+}
+
+/// An active unquote or splice is lowered where it sits, so any quote it
+/// holds must be lowered there too: no second pass over the output follows.
+mod active_expression_quotes {
+    use super::*;
+
+    /// True when a quote-family head survives anywhere in the tree.
+    fn holds_quote_head(sexp: &Sexp) -> bool {
+        match sexp {
+            Sexp::List(children, _) => {
+                quote_head(children).is_some() || children.iter().any(holds_quote_head)
+            }
+            Sexp::Bracket(children, _) => children.iter().any(holds_quote_head),
+            Sexp::Annotated {
+                annotation,
+                subject,
+                ..
+            } => holds_quote_head(annotation) || holds_quote_head(subject),
+            _ => false,
+        }
+    }
+
+    fn assert_lowered_once(source: &str) {
+        let once = expand_quasiquotes(&parse_one(source)).unwrap();
+        assert!(
+            !holds_quote_head(&once),
+            "`{source}`: the active expression's quote is lowered: {}",
+            once.format_flat()
+        );
+        assert!(
+            contains_string(&once, "b"),
+            "`{source}`: the inner quote's symbol is present as data"
+        );
+        let twice = expand_quasiquotes(&once).unwrap();
+        assert_eq!(twice, once, "`{source}`: a second call changes nothing");
+    }
+
+    // spec: 09-macros.md §9.4.4 — an unquoted expression holding a quote is
+    // lowered in place and the result is a fixpoint.
+    #[test]
+    fn unquoted_quote_is_lowered() {
+        assert_lowered_once("`(a ~'(b))");
+    }
+
+    // spec: 09-macros.md §9.4.4 — a spliced expression holding a quote is
+    // lowered in place and the result is a fixpoint.
+    #[test]
+    fn spliced_quote_is_lowered() {
+        assert_lowered_once("`(a ~@'(b))");
+    }
+
+    // spec: 09-macros.md §9.4.4 — a quasiquote inside an active unquote is
+    // lowered with its own unquotes.
+    #[test]
+    fn unquoted_quasiquote_is_lowered() {
+        assert_lowered_once("`(a ~`(b ~c))");
+    }
+}

@@ -22,6 +22,7 @@ invariants 1–2).
 | `defmacro.rs` | defmacro shape-parse + per-clause defn synthesis | `defmacro/tests.rs` |
 | `synth.rs` | synthetic-`Sexp` primitives (`sym`/`int`/`str`/`list`/`bracket`/`cons`/`nil`) shared by quasiquote + defmacro (audit R4/FIXME 0679) | **inline** `mod tests` |
 | `preamble.rs` | leading `;;` block capture (spec §8.16) | **inline** `mod tests` |
+| `nesting.rs` | the nesting limit's unit of count, its one diagnostic and the AST build's thread-scoped gate (spec §C.7) | gate: `ast_builder/nesting_tests.rs`; reader and lowering bounds: their own `tests.rs` |
 
 **Asymmetry**: `preamble.rs` and `synth.rs` keep their tests inline; the larger
 submodules use a sibling `{module}/tests.rs` file. Match the sibling convention
@@ -226,6 +227,27 @@ deliberately not widened (Principle 6) — other special forms can't reach a bou
 name because the parser dispatches them in head position. Single-sourced across
 all binder sites.
 
+## Nesting limit — one count, three walks (spec §C.7, row NL-1)
+
+Design: `design/frontend/frontend.md` §4. What an editor must not break:
+
+- **One unit.** Every walk counts through `nesting::Descent` (or the reader's
+  `Reader::nested`): a list, vector or annotated form is one level, an atom
+  none. Do not add a second counter or a per-arm check.
+- **The gate sits at the four builder primitives** — `build_form_inner`,
+  `build_expr`, `build_pattern`, `build_type_expr` — as a `GateLevel` guard.
+  A new builder arm that recurses through them is counted with no edit; one
+  that recurses some other way must route through a primitive.
+- **The quote lowering checks emitted depth before it builds a cons chain.**
+  Building first and refusing after lets a long list's chain exhaust the
+  stack on drop.
+- **Fixed-shape brackets** (`let` bindings, parameter vectors, arm vectors)
+  take no gate level but do take a fold and reader level, so a form near the
+  limit through `build_form` is refused by the fold first; the gate tests
+  drive those forms through `build_form_inner`.
+- Debug frames are large (the fold about 10 KiB a level): run module tests at
+  the limit through `nesting::on_compile_stack`, the binary's 64 MiB stack.
+
 ## Synthetic spans: one global atomic (BC invariant 4)
 
 `quasiquote::SYNTHETIC_SPAN_COUNTER` (`AtomicU32`, starts at `1_000_000` above any
@@ -233,9 +255,15 @@ realistic source offset) is the ONE source of synthetic spans; `defmacro::next_s
 delegates to `quasiquote::next_synthetic_span`. `make_gensym_name` also draws from
 it (`x#` → `x__auto_NNNN`). Never mint a second counter — uniqueness across a
 session is the invariant. Auto-gensym in templates only fires at depth 0.
-The one synthesised node that carries a SOURCE span is `defmacro`'s
-`:macros/Sexp` body annotation (`constrain_to_sexp`): it takes the clause
-body's span so a non-`Sexp` body is reported at that body (spec §9.9.1).
+Two kinds of synthesised node carry a SOURCE span, each taking the span of
+the one written node it replaces, so uniqueness holds:
+
+- `defmacro`'s `:macros/Sexp` body annotation (`constrain_to_sexp`) takes the
+  clause body's span, so a non-`Sexp` body is reported there (spec §9.9.1).
+- Each quote-lowering container (`macros/SexpList`, `SexpBracket`,
+  `SexpAnnotated`) takes its written form's span, and a lowered root the
+  quote form's (`design/frontend/quasiquote-fold.md` §8.2). Cons cells,
+  `sconcat` joins and lowered atoms stay synthetic.
 
 ## Caller contracts (enforced with diagnostics, not silent)
 

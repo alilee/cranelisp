@@ -40,6 +40,7 @@ use cranelisp_types::{
 // code.
 
 use crate::defmacro::parse_defmacro;
+use crate::nesting::GateLevel;
 
 // ---------------------------------------------------------------------------
 // Error helpers
@@ -376,6 +377,9 @@ pub(crate) fn head_is_top_level_form(head: &str) -> bool {
 /// call becomes a generic application and fails later with a confusing
 /// diagnostic.
 ///
+/// A form nesting past [`crate::COMPILATION_NESTING_LIMIT`], as built, is
+/// refused at its deepest written node.
+///
 /// See `design/frontend/ast-builder.md` §2.3 for the detailed
 /// design.
 pub fn build_form(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
@@ -395,6 +399,7 @@ pub fn build_form(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
 /// `quote`/`quasiquote`/`unquote`/`unquote-splicing` head reaching the AST
 /// builder via this core is caught by the [`build_list_expr`] backstop (§3).
 fn build_form_inner(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
+    let _level = GateLevel::enter(sexp)?;
     let (children, span) = match sexp {
         Sexp::List(c, s) if !c.is_empty() => (c.as_slice(), *s),
         Sexp::Comment(_, span) => {
@@ -475,6 +480,9 @@ fn build_form_inner(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
 /// [`extract_module_declarations`](crate::extract_module_declarations)), the
 /// same precondition [`build_form`] documents. Macros MUST be expanded before
 /// calling `build_forms`.
+///
+/// A form nesting past [`crate::COMPILATION_NESTING_LIMIT`], as built, is
+/// refused at its deepest written node.
 ///
 /// This is the entry the orchestrator (`int`) calls in place of driving a
 /// per-sexp `build_form`/`build_expr` loop itself. Annotation folding remains
@@ -1400,7 +1408,7 @@ fn build_method_sig(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn parse_impl(children: &[Sexp], span: Span) -> Result<ParsedEntry, CranelispError> {
-    // (impl <head> impl_target method_def+)
+    // (impl <head> impl_target impl_method*)
     //   <head>      = TraitName | (TraitName con_var)   -- spec §7.2/§7.3
     //   impl_target = Type | (Type :Constraint var ...) -- slot 2, unchanged
     //
@@ -1415,11 +1423,10 @@ pub(crate) fn parse_impl(children: &[Sexp], span: Span) -> Result<ParsedEntry, C
     // Principle 24 "resolve once"). Slot 2 rides the existing `build_impl_target`
     // path untouched; `(Functor Option)` parses to `Applied` like any type
     // application and is kind-interpreted only at that same Case-3 seam.
-    if children.len() < 4 {
-        return Err(parse_err(
-            "impl requires trait name, target type, and at least one method",
-            span,
-        ));
+    // Zero methods is legal: every method is then inherited from the trait's
+    // defaults, and typecheck refuses a method left without one (spec §7.1.5).
+    if children.len() < 3 {
+        return Err(parse_err("impl requires trait name and target type", span));
     }
 
     // Slot 1: the echoed head shape (single-sourced with `deftrait` via
@@ -1614,11 +1621,16 @@ fn build_impl_method(sexp: &Sexp) -> Result<Defn, CranelispError> {
 /// calling `build_expr`. Unexpanded macro calls become silent generic
 /// applications and fail later with confusing diagnostics.
 ///
+/// A node nesting past [`crate::COMPILATION_NESTING_LIMIT`] is refused at
+/// the innermost written node on its path. Called within another build, the
+/// count continues from the caller's level.
+///
 /// `build_expr` is mode-agnostic. `(trace ...)` works in ALL build modes
 /// including `--link` — the trace bodies are ordinary intrinsics resolved
 /// in every mode (see `design/arch/tracing.md` §2.5); no frontend pre-pass
 /// check is needed.
 pub fn build_expr(sexp: &Sexp) -> Result<Expr, CranelispError> {
+    let _level = GateLevel::enter(sexp)?;
     match sexp {
         Sexp::Annotated {
             annotation,
@@ -1948,6 +1960,7 @@ fn build_match_arms(items: &[Sexp]) -> Result<Vec<MatchArm>, CranelispError> {
 }
 
 fn build_pattern(sexp: &Sexp) -> Result<Pattern, CranelispError> {
+    let _level = GateLevel::enter(sexp)?;
     match sexp {
         Sexp::Symbol(name, span) => {
             if name == "_" {
@@ -2229,6 +2242,7 @@ fn type_expr_to_trait_ref(te: TypeExpr) -> TraitRef {
 /// become `Sexp::Annotated`; such a node is deliberately invalid in a
 /// type-expression slot instead of being reinterpreted here.
 fn build_type_expr(sexp: &Sexp) -> Result<TypeExpr, CranelispError> {
+    let _level = GateLevel::enter(sexp)?;
     match sexp {
         Sexp::Symbol(name, _) => {
             if name == "self" {
@@ -2311,3 +2325,6 @@ pub fn parse_type_expr(source: &str) -> Result<TypeExpr, CranelispError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod nesting_tests;

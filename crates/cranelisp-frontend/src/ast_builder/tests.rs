@@ -1749,6 +1749,36 @@ fn test_build_impl_concrete() {
     }
 }
 
+// spec: 02-grammar §2.2.4 (`impl_method*`); 07-traits §7.1.5 — a method-free
+// impl is a legal form whose every method is inherited from the trait's
+// defaults, so it builds with an empty method list. Without a target the form
+// is still refused, and the diagnostic names the missing target.
+#[test]
+fn build_impl_without_methods_yields_empty_method_list() {
+    let prog = parse_and_build_program("(impl T primitives/Bool)").unwrap();
+    match &prog[0] {
+        TopLevel::TraitImpl(imp) => {
+            assert_eq!(imp.trait_name.name.as_ref(), "T");
+            match &imp.target {
+                TypeExpr::Named(n) => assert_eq!(n.name.as_ref(), "Bool"),
+                other => panic!("expected Named, got {other:?}"),
+            }
+            assert!(imp.methods.is_empty());
+        }
+        other => panic!("expected TraitImpl, got {other:?}"),
+    }
+
+    for src in ["(impl T)", "(impl)"] {
+        let err =
+            parse_and_build_program(src).expect_err(&format!("expected `{src}` to be rejected"));
+        assert!(
+            err.message().contains("target type"),
+            "for `{src}` expected the missing target named, got: {}",
+            err.message()
+        );
+    }
+}
+
 // spec: 02-grammar §2.2.4 — impl polymorphic type with trait constraint
 #[test]
 fn test_build_impl_polymorphic_with_constraint() {
