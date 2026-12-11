@@ -851,3 +851,281 @@ fn vec_fields_round_trip_through_the_shared_accessor() {
     crate::rc::consume_shallow(crate::handle::test_owned(v));
     crate::rc::consume_shallow(crate::handle::test_owned(par));
 }
+
+// Release at any depth (`design/intrinsics/ownership-and-disposal.md` §5.1, §8)
+// -------------------------------------------------------------------------
+//
+// Each row builds its value iteratively and releases it on a thread whose
+// stack a walk spending one frame per level exhausts several times over.
+
+const DEPTH: usize = 100_000;
+const SMALL_STACK: usize = 256 * 1024;
+
+/// Release `root` through `consume` on a `SMALL_STACK` thread and return
+/// that thread's deferred-stack peak.
+fn release_on_small_stack(root: i64, consume: fn(Owned)) -> usize {
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            consume(crate::handle::test_owned(root));
+            last_release_peak()
+        })
+        .expect("spawn the small-stack release thread")
+        .join()
+        .expect("the small-stack release thread completed")
+}
+
+/// Assert `build` allocates and the small-stack release frees the same count;
+/// return the release's deferred-stack peak.
+fn assert_deep_release_balances(build: impl FnOnce() -> i64, consume: fn(Owned)) -> usize {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let root = build();
+    let allocated = alloc_count() - allocs;
+    let peak = release_on_small_stack(root, consume);
+    assert_eq!(
+        dealloc_count() - deallocs,
+        allocated,
+        "a deep release frees every node it allocated"
+    );
+    peak
+}
+
+fn leaf_str() -> i64 {
+    make_sexp_str(alloc_string(b"leaf") as i64)
+}
+
+fn nest_lists(depth: usize, mut value: i64) -> i64 {
+    for _ in 0..depth {
+        value = make_sexp_list(make_scons(value, 0));
+    }
+    value
+}
+
+/// Build a list of `items` (in order) ending in `SNil`.
+fn slist_of(items: &[i64]) -> i64 {
+    items
+        .iter()
+        .rev()
+        .fold(0, |tail, &head| make_scons(head, tail))
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — nested SexpLists
+// released through consume_sexp at depth 100,000
+#[test]
+fn deep_nested_lists_release_through_consume_sexp() {
+    assert_deep_release_balances(|| nest_lists(DEPTH, leaf_str()), consume_sexp);
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — the same nesting
+// entered through consume_slist
+#[test]
+fn deep_nested_lists_release_through_consume_slist() {
+    assert_deep_release_balances(
+        || make_scons(nest_lists(DEPTH - 1, leaf_str()), 0),
+        consume_slist,
+    );
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — Annotated nested
+// through sform, with a heap stype at every level
+#[test]
+fn deep_annotated_through_sform_releases() {
+    assert_deep_release_balances(
+        || {
+            let mut value = leaf_str();
+            for _ in 0..DEPTH {
+                value = make_sexp_annotated(leaf_str(), value);
+            }
+            value
+        },
+        consume_sexp,
+    );
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — Annotated nested
+// through stype, with a heap sform at every level
+#[test]
+fn deep_annotated_through_stype_releases() {
+    assert_deep_release_balances(
+        || {
+            let mut value = leaf_str();
+            for _ in 0..DEPTH {
+                value = make_sexp_annotated(value, leaf_str());
+            }
+            value
+        },
+        consume_sexp,
+    );
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — a list inside an
+// Annotated inside a list, through stype and sform in turn
+#[test]
+fn deep_mixed_alternation_releases() {
+    assert_deep_release_balances(
+        || {
+            let mut value = leaf_str();
+            for level in 0..DEPTH {
+                value = make_sexp_list(make_scons(value, 0));
+                value = if level % 2 == 0 {
+                    make_sexp_annotated(value, leaf_str())
+                } else {
+                    make_sexp_annotated(leaf_str(), value)
+                };
+            }
+            make_sexp_list(make_scons(value, 0))
+        },
+        consume_sexp,
+    );
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — a flat list of
+// 100,000 elements holds its deferred stack at one item
+#[test]
+fn flat_list_release_defers_one_item() {
+    let peak = assert_deep_release_balances(
+        || {
+            let items: Vec<i64> = (0..DEPTH).map(|_| leaf_str()).collect();
+            make_sexp_list(slist_of(&items))
+        },
+        consume_sexp,
+    );
+    // Exact, not a bound: each heap element is in hand while its tail waits,
+    // so a disabled peak observer (reading 0) fails here too.
+    assert_eq!(peak, 1, "a flat list defers exactly one item at a time");
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — deep and wide:
+// each of 100,000 levels holds four sibling elements around the deeper
+// list. Each open level defers exactly the tail after its deeper element,
+// so the peak is the depth: no more (the bound) and no less (the observer
+// is live).
+#[test]
+fn deep_and_wide_release_bounds_the_deferred_stack_by_depth() {
+    let peak = assert_deep_release_balances(
+        || {
+            let mut value = leaf_str();
+            for _ in 0..DEPTH {
+                let level = [leaf_str(), leaf_str(), value, leaf_str(), leaf_str()];
+                value = make_sexp_list(slist_of(&level));
+            }
+            value
+        },
+        consume_sexp,
+    );
+    assert_eq!(
+        peak, DEPTH,
+        "the deferred stack holds one item per open level of {DEPTH}"
+    );
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — a shared subtree
+// at the bottom of a deep value is decremented once, not freed, and its
+// second release frees it
+#[test]
+fn deep_release_leaves_a_shared_subtree_live_with_one_reference() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let shared = make_sexp_list(slist_of(&[leaf_str(), leaf_str()]));
+    let shared_allocs = alloc_count() - allocs;
+    // SAFETY: `shared` is a live fixture node; this models a second holder.
+    unsafe {
+        crate::heap_access::write_i64(shared, HeapHeader::RC_OFFSET as isize, 2);
+    }
+    let root = nest_lists(DEPTH, shared);
+    let allocated = alloc_count() - allocs;
+
+    release_on_small_stack(root, consume_sexp);
+    assert_eq!(
+        dealloc_count() - deallocs,
+        allocated - shared_allocs,
+        "everything above the shared subtree is freed and nothing in it"
+    );
+    // SAFETY: the subtree still has one holder, so its header is live.
+    let rc = unsafe { crate::heap_access::read_i64(shared, HeapHeader::RC_OFFSET as isize) };
+    assert_eq!(
+        rc, 1,
+        "the deep release decremented the shared subtree once"
+    );
+
+    consume_sexp(crate::handle::test_owned(shared));
+    assert_eq!(
+        dealloc_count() - deallocs,
+        allocated,
+        "the second release balances"
+    );
+}
+
+/// Payload slots a node of `fields` occupies: the tag word plus one per field.
+fn sexp_node_payload(fields: &[SexpField]) -> usize {
+    8 * (1 + fields.len())
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — every tag whose
+// declared fields hold a Sexp or an SList releases at depth through each such
+// field. The rows come from the decode table, not a written list.
+#[test]
+fn every_recursive_field_in_the_decode_table_releases_at_depth() {
+    let mut rows = 0;
+    for raw in 0..NULLARY_THRESHOLD {
+        let fields = sexp_fields(SexpTag::decode(raw));
+        for (through, field) in fields.iter().enumerate() {
+            if matches!(field.kind, SexpFieldKind::Shallow) {
+                continue;
+            }
+            rows += 1;
+            assert_deep_release_balances(
+                || {
+                    let mut value = leaf_str();
+                    for _ in 0..DEPTH {
+                        let node = alloc_slot(sexp_node_payload(fields));
+                        write_field(node, TAG_OFFSET, raw);
+                        for (index, other) in fields.iter().enumerate() {
+                            let word = match (index == through, other.kind) {
+                                (true, SexpFieldKind::SList) => make_scons(value, 0),
+                                (true, _) => value,
+                                (false, SexpFieldKind::Shallow) => alloc_string(b"f") as i64,
+                                (false, _) => 0,
+                            };
+                            write_field(node, other.offset, word);
+                        }
+                        value = node;
+                    }
+                    value
+                },
+                consume_sexp,
+            );
+        }
+    }
+    assert!(rows > 0, "the decode table declares recursive fields");
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1, §8 — the source
+// text from `fn release_walk(` to the Vec section banner contains no call
+// spelled `consume_sexp(`, `consume_slist(` or `discharge_sexp_field(`, and
+// names the walk only at its definition. A call through an alias or a helper
+// defined outside that region is not seen; the depth rows catch the stack
+// growth such a call would cause.
+#[test]
+fn release_walk_calls_no_recursive_release() {
+    let src = include_str!("../drop.rs");
+    let start = src
+        .find("fn release_walk(")
+        .expect("drop.rs defines the release walk");
+    let region = &src[start..];
+    let region = &region[..region
+        .find("// Vec consumption")
+        .expect("the walk's section ends at the Vec banner")];
+    for call in ["consume_sexp(", "consume_slist(", "discharge_sexp_field("] {
+        assert!(
+            !region.contains(call),
+            "the release walk must not call `{call}`: it would recurse per level"
+        );
+    }
+    assert_eq!(
+        region.matches("release_walk(").count(),
+        1,
+        "the release walk must not call itself"
+    );
+}

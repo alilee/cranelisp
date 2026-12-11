@@ -261,12 +261,13 @@ pub use io_observer::{register_io_observer, trace_anchor}; // src/io_trace.rs, s
 /// `cranelisp-exe-bundle`, and the test mirror) calls this one builder, so the
 /// `alloc` = payload-returning (`heap_alloc_payload`) vs base-returning
 /// (`heap_alloc`) mismatch that corrupted the heap in DEF-6 cannot recur by
-/// hand-mirroring three separate literals.
+/// hand-mirroring three separate literals. `free` is the allocator's counted
+/// free, so a block whose last reference a platform drops is released and
+/// counted by this allocator, never by the DLL's own.
 ///
 /// This is the lowest crate that can name both `cranelisp_platform::HostCallbacks`
-/// (its dependency) and both intrinsic function pointers it owns
-/// (`heap_alloc_payload`, `cranelisp_alloc_with_tag`) without inverting the crate
-/// DAG (Principle 3) — see `design/arch/platform-interface.md` §6.6.
+/// (its dependency) and the allocator entries it owns without inverting the
+/// crate DAG (Principle 3) — see `design/arch/platform-interface.md` §6.6.
 pub fn host_callbacks() -> cranelisp_platform::HostCallbacks {
     cranelisp_platform::HostCallbacks {
         // DEF-6 (Sprint 86): `HostCallbacks::alloc` MUST return a PAYLOAD pointer
@@ -274,6 +275,7 @@ pub fn host_callbacks() -> cranelisp_platform::HostCallbacks {
         // it here clobbers the RC header one node per host↔DLL crossing.
         alloc: alloc::heap_alloc_payload,
         alloc_with_tag: alloc::cranelisp_alloc_with_tag,
+        free: alloc::platform_free,
     }
 }
 
@@ -302,6 +304,42 @@ mod host_callbacks_tests {
             cb.alloc_with_tag as *const () as usize,
             super::alloc::cranelisp_alloc_with_tag as *const () as usize,
             "host_callbacks().alloc_with_tag must be the tagged-ADT intrinsic"
+        );
+        assert_eq!(
+            cb.free as *const () as usize,
+            super::alloc::platform_free as *const () as usize,
+            "host_callbacks().free must be the allocator's counted free"
+        );
+    }
+
+    // spec: design/platform/platform.md §4.6 — a platform wrapper's last
+    // release reaches this allocator's counted free (row HF-1, defect 1018).
+    #[test]
+    fn platform_last_release_is_counted_by_the_host_allocator() {
+        use cranelisp_platform::{CLHeap, CLString, HostContext};
+
+        let host = HostContext::new();
+        let callbacks = super::host_callbacks();
+        // SAFETY: `callbacks` is a valid table for the duration of `init`.
+        unsafe { host.init(&callbacks) };
+
+        let s = CLString::from("released by the platform");
+        let base = s.raw_ptr() as usize;
+        let deallocs_before = super::alloc::dealloc_count();
+        #[cfg(debug_assertions)]
+        assert!(super::alloc::is_live(base), "the host allocated the string");
+
+        drop(s.into_owned_consuming());
+
+        assert_eq!(
+            super::alloc::dealloc_count(),
+            deallocs_before + 1,
+            "the platform's last release must reach the host's counted free"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            !super::alloc::is_live(base),
+            "the host's live set must lose the block the platform released"
         );
     }
 }

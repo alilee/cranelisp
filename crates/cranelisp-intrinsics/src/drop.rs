@@ -20,7 +20,8 @@
 //! - `consume_slist` — SList (SCons chain; SNil is a nullary tag)
 //! - `consume_sexp` — Sexp ADT (tag-dispatched: SexpInt/Float/Bool have no
 //!   heap sub-refs; SexpStr/Sym have a String field; SexpList/Bracket have
-//!   an SList field; SexpAnnotated has two Sexp fields)
+//!   an SList field; SexpAnnotated has two Sexp fields). These two share
+//!   one iterative walk whose stack use does not grow with nesting depth.
 //! - `consume_vec_of_heap` — Vec whose elements are heap-typed String
 //!   pointers (walks elements, dec's each, frees data buffer, frees Vec)
 //! - `consume_io_tree` — IO ADT (tag-dispatched: Pure has a payload (may
@@ -344,99 +345,147 @@ unsafe fn atomic_dec_rc(ptr: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// SList consumption
+// Sexp and SList release (`design/intrinsics/ownership-and-disposal.md` §5.1)
 // ---------------------------------------------------------------------------
 
-/// Consume an SList (SCons chain with heap-typed Sexp heads).
+/// Consume an `SList` (an `SCons` chain of `Sexp` heads ending in `SNil`).
 ///
-/// SNil (tag 0) is a bare nullary tag — skipped.
-/// SCons(head, tail): dec each SCons node; if last reference, consume head
-/// as a Sexp and consume tail recursively.
+/// Releases the caller's one reference; on the last reference, everything the
+/// chain solely owns is released too. Stack use does not grow with the
+/// value's nesting depth or length.
 ///
 /// # Safety
 /// `ptr` must be a valid SList pointer (SCons with rc > 0) or a bare SNil tag.
 pub fn consume_slist(handle: Owned) {
-    let mut ptr = handle.into_raw();
-    loop {
-        if ptr < NULLARY_THRESHOLD {
-            return; // SNil or bare tag
-        }
-        // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`.
-        // `ptr` passed the nullary-tag guard and, per this fn's `# Safety`
-        // contract, names a live SCons node; this call releases exactly the one
-        // reference the caller handed us.
-        let old_rc = unsafe { atomic_dec_rc(ptr) };
-        if old_rc != 1 {
-            return; // not last ref — head/tail stay owned by siblings
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
-
-        // Last ref: recursively release head (Sexp), then dealloc this node,
-        // then iterate to tail to avoid unbounded recursion on long chains.
-        let head = owned_field(ptr, FIELD0_OFFSET);
-        let tail = owned_field(ptr, FIELD1_OFFSET);
-        consume_sexp(head);
-        // SAFETY: `old_rc == 1` means this thread just dropped the final
-        // reference, so no other holder can observe the node; the Acquire fence
-        // above orders every prior owner's writes before this free. The dec does
-        // not free, so `ptr` is still the un-freed `alloc_with_rc` base this
-        // frame owns — exactly `dealloc`'s contract — and `head`/`tail` were
-        // copied out before the free.
-        unsafe { alloc::dealloc(ptr as *mut u8) };
-        ptr = tail.into_raw();
-    }
+    release_walk(ReleaseItem::SList(handle));
 }
 
-// ---------------------------------------------------------------------------
-// Sexp consumption
-// ---------------------------------------------------------------------------
-
-/// Consume a Sexp ADT (tag-dispatched; dec's heap-typed fields on last ref).
+/// Consume a `Sexp` (tag-dispatched; releases its declared fields on the last
+/// reference — see `sexp_fields`).
 ///
-/// - SexpInt/Float/Bool (tags 0/1/2): no heap sub-refs.
-/// - SexpStr (tag 3): field0 is a String heap pointer.
-/// - SexpSym (tag 4): field0 is a String heap pointer (the symbol name).
-/// - SexpList (tag 5): field0 is an `SList<Sexp>`.
-/// - SexpBracket (tag 6): field0 is an `SList<Sexp>`.
-/// - SexpAnnotated (tag 7): field0 and field1 are both `Sexp` values.
+/// Stack use does not grow with the value's nesting depth.
 ///
 /// # Safety
 /// `ptr` must be a valid Sexp heap pointer (rc > 0) or a bare nullary tag.
 pub fn consume_sexp(handle: Owned) {
-    let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
-        return;
-    }
-    // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // passed the nullary-tag guard and is a live Sexp node per this fn's
-    // `# Safety` contract. This call releases the caller's one reference.
-    let old_rc = unsafe { atomic_dec_rc(ptr) };
-    if old_rc != 1 {
-        return;
-    }
-    std::sync::atomic::fence(Ordering::Acquire);
+    release_walk(ReleaseItem::Sexp(handle));
+}
 
-    // SAFETY: the zero-observing decrement and Acquire fence make this frame
-    // the sole owner of the still-allocated node. Every Sexp node carries its
-    // tag directly after the header.
-    let tag = SexpTag::decode(unsafe { heap_access::read_i64(ptr, TAG_OFFSET) });
-    if let SexpTag::Unknown(unknown) = tag {
-        if crate::diagnostics::rc_check_release_enabled() {
-            crate::diagnostics::seam_hard_fail(&format!(
-                "consume_sexp: unknown Sexp tag {unknown} at ptr {ptr:#x}"
-            ));
+/// One pending release: exactly one owned reference of the named family.
+enum ReleaseItem {
+    Sexp(Owned),
+    SList(Owned),
+}
+
+impl ReleaseItem {
+    fn owned(&self) -> &Owned {
+        match self {
+            Self::Sexp(owned) | Self::SList(owned) => owned,
         }
     }
 
-    for field in sexp_fields(tag) {
-        discharge_sexp_field(ptr, *field);
+    fn into_raw(self) -> i64 {
+        match self {
+            Self::Sexp(owned) | Self::SList(owned) => owned.into_raw(),
+        }
     }
+}
 
-    // SAFETY: reached only with `old_rc == 1`, i.e. this thread dropped the last
-    // reference and no other holder can observe the node; the Acquire fence
-    // above orders prior owners' writes before the free. Every field declared
-    // by the decoded tag has been discharged; unknown tags declare none.
-    unsafe { alloc::dealloc(ptr as *mut u8) };
+/// The one `Sexp`/`SList` teardown walk. Children become items rather than
+/// calls: the first child a node yields is the next item, later ones are
+/// deferred, so the deferred stack holds at most one item per open level.
+fn release_walk(first: ReleaseItem) {
+    let mut next = Some(first);
+    let mut deferred: Vec<ReleaseItem> = Vec::new();
+    #[cfg(test)]
+    let mut peak = 0;
+    while let Some(item) = next.take().or_else(|| deferred.pop()) {
+        let mut queue = |child: ReleaseItem| {
+            if child.owned().is_nullary_tag() {
+                // A bare nullary child owns no allocation: its discharge is a no-op.
+                let _ = child.into_raw();
+            } else if next.is_none() {
+                next = Some(child);
+            } else {
+                deferred.push(child);
+            }
+        };
+        match item {
+            ReleaseItem::Sexp(handle) => {
+                let Some(ptr) = take_last_reference(handle) else {
+                    continue;
+                };
+                // SAFETY: the zero-observing decrement and Acquire fence make
+                // this walk the sole owner of the still-allocated node. Every
+                // Sexp node carries its tag directly after the header.
+                let tag = SexpTag::decode(unsafe { heap_access::read_i64(ptr, TAG_OFFSET) });
+                if let SexpTag::Unknown(unknown) = tag
+                    && crate::diagnostics::rc_check_release_enabled()
+                {
+                    crate::diagnostics::seam_hard_fail(&format!(
+                        "consume_sexp: unknown Sexp tag {unknown} at ptr {ptr:#x}"
+                    ));
+                }
+                for field in sexp_fields(tag) {
+                    let value = owned_field(ptr, field.offset);
+                    match field.kind {
+                        SexpFieldKind::Shallow => rc::consume_shallow(value),
+                        SexpFieldKind::SList => queue(ReleaseItem::SList(value)),
+                        SexpFieldKind::Sexp => queue(ReleaseItem::Sexp(value)),
+                    }
+                }
+                // SAFETY: this walk dropped the last reference and no other
+                // holder can observe the node; the Acquire fence orders prior
+                // owners' writes before the free. Every field the decoded tag
+                // declares has moved out; unknown tags declare none.
+                unsafe { alloc::dealloc(ptr as *mut u8) };
+            }
+            ReleaseItem::SList(handle) => {
+                let Some(ptr) = take_last_reference(handle) else {
+                    continue;
+                };
+                queue(ReleaseItem::Sexp(owned_field(ptr, FIELD0_OFFSET)));
+                queue(ReleaseItem::SList(owned_field(ptr, FIELD1_OFFSET)));
+                // SAFETY: as for the Sexp node above; head and tail have moved
+                // out.
+                unsafe { alloc::dealloc(ptr as *mut u8) };
+            }
+        }
+        #[cfg(test)]
+        {
+            peak = peak.max(deferred.len());
+        }
+    }
+    #[cfg(test)]
+    RELEASE_PEAK.with(|cell| cell.set(peak));
+}
+
+/// Release `handle`'s reference. Returns the node when that was the last
+/// reference, after the Acquire fence that makes the caller its sole owner;
+/// otherwise the node's fields stay with their other holders.
+fn take_last_reference(handle: Owned) -> Option<i64> {
+    let ptr = handle.into_raw();
+    if ptr < NULLARY_THRESHOLD {
+        return None;
+    }
+    // SAFETY: `ptr` passed the nullary-tag guard and names a live node whose
+    // one reference `handle` transferred here.
+    if unsafe { atomic_dec_rc(ptr) } != 1 {
+        return None;
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    Some(ptr)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RELEASE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The deferred-stack peak of this thread's most recent `Sexp`/`SList` release.
+#[cfg(test)]
+fn last_release_peak() -> usize {
+    RELEASE_PEAK.with(std::cell::Cell::get)
 }
 
 fn sexp_fields(tag: SexpTag) -> &'static [SexpField] {
@@ -445,15 +494,6 @@ fn sexp_fields(tag: SexpTag) -> &'static [SexpField] {
         SexpTag::Str | SexpTag::Sym => SHALLOW_SEXP_FIELD,
         SexpTag::List | SexpTag::Bracket => SLIST_SEXP_FIELD,
         SexpTag::Annotated => ANNOTATED_SEXP_FIELDS,
-    }
-}
-
-fn discharge_sexp_field(ptr: i64, field: SexpField) {
-    let value = owned_field(ptr, field.offset);
-    match field.kind {
-        SexpFieldKind::Shallow => rc::consume_shallow(value),
-        SexpFieldKind::SList => consume_slist(value),
-        SexpFieldKind::Sexp => consume_sexp(value),
     }
 }
 

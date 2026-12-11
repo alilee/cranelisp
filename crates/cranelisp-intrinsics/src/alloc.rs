@@ -540,5 +540,14 @@ pub extern "C" fn heap_dealloc(base_ptr: i64) -> i64 {
     0
 }
 
+/// The host's free handed to every platform DLL as `HostCallbacks::free`: a
+/// platform wrapper's last release enters the same counted [`dealloc`] that
+/// emitted code reaches, so the ledger, live set and diagnostic modes see it.
+pub(crate) extern "C" fn platform_free(base: i64) {
+    // SAFETY: the platform calls this once per block, with the base of a block
+    // this allocator produced, when its reference count reaches zero.
+    unsafe { dealloc(base as *mut u8) };
+}
+
 #[cfg(test)]
 mod tests;
