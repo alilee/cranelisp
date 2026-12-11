@@ -13,7 +13,7 @@
 
 ;; Each `check-` function below is one check whose result `main` adds up.
 ;; The names avoid the `test-` prefix on purpose: a `test-` function is a
-;; test the compiler can discover and run, which example 38 teaches.
+;; test the compiler can discover and run, which example 19 teaches.
 
 ;; Equality
 (defn check-eq [] (bool-to-int (eq-i64 5 5)))
@@ -39,17 +39,15 @@
     -1
     (if (eq-i64 n 0) 0 1)))
 
-;; Combine results: 1 + 1 + 1 + 1 + 1 + 0 + 1 + 0 + (-1) = 5
+;; Expected exit: 9, one per correct worked result.
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (check-eq)
-      (add-i64 (check-neq)
-        (add-i64 (check-lt)
-          (add-i64 (check-gt)
-            (add-i64 (check-le)
-              (add-i64 (check-ge)
-                (add-i64 (sign 42)
-                  (add-i64 (sign 0)
-                           (sign -7)))))))))))
+    (add-i64 (add-i64 (add-i64 (if (eq-i64 (check-eq) 1) 1 0)
+          (if (eq-i64 (check-neq) 1) 1 0))
+        (add-i64 (if (eq-i64 (check-lt) 1) 1 0)
+          (if (eq-i64 (check-gt) 1) 1 0)))
+      (add-i64 (add-i64 (if (eq-i64 (check-le) 1) 1 0)
+          (if (eq-i64 (check-ge) 0) 1 0))
+        (add-i64 (if (eq-i64 (sign 42) 1) 1 0)
+          (add-i64 (if (eq-i64 (sign 0) 0) 1 0)
+            (if (eq-i64 (sign -7) -1) 1 0)))))))

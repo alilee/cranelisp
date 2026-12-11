@@ -8,7 +8,7 @@
 ;; Its result must be an IO value. The built-in function pure lifts a
 ;; computed integer n into (IO Int). When the runtime executes (pure n),
 ;; it obtains n without an effect and uses its low byte as the exit code.
-;; This is the entry-point recipe for now; example 21 teaches opaque IO
+;; This is the entry-point recipe for now; example 29 teaches opaque IO
 ;; and sequencing.
 ;; The examples-local prelude supplies these primitive names without
 ;; loading the standard library (see lib/README.md).
@@ -46,8 +46,6 @@
 ;; The entry point combines the results to verify they all work.
 ;; Expected: 7 + 7 + 42 + 3 + 17 + (-7) + (-1) = 68
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
     (add-i64 (add-example)
       (add-i64 (sub-example)

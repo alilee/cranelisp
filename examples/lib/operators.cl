@@ -1,10 +1,9 @@
-;; Arithmetic, equality and ordering traits earned by 15-traits.cl.
+;; Arithmetic, equality and ordering traits earned by 20-traits.cl.
 ;; Import explicitly, for example (import [operators [Num + *]]).
-;; This module uses the mechanism taught there, with explicit implementations
-;; of Ord's <= and >= where 15 demonstrates default method bodies.
+;; Its declarations use the default-method mechanism taught there.
 ;; It is an examples-local recap, not the standard library. See README.md.
 
-;; --- Num: addition, subtraction and multiplication (15-traits.cl) ----------------
+;; --- Num: addition, subtraction and multiplication (20-traits.cl) ----------------
 
 (deftrait Num
   (+ [a b] self)
@@ -29,11 +28,11 @@
 (impl Fractional Float
   (defn / [a b] (div-f64 a b)))
 
-;; --- Eq: equality, dispatched by type (15-traits.cl) ------------------
+;; --- Eq: equality, dispatched by type (20-traits.cl) ------------------
 
 (deftrait Eq
   (= [a b] Bool)
-  (!= [a b] Bool))
+  (!= [a b] (not (= a b))))
 
 (impl Eq Int
   (defn = [a b] (eq-i64 a b))
@@ -51,13 +50,13 @@
   (defn = [a b] (str-eq a b))
   (defn != [a b] (not (str-eq a b))))
 
-;; --- Ord: ordering (15-traits.cl) -------------------------------------
+;; --- Ord: ordering (20-traits.cl) -------------------------------------
 
 (deftrait Ord
   (< [a b] Bool)
   (> [a b] Bool)
-  (<= [a b] Bool)
-  (>= [a b] Bool))
+  (<= [a b] (not (> a b)))
+  (>= [a b] (not (< a b))))
 
 (impl Ord Int
   (defn < [a b] (lt-i64 a b))

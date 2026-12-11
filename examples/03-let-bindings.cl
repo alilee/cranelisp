@@ -40,14 +40,12 @@
   (let [is-negative (lt-i64 n 0)]
     (if is-negative (sub-i64 0 n) n)))
 
-;; Expected: 6 + 9 + 30 + 20 + 25 + 7 = 97
+;; Expected exit: 6, one per correct worked result.
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (single-bind)
-      (add-i64 (multi-bind)
-        (add-i64 (nested-let)
-          (add-i64 (shadowing)
-            (add-i64 (distance-squared 2 7)
-                     (abs -7))))))))
+    (add-i64 (add-i64 (if (eq-i64 (single-bind) 6) 1 0)
+        (add-i64 (if (eq-i64 (multi-bind) 9) 1 0)
+          (if (eq-i64 (nested-let) 30) 1 0)))
+      (add-i64 (if (eq-i64 (shadowing) 20) 1 0)
+        (add-i64 (if (eq-i64 (distance-squared 2 7) 25) 1 0)
+          (if (eq-i64 (abs -7) 7) 1 0))))))

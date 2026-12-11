@@ -1,6 +1,6 @@
 ;; 10-adts.cl -- Algebraic data types with fields
 ;;
-;; 06-enums.cl introduced enum types (deftype with nullary constructors).
+;; 09-enums.cl introduced enum types (deftype with nullary constructors).
 ;; This example adds data constructors -- variants that carry values.
 ;;
 ;; Product types (all-in-one constructor with named, typed fields):
@@ -89,17 +89,14 @@
 (defn check-pair []
   (sum-pair (Pair 5 15)))
 
-;; Expected: 7 + 60 + 42 + 99 + 7 + 0 + 30 + 20 = 265
-;; The process EXIT CODE is the low byte of that sum: 265 mod 256 = 9.
+;; Expected exit: 8, one per correct worked result.
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (check-point)
-      (add-i64 (check-triple)
-        (add-i64 (check-option-some)
-          (add-i64 (check-option-none)
-            (add-i64 (check-make-some)
-              (add-i64 (check-origin)
-                (add-i64 (check-either)
-                         (check-pair))))))))))
+    (add-i64 (add-i64 (add-i64 (if (eq-i64 (check-point) 7) 1 0)
+          (if (eq-i64 (check-triple) 60) 1 0))
+        (add-i64 (if (eq-i64 (check-option-some) 42) 1 0)
+          (if (eq-i64 (check-option-none) 99) 1 0)))
+      (add-i64 (add-i64 (if (eq-i64 (check-make-some) 7) 1 0)
+          (if (eq-i64 (check-origin) 0) 1 0))
+        (add-i64 (if (eq-i64 (check-either) 30) 1 0)
+          (if (eq-i64 (check-pair) 20) 1 0))))))

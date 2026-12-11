@@ -1,6 +1,6 @@
 ;; 11-destructuring.cl -- Pattern matching on data constructors
 ;;
-;; Example 06 showed pattern matching on enums (nullary constructors).
+;; Example 09 showed pattern matching on enums (nullary constructors).
 ;; Now we match on data constructors to extract their fields.
 ;;
 ;; Constructor patterns bind each field to a variable:
@@ -113,7 +113,7 @@
 
 ;; This local policy chooses 0 if either division has no quotient, merging
 ;; absence with a valid zero result. That may be appropriate at a boundary,
-;; but helpers can instead return None unchanged: 24a-typed-failure.cl carries
+;; but helpers can instead return None unchanged: 32-typed-failure.cl carries
 ;; absence through parsing and division before choosing a user response.
 (defn chain-div [a b c]
   (match (div-i64 a b)
@@ -137,16 +137,14 @@
                     (Some _) 0])]
     (add-i64 truncates overflow)))
 
-;; Expected: 4 + 7 + 1 + 15 + 2 + 35 + 5 + 2 = 71
+;; Expected exit: 8, one per correct worked result.
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (check-swap)
-      (add-i64 (check-manhattan)
-        (add-i64 (check-is-some)
-          (add-i64 (check-get-or-default)
-            (add-i64 (check-count-some)
-              (add-i64 (check-add-opts)
-                (add-i64 (check-chain-div)
-                         (check-div-i64-boundaries))))))))))
+    (add-i64 (add-i64 (add-i64 (if (eq-i64 (check-swap) 4) 1 0)
+          (if (eq-i64 (check-manhattan) 7) 1 0))
+        (add-i64 (if (eq-i64 (check-is-some) 1) 1 0)
+          (if (eq-i64 (check-get-or-default) 15) 1 0)))
+      (add-i64 (add-i64 (if (eq-i64 (check-count-some) 2) 1 0)
+          (if (eq-i64 (check-add-opts) 35) 1 0))
+        (add-i64 (if (eq-i64 (check-chain-div) 5) 1 0)
+          (if (eq-i64 (check-div-i64-boundaries) 2) 1 0))))))

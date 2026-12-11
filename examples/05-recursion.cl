@@ -54,18 +54,12 @@
     acc
     (power base (sub-i64 exp 1) (mul-i64 acc base))))
 
-;; Expected: 120 + 3628800 + 55 + 6 + 5050 + 1024 = 3635055
-;; The process EXIT CODE is the low byte of that sum: 3635055 mod 256 = 111.
-;; (A process exit status is a single byte, so any total above 255 wraps.
-;; This checksum can miss compensating errors or changes by multiples of
-;; 256; it does not prove that each individual result is correct.)
+;; Expected exit: 6, one per correct worked result.
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (fact 5)
-      (add-i64 (fact-acc 10 1)
-        (add-i64 (fib 10)
-          (add-i64 (gcd 48 18)
-            (add-i64 (sum-to 100 0)
-                     (power 2 10 1))))))))
+    (add-i64 (add-i64 (if (eq-i64 (fact 5) 120) 1 0)
+        (add-i64 (if (eq-i64 (fact-acc 10 1) 3628800) 1 0)
+          (if (eq-i64 (fib 10) 55) 1 0)))
+      (add-i64 (if (eq-i64 (gcd 48 18) 6) 1 0)
+        (add-i64 (if (eq-i64 (sum-to 100 0) 5050) 1 0)
+          (if (eq-i64 (power 2 10 1) 1024) 1 0))))))

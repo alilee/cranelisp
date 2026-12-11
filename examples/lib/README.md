@@ -9,8 +9,9 @@ is not the standard library. Root `AGENTS.md` states the
 
 An example should spend its attention on the one construct it teaches. This
 library holds the few definitions later examples reach for repeatedly, so an
-example imports them in one line. For instance, 19 re-declares `Num`, `Eq` and
-`Ord`, and 20 re-declares `Eq`, although 15 already taught them.
+example imports them in one line. For instance, 28 imports operator traits
+earned by 20, while 22 imports
+`Display` earned by 21. Each lesson keeps its attention on the new mechanism.
 
 ## The earning rule
 
@@ -52,7 +53,7 @@ The stdlib is learned from the stdlib docs, not from this directory.
 | Module | Provides | Earned by |
 |---|---|---|
 | `prelude.cl` | Re-exports of the `primitives` names examples use; no definitions | — (name surface) |
-| `operators.cl` | `Num` (`+ - *`) and `Ord` (`< > <= >=`) for `Int` and `Float`; `Fractional` (`/`) for `Float`; `Eq` (`= !=`) for `Int`, `Float`, `Bool` and `String` | `15-traits.cl` |
+| `operators.cl` | `Num` (`+ - *`) and `Ord` (`< > <= >=`) for `Int` and `Float`; `Fractional` (`/`) for `Float`; `Eq` (`= !=`) for `Int`, `Float`, `Bool` and `String` | `20-traits.cl` |
+| `display.cl` | `Display`/`show` for `Int`, `Float` and `Bool` | `21-display.cl` |
 
-Candidate modules and their earning lessons are in
-[the examples plan](../plan-examples.md#3-the-examples-local-library).
+New recaps follow the earning rule; a general-purpose library is outside this surface.

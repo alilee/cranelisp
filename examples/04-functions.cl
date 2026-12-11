@@ -4,7 +4,7 @@
 ;;
 ;; Functions can call other functions (including themselves).
 ;; A function can call one declared later in the same compilation cluster.
-;; Example 33 explores forward references and duplicate definitions.
+;; Example 23 explores forward references and duplicate definitions.
 ;; :Type constrains the immediately following form; it checks a type rather
 ;; than converting a value. Parameter annotations are optional when inference
 ;; has enough information: (defn f [:Int x] ...) pins x to Int. Example 10
@@ -40,16 +40,14 @@
 (defn clamp [val lo hi]
   (min (max val lo) hi))
 
-;; Expected: 42 + 7 + 25 + 40 + 6 + 7 + 3 + 5 = 135
+;; Expected exit: 8, one per correct worked result.
 (defn main []
-  ;; Lift the combined result with the built-in function pure, giving main
-  ;; an (IO Int) result. The runtime uses the Int's low byte as the exit code.
   (pure
-    (add-i64 (double 21)
-      (add-i64 (add 3 4)
-        (add-i64 (sum-of-squares 3 4)
-          (add-i64 (quadruple 10)
-            (add-i64 (inc 5)
-              (add-i64 (max 3 7)
-                (add-i64 (min 3 7)
-                         (clamp 5 1 10))))))))))
+    (add-i64 (add-i64 (add-i64 (if (eq-i64 (double 21) 42) 1 0)
+          (if (eq-i64 (add 3 4) 7) 1 0))
+        (add-i64 (if (eq-i64 (sum-of-squares 3 4) 25) 1 0)
+          (if (eq-i64 (quadruple 10) 40) 1 0)))
+      (add-i64 (add-i64 (if (eq-i64 (inc 5) 6) 1 0)
+          (if (eq-i64 (max 3 7) 7) 1 0))
+        (add-i64 (if (eq-i64 (min 3 7) 3) 1 0)
+          (if (eq-i64 (clamp 5 1 10) 5) 1 0))))))
