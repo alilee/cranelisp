@@ -1,7 +1,7 @@
 ;; compare/eq.cl — Eq trait and primitive impls
 ;;
-;; The Eq trait defines equality comparison. All types that support equality
-;; testing implement this trait.
+;; The Eq trait defines equality comparison. An impl defines `=`; `!=` is a
+;; default method, its negation, which an impl may override.
 ;;
 ;; Spec: 07-traits.md §7.1
 
@@ -10,23 +10,19 @@
 
 (deftrait Eq
   (= [a b] Bool)
-  (!= [a b] Bool))
+  (!= [a b] :Bool (if (= a b) false true)))
 
 (impl Eq Int
-  (defn = [a b] (eq-i64 a b))
-  (defn != [a b] (not (eq-i64 a b))))
+  (defn = [a b] (eq-i64 a b)))
 
 (impl Eq Float
-  (defn = [a b] (eq-f64 a b))
-  (defn != [a b] (not (eq-f64 a b))))
+  (defn = [a b] (eq-f64 a b)))
 
 (impl Eq Bool
-  (defn = [a b] (eq-bool a b))
-  (defn != [a b] (not (eq-bool a b))))
+  (defn = [a b] (eq-bool a b)))
 
 (impl Eq String
-  (defn = [a b] (str-eq a b))
-  (defn != [a b] (not (str-eq a b))))
+  (defn = [a b] (str-eq a b)))
 
 ;; ── The seeded data types ─────────────────────────────────────────────
 ;; `Option`, `Result` and `Pair` are seeded by `primitives`, so their impls
@@ -37,21 +33,18 @@
   (defn = [x y]
     (match x
       [None (match y [None true _ false])
-       (Some u) (match y [(Some v) (= u v) _ false])]))
-  (defn != [x y] (if (= x y) false true)))
+       (Some u) (match y [(Some v) (= u v) _ false])])))
 
 (impl Eq (Result :Eq a :Eq e)
   (defn = [x y]
     (match x
       [(Ok u) (match y [(Ok v) (= u v) _ false])
-       (Err u) (match y [(Err v) (= u v) _ false])]))
-  (defn != [x y] (if (= x y) false true)))
+       (Err u) (match y [(Err v) (= u v) _ false])])))
 
 (impl Eq (Pair :Eq a :Eq b)
   (defn = [x y]
     (match x
-      [(Pair x1 x2) (match y [(Pair y1 y2) (if (= x1 y1) (= x2 y2) false)])]))
-  (defn != [x y] (if (= x y) false true)))
+      [(Pair x1 x2) (match y [(Pair y1 y2) (if (= x1 y1) (= x2 y2) false)])])))
 
 ;; ── Self-tests ───────────────────────────────────────────────────────
 ;; Backing file `compare/eq/test.cl` (module `compare.eq.test`) imports the

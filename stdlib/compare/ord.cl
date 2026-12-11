@@ -1,7 +1,11 @@
 ;; compare/ord.cl — Ord trait and primitive impls
 ;;
-;; The Ord trait defines ordering comparisons. Types that support ordering
-;; (less-than, greater-than, etc.) implement this trait.
+;; The Ord trait defines ordering comparisons. An impl defines `<`; `>`, `<=`
+;; and `>=` are default methods expressed in terms of it, so they cannot
+;; disagree with it and need no `Eq`. An impl may override them: `Int` and
+;; `Float` use their native comparisons, which `Float` requires, because a
+;; NaN operand makes every comparison false while `(<= a b)` as "not (< b a)"
+;; would be true.
 ;;
 ;; Spec: 07-traits.md §7.1
 
@@ -10,9 +14,9 @@
 
 (deftrait Ord
   (< [a b] Bool)
-  (> [a b] Bool)
-  (<= [a b] Bool)
-  (>= [a b] Bool))
+  (> [a b] :Bool (< b a))
+  (<= [a b] :Bool (if (< b a) false true))
+  (>= [a b] :Bool (if (< a b) false true)))
 
 (impl Ord Int
   (defn < [a b] (lt-i64 a b))
@@ -28,46 +32,33 @@
 
 ;; Bool ordering: false < true (the conventional total order on Bool).
 (impl Ord Bool
-  (defn < [a b] (if a false b))
-  (defn > [a b] (if b false a))
-  (defn <= [a b] (if a b true))
-  (defn >= [a b] (if b a true)))
+  (defn < [a b] (if a false b)))
 
 ;; ── The seeded data types ─────────────────────────────────────────────
 ;; `Option`, `Result` and `Pair` are seeded by `primitives`, so their impls
 ;; live with the trait. As with `derive-Ord`, constructor declaration order is
 ;; the order (`None` < `Some`, `Ok` < `Err`), payloads of one constructor
-;; compare by their own `<`, and a `Pair` compares lexicographically. Only `<`
-;; is structural; the other three are expressed in terms of it, so they cannot
-;; disagree with it and no `Eq` impl is required.
+;; compare by their own `<`, and a `Pair` compares lexicographically. Each
+;; defines `<` only and inherits the other three.
 
 (impl Ord (Option :Ord a)
   (defn < [x y]
     (match x
       [None (match y [None false _ true])
-       (Some u) (match y [(Some v) (< u v) _ false])]))
-  (defn > [x y] (< y x))
-  (defn <= [x y] (if (< y x) false true))
-  (defn >= [x y] (if (< x y) false true)))
+       (Some u) (match y [(Some v) (< u v) _ false])])))
 
 (impl Ord (Result :Ord a :Ord e)
   (defn < [x y]
     (match x
       [(Ok u) (match y [(Ok v) (< u v) _ true])
-       (Err u) (match y [(Err v) (< u v) _ false])]))
-  (defn > [x y] (< y x))
-  (defn <= [x y] (if (< y x) false true))
-  (defn >= [x y] (if (< x y) false true)))
+       (Err u) (match y [(Err v) (< u v) _ false])])))
 
 (impl Ord (Pair :Ord a :Ord b)
   (defn < [x y]
     (match x
       [(Pair x1 x2)
        (match y
-         [(Pair y1 y2) (if (< x1 y1) true (if (< y1 x1) false (< x2 y2)))])]))
-  (defn > [x y] (< y x))
-  (defn <= [x y] (if (< y x) false true))
-  (defn >= [x y] (if (< x y) false true)))
+         [(Pair y1 y2) (if (< x1 y1) true (if (< y1 x1) false (< x2 y2)))])])))
 
 ;; ── Self-tests ───────────────────────────────────────────────────────
 ;; Backing file `compare/ord/test.cl` (module `compare.ord.test`): exercises

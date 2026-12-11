@@ -30,31 +30,22 @@
 
 ;; ── derive-Eq macro ────────────────────────────────────
 
-;; CONFORMANCE: a derived impl must supply EVERY method the trait declares, or
-;; the `impl` is rejected ("impl Eq for T: missing required method !=").
-;; `Eq` declares `=` and `!=`; `Ord` declares `<`, `>`, `<=`, `>=`. The derived
-;; companions are expressed with `if`, not `not`, because the expansion lands
-;; in the CONSUMER's module, where the prelude does not bind the raw primitive
-;; `not`. Guarded by `derive/test.cl`.
+;; A derived impl defines each trait's one required method: `=` for `Eq`, `<`
+;; for `Ord`. The traits' default methods supply `!=`, `>`, `<=` and `>=`.
+;; Guarded by `derive/test.cl`.
 
 (defmacro derive-Eq "Derive Eq trait implementation" [dt]
   `(impl Eq ~(build-impl-target (dt-name dt) (dt-params dt) "Eq" dt)
-     (defn = [a b] (match a ~(SexpBracket (build-eq-arms (dt-constructors dt)))))
-     (defn != [a b] (if (= a b) false true))))
+     (defn = [a b] (match a ~(SexpBracket (build-eq-arms (dt-constructors dt)))))))
 
 ;; ── derive-Ord macro ───────────────────────────────────
 ;;
-;; Only `<` is derived structurally; the other three comparisons are expressed
-;; in terms of it, so they cannot disagree with it (`>` = b<a, `<=` = ¬(b<a),
-;; `>=` = ¬(a<b)). Using `<` alone — never `=` — keeps `derive-Ord` independent
-;; of whether `Eq` was also derived for the type.
+;; Only `<` is derived, structurally and without `=`, so `derive-Ord` does not
+;; depend on whether `Eq` was also derived for the type.
 
 (defmacro derive-Ord "Derive Ord trait implementation" [dt]
   `(impl Ord ~(build-impl-target (dt-name dt) (dt-params dt) "Ord" dt)
-     (defn < [a b] (match a ~(SexpBracket (build-ord-lt-arms (dt-constructors dt)))))
-     (defn > [a b] (< b a))
-     (defn <= [a b] (if (< b a) false true))
-     (defn >= [a b] (if (< a b) false true))))
+     (defn < [a b] (match a ~(SexpBracket (build-ord-lt-arms (dt-constructors dt)))))))
 
 ;; ── derive-Display macro ───────────────────────────────
 

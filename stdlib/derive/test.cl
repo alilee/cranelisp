@@ -56,8 +56,7 @@
 (defn test-eq-enum-distinct [] :(Option String)
   (assert-false (= Off On)))
 
-;; CONFORMANCE GUARD: `Eq` declares BOTH `=` and `!=`, so a derived impl must
-;; supply both. This module does not compile if `derive-Eq` omits `!=`.
+;; `derive-Eq` emits only `=`; a derived type inherits `Eq`'s default `!=`.
 (defn test-eq-derives-neq [] :(Option String)
   (assert-true (!= Off On)))
 
@@ -107,9 +106,8 @@
 (defn test-ord-enum-gt [] :(Option String)
   (assert-true (> On Off)))
 
-;; CONFORMANCE GUARD: `Ord` declares `<`, `>`, `<=` AND `>=`, so a derived
-;; impl must supply all four. This module does not compile if `derive-Ord`
-;; omits one.
+;; `derive-Ord` emits only `<`; a derived type inherits `Ord`'s default `>`,
+;; `<=` and `>=`.
 (defn test-ord-enum-le-when-equal [] :(Option String)
   (assert-true (<= Off Off)))
 

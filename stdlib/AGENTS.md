@@ -18,17 +18,20 @@ documents (root [roles](../AGENTS.md#roles)).
 - The binary searches `CRANELISP_LIB`, then `Cranelisp.toml` lib-dirs, then
   `{project_root}/stdlib/` (`assemble_lib_dirs` in `src/session_setup.rs`). A
   project-root `prelude.cl` overrides the stdlib prelude.
-- `testing.runner` and `testing` load only in a live REPL session. The module
-  compiles functions that reference `discover-tests`, so `--run`, `--link`,
-  `--test` and test children refuse any program importing a name from it,
-  including a helper such as `run-one` ([REPL spec
-  §16.6](../repl/spec/16-test-discovery.md)). Batch programs import
-  `testing.assertions`, which holds the assertions and the `check` macro.
+- `test-runner` loads only in a live REPL session. It compiles functions
+  that reference `discover-tests`, so `--run`, `--link`, `--test` and test
+  children refuse any program whose imports reach it, even one that imports
+  only a helper such as `run-one` ([REPL spec
+  §16.6](../repl/spec/16-test-discovery.md)).
+- Use `test-runner` from a REPL session, in a root module the entry never
+  imports. It is a root module, outside `testing`, so a batch program can
+  import `testing.assertions`, which holds the assertions and the `check`
+  macro.
 - Run one module's self-tests from a REPL:
 
 ```
 (import [<module> [<a-public-name>]])          ; force-load the module
-(import [testing.runner [run-one tally tally-line]])
+(import [test-runner [run-one tally tally-line]])
 (import [collections.vec [vec-map]])
 (import [primitives [discover-tests]])
 (tally-line (tally (vec-map run-one (discover-tests ["<module>.test"]))))
@@ -68,8 +71,11 @@ documents (root [roles](../AGENTS.md#roles)).
   - Add a stdlib function only when it composes from existing primitives,
     ships with self-tests, and stays clear of the reserved names in the
     design's §1.5.
-- **Clojure alignment and naming** follow the design's §1.3. Trait method
-  parameters use `self` (spec §7.1). Primitive names match appendix A exactly.
+- **Clojure alignment and naming** follow the design's §1.3. Primitive names
+  match appendix A exactly.
+- **Trait signatures.** Leave method parameters bare, such as `(= [a b] Bool)`:
+  a bare parameter has the implementing type. Write `self` only in a type
+  position, such as the return type in `(+ [a b] self)` (spec §7.1.1).
 - **Accessors.** Sum payloads do not mint accessors. Only a deftype-level field
   list on a same-named product mints `Type.field` and its bare alias.
   Destructure other payloads with `match` and write field verbs by hand, as

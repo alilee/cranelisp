@@ -4,7 +4,7 @@
 ;; failure. `check` chains assertions.
 ;;
 ;; This module does not reference `discover-tests`, so batch programs
-;; (`--run`, `--link`, `--test`) can import it; `testing.runner` cannot be.
+;; (`--run`, `--link`, `--test`) can import it; `test-runner` cannot be.
 ;;
 ;; Spec: plan-stdlib.md §3.3
 

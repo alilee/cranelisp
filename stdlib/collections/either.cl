@@ -57,17 +57,13 @@
   (defn = [x y]
     (match x
       [(Left u) (match y [(Left v) (= u v) _ false])
-       (Right u) (match y [(Right v) (= u v) _ false])]))
-  (defn != [x y] (if (= x y) false true)))
+       (Right u) (match y [(Right v) (= u v) _ false])])))
 
 (impl Ord (Either :Ord a :Ord b)
   (defn < [x y]
     (match x
       [(Left u) (match y [(Left v) (< u v) _ true])
-       (Right u) (match y [(Right v) (< u v) _ false])]))
-  (defn > [x y] (< y x))
-  (defn <= [x y] (if (< y x) false true))
-  (defn >= [x y] (if (< x y) false true)))
+       (Right u) (match y [(Right v) (< u v) _ false])])))
 
 (impl Display (Either :Display a :Display b)
   (defn show [self]

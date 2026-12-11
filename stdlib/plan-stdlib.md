@@ -126,11 +126,13 @@ The user may revisit this boundary. Promotion is a one-line `(export …)`.
   List `first`/`rest` and pair `first`/`second` are also module-qualified.
   §11.4a.1 permits re-exporting both `first` accessors, but that curation
   choice has not been made.
-- **Downstream names.** A downstream definition that shares a prelude-bound
-  spelling registers as a peer candidate (spec §8.6.4), and its unqualified use
-  can be ambiguous (§8.6.5). Teaching surfaces should choose names outside the
-  prelude-bound set or qualify them. [ACT-0961](../sprints/actions/ACT-0961-revisit-conflicting-import-rule.md)
-  carries the user's deferred reconsideration of that rule.
+- **Downstream names.** A downstream definition whose scheme overlaps a
+  prelude-bound declaration of the same spelling is refused at registration,
+  even when unused or only used qualified
+  ([spec §8.6.4](../spec/08-modules.md#864-module-scope-candidate-registration)).
+  A non-overlapping definition stays a candidate, and its unqualified use is
+  selected by type or reported ambiguous (§8.6.5). Teaching surfaces should
+  choose names outside the prelude-bound set.
 
 ## 2. Self-tests
 
@@ -141,7 +143,7 @@ The user may revisit this boundary. Promotion is a one-line `(export …)`.
   `(mod- test)`.
 - Tests are `test-*` functions of type `(Fn [] (Option String))` that use
   `testing.assertions`.
-- `testing.runner` runs what `discover-tests` finds. The memory gives the
+- `test-runner` runs what `discover-tests` finds. The memory gives the
   recipe, and eligibility is in
   [the in-language runner](../design/arch/test-discovery.md#43-the-in-language-runner-over-discovered-pairs).
 - Self-tests are stdlib-internal evidence. Solution-level evidence lives in
@@ -184,6 +186,7 @@ stdlib/
 ├── default.cl (t)          Default trait + scalar and Option impls
 ├── derive.cl (t)           derive dispatch + derive-Eq/-Ord/-Display macros
 │   └── helpers.cl          Sexp construction helpers for derive
+├── test-runner.cl (t)      discovery runner, Outcome/Tally reporting (REPL only)
 ├── compare/  eq.cl (t)     Eq trait + scalar, Option/Result/Pair impls
 │             ord.cl (t)    Ord trait + Int/Float/Bool, Option/Result/Pair impls
 ├── num/      num.cl (t)    Num (+ - *) for Int/Float; Fractional (/) for Float
@@ -207,7 +210,6 @@ stdlib/
 │             io.cl         IO combinators: >>, map-io, timeout, when-io, unless-io, sequence-io
 │             trace.cl (t)  Trace re-exports + display (spec §11.5)
 └── testing/  assertions.cl (t) assert-eq, assert-true, assert-false, check
-              runner.cl (t)     discovery runner, Outcome/Tally reporting (REPL only)
 ```
 
 The depth-1 shells `collections.cl`, `compare.cl`, `core.cl`, `fn.cl`, `io.cl`,
@@ -288,9 +290,17 @@ carry the rest.
   consumer module `derive/test.cl` is therefore the test home. The dispatch
   form `derive` emits the `deftype` and its impls in one `begin`;
   `derive.test` exercises it.
-- **`testing`.** `testing.runner` references `discover-tests`, so it loads
-  only in the REPL. Anything a batch program needs, including `check`, lives
-  in `testing.assertions`.
+- **`testing` and `test-runner`.** `test-runner` references
+  `discover-tests`, so it loads only in the REPL. It is a root module, not a
+  `testing` child, so a batch program importing `testing` never compiles it.
+  Use it from a REPL session in a
+  root module the entry never imports. Anything a batch program needs,
+  including `check`, lives in `testing.assertions`.
+- **`compare`.** `Eq` requires `=` and `Ord` requires `<`; `!=`, `>`, `<=`
+  and `>=` are default methods built from them, so an impl, including a
+  derived one, defines one method. `Int` and `Float` override the `Ord`
+  defaults with native comparisons; `Float` must, because a NaN operand makes
+  every comparison false where the default `<=` would be true.
 - **`core.io`.** `timeout` composes the `race` primitive with the `sleep` leaf.
   A timeout cancels the losing arm (spec §10.12.8–§10.12.9).
 - **Accessors.** A deftype-level field list mints accessors. A constructor-arm

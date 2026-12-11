@@ -131,16 +131,15 @@
 
 ;; ── Trait impls ──────────────────────────────────────────────────────
 ;; Lists are equal when they have the same length and equal elements, and are
-;; ordered lexicographically: a proper prefix is less. Only `<` is structural
-;; (as in `derive-Ord`). `show` gives the Clojure list form, `(1 2 3)`, with
+;; ordered lexicographically: a proper prefix is less. Each impl defines `=` or
+;; `<` and inherits the traits' other comparisons. `show` gives the Clojure list form, `(1 2 3)`, with
 ;; each element's own `show`.
 
 (impl Eq (List :Eq a)
   (defn = [xs ys]
     (match xs
       [Nil (match ys [Nil true _ false])
-       (Cons h t) (match ys [(Cons h2 t2) (if (= h h2) (= t t2) false) _ false])]))
-  (defn != [xs ys] (if (= xs ys) false true)))
+       (Cons h t) (match ys [(Cons h2 t2) (if (= h h2) (= t t2) false) _ false])])))
 
 (impl Ord (List :Ord a)
   (defn < [xs ys]
@@ -149,10 +148,7 @@
        (Cons h t)
        (match ys
          [Nil false
-          (Cons h2 t2) (if (< h h2) true (if (< h2 h) false (< t t2)))])]))
-  (defn > [xs ys] (< ys xs))
-  (defn <= [xs ys] (if (< ys xs) false true))
-  (defn >= [xs ys] (if (< xs ys) false true)))
+          (Cons h2 t2) (if (< h h2) true (if (< h2 h) false (< t t2)))])])))
 
 (impl Display (List :Display a)
   (defn show [self]

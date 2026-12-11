@@ -5,7 +5,7 @@
 ;; is omitted by design (see compare/ord.cl), so there is no String self-test.
 
 (import [super [Ord < > <= >=]])
-(import [primitives [Option Some None Result Ok Err Pair String Int Bool]])
+(import [primitives [Option Some None Result Ok Err Pair String Int Bool Float div-f64]])
 
 (defn test-int-lt [] :(Option String)
   (if (< 1 2) None (Some "expected (< 1 2) true")))
@@ -70,3 +70,40 @@
 
 (defn test-pair-le-false-when-greater [] :(Option String)
   (expect (if (<= (Pair 1 3) (Pair 1 2)) false true) "expected not (Pair 1 3) <= (Pair 1 2)"))
+
+;; ── Defaults `>`, `<=`, `>=`: inherited and overridden ───────────────
+;; `Bool` and the seeded impls inherit the three. `Rank` defines `<` only.
+;; `Float` overrides them with native comparisons: with a NaN operand every
+;; comparison is false, where the default `<=` ("not (< b a)") would be true,
+;; so the NaN tests pass only if the override is dispatched.
+
+(deftype Rank Low High)
+
+(impl Ord Rank
+  (defn < [a b] (match a [Low (match b [High true _ false])
+                          High false])))
+
+(defn test-default-inherited-gt [] :(Option String)
+  (expect (if (> High Low) (if (> Low High) false true) false)
+          "expected inherited > on Rank"))
+
+(defn test-default-inherited-le [] :(Option String)
+  (expect (if (<= Low High) (if (<= Low Low) (if (<= High Low) false true) false) false)
+          "expected inherited <= on Rank"))
+
+(defn test-default-inherited-ge [] :(Option String)
+  (expect (if (>= High Low) (if (>= High High) (if (>= Low High) false true) false) false)
+          "expected inherited >= on Rank"))
+
+(defn test-default-inherited-bool [] :(Option String)
+  (expect (if (> true false) (if (<= false false) (if (>= false true) false true) false) false)
+          "expected inherited > <= >= on Bool"))
+
+(defn test-float-override-native [] :(Option String)
+  (expect (if (> 2.0 1.0) (if (<= 1.0 1.0) (>= 1.0 1.0) false) false)
+          "expected native > <= >= on Float"))
+
+(defn test-float-override-nan-le-ge-false [] :(Option String)
+  (let [nan (div-f64 0.0 0.0)]
+    (expect (if (<= nan 1.0) false (if (>= nan 1.0) false (if (> nan 1.0) false true)))
+            "expected NaN <=, >= and > false: the native override, not the default")))

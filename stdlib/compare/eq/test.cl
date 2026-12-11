@@ -64,3 +64,32 @@
 
 (defn test-pair-eq-second-differs [] :(Option String)
   (expect (!= (Pair 1 "a") (Pair 1 "b")) "expected second component to count"))
+
+;; ── Default `!=`: inherited and overridden ───────────────────────────
+;; The scalar and seeded impls above inherit `!=`. `Tone` defines `=` only;
+;; `Stubborn` overrides `!=` to disagree with the default, so the override
+;; test passes only if the impl's own method is dispatched.
+
+(deftype Tone Lo Hi)
+
+(impl Eq Tone
+  (defn = [a b] (match a [Lo (match b [Lo true _ false])
+                          Hi (match b [Hi true _ false])])))
+
+(deftype Stubborn Mule)
+
+(impl Eq Stubborn
+  (defn = [a b] true)
+  (defn != [a b] true))
+
+(defn test-default-neq-int-equal-is-false [] :(Option String)
+  (expect (if (!= 1 1) false true) "expected inherited (!= 1 1) false"))
+
+(defn test-default-neq-inherited-differs [] :(Option String)
+  (expect (!= Lo Hi) "expected inherited (!= Lo Hi) true"))
+
+(defn test-default-neq-inherited-same [] :(Option String)
+  (expect (if (!= Hi Hi) false true) "expected inherited (!= Hi Hi) false"))
+
+(defn test-default-neq-overridden [] :(Option String)
+  (expect (!= Mule Mule) "expected the impl's own != (true), not the default"))

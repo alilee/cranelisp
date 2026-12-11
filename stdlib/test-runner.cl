@@ -1,4 +1,4 @@
-;; testing/runner.cl — In-language test runner over discovered test pairs
+;; test-runner.cl — In-language test runner over discovered test pairs
 ;;
 ;; An ordinary map/filter runner over the fn-value pairs `discover-tests`
 ;; returns (design/arch/test-discovery.md §4.3/§5/§6). The callables are
@@ -18,11 +18,14 @@
 ;; §16.2; design/arch/test-discovery.md).
 ;;
 ;; REPL ONLY, WHOLE MODULE. `run-all` and `run-matching` reference
-;; `discover-tests`, and importing any name from this module (or from
-;; `testing`) compiles them. `--run`, `--link`, `--test` and every test child
-;; therefore refuse the program before it runs, even when it imports only a
+;; `discover-tests`, and importing any name from this module compiles them.
+;; `--run`, `--link`, `--test` and every test child therefore refuse a program
+;; whose import closure reaches this module, even when it imports only a
 ;; helper such as `run-one` and never calls discovery (REPL spec §16.6).
-;; Definitions a batch program needs belong in `testing.assertions`.
+;; It is top-level, outside `testing`, so importing `testing` or
+;; `testing.assertions` does not reach it. Use it from a REPL session in a
+;; root module the entry never imports. Definitions a batch program needs
+;; belong in `testing.assertions`.
 ;;
 ;; Spec: design/arch/test-discovery.md §4.3/§5/§6, plan-stdlib.md §3.3
 
@@ -119,6 +122,6 @@
     [(Tally _ f) (eq-i64 f 0)]))
 
 ;; ── Self-tests ───────────────────────────────────────────────────────
-;; Backing file `testing/runner/test.cl` (module testing.runner.test).
+;; Backing file `test-runner/test.cl` (module test-runner.test).
 
 (mod- test)

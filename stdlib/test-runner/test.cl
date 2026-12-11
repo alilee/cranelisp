@@ -1,5 +1,5 @@
-;; testing/runner/test.cl — self-tests for testing.runner (module
-;; testing.runner.test)
+;; test-runner/test.cl — self-tests for test-runner (module
+;; test-runner.test)
 ;;
 ;; Separate backing file (extraction-stable per spec §8.2.5). Parent declares
 ;; `(mod- test)`. Exercises the runner's pure helpers (run-one / present-one /
