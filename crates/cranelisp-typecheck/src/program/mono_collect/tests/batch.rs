@@ -4,7 +4,7 @@
 
 use super::*;
 
-// spec: 03-types §3.6 — batch mode monomorphises constrained fn at concrete call site
+// spec: 03-types §3.6, §3.5.2 — batch mode monomorphises a constrained fn at its concrete same-cluster call site
 #[test]
 fn test_batch_monomorphise_generates_mono_defn() {
     let mut tc = tc_with_prims();
@@ -64,35 +64,28 @@ fn test_batch_monomorphise_generates_mono_defn() {
 
     let _result = tc.check_program_self(&program).unwrap();
 
-    // In batch mode, add and main share a substitution during Pass 2.
-    // main's (add 3 4) pins add's type vars to Int before generalization.
-    // So add becomes monomorphic Fn([Int, Int], Int), not constrained.
-    // This is correct HM behavior for same-program references.
-    // Constrained polymorphism applies across module boundaries.
+    // `add`'s scheme is written back at its body boundary, constrained or
+    // not, so `main`'s `(add 3 4)` instantiates a fresh copy rather than
+    // pinning `add` (S127 T-NARROW, `monomorphisation.md` §5.1). `add` stays
+    // polymorphic and the use mints exactly its `Int` instance.
+    let callable = tc
+        .symbol_table()
+        .get("add")
+        .and_then(Binding::callable)
+        .cloned()
+        .expect("add is published");
     assert!(
-        tc.constrained_fn_names_set().is_empty(),
-        "within same program, add should be monomorphic due to shared subst"
+        !callable.arm.scheme.type_vars.is_empty(),
+        "a same-cluster caller does not pin add: {:?}",
+        callable.arm.scheme
     );
-    assert!(
-        tc.mono_defn_names().is_empty(),
-        "no constrained fns means no mono_defns needed"
+    assert_eq!(
+        tc.mono_defn_names(),
+        vec![Symbol::from(
+            "(test/add [primitives/Int primitives/Int] primitives/Int)"
+        )],
+        "the use mints add's Int instance"
     );
-
-    // Verify add was correctly inferred as Fn([Int, Int], Int)
-    if let Some(callable) = tc.symbol_table().get("add").and_then(Binding::callable) {
-        let scheme = &callable.arm.scheme;
-        assert_eq!(
-            scheme.ty,
-            Type::Fn(vec![Type::Int, Type::Int], Box::new(Type::Int))
-        );
-    } else {
-        panic!("add not found");
-    }
-
-    // The + call site within add didn't get resolved during Pass 2
-    // because x/y were still Vars during add's body check.
-    // In the same-program case, add is used monomorphically and
-    // doesn't need separate mono_defn generation.
 }
 
 // spec: 03-types §3.6 — constrained fn without callers detected and registered

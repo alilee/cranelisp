@@ -12,94 +12,6 @@ use super::*;
 use crate::checker::TestFixture;
 use crate::traits::test_helpers::*;
 
-// FIXME 0185 — verify the primitive-trait-method dispatch table mirrors
-// the pre-D43 backend `primitive_for_trait_method` mapping.
-#[test]
-fn num_plus_int_maps_to_add_i64() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Num"),
-        &Symbol::from("+"),
-        &TypeName::from("Int"),
-    );
-    assert_eq!(result, Some("add-i64"));
-}
-
-#[test]
-fn num_plus_float_maps_to_add_f64() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Num"),
-        &Symbol::from("+"),
-        &TypeName::from("Float"),
-    );
-    assert_eq!(result, Some("add-f64"));
-}
-
-#[test]
-fn eq_eq_int_maps_to_eq_i64() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Eq"),
-        &Symbol::from("="),
-        &TypeName::from("Int"),
-    );
-    assert_eq!(result, Some("eq-i64"));
-}
-
-#[test]
-fn eq_neq_string_maps_to_neq_string() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Eq"),
-        &Symbol::from("!="),
-        &TypeName::from("String"),
-    );
-    assert_eq!(result, Some("neq-string"));
-}
-
-#[test]
-fn ord_lt_int_maps_to_lt_i64() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Ord"),
-        &Symbol::from("<"),
-        &TypeName::from("Int"),
-    );
-    assert_eq!(result, Some("lt-i64"));
-}
-
-#[test]
-fn display_show_int_maps_to_int_to_string() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Display"),
-        &Symbol::from("show"),
-        &TypeName::from("Int"),
-    );
-    assert_eq!(result, Some("int-to-string"));
-}
-
-#[test]
-fn unknown_combination_returns_none() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("Display"),
-        &Symbol::from("show"),
-        &TypeName::from("Option"),
-    );
-    assert_eq!(result, None);
-}
-
-#[test]
-fn user_trait_returns_none() {
-    let result = primitive_for_trait_method(
-        &TraitName::from("MyTrait"),
-        &Symbol::from("foo"),
-        &TypeName::from("Int"),
-    );
-    assert_eq!(result, None);
-}
-
-// -----------------------------------------------------------------------
-// Method resolution (`try_resolve_trait_method`) — relocated from the pooled
-// `traits/tests.rs` (S102 FIXME 0497 de-pool); these exercise the read-side
-// dispatch seam that lives in `dispatch.rs`.
-// -----------------------------------------------------------------------
-
 // spec: 07-traits §7.4.1 — resolve trait method to concrete impl mangled name
 #[test]
 fn test_try_resolve_trait_method_success() {
@@ -949,19 +861,29 @@ fn trait_qualified_method_dispatches_to_the_bare_method_impl() {
     }
 }
 
-// spec: spec/07-traits.md §7.4.2a — `(Num.+ 1 2)` reaches the primitive
-// collapse exactly as `(+ 1 2)` does, rather than a doubled impl mangle.
+// spec: spec/07-traits.md §7.4.2a — `(Num.+ 1 2)` dispatches exactly as
+// `(+ 1 2)` does, to the one implementation mangle, never a doubled one.
 #[test]
-fn trait_qualified_primitive_operator_collapses_to_builtin() {
+fn trait_qualified_operator_dispatches_as_the_bare_spelling() {
     let mut tc = tc_with_prims();
     register_num_for_int(&mut tc);
 
-    for written in ["+", "Num.+"] {
-        match resolve_written(&mut tc, written, &[Type::Int, Type::Int]) {
-            ResolvedCall::BuiltinFn { name } => assert_eq!(name.as_ref(), "add-i64"),
-            other => panic!("`{written}` must collapse to add-i64, got {other:?}"),
-        }
-    }
+    let mangles: Vec<String> = ["+", "Num.+"]
+        .into_iter()
+        .map(
+            |written| match resolve_written(&mut tc, written, &[Type::Int, Type::Int]) {
+                ResolvedCall::TraitMethod { mangled_name, .. } => mangled_name.to_string(),
+                other => panic!("`{written}` dispatches to the implementation, got {other:?}"),
+            },
+        )
+        .collect();
+    assert_eq!(mangles[0], mangles[1], "one mangle for both spellings");
+    assert_eq!(
+        mangles[0].matches('$').count(),
+        1,
+        "not doubled: {}",
+        mangles[0]
+    );
 }
 
 // spec: spec/07-traits.md §7.4.2a — through call-position inference, a
@@ -1003,4 +925,94 @@ fn trait_qualified_call_records_the_impl_mangle() {
         }
         other => panic!("expected a TraitMethod resolution, got {other:?}"),
     }
+}
+
+/// The implementing types every trait-method call in `main` dispatches to.
+fn main_dispatch_types(source: &str) -> Vec<String> {
+    let mut tc = crate::program::test_support::tc_with_prims();
+    crate::program::test_support::check_src(&mut tc, source);
+    let main_span = {
+        let table = tc.symbol_table();
+        let callable = table
+            .get("main")
+            .and_then(cranelisp_types::Binding::callable)
+            .expect("main is published");
+        match &callable.arm.life {
+            cranelisp_types::Life::Concrete { ast: Some(ast), .. } => ast.span,
+            other => panic!("main is concrete: {other:?}"),
+        }
+    };
+    let mut types: Vec<String> = tc
+        .annotated_resolutions()
+        .into_iter()
+        .filter(|(span, _)| span.start >= main_span.start && span.end <= main_span.end)
+        .filter_map(|(_, resolved)| match resolved {
+            ResolvedCall::TraitMethod { impl_type, .. } => Some(impl_type.name.to_string()),
+            _ => None,
+        })
+        .collect();
+    types.sort();
+    types
+}
+
+// spec: spec/07-traits.md §7.1.1, §7.1.4; design/typecheck/traits.md §7 step 2
+// (defect 1076) — the dispatch type is what the method's scheme binds `self`
+// to at the call: `self` in a later parameter, nested in a parameter, or only
+// in the result. Never argument 0. Control: `self` first.
+#[test]
+fn dispatch_type_is_the_schemes_self_binding_wherever_self_occurs() {
+    const IMPLS: &str = "(impl T primitives/Bool (defn f [d b] (add-i64 d 1))) \
+                         (impl T primitives/Int (defn f [d b] (add-i64 d 100)))";
+    for (shape, source, expected) in [
+        (
+            "later parameter",
+            format!(
+                "(deftrait T (f [:primitives/Int d self] primitives/Int)) {IMPLS} (defn main [] (f 1 true))"
+            ),
+            "Bool",
+        ),
+        (
+            "first parameter (control)",
+            "(deftrait T (f [self :primitives/Int d] primitives/Int)) \
+             (impl T primitives/Bool (defn f [b d] (add-i64 d 1))) \
+             (impl T primitives/Int (defn f [b d] (add-i64 d 100))) \
+             (defn main [] (f true 1))"
+                .to_string(),
+            "Bool",
+        ),
+        (
+            "result only",
+            "(deftrait C (convert [:primitives/String s] self)) \
+             (impl C primitives/Int (defn convert [s] (str-len s))) \
+             (defn main [] (add-i64 (convert \"abc\") 1))"
+                .to_string(),
+            "Int",
+        ),
+    ] {
+        let types = main_dispatch_types(&source);
+        assert_eq!(types, vec![expected.to_string()], "{shape}");
+    }
+}
+
+// spec: spec/07-traits.md §7.5, §7.7; design/typecheck/traits.md §7 step 5
+// (defect 1103) — no trait is known to the compiler: a trait spelled `Num`
+// with a method spelled `+` dispatches to its implementation's body, never to
+// a primitive chosen by spelling.
+#[test]
+fn a_trait_spelled_like_a_prelude_trait_dispatches_to_its_own_body() {
+    let mut tc = crate::program::test_support::tc_with_prims();
+    crate::program::test_support::check_src(
+        &mut tc,
+        "(deftrait Num (+ [self :self b] self)) \
+         (impl Num primitives/Int (defn + [a b] (sub-i64 a b))) \
+         (defn main [] (add-i64 (+ 5 3) 0))",
+    );
+    let resolutions: Vec<ResolvedCall> = tc.annotated_resolutions().into_values().collect();
+    assert!(
+        resolutions.iter().any(|resolved| matches!(
+            resolved,
+            ResolvedCall::TraitMethod { method_name, .. } if method_name.as_ref() == "+"
+        )),
+        "`+` dispatches to the implementation: {resolutions:?}"
+    );
 }

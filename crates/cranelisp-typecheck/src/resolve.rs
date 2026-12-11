@@ -54,15 +54,6 @@ pub(crate) struct TypeExprCtx<'a, C: CodeStore> {
     pub self_params: &'a [Symbol],
     /// HKT constructor-variable interception; `None` outside HKT contexts.
     pub con_vars: ConVars<'a>,
-    /// Whether a bare intrinsic scalar (`Int`/`Bool`/`Float`/`String`) resolves
-    /// via the [`intrinsic_scalar`] fast-path BEFORE the symbol table (FIXME
-    /// 0590 §3). `true` ONLY in the trait/HKT sig contexts — the former mirror
-    /// resolvers resolved bare scalars unconditionally, so a sig naming `Int` in
-    /// a module that does not reach `primitives` keeps working. `false` in the
-    /// deftype-field / annotation / platform contexts, where a bare scalar must
-    /// be import-reachable (spec §8.9.1 — `:Int` without an import is an
-    /// `unknown type`; zero regression on those paths).
-    pub scalar_fastpath: bool,
 }
 
 /// The three HKT constructor-variable regimes (Principle 20 — the "no con-vars"
@@ -80,26 +71,6 @@ pub(crate) enum ConVars<'a> {
         names: &'a [Symbol],
         target: &'a FQTypeName,
     },
-}
-
-/// Map a bare `TypeRef` to a `Type` for the reserved intrinsic scalar names.
-///
-/// These names (`Int`/`Bool`/`Float`/`String`) are reserved and never
-/// user-definable, so resolving them structurally is always correct. Retaining
-/// the fast-path (FIXME 0590 §3) preserves the former mirror resolvers'
-/// behaviour for a bare scalar named in a trait/HKT sig whose module does not
-/// reach `primitives` by import.
-fn intrinsic_scalar(name: &TypeRef) -> Option<Type> {
-    if name.module.is_some() {
-        return None;
-    }
-    match name.name.as_ref() {
-        "Int" => Some(Type::Int),
-        "Bool" => Some(Type::Bool),
-        "Float" => Some(Type::Float),
-        "String" => Some(Type::String),
-        _ => None,
-    }
 }
 
 /// Resolve a type expression to a concrete type.
@@ -291,8 +262,9 @@ fn resolve_type_var<C: CodeStore>(
 
 /// Resolve a named type by matching its terminal type-namespace `Binding`.
 ///
-/// The reserved intrinsic scalars (`Int`/`Bool`/`Float`/`String`) short-circuit
-/// via [`intrinsic_scalar`] (FIXME 0590 §3). Otherwise a `TypeDef` (sum/enum)
+/// No scalar is recognised by its spelling (defect 1097,
+/// `type-expr-resolver-convergence.md` §3): a bare `Int` resolves through the
+/// scope like any name, to its `IntrinsicType` declaration. A `TypeDef` (sum/enum)
 /// OR a single-ctor **product**'s ctor `Def` (`Constructor { type_def: Some(..)
 /// }`, S79 dual facet) resolves to `Type::ADT(info.name, [])` via
 /// [`type_def_view_of`]; `IntrinsicType` returns its bare `Type` variant
@@ -303,11 +275,6 @@ fn resolve_named<C: CodeStore>(
     ctx: &TypeExprCtx<C>,
     span: Span,
 ) -> Result<Type, ResolveError> {
-    if ctx.scalar_fastpath
-        && let Some(ty) = intrinsic_scalar(name)
-    {
-        return Ok(ty);
-    }
     match resolve_type_candidate(name, ctx, span) {
         Ok(Binding {
             declaration: Decl::Type(TypeRecord::Intrinsic { ty, .. }),
@@ -368,34 +335,6 @@ fn resolve_applied<C: CodeStore>(
         // both answer as a type via `type_def_view_of`.
         Ok(entry) => match type_def_view_of(&entry) {
             Some(info) => {
-                // FIXME 0385: the builtin `Vec` (`primitives/Vec`) is genuinely
-                // arity-1 (`(Vec a)`, spec §3.2.7) but is seeded with empty
-                // `type_params` (no surface ctor / declared params — see
-                // `src/bootstrap.rs` + `builtins.rs`). Its element type is carried
-                // structurally in inference (`infer_vec_lit` builds
-                // `Type::ADT(primitives/Vec, [elem])`), not via a declared param.
-                // Without this carve-out `:(Vec Int)` fails the arity gate below
-                // ("unknown type `Vec`"), leaving the §3.11.1 worked-example
-                // disambiguation `(id :(Vec Int) [])` unfixable. Accept exactly one
-                // type argument for the builtin `Vec` regardless of its (empty)
-                // declared arity, resolving to `Type::ADT(primitives/Vec, [arg])`.
-                if info.name.module.as_ref() == "primitives"
-                    && info.name.name.as_ref() == "Vec"
-                    && info.type_params.is_empty()
-                {
-                    if args.len() != 1 {
-                        return Err(ResolveError::TypeNotFound {
-                            name: name.name.clone(),
-                            from_module: name
-                                .module
-                                .clone()
-                                .unwrap_or_else(|| cranelisp_types::ModuleFullPath::from("")),
-                            span,
-                        });
-                    }
-                    let elem = resolve_type_expr(&args[0], var_map, ctx, span)?;
-                    return Ok(Type::ADT(info.name.clone(), vec![elem]));
-                }
                 let expected_arity = info.type_params.len();
                 if args.len() != expected_arity {
                     return Err(ResolveError::TypeNotFound {

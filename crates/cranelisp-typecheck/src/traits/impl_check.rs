@@ -39,6 +39,33 @@ fn arity_var_suggestion(head: &str, arity: usize) -> String {
 ///
 /// The body checker is also used by monomorphisation, so impl-specific names
 /// belong at this caller boundary rather than in the shared inference helper.
+/// A refusal the cluster's drain raised: when its span lies in the body of a
+/// held implementation method, it is that method's nonconformance (spec
+/// §7.1.5), reported as the body check would have reported it.
+pub(crate) fn held_method_conformance_error(
+    held: &HashMap<Symbol, crate::checker::PendingImplView>,
+    error: CranelispError,
+) -> CranelispError {
+    let span = error.span();
+    let owner = held.values().find(|pending| {
+        let mut body_spans = HashSet::new();
+        crate::program::collect_expr_spans(&pending.ast.body, &mut body_spans);
+        body_spans.contains(&span)
+    });
+    match owner {
+        Some(pending) => {
+            let identity = &pending.conformance;
+            impl_conformance_error(
+                error,
+                &identity.trait_name,
+                &identity.method,
+                &identity.impl_type,
+            )
+        }
+        None => error,
+    }
+}
+
 fn impl_conformance_error(
     error: CranelispError,
     trait_name: &TraitName,
@@ -72,6 +99,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             self.scope_resolve(state, &written_name, span)
                 .map_err(|error| match error {
                     cranelisp_types::ResolveError::PrivateInaccessible { .. }
+                    | cranelisp_types::ResolveError::PrivateSubmodule { .. }
                     | cranelisp_types::ResolveError::Ambiguous { .. } => {
                         CranelispError::from(error)
                     }
@@ -92,17 +120,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         })
     }
 
-    /// Register, check and commit one trait implementation on its own: Pass 1's
+    /// Register and check one trait implementation on its own: Pass 1's
     /// steps and the impl-body sweep's step for a cluster of one
-    /// (`design/typecheck/traits.md` §3).
+    /// (`design/typecheck/traits.md` §3). On success its shell is held by
+    /// `frame`, uncommitted.
     pub(crate) fn register_trait_impl(
         &self,
         state: &mut CheckState,
         impl_: &TraitImpl,
+        frame: &mut ImplShellFrame<C>,
     ) -> Result<Vec<Defn>, CranelispError> {
         let prepared = self.prepare_trait_impl(state, impl_)?;
         let staged = self.stage_trait_impl(prepared)?;
-        self.check_staged_trait_impl(state, staged)
+        self.check_staged_trait_impl(state, staged, frame)
     }
 
     /// Registration steps 1–6: resolve, kind-check, completeness, target
@@ -292,9 +322,21 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 }
             };
 
-            // Primitive → "not a type constructor" (§7.2.3), a DISTINCT reason
-            // from the §7.1.1 no-occurrence rule.
-            if matches!(con_ref.name.as_ref(), "Int" | "Bool" | "String" | "Float") {
+            // The head resolves once, as written, and is classified by its
+            // declaration (T-0985): an intrinsic type is "not a type
+            // constructor" (§7.2.3), a DISTINCT reason from the §7.1.1
+            // no-occurrence rule; a defined type compares its declared arity.
+            let con_target = cranelisp_types::TypeExpr::Named(con_ref.clone());
+            let con_spelling = impl_target_head_spelling(&con_target, &state.current_module);
+            let con_head = self
+                .resolve_impl_target_head(state, con_spelling.as_ref(), impl_.span)
+                .ok();
+            if let Some(cranelisp_types::Binding {
+                declaration:
+                    cranelisp_types::Decl::Type(cranelisp_types::TypeRecord::Intrinsic { .. }),
+                ..
+            }) = con_head.as_ref().map(|r| &r.entry)
+            {
                 return Err(CranelispError::TypeError {
                     message: format!(
                         "{} is not a type constructor (trait {} expects arity {})",
@@ -303,13 +345,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     location: ErrorLocation::from_span(impl_.span),
                 });
             }
-
-            // Arity match against the known ADT constructor. Resolve THROUGH THE
-            // SCOPE (S108 Wave-G, R1) so a prelude-globbed constructor's arity is
-            // read (resolve once, Principle 7).
-            if let Some(td) = self
-                .scope_resolve(state, con_ref.name.as_ref(), impl_.span)
-                .ok()
+            if let Some(td) = con_head
                 .as_ref()
                 .and_then(|r| crate::checker::type_def_view_of(&r.entry))
                 && td.type_params.len() != expected_arity
@@ -352,7 +388,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             };
             let head_spelling = impl_target_head_spelling(&impl_.target, &state.current_module);
             if let Some(td) = self
-                .scope_resolve(state, head_spelling.as_ref(), impl_.span)
+                .resolve_impl_target_head(state, head_spelling.as_ref(), impl_.span)
                 .ok()
                 .as_ref()
                 .and_then(|r| crate::checker::type_def_view_of(&r.entry))
@@ -396,7 +432,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // reused by the B1 pairing-head compare and the registry key below).
         let head_spelling = impl_target_head_spelling(&impl_.target, &state.current_module);
         let fq_impl_type = self
-            .resolve_type(state, &head_spelling, impl_.span)
+            .impl_target_identity(state, &head_spelling, impl_.span)
             .map_err(|failure| failure.into_form_error(state))?;
 
         let default_defns =
@@ -433,29 +469,50 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         &self,
         prepared: PreparedTraitImpl,
     ) -> Result<StagedTraitImpl<C>, CranelispError> {
+        // The types refusal (coherence, spec §7.3) carries no location; it is
+        // reported at the `impl` form, its variant and message kept
+        // (`traits.md`, "Typecheck adds only the location").
         let shell = self
             .symbol_table_mut_in(&prepared.fq_trait_name.module)
-            .stage_trait_impl_shell(&prepared.written_impl)?;
-        Ok(StagedTraitImpl { prepared, shell })
+            .stage_trait_impl_shell(&prepared.written_impl)
+            .map_err(|refusal| match refusal {
+                CranelispError::ModuleError { message, location }
+                    if location.span == Span::SYNTHETIC =>
+                {
+                    CranelispError::ModuleError {
+                        message,
+                        location: ErrorLocation::from_span(prepared.impl_.span),
+                    }
+                }
+                other => other,
+            })?;
+        Ok(StagedTraitImpl {
+            prepared,
+            shell,
+            ordinal: 0,
+        })
     }
 
     /// Restore the shell a staged implementation displaced, without checking
     /// its bodies.
-    fn abandon_staged_trait_impl(&self, staged: StagedTraitImpl<C>) -> Result<(), CranelispError> {
-        self.symbol_table_mut_in(&staged.prepared.fq_trait_name.module)
-            .rollback_trait_impl_shell(staged.shell)
+    fn abandon_staged_trait_impl(&self, staged: StagedTraitImpl<C>, frame: &mut ImplShellFrame<C>) {
+        let home = staged.prepared.fq_trait_name.module;
+        frame.roll_back(self, &home, staged.shell);
     }
 
     /// Registration steps 8–9: check the default and written method bodies,
-    /// then commit the shell, the method entries and the writer-side record
-    /// together. A body error restores the shell and every method entry and
-    /// writes no record.
+    /// then settle the method entries and the writer-side record in staging
+    /// and hand the shell to the cluster frame, uncommitted (row SH-1). A body
+    /// error restores the shell and every method entry and writes no record.
     fn check_staged_trait_impl(
         &self,
         state: &mut CheckState,
         staged: StagedTraitImpl<C>,
+        frame: &mut ImplShellFrame<C>,
     ) -> Result<Vec<Defn>, CranelispError> {
-        let StagedTraitImpl { prepared, shell } = staged;
+        let StagedTraitImpl {
+            prepared, shell, ..
+        } = staged;
         let PreparedTraitImpl {
             impl_,
             decl,
@@ -491,8 +548,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         {
             Ok(retained) => retained,
             Err(error) => {
-                self.symbol_table_mut_in(&trait_home)
-                    .rollback_trait_impl_shell(shell)?;
+                frame.roll_back(self, &trait_home, shell);
                 return Err(crate::result::lifecycle_error(error));
             }
         };
@@ -570,23 +626,30 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             Ok(all_defns)
         })();
 
-        let all_defns = match checked {
+        debug_assert_eq!(state.current_module, written_impl.impl_module);
+        let settled = checked.and_then(|defns| {
+            self.current_symbol_table_mut(state)
+                .upsert_written_trait_impl(written_impl)?;
+            Ok(defns)
+        });
+        let all_defns = match settled {
             Ok(defns) => defns,
             Err(err) => {
-                debug_assert_eq!(state.current_module, written_impl.impl_module);
-                self.current_symbol_table_mut(state)
+                // Every restoration is attempted; a refusal is kept by the
+                // frame, never dropped.
+                if let Err(refusal) = self
+                    .current_symbol_table_mut(state)
                     .rollback_callables(retained_methods)
-                    .map_err(crate::result::lifecycle_error)?;
-                self.symbol_table_mut_in(&trait_home)
-                    .rollback_trait_impl_shell(shell)?;
+                {
+                    frame.refuse(crate::result::lifecycle_error(refusal));
+                }
+                frame.roll_back(self, &trait_home, shell);
                 return Err(err);
             }
         };
 
-        self.current_symbol_table_mut(state)
-            .upsert_written_trait_impl(written_impl)?;
         retained_methods.commit();
-        shell.commit();
+        frame.held.push(shell);
 
         Ok(all_defns)
     }
@@ -594,26 +657,35 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// Pass 1 for an `impl` form: steps 1–7, deferring the bodies to the
     /// impl-body sweep ([`Self::check_pending_trait_impls`]).
     ///
-    /// A second `impl` of a `(trait, type)` pair still pending in this cluster
-    /// cannot stage beside the first (one staging token per shell key), so the
-    /// first is checked and committed before the second stages, and the later
-    /// form replaces it as a same-key re-impl does across clusters (§5.4.5).
+    /// Two forms of one `(trait, type)` pair refuse the cluster (spec §5.4.5;
+    /// `traits.md` §3 step 7, ACT-0985 item 1): the later form is a located
+    /// duplicate, and nothing of either is checked or committed. The pending
+    /// set's key is the one duplicate test. Replacement is a later turn's.
     pub(crate) fn stage_pending_trait_impl(
         &self,
         state: &mut CheckState,
         impl_: &TraitImpl,
         pending: &mut PendingTraitImpls<C>,
-        checked: &mut Vec<Defn>,
     ) -> Result<(), CranelispError> {
         let prepared = self.prepare_trait_impl(state, impl_)?;
-        if let Some(position) = pending.staged.iter().position(|staged| {
+        if let Some(earlier) = pending.staged.iter().find(|staged| {
             staged.prepared.fq_trait_name == prepared.fq_trait_name
                 && staged.prepared.fq_impl_type == prepared.fq_impl_type
         }) {
-            let earlier = pending.staged.remove(position);
-            checked.extend(self.check_staged_trait_impl(state, earlier)?);
+            let earlier = earlier.prepared.impl_.span;
+            return Err(CranelispError::TypeError {
+                message: format!(
+                    "duplicate implementation of trait `{}` for type `{}`: this cluster \
+                     already implements the pair at {}..{}; a cluster may implement a \
+                     trait for a type once (spec §5.4.5)",
+                    prepared.fq_trait_name, prepared.fq_impl_type, earlier.start, earlier.end
+                ),
+                location: ErrorLocation::from_span(impl_.span),
+            });
         }
-        pending.staged.push(self.stage_trait_impl(prepared)?);
+        let mut staged = self.stage_trait_impl(prepared)?;
+        staged.ordinal = pending.staged.len();
+        pending.staged.push(staged);
         Ok(())
     }
 
@@ -627,16 +699,20 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         pending: PendingTraitImpls<C>,
         constraints: &ActiveConstraints,
         checked: &mut Vec<Defn>,
+        frame: &mut ImplShellFrame<C>,
     ) -> Result<(), CranelispError> {
         let mut staged = pending.staged.into_iter();
         while let Some(next) = staged.next() {
             state.active_constraints = constraints.clone();
-            match self.check_staged_trait_impl(state, next) {
+            match self.check_staged_trait_impl(state, next, frame) {
                 Ok(defns) => checked.extend(defns),
                 Err(error) => {
-                    self.abandon_pending_trait_impls(PendingTraitImpls {
-                        staged: staged.collect(),
-                    })?;
+                    self.abandon_pending_trait_impls(
+                        PendingTraitImpls {
+                            staged: staged.collect(),
+                        },
+                        frame,
+                    );
                     return Err(error);
                 }
             }
@@ -646,15 +722,104 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     }
 
     /// Restore every staged shell, latest first. Used when the cluster fails
-    /// before its bodies are checked.
+    /// before its bodies are checked. Every rollback is attempted; a refusal
+    /// is kept by `frame` for the entry's exit to report.
     pub(crate) fn abandon_pending_trait_impls(
         &self,
         pending: PendingTraitImpls<C>,
-    ) -> Result<(), CranelispError> {
+        frame: &mut ImplShellFrame<C>,
+    ) {
         for staged in pending.staged.into_iter().rev() {
-            self.abandon_staged_trait_impl(staged)?;
+            self.abandon_staged_trait_impl(staged, frame);
         }
-        Ok(())
+    }
+}
+
+/// The cluster frame's impl shells (row SH-1; `traits.md` §3 step 8): the
+/// token of every shell whose implementation checked, in staging order,
+/// uncommitted, and the first rollback refusal met by any cleanup of the
+/// cluster. Typecheck commits none. The frame is closed exactly once, by
+/// [`TypeCheckEnv::close_impl_shell_frame`], on the entry's one exit.
+pub(crate) struct ImplShellFrame<C: cranelisp_types::CodeStore> {
+    held: Vec<cranelisp_types::StagedImplShell<C>>,
+    refused: Option<CranelispError>,
+}
+
+impl<C: cranelisp_types::CodeStore> Default for ImplShellFrame<C> {
+    fn default() -> Self {
+        ImplShellFrame {
+            held: Vec::new(),
+            refused: None,
+        }
+    }
+}
+
+impl<C: cranelisp_types::CodeStore> ImplShellFrame<C> {
+    /// Keep `refusal` unless an earlier one is kept: the first is reported.
+    fn refuse(&mut self, refusal: CranelispError) {
+        self.refused.get_or_insert(refusal);
+    }
+
+    /// Roll `shell` back in `home`'s table, keeping a refusal.
+    fn roll_back<L: cranelisp_types::LinkerStore>(
+        &mut self,
+        env: &TypeCheckEnv<'_, C, L>,
+        home: &ModuleFullPath,
+        shell: cranelisp_types::StagedImplShell<C>,
+    ) {
+        if let Err(refusal) = env
+            .symbol_table_mut_in(home)
+            .rollback_trait_impl_shell(shell)
+        {
+            self.refuse(refusal);
+        }
+    }
+}
+
+impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
+    /// Close the cluster frame on the entry's exit (row SH-1).
+    ///
+    /// - `succeeded`: deposit every held token, in staging order, in the
+    ///   table the cluster checked into, for the caller to commit with the
+    ///   cluster's publication or roll back on a discard.
+    /// - otherwise: roll back every held shell, latest first, in its trait
+    ///   home's table, and deposit none. Every rollback is attempted.
+    ///
+    /// The first rollback refusal of the cluster, from an earlier cleanup of
+    /// a pending or failed implementation or from this one, is returned in
+    /// place of the cluster's own error: it is reported, never dropped.
+    pub(crate) fn close_impl_shell_frame(
+        &self,
+        state: &CheckState,
+        mut frame: ImplShellFrame<C>,
+        succeeded: bool,
+    ) -> Result<(), CranelispError> {
+        let held = std::mem::take(&mut frame.held);
+        if succeeded {
+            let mut table = self.current_symbol_table_mut(state);
+            for shell in held {
+                table.hold_staged_impl_shell(shell);
+            }
+        } else {
+            for shell in held.into_iter().rev() {
+                let home = shell.trait_home().clone();
+                frame.roll_back(self, &home, shell);
+            }
+        }
+        frame.refused.map_or(Ok(()), Err)
+    }
+
+    /// Close `frame` on the exit of `outcome`, as
+    /// [`Self::close_impl_shell_frame`] does, and return `outcome`, or the
+    /// frame's earliest rollback refusal in its place.
+    pub(crate) fn close_impl_shell_frame_with<T>(
+        &self,
+        state: &CheckState,
+        frame: ImplShellFrame<C>,
+        outcome: Result<T, CranelispError>,
+    ) -> Result<T, CranelispError> {
+        self.close_impl_shell_frame(state, frame, outcome.is_ok())?;
+        outcome
     }
 }
 
@@ -676,6 +841,10 @@ struct PreparedTraitImpl {
 struct StagedTraitImpl<C: cranelisp_types::CodeStore> {
     prepared: PreparedTraitImpl,
     shell: cranelisp_types::StagedImplShell<C>,
+    /// Its position among the cluster's `impl` forms, in form order: the
+    /// occurrence's identity in the dependency order, independent of where
+    /// its source sits.
+    ordinal: usize,
 }
 
 /// The cluster's staged implementations, in form order, between Pass 1 and
@@ -687,6 +856,69 @@ pub(crate) struct PendingTraitImpls<C: cranelisp_types::CodeStore> {
 impl<C: cranelisp_types::CodeStore> Default for PendingTraitImpls<C> {
     fn default() -> Self {
         PendingTraitImpls { staged: Vec::new() }
+    }
+}
+
+impl<C: cranelisp_types::CodeStore> PendingTraitImpls<C> {
+    /// One order node per staged implementation (`typecheck.md` §5.4,
+    /// "Implementations are nodes of the order"), identified by its ordinal
+    /// among the cluster's `impl` forms: its trait's methods by canonical
+    /// identity, and the default bodies it inherits with the trait's home,
+    /// the scope they are spelled in.
+    pub(crate) fn order_nodes(&self) -> Vec<crate::program::ImplOrderNode> {
+        self.staged
+            .iter()
+            .map(|staged| {
+                let prepared = &staged.prepared;
+                let home = prepared.fq_trait_name.module.clone();
+                crate::program::ImplOrderNode {
+                    ordinal: staged.ordinal,
+                    trait_methods: prepared
+                        .decl
+                        .methods
+                        .iter()
+                        .map(|method| FQSymbol {
+                            module: home.clone(),
+                            symbol: cranelisp_types::member_key(
+                                prepared.decl.name.as_ref(),
+                                method.name.as_ref(),
+                            ),
+                        })
+                        .collect(),
+                    inherited: prepared
+                        .default_defns
+                        .iter()
+                        .flat_map(|defn| &defn.variants)
+                        .map(|variant| {
+                            (
+                                variant
+                                    .params
+                                    .iter()
+                                    .map(|(name, _)| name.clone())
+                                    .collect(),
+                                variant.body.clone(),
+                            )
+                        })
+                        .collect(),
+                    home,
+                }
+            })
+            .collect()
+    }
+
+    /// Take the staged implementations whose ordinals are in `ordinals`,
+    /// leaving the rest pending, both in form order.
+    pub(crate) fn take(&mut self, ordinals: &[usize]) -> PendingTraitImpls<C> {
+        let (taken, kept) = std::mem::take(&mut self.staged)
+            .into_iter()
+            .partition(|staged| ordinals.contains(&staged.ordinal));
+        self.staged = kept;
+        PendingTraitImpls { staged: taken }
+    }
+
+    /// Whether every staged implementation has been taken.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.staged.is_empty()
     }
 }
 
@@ -884,12 +1116,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             })
             .collect::<Result<Vec<_>, _>>()?;
         let concrete_self = self
-            .concrete_type_for_impl_target(
-                state,
-                &impl_target_head_spelling(&impl_.target, &module),
-                resolved_type_args,
-                impl_.span,
-            )
+            .concrete_type_for_impl_target(state, fq_impl_type, resolved_type_args, impl_.span)
             .map_err(|failure| failure.into_form_error(state))?;
 
         // FIXME 0590: route method sigs through the ONE resolver via the trait-sig
@@ -897,6 +1124,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // substitute `concrete_self` (here a concrete ADT, possibly poly-applied).
         // Free lowercase names mint into the same `var_map` for co-reference; a
         // qualified type ref resolves canonically (FIXME 0436 / spec §8.5).
+
+        // The signature is the trait's: its names are spelled, and resolve, in
+        // the trait's home, not the implementing module (defect 1097 removed
+        // the spelling fast path that hid an unimported scalar here).
+        let sig_module = fq_trait_name.module.clone();
 
         // Build concrete param types
         let param_types: Vec<Type> = method_sig
@@ -906,7 +1138,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 self.resolve_trait_sig_type_expr(
                     p,
                     &mut var_map,
-                    &module,
+                    &sig_module,
                     &concrete_self,
                     &decl.type_params,
                     method_defn.span,
@@ -919,7 +1151,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             self.resolve_trait_sig_type_expr(
                 ret,
                 &mut var_map,
-                &module,
+                &sig_module,
                 &concrete_self,
                 &decl.type_params,
                 method_defn.span,
@@ -941,24 +1173,23 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // defn lands in the writer's table as before. `None` leaves the module
         // unchanged (an explicit impl-provided method is correct in the writer's
         // scope).
-        let saved_current_module =
-            home.map(|h| std::mem::replace(&mut state.current_module, h.clone()));
+        let saved_scope = self.enter_resolution_scope(state, home);
         let body_module = state.current_module.clone();
-        // An impl/default body settles at this seam rather than joining the
-        // top-level body ledger. Isolate its pending overload calls so this
-        // local drain cannot consume work owned by the later module drain.
-        let saved_pending_overloads = std::mem::take(&mut state.pending_overload_resolutions);
-
+        // An impl/default body settles in the cluster's deferring scope: its
+        // overload work joins the cluster's finalize drain, after every
+        // multi-signature family has settled (defect 1074).
         let mut method_clone = method_defn.clone();
-        let body_result =
-            self.check_defn_body_with_types(state, &mut method_clone, &param_types, &ret_ty);
-        state.pending_overload_resolutions = saved_pending_overloads;
+        let body_result = self.check_defn_body_with_types(
+            state,
+            &mut method_clone,
+            &param_types,
+            &ret_ty,
+            crate::candidate_selection::BodySettlementScope::TopLevel,
+        );
 
         // Restore the writer's module before the writeback (unconditional, mirrors
         // `recheck_body_for_mono`'s save/restore discipline).
-        if let Some(prev) = saved_current_module {
-            state.current_module = prev;
-        }
+        self.leave_resolution_scope(state, saved_scope);
 
         let user_fn_refs = body_result.map_err(|error| {
             impl_conformance_error(error, &decl.name, &method_sig.name, fq_impl_type)
@@ -992,6 +1223,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             &body_module,
             fq_trait_name,
             fq_impl_type,
+            crate::checker::ImplMethodIdentity {
+                trait_name: decl.name.clone(),
+                method: method_sig.name.clone(),
+                impl_type: fq_impl_type.clone(),
+            },
         )
     }
 
@@ -1035,6 +1271,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         body_module: &ModuleFullPath,
         fq_trait_name: &FQTraitName,
         fq_impl_type: &FQTypeName,
+        conformance: crate::checker::ImplMethodIdentity,
     ) -> Result<Defn, CranelispError> {
         let mut body_spans = HashSet::new();
         crate::program::collect_expr_spans(method_clone.body(), &mut body_spans);
@@ -1076,22 +1313,54 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             &state.subst,
             &Type::Fn(param_types.to_vec(), Box::new(ret_ty.clone())),
         );
-        // A trait impl method can retain variables supplied by the impl's
-        // generic receiver (F2).  Tell the lifecycle the truth: quantify those
-        // variables instead of claiming a monomorphic scheme over a residual
-        // type.  The ordinary template/mono path can then specialise the
-        // checked source body at a concrete dispatch site.
-        let method_scheme = self.generalize(state, &fn_type);
+        // A method whose body has overload or auto-curry work queued for the
+        // cluster's drain is settled once, from the drained substitution,
+        // before monomorphisation (design/typecheck/traits.md §3 step 8;
+        // defect 1074; Principle 26). A pending item is closed when its types
+        // share no variable with the parameters, and the drain decides it;
+        // otherwise it is open and each instance's recheck decides it. The
+        // declared scheme generalises over every free variable except those
+        // the closed items reach, so a receiver variable (F2) stays
+        // quantified and a variable the drain will bind is shared by every
+        // use until it does. Such a method is held, never settled here.
+        let param_vars: HashSet<cranelisp_types::TypeId> = match &fn_type {
+            Type::Fn(params, _) => params.iter().flat_map(cranelisp_types::free_vars).collect(),
+            _ => HashSet::new(),
+        };
+        let mut withheld: HashSet<cranelisp_types::TypeId> = HashSet::new();
+        let mut has_drain_work = false;
+        let mut admit = |item_vars: HashSet<cranelisp_types::TypeId>| {
+            has_drain_work = true;
+            if item_vars.is_disjoint(&param_vars) {
+                withheld.extend(item_vars);
+            }
+        };
+        for (span, _, args, result, ..) in &state.pending_overload_resolutions {
+            if body_spans.contains(span) {
+                admit(
+                    args.iter()
+                        .chain(std::iter::once(result))
+                        .flat_map(|ty| cranelisp_types::free_vars(&apply(&state.subst, ty)))
+                        .collect(),
+                );
+            }
+        }
+        for (span, _, _, _, ty, ..) in state
+            .pending_auto_curry
+            .iter()
+            .chain(&state.deferred_auto_curry)
+        {
+            if body_spans.contains(span) {
+                admit(cranelisp_types::free_vars(&apply(&state.subst, ty)));
+            }
+        }
+        let method_scheme = self.generalize_withholding(state, &fn_type, &withheld);
         let ast_variant: Option<DefnVariant> = annotated.variants.first().cloned();
-        // S84 Phase-3 (FIXME 0392): a trait-impl method (mangled `Trait.method$Type`)
-        // is a codegen-bound `Concrete` entry — build its concrete-boundary
-        // `MonoExpr` view from the same annotated, subst-resolved body the `ast`
-        // carries (best-effort per `build_concrete_codegen_view`; a `Self`-typed
-        // impl-method body checked against a contrived synthetic-span fixture can
-        // legitimately leave a residual var the `ast`-path codegen never reads).
+        // A concrete method with no drain work builds its concrete-boundary
+        // view now, from the annotated, subst-resolved body (FIXME 0392).
         let codegen_view: Option<MonoDefnVariant> = match ast_variant
             .as_ref()
-            .filter(|_| method_scheme.ty.is_concrete())
+            .filter(|_| method_scheme.ty.is_concrete() && !has_drain_work)
         {
             Some(v) => crate::program::build_concrete_codegen_view(
                 &mangled_sym,
@@ -1134,7 +1403,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             Visibility::Public,
         )
         .map_err(crate::result::lifecycle_error)?;
-        if method_scheme.ty.is_concrete() {
+        if has_drain_work {
+            drop(st);
+            state.pending_impl_views.insert(
+                mangled_sym.clone(),
+                crate::checker::PendingImplView {
+                    scheme: method_scheme,
+                    ast,
+                    callees,
+                    conformance,
+                },
+            );
+        } else if method_scheme.ty.is_concrete() {
             let Some(view) = codegen_view else {
                 return Ok(annotated);
             };
@@ -1190,15 +1470,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // (intrinsics have no type parameters and don't carry HKT shape).
         // Still use the centralised resolver to get a typed error if the
         // target is unknown.
-        let target_fqtn = self
-            .resolve_type(
-                state,
-                &impl_target_head_spelling(&impl_.target, &state.current_module),
-                impl_.span,
-            )
-            .map_err(|failure| failure.into_form_error(state))?;
+        // The identity preparation selected, carried in (Principle 24).
+        let target_fqtn = fq_impl_type.clone();
         let concrete_self = Type::ADT(target_fqtn.clone(), type_arg_vars);
-        let module = state.current_module.clone();
+        // The signature is the trait's: it resolves in the trait's home.
+        let sig_module = fq_trait_name.module.clone();
 
         // Build param types using HKT-aware resolution that substitutes
         // constructor variable applications with concrete ADT applications
@@ -1210,7 +1486,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 self.resolve_hkt_impl_type_expr(
                     p,
                     &mut type_var_map,
-                    &module,
+                    &sig_module,
                     &decl.type_params,
                     &target_fqtn,
                     impl_.span,
@@ -1223,7 +1499,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             .resolve_hkt_impl_type_expr(
                 method_result_constraint(method_sig).expect("HKT methods are required"),
                 &mut type_var_map,
-                &module,
+                &sig_module,
                 &decl.type_params,
                 &target_fqtn,
                 impl_.span,
@@ -1234,16 +1510,24 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         if let Some(param_idx) = method_sig.hkt_param_index
             && let Some(param_ty) = param_types.get(param_idx)
         {
-            self.unify(state, param_ty, &concrete_self, method_defn.span)?;
+            self.unify(
+                state,
+                crate::checker::Expected(param_ty),
+                crate::checker::Actual(&concrete_self),
+                method_defn.span,
+            )?;
         }
 
-        // Clone the method defn and check the body with the mutable copy. Keep
-        // this local settlement's overload work separate from the module drain.
-        let saved_pending_overloads = std::mem::take(&mut state.pending_overload_resolutions);
+        // Clone the method defn and check the body with the mutable copy. Its
+        // overload work joins the cluster's drain (defect 1074).
         let mut method_clone = method_defn.clone();
-        let body_result =
-            self.check_defn_body_with_types(state, &mut method_clone, &param_types, &ret_ty);
-        state.pending_overload_resolutions = saved_pending_overloads;
+        let body_result = self.check_defn_body_with_types(
+            state,
+            &mut method_clone,
+            &param_types,
+            &ret_ty,
+            crate::candidate_selection::BodySettlementScope::TopLevel,
+        );
         let user_fn_refs = body_result.map_err(|error| {
             impl_conformance_error(error, &decl.name, &method_sig.name, fq_impl_type)
         })?;
@@ -1270,6 +1554,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             &body_module,
             fq_trait_name,
             fq_impl_type,
+            crate::checker::ImplMethodIdentity {
+                trait_name: decl.name.clone(),
+                method: method_sig.name.clone(),
+                impl_type: fq_impl_type.clone(),
+            },
         )
     }
 
@@ -1278,12 +1567,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     ///
     /// Takes `&mut Defn` so callers can annotate the AST after inference
     /// (via `annotate_defn_from_maps` + `apply_subst_to_defn`).
+    ///
+    /// `scope` is the caller's (`traits.md` §3 step 8, defect 1074): an
+    /// implementation body settles in the cluster's deferring scope, so its
+    /// overload work joins the cluster's finalize drain; a monomorphisation
+    /// recheck drains at once (`Isolated`).
     pub(crate) fn check_defn_body_with_types(
         &self,
         state: &mut CheckState,
         defn: &mut Defn,
         param_types: &[Type],
         ret_ty: &Type,
+        scope: crate::candidate_selection::BodySettlementScope,
     ) -> Result<HashMap<Span, FQSymbol>, CranelispError> {
         // Binder provenance: the defn form span every param shares (S114
         // `VarRef::Local` — the impl-method / mono-recheck body frame).
@@ -1306,12 +1601,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             let body_ty = self.infer_expr(state, defn.body())?;
             // The signature is the expectation; the inferred body is the
             // supplied value. Keep that direction in the diagnostic too.
-            self.unify(state, ret_ty, &body_ty, defn.span)?;
-            self.settle_body_work(
+            self.unify(
                 state,
-                defn.body(),
-                crate::candidate_selection::BodySettlementScope::Isolated,
+                crate::checker::Expected(ret_ty),
+                crate::checker::Actual(&body_ty),
+                defn.span,
             )?;
+            self.settle_body_work(state, defn.body(), scope)?;
             Ok(())
         })();
 
@@ -1323,7 +1619,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// Generate default method implementations for methods not provided in the impl.
     pub(crate) fn generate_default_methods(
         &self,
-        _state: &CheckState,
+        state: &mut CheckState,
         decl: &TraitDeclInfo,
         impl_: &TraitImpl,
         fq_trait_name: &FQTraitName,
@@ -1354,7 +1650,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             let span = impl_.span;
             let body = if let Some(expr_body) = method_default_body(method_sig) {
                 // User-defined default body: pre-parsed AST (S69 Submission 26).
-                expr_body.clone()
+                // Each inheriting implementation's copy has its own node
+                // identity (traits.md §4.2): every span is fresh, recorded
+                // against the template span it replaced.
+                let mut copy = expr_body.clone();
+                crate::traits::default_copy::respan_copy(&mut copy, &mut state.default_copy_spans);
+                copy
             } else {
                 // Hard-coded builtin defaults (Eq.!=, Ord.>, etc.)
                 build_default_body(

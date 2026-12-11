@@ -9,40 +9,171 @@ type ResolvedVariant = (Vec<Type>, Type, Symbol, usize);
 type MangledVariantInfo = (Vec<Type>, Type, Symbol);
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
-    /// Pass 1 over a cluster, then the impl-body sweep, then registration of
-    /// the method definitions the implementations produced
-    /// (`design/typecheck/typecheck.md` §5 item 1, §5.2 items 1–2).
+    /// Pass 1 over a cluster (`design/typecheck/typecheck.md` §5 item 1, §5.2
+    /// items 1–2), returning the staged implementations for Pass 2,
+    /// [`Self::check_cluster_bodies`].
     ///
-    /// An `impl` form is staged in form order and its bodies are checked only
-    /// after every form has registered, so a body may use any implementation
-    /// or definition of the cluster (spec §5.13.1). If Pass 1 fails, every
-    /// staged shell is restored.
+    /// Pass 1 runs in declaration tiers, each one sweep in form order, so a
+    /// written type may name any type or trait of the cluster (spec §5.13.1):
+    /// type headers; trait declarations; written types (type definitions and
+    /// definition signatures); implementations, whose shells are staged so
+    /// any body may dispatch to them. Their bodies are checked in Pass 2, as
+    /// nodes of the dependency order (§5.4). If Pass 1 fails, every staged
+    /// shell is restored.
     pub(crate) fn register_cluster(
         &self,
         state: &mut CheckState,
         forms: &[TopLevel],
         accumulator: &mut ModuleCheckAccumulator,
-    ) -> Result<(), CranelispError> {
+        frame: &mut crate::traits::ImplShellFrame<C>,
+    ) -> Result<crate::traits::PendingTraitImpls<C>, CranelispError> {
         let mut pending = crate::traits::PendingTraitImpls::default();
-        let mut impl_defns = Vec::new();
         let registered = (|| {
+            // Tier 1: every type's header.
             for form in forms {
-                if let TopLevel::TraitImpl(impl_) = form {
-                    self.stage_pending_trait_impl(state, impl_, &mut pending, &mut impl_defns)?;
-                    continue;
+                if let TopLevel::TypeDef {
+                    name,
+                    type_params,
+                    visibility,
+                    span,
+                    ..
+                } = form
+                {
+                    self.seed_type_header(state, name, type_params, *visibility, *span)?;
                 }
+            }
+            // Tier 2: trait declarations; tier 3: written types.
+            let tier_two = |form: &&TopLevel| matches!(form, TopLevel::TraitDecl(_));
+            let tier_three =
+                |form: &&TopLevel| !matches!(form, TopLevel::TraitDecl(_) | TopLevel::TraitImpl(_));
+            for form in forms
+                .iter()
+                .filter(tier_two)
+                .chain(forms.iter().filter(tier_three))
+            {
                 let result = self.check_form_register(state, form, accumulator)?;
                 self.merge_form_result_inner(state, accumulator, result);
             }
+            // Tier 4: implementations, against complete traits and types.
+            for form in forms {
+                if let TopLevel::TraitImpl(impl_) = form {
+                    self.stage_pending_trait_impl(state, impl_, &mut pending)?;
+                }
+            }
+            // Registration is complete: a default body's names are checked
+            // against everything the cluster defines (spec §7.1.5, S127-Q6).
+            self.check_default_body_names(state, forms)?;
             Ok(())
         })();
         if let Err(error) = registered {
-            self.abandon_pending_trait_impls(pending)?;
+            self.abandon_pending_trait_impls(pending, frame);
             return Err(error);
         }
+        Ok(pending)
+    }
 
+    /// The cluster's binding groups in body-check order
+    /// ([`super::body_check_groups`]), each spelling resolved to the trait
+    /// methods it names exactly as inference resolves it
+    /// ([`Self::free_value_terminals`]): in the cluster's module through
+    /// `state`, and in a trait's home, where an inherited default body is
+    /// spelled, through a fresh state for that module.
+    pub(crate) fn body_order(
+        &self,
+        state: &CheckState,
+        forms: &[TopLevel],
+        impl_nodes: &[super::ImplOrderNode],
+    ) -> Vec<Vec<usize>> {
+        let homes: std::cell::RefCell<HashMap<ModuleFullPath, CheckState>> = Default::default();
+        let methods_named = |spelling: &Symbol, scope: &ModuleFullPath| -> Vec<FQSymbol> {
+            let named = |scope_state: &CheckState| {
+                let spelling = self.normalize_self_qualified(scope_state, spelling.as_ref());
+                self.free_value_terminals(scope_state, spelling, Span::SYNTHETIC)
+                    .map(|terminals| terminals.trait_methods())
+                    .unwrap_or_default()
+            };
+            if *scope == state.current_module {
+                return named(state);
+            }
+            let mut homes = homes.borrow_mut();
+            named(
+                homes
+                    .entry(scope.clone())
+                    .or_insert_with(|| CheckState::new(scope.clone())),
+            )
+        };
+        super::body_check_groups(forms, &state.current_module, impl_nodes, &methods_named)
+    }
+
+    /// Pass 2 over a cluster (`design/typecheck/typecheck.md` §5.4): its
+    /// bodies in dependency groups, callees first. Implementations are nodes
+    /// of the order: a group checks its staged implementations first, in form
+    /// order, each from the Pass-1 constraint snapshot (`traits.md` §3 steps
+    /// 8–9), then its definitions in form order, and closes. The shell of
+    /// every implementation that checks is held by `frame`, uncommitted, for
+    /// the entry's exit (row SH-1); on any failure the implementations not yet
+    /// checked are abandoned into it. The implementations' method definitions
+    /// are registered once, already checked, after the last group.
+    pub(crate) fn check_cluster_bodies(
+        &self,
+        state: &mut CheckState,
+        forms: &[TopLevel],
+        mut pending: crate::traits::PendingTraitImpls<C>,
+        accumulator: &mut ModuleCheckAccumulator,
+        frame: &mut crate::traits::ImplShellFrame<C>,
+    ) -> Result<(), CranelispError> {
+        let impl_nodes = pending.order_nodes();
+        // FIXME 0354 Bug A: every group starts from the post-Pass-1 declared
+        // bounds, so a prior group's body-instantiation residue cannot bleed
+        // into this group's generalisation.
         let pass1_constraints = state.active_constraints.clone();
-        self.check_pending_trait_impls(state, pending, &pass1_constraints, &mut impl_defns)?;
+        let groups = self.body_order(state, forms, &impl_nodes);
+        // The nth `impl` form is the staged occurrence with ordinal n.
+        let impl_ordinal: HashMap<usize, usize> = (0..forms.len())
+            .filter(|&index| matches!(forms[index], TopLevel::TraitImpl(_)))
+            .enumerate()
+            .map(|(ordinal, index)| (index, ordinal))
+            .collect();
+        let mut impl_defns = Vec::new();
+        let checked = (|| -> Result<(), CranelispError> {
+            for group in groups {
+                state.active_constraints = pass1_constraints.clone();
+                let ordinals: Vec<usize> = group
+                    .iter()
+                    .filter_map(|&index| impl_ordinal.get(&index).copied())
+                    .collect();
+                if !ordinals.is_empty() {
+                    let group_impls = pending.take(&ordinals);
+                    self.check_pending_trait_impls(
+                        state,
+                        group_impls,
+                        &pass1_constraints,
+                        &mut impl_defns,
+                        frame,
+                    )?;
+                }
+                let members: Vec<usize> = group
+                    .into_iter()
+                    .filter(|&index| !matches!(forms[index], TopLevel::TraitImpl(_)))
+                    .collect();
+                Self::open_binding_group(state, members.len());
+                for index in members {
+                    let result = self.check_form_body(state, &forms[index], accumulator)?;
+                    self.merge_form_result_inner(state, accumulator, result);
+                }
+                let constrained = self.close_binding_group(state)?;
+                accumulator.constrained_fn_names.extend(constrained);
+            }
+            debug_assert!(
+                pending.is_empty(),
+                "every staged impl is a node of the order"
+            );
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            self.abandon_pending_trait_impls(pending, frame);
+            return Err(error);
+        }
 
         accumulator.default_method_defns.extend(impl_defns);
         let defns = std::mem::take(&mut accumulator.default_method_defns);
@@ -88,7 +219,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 Ok(FormCheckResult::empty())
             }
             TopLevel::TraitImpl(impl_) => {
-                let defaults = self.register_trait_impl(state, impl_)?;
+                // A cluster of one: its frame closes here, on either exit,
+                // and an earlier cleanup's refusal is reported, not dropped.
+                let mut frame = crate::traits::ImplShellFrame::default();
+                let registered = self.register_trait_impl(state, impl_, &mut frame);
+                let defaults = self.close_impl_shell_frame_with(state, frame, registered)?;
                 let mut result = FormCheckResult::empty();
                 result.default_method_defns = defaults;
                 Ok(result)
@@ -120,22 +255,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             .bodies
             .reject_duplicate(&target, &defn.name, defn.span)?;
         let signature = self.register_defn_signature(state, defn)?;
-        let already_checked_trait_method = self
-            .current_symbol_table(state)
-            .view()
-            .lookup(&defn.name)
-            .and_then(Binding::callable)
-            .is_some_and(|callable| {
-                matches!(callable.origin, CallableOrigin::TraitMethod { .. })
-                    && matches!(
-                        callable.arm.life,
-                        Life::Concrete { ast: Some(_), .. }
-                            | Life::Template {
-                                body: TemplateBody::Ast(_),
-                                ..
-                            }
-                    )
-            });
+        let already_checked_trait_method = self.impl_method_checked(state, &defn.name);
         if !already_checked_trait_method {
             accumulator.bodies.register(signature.into_registration(
                 target,
@@ -280,18 +400,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // The name-pattern gate avoids false positives on `__expr` (REPL
         // synthetic) or regular user defns whose ast was annotated by a prior
         // REPL evaluation.
-        if is_trait_impl_mangled_name(defn.name.as_ref()) {
+        if self.impl_method_checked(state, &defn.name) {
             let r = self.current_symbol_table(state);
             if let Some(callable) = r.view().lookup(&defn.name).and_then(Binding::callable)
-                && matches!(callable.origin, CallableOrigin::TraitMethod { .. })
-                && matches!(
-                    callable.arm.life,
-                    Life::Concrete { ast: Some(_), .. }
-                        | Life::Template {
-                            body: TemplateBody::Ast(_),
-                            ..
-                        }
-                )
                 && let Type::Fn(param_types, ret_ty) = &callable.arm.scheme.ty
             {
                 return Ok(DefnSignature {

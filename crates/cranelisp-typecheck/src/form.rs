@@ -85,9 +85,23 @@ use crate::result::{CheckError, CheckResult};
 /// non-recoverable type errors; the orchestrator drops staging on the
 /// function-frame return.
 ///
+/// **Implementation shells (row SH-1).** An implementation's shell is the
+/// one write outside staging: it is live in its trait's home table from
+/// Pass 1, so every body of the cluster can dispatch to it. Typecheck never
+/// commits a shell.
+/// - On `Ok`, the token of every shell the cluster staged is held,
+///   uncommitted and in staging order, by the table the cluster checked
+///   into (the staging table in cluster mode). The caller takes them with
+///   `SymbolTable::take_staged_impl_shells` wherever it consumes or drops
+///   that table: it commits each with the cluster's publication, and rolls
+///   each back, latest first, in its `trait_home`'s live table on a
+///   discard. A token dropped without either leaves its shell live.
+/// - On any `Err`, a gap included, every shell has been rolled back and the
+///   table holds no token.
+///
 /// Cluster atomicity: the live table is byte-identical to its pre-cluster
 /// state across any `Err` return. On `Ok`, the orchestrator drains staging
-/// into live atomically.
+/// into live atomically and commits the held shells with it.
 pub fn check_forms<C, L>(
     parsed: Vec<ParsedEntry>,
     ctx: &mut SymbolTableAccess<'_, C, L>,
@@ -274,72 +288,69 @@ where
     let working_program: Vec<TopLevel> =
         parsed.into_iter().filter_map(parsed_to_top_level).collect();
 
-    // Pass 1, the impl-body sweep, and registration of the implementations'
-    // method definitions. The accumulator captures body signature/scope
-    // records for Pass 2.
-    env.register_cluster(&mut state, &working_program, &mut accumulator)
-        .map_err(|e| lift_error(e, &state))?;
-
-    // Pass 2: check bodies for all forms. The accumulator carries Pass 1's
-    // exact registered-body records into Pass 2 — closing pre-S66's
-    // state-threading hole by construction (single call frame).
-    //
-    // FIXME 0354 Bug A: snapshot the post-Pass-1 active_constraints (the
-    // declared bound-param constraints `resolve_bound_param` recorded for every
-    // form's binders) and restore that snapshot before each form's body check.
-    // Without this, body-checking form A instantiates trait methods (e.g.
-    // `show` → a `Display`-only fresh var), and those STALE instantiation
-    // constraints survive into form B's generalize where they `apply`-resolve
-    // onto B's scheme var and corrupt its bound run (`[Eq, Display, Display]`).
-    // Restoring the Pass-1 snapshot keeps every binder's *declared* bounds while
-    // discarding the prior form's body-instantiation residue. (The reset was
-    // previously `#[cfg(test)]`-only; the production path leaked the residue.)
-    let pass1_constraints = state.active_constraints.clone();
-    for form in &working_program {
-        state.active_constraints = pass1_constraints.clone();
-        let result = env
-            .check_form_body(&mut state, form, &mut accumulator)
+    // The cluster frame (row SH-1; `design/typecheck/traits.md` §3 step 8):
+    // every impl shell the cluster stages is held here until the one exit
+    // below, which deposits the tokens in the table checked into on `Ok` and
+    // rolls the shells back on any `Err`, a gap included.
+    let mut frame = crate::traits::ImplShellFrame::default();
+    let outcome = (|| -> Result<CheckResult, CheckError> {
+        // Pass 1: register the cluster's declarations and stage every
+        // implementation's shell. The accumulator captures body
+        // signature/scope records for Pass 2.
+        let pending = env
+            .register_cluster(&mut state, &working_program, &mut accumulator, &mut frame)
             .map_err(|e| lift_error(e, &state))?;
-        env.merge_form_result(&current_module, &mut state, &mut accumulator, result);
-    }
 
-    // Check bodies of default method defns too.
-    let defaults_for_body: Vec<Defn> = accumulator.default_method_defns.clone();
-    for defn in &defaults_for_body {
-        state.active_constraints = pass1_constraints.clone();
-        let form = TopLevel::Defn(defn.clone());
-        let result = env
-            .check_form_body(&mut state, &form, &mut accumulator)
-            .map_err(|e| lift_error(e, &state))?;
-        env.merge_form_result(&current_module, &mut state, &mut accumulator, result);
-    }
-
-    // Finalize: run post-passes (Phase 2 generalize, Phase 3 re-resolve,
-    // Pass 2.5 multi-sig overloads, Pass 3 detect constrained, Pass 4 mono,
-    // Pass 5 auto-curry, cross-defn AST annotation refinement). This writes
-    // per-symbol Pass-2 side products onto staging `ModuleEntry::Def` fields
-    // per invariant 3a. The returned `CheckResult` carries diagnostics
-    // (warnings + display info); FIXME 0365 surfaces its `warnings` out of
-    // this function on the `Ok` path (the warning channel) so int can render
-    // them in the REPL. The `display` half is still not part of the contract
-    // and is dropped.
-    //
-    // `ModuleStrategy::Additive` matches the cluster-atomic flow: the
-    // staging table accumulates new entries beside whatever exists in live;
-    // Replace strategy is a session-level concern handled outside
-    // `check_forms`.
-    let result = env
-        .finalize_check_result(
-            &current_module,
+        // Pass 2: bodies in dependency order (spec §3.5.2, condition 54;
+        // `design/typecheck/typecheck.md` §5.4). A helper is checked and
+        // generalised before its users, wherever it is written; a recursive
+        // group is one binding group, generalised together after its last
+        // member; an implementation is a node of the order, checked first in
+        // its group (`program::body_check_groups`). The accumulator carries
+        // Pass 1's exact registered-body records into Pass 2.
+        env.check_cluster_bodies(
             &mut state,
-            &mut accumulator,
             &working_program,
-            ModuleStrategy::Additive,
+            pending,
+            &mut accumulator,
+            &mut frame,
         )
         .map_err(|e| lift_error(e, &state))?;
 
-    env.record_lookup_dependencies();
-    Ok(result)
+        // Finalize: run post-passes (Phase 2 generalize, Phase 3 re-resolve,
+        // Pass 2.5 multi-sig overloads, Pass 3 detect constrained, Pass 4 mono,
+        // Pass 5 auto-curry, cross-defn AST annotation refinement). This writes
+        // per-symbol Pass-2 side products onto staging `ModuleEntry::Def` fields
+        // per invariant 3a. The returned `CheckResult` carries diagnostics
+        // (warnings + display info); FIXME 0365 surfaces its `warnings` out of
+        // this function on the `Ok` path (the warning channel) so int can render
+        // them in the REPL. The `display` half is still not part of the contract
+        // and is dropped.
+        //
+        // `ModuleStrategy::Additive` matches the cluster-atomic flow: the
+        // staging table accumulates new entries beside whatever exists in live;
+        // Replace strategy is a session-level concern handled outside
+        // `check_forms`.
+        let result = env
+            .finalize_check_result(
+                &current_module,
+                &mut state,
+                &mut accumulator,
+                &working_program,
+                ModuleStrategy::Additive,
+            )
+            .map_err(|e| lift_error(e, &state))?;
+
+        env.record_lookup_dependencies();
+        Ok(result)
+    })();
+    let outcome = env
+        .close_impl_shell_frame(&state, frame, outcome.is_ok())
+        .map_err(|e| lift_error(e, &state))
+        .and(outcome);
+    // The one exit: a diagnostic inside an inherited default's copy, error or
+    // warning, is reported where the default is written (traits.md §4.2).
+    crate::traits::relocate_check_outcome(&state, outcome)
 }
 
 /// Re-instantiate concrete template demands when a REPL turn redefines a
@@ -650,6 +661,12 @@ fn map_cranelisp_error(e: cranelisp_types::CranelispError) -> CheckError {
         // `CheckError` has no codegen arm (Gap/TypeError only), so it lands on
         // `TypeError`, whose `Display` is the plain located message.
         cranelisp_types::CranelispError::CodegenError { message, location } => {
+            CheckError::TypeError { message, location }
+        }
+        // A `ModuleError` raised inside the cluster (the impl-coherence refusal
+        // of `stage_trait_impl_shell`, which `stage_trait_impl` locates at the
+        // `impl` form) keeps its message and location the same way.
+        cranelisp_types::CranelispError::ModuleError { message, location } => {
             CheckError::TypeError { message, location }
         }
         other => CheckError::TypeError {

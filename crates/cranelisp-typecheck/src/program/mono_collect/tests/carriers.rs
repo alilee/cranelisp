@@ -182,9 +182,9 @@ fn builtin_immediate_autocurry_keeps_exact_storage_home() {
     );
 }
 
-// Leg 1 (dispatch/operator): an operator call — a trait method the primitive
-// short-circuit collapses to `add-i64` — carries its dispatch-leg carrier at
-// the APPLY span (`primitives/add-i64`). `(+ 1 2)` is the named W1 failure
+// Leg 1 (dispatch/operator): an operator call — a trait method, dispatched to
+// its implementation (defect 1103) — carries its dispatch-leg carrier at the
+// APPLY span (`test/Num.+$primitives/Int`). `(+ 1 2)` is the named W1 failure
 // scenario; the W0 writer produced NO Apply-span carrier at all.
 #[test]
 fn resolved_target_operator_call_carries_primitive_fq_at_apply_span() {
@@ -228,10 +228,10 @@ fn resolved_target_operator_call_carries_primitive_fq_at_apply_span() {
     assert_eq!(
         apply_fq,
         Some(FQSymbol {
-            module: ModuleFullPath::from("primitives"),
-            symbol: Symbol::from("add-i64"),
+            module: ModuleFullPath::from("test"),
+            symbol: Symbol::from("Num.+$primitives/Int"),
         }),
-        "operator (+ 1 2) Apply must carry resolved_target primitives/add-i64 \
+        "operator (+ 1 2) Apply must carry its implementation's identity \
          (leg 1); collected: {targets:?}"
     );
 }
@@ -744,14 +744,15 @@ fn resolved_target_renamed_import_carrier_is_source_storage_key() {
     );
 }
 
-// A trait short-circuit carries its builtin identity as one correlated product.
-// A same-named USER fn in caller scope therefore cannot capture the storage key:
-// there is no bare-name re-resolution after the short-circuit selection.
+// A trait-method dispatch carries its implementation's identity as one
+// correlated product. A same-named USER fn in caller scope (here one spelled
+// like the primitive the implementation's body calls) cannot capture the
+// storage key: there is no bare-name re-resolution after selection.
 // spec: design/arch/backend-keyed-consumer.md §1.1.1 (BuiltinFn leg)
 #[test]
 fn resolved_target_builtin_fq_ignores_shadowing_user_fn() {
     let mut tc = tc_with_prims();
-    // `+` dispatches to the Int impl (short-circuit → jit name add-i64).
+    // `+` dispatches to the Int impl (defect 1103: never a primitive).
     register_num_trait_inline(&mut tc);
     // Model the prelude-suppressed shadow: a local UserFn named `add-i64`
     // installed over the primitives import. The already-selected builtin
@@ -801,11 +802,11 @@ fn resolved_target_builtin_fq_ignores_shadowing_user_fn() {
     assert_eq!(
         apply_fq,
         Some(FQSymbol {
-            module: ModuleFullPath::from("primitives"),
-            symbol: Symbol::from("add-i64"),
+            module: ModuleFullPath::from("test"),
+            symbol: Symbol::from("Num.+$primitives/Int"),
         }),
-        "the selected builtin product must retain primitives/add-i64, not capture \
-         the caller's test/add-i64; collected: {targets:?}"
+        "the selected implementation's identity is kept, not the caller's \
+         test/add-i64; collected: {targets:?}"
     );
 }
 

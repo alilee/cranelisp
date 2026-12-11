@@ -1180,7 +1180,7 @@ fn impl_target_unknown_trait_constraint_rejected_tb24b() {
 
 // spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1, §8.6.6; S126 ruling "own-module
 // qualified names are canonical" — `normalize_self_qualified` gives each
-// own-module spelling one of four outcomes (typecheck §3.7). Only the
+// own-module spelling one of three outcomes (typecheck §3.7). Only the
 // enclosing definition's recursion binding is read from the environment; a
 // binder shadowing the member leaves the spelling Qualified. Cross-module
 // qualifiers and Principle-16 literal `/`-names stay Written.
@@ -1242,20 +1242,14 @@ fn normalize_self_qualified_collapses_only_bare_equivalent_spellings() {
         assert_eq!(outcome("test/fam"), ValueSpelling::SameUnitFamily("fam"));
         // A rehydrated imported family is not this unit's → Qualified.
         assert_eq!(outcome("test/ifam"), ValueSpelling::Qualified("test/ifam"));
-        // A dotted member → OwnDotted, restricted to current-module parents,
-        // so it differs from the bare spelling's dotted member.
-        let own_dotted = outcome("test/Box.v");
-        assert!(
-            matches!(
-                own_dotted,
-                ValueSpelling::OwnDotted {
-                    written: "test/Box.v",
-                    ..
-                }
-            ),
-            "got {own_dotted:?}"
+        // A dotted member takes the qualified chain, whose own-module arm
+        // splits it in `cranelisp-types` (row AC-1 rule 5); typecheck keeps no
+        // dotted reading of a qualified spelling.
+        assert_eq!(
+            outcome("test/Box.v"),
+            ValueSpelling::Qualified("test/Box.v")
         );
-        assert_ne!(own_dotted.dotted(), outcome("Box.v").dotted());
+        assert_eq!(outcome("test/Box.v").dotted(), None);
         assert!(outcome("Box.v").dotted().is_some());
         // Bare, cross-module, submodule-child and Principle-16 literal
         // spellings → Written, unchanged.
@@ -1295,4 +1289,55 @@ fn qualified_candidate_module_is_the_written_module() {
             "{name}"
         );
     }
+}
+
+// spec: spec/05-definitions.md §5.13.1; design/typecheck/typecheck.md §5
+// item 1, declaration tiers (S127, ACT-0985 item 2) — a written type may name
+// any type or trait of its cluster, wherever it is declared. Each cluster is
+// written with the declaration after its user; each checks, as its
+// declaration-first control does.
+#[test]
+fn written_types_name_types_and_traits_declared_later_in_the_cluster() {
+    const TOKEN: &str = "(deftype Token (Tok [:primitives/Int v]))";
+    const VAL: &str = "(deftrait Val (val [self] primitives/Int))";
+    const VAL_TOKEN: &str = "(impl Val Token (defn val [t] (match t [(Tok v) v])))";
+    let cases = [
+        (
+            "signature",
+            format!("(defn read-token [:Token t] (match t [(Tok v) v])) {TOKEN}"),
+        ),
+        ("impl target", format!("{VAL} {VAL_TOKEN} {TOKEN}")),
+        ("impl trait", format!("{TOKEN} {VAL_TOKEN} {VAL}")),
+        (
+            "mutual fields",
+            "(deftype A (ANil [:primitives/Int n]) (MkA [:B b])) (deftype B (MkB [:A a]))"
+                .to_string(),
+        ),
+        (
+            "trait method names a later type",
+            format!("(deftrait Reads (reads [self] Token)) {TOKEN}"),
+        ),
+    ];
+    for (shape, source) in cases {
+        let mut tc = tc_with_prims();
+        let sexps = cranelisp_frontend::parse(&source).expect("parse");
+        let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+        if let Err(error) = tc.check_program_self(&program) {
+            panic!("{shape}: a later declaration is visible to Pass 1: {error}");
+        }
+    }
+}
+
+// spec: spec/05-definitions.md §5.13.1 — negative leg: a name declared in no
+// tier of the cluster is still refused, located at its use.
+#[test]
+fn written_type_declared_nowhere_in_the_cluster_is_refused() {
+    let mut tc = tc_with_prims();
+    let source = "(defn read-token [:Token t] 0) (deftype Other (Oth [:primitives/Int v]))";
+    let sexps = cranelisp_frontend::parse(source).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let error = tc
+        .check_program_self(&program)
+        .expect_err("Token is declared nowhere");
+    assert!(error.to_string().contains("Token"), "{error}");
 }

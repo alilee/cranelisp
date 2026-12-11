@@ -37,9 +37,9 @@ pub(crate) fn overload_target(module: &str, name: &str, ordinal: usize) -> Calla
     }
 }
 
-/// Seed glob-import edges from `source` into the fixture's CURRENT module,
-/// mirroring `(import [source [*]])`. Import registration is no longer a
-/// typecheck concern (facade `typecheck.md`); tests seed edges directly.
+/// Seed what `(import [source [*]])` installs into the fixture's current
+/// module: a private exposure of each of `source`'s public names. An import is
+/// local to its module (spec §8.7.3), so nothing seeded here is an export.
 pub(crate) fn seed_glob_import(tc: &mut TestFixture, source: &ModuleFullPath) {
     let candidates: Vec<(Symbol, cranelisp_types::NameCandidate)> = {
         let src = tc.modules.get(source).expect("source module exists");
@@ -49,13 +49,13 @@ pub(crate) fn seed_glob_import(tc: &mut TestFixture, source: &ModuleFullPath) {
     };
     for (name, candidate) in candidates {
         tc.symbol_table_mut()
-            .expose_candidate(name, candidate.source, Visibility::Public)
+            .expose_candidate(name, candidate.source, Visibility::Private)
             .expect("test import must install");
     }
 }
 
-/// Seed specific-import edges for `names` from `source` into the fixture's
-/// CURRENT module, mirroring `(import [source [a b]])`. See `seed_glob_import`.
+/// Seed what `(import [source [a b]])` installs into the fixture's current
+/// module: a private exposure of each name. See `seed_glob_import`.
 pub(crate) fn seed_specific_import(tc: &mut TestFixture, source: &ModuleFullPath, names: &[&str]) {
     for name in names {
         let candidates = tc
@@ -65,7 +65,7 @@ pub(crate) fn seed_specific_import(tc: &mut TestFixture, source: &ModuleFullPath
             .name_candidates(&Symbol::from(*name));
         for candidate in candidates {
             tc.symbol_table_mut()
-                .expose_candidate(Symbol::from(*name), candidate.source, Visibility::Public)
+                .expose_candidate(Symbol::from(*name), candidate.source, Visibility::Private)
                 .expect("test import must install");
         }
     }
@@ -286,20 +286,19 @@ pub(crate) fn register_num_trait_inline(tc: &mut TestFixture) {
     tc.clear_transient_state();
 }
 
-// A `var_refs` map carrying a `VarRef::Global` entry for EVERY `Var` span in
-// `expr` — so the FIXME-0653 shadow guard (`callee_has_keyed_carrier`, which
-// under the S114 carrier flip discriminates `Global` from `Local`) treats
-// every callee as a genuine keyed TABLE reference. These name-scan-mechanism
-// tests exercise the collector's name matching, not the shadow discipline, so
-// a full-Global map keeps them testing exactly what they did before the guard.
+// A `var_refs` map carrying a `VarRef::Global` verdict for EVERY `Var` span
+// in `expr`, naming `test/{name}` — so the collectors, which take a callee's
+// identity from its verdict (`callee_identity`, defect 1075), treat every
+// callee as the table reference its spelling names. These tests exercise the
+// collectors' walk, not selection or the shadow discipline.
 pub(crate) fn all_var_carriers(expr: &Expr) -> HashMap<Span, cranelisp_types::VarRef> {
     fn walk(e: &Expr, m: &mut HashMap<Span, cranelisp_types::VarRef>) {
-        if let Expr::Var { span, .. } = e {
+        if let Expr::Var { name, span, .. } = e {
             m.insert(
                 *span,
                 cranelisp_types::VarRef::Global(FQSymbol {
                     module: ModuleFullPath::from("test"),
-                    symbol: Symbol::from("x"),
+                    symbol: name.clone(),
                 }),
             );
         }

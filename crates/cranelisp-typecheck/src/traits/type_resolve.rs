@@ -253,17 +253,16 @@ pub(super) fn type_expr_uses_con_var(
     }
 }
 
-/// Find the first parameter index that uses a constructor variable in Applied position.
+/// The first parameter index that uses a constructor variable in applied
+/// position, or `None` when no parameter does: absence is reported, never
+/// defaulted (`hkt.md` §4 step 4).
 pub(super) fn find_hkt_param_index(
     params: &[(Symbol, cranelisp_types::TypeExpr)],
     type_params: &[Symbol],
-) -> usize {
-    for (idx, (_, param)) in params.iter().enumerate() {
-        if type_expr_uses_con_var(param, type_params) {
-            return idx;
-        }
-    }
-    0 // fallback to first param
+) -> Option<usize> {
+    params
+        .iter()
+        .position(|(_, param)| type_expr_uses_con_var(param, type_params))
 }
 
 /// Determine the arity (number of type args) of a constructor variable in a trait declaration.

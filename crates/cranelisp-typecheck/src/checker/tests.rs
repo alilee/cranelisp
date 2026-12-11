@@ -1,5 +1,6 @@
 use super::*;
 use crate::builtins::FixtureBuilder;
+use crate::program::test_support::{seed_glob_import, seed_specific_import};
 use cranelisp_types::{
     Binding, CallableArmDraft, CallableOrigin, Decl, DefnVariant, FQTraitName, MacroClauseDraft,
     ModuleFullPath, MonoDefnVariant, MonoExpr, Scheme, Sexp, Span, Symbol, TraitMethodRecord, Type,
@@ -238,47 +239,6 @@ fn seed_module(tf: &mut TestFixture, path: &str, entries: Vec<(&str, Visibility)
     }
 }
 
-/// Seed glob-import edges from `source` into the CURRENT module, mirroring
-/// what the orchestrator's import installer lands for a `(import [source
-/// [*]])`. Import registration is no longer a typecheck concern (facade
-/// `typecheck.md` §"Import/export registration is not a typecheck
-/// concern"); typecheck tests that need imports installed seed the edges
-/// directly. Inserts an `Import` binding for every PUBLIC symbol in
-/// `source` (private names are not glob-importable, spec §8.7).
-fn seed_glob_import(tf: &mut TestFixture, source: &ModuleFullPath) {
-    let candidates: Vec<(Symbol, cranelisp_types::NameCandidate)> = {
-        let src = tf
-            .modules
-            .get(source)
-            .expect("source module exists for glob seed");
-        src.public_name_candidates()
-            .map(|(name, candidate)| (name.clone(), candidate))
-            .collect()
-    };
-    for (name, candidate) in candidates {
-        tf.symbol_table_mut()
-            .expose_candidate(name, candidate.source, Visibility::Public)
-            .unwrap();
-    }
-}
-
-/// Seed specific-import edges for `names` from `source` into the CURRENT
-/// module (mirrors `(import [source [a b]])`). See `seed_glob_import`.
-fn seed_specific_import(tf: &mut TestFixture, source: &ModuleFullPath, names: &[&str]) {
-    for name in names {
-        let candidates = tf
-            .modules
-            .get(source)
-            .expect("source module exists")
-            .name_candidates(&Symbol::from(*name));
-        for candidate in candidates {
-            tf.symbol_table_mut()
-                .expose_candidate(Symbol::from(*name), candidate.source, Visibility::Public)
-                .unwrap();
-        }
-    }
-}
-
 fn callable_scheme() -> Scheme {
     crate::scheme::mono(Type::Fn(Vec::new(), Box::new(Type::Int)))
 }
@@ -353,7 +313,7 @@ fn expansion_only_bindings_are_absent_from_every_language_value_route() {
     .into_iter()
     .enumerate()
     {
-        let (scheme, _) = tf.env().lookup(&tf.state, written);
+        let (scheme, _) = tf.env().lookup(&tf.state, written).expect("lookup");
         assert!(
             scheme.is_none(),
             "expansion-only binding {written} entered the language value namespace"
@@ -427,7 +387,7 @@ fn language_value_projection_retains_non_macro_callable_kinds() {
 
     for binding in [&ordinary, &overload, &trait_method] {
         assert!(
-            crate::candidate_selection::language_value_scheme(binding).is_some(),
+            crate::candidate_selection::is_value_candidate(binding),
             "non-macro callable kind was removed from the value projection"
         );
     }
@@ -576,7 +536,10 @@ fn qualified_lookup_loaded_module_missing_member_has_no_phantom_child_gap() {
     seed_module(&mut tf, "primitives", vec![("known", Visibility::Public)]);
     tf.set_current_module(ModuleFullPath::from("user"));
 
-    let (scheme, gap) = tf.env().lookup(&tf.state, "primitives/nosuchfn");
+    let (scheme, gap) = tf
+        .env()
+        .lookup(&tf.state, "primitives/nosuchfn")
+        .expect("lookup");
     assert!(scheme.is_none(), "the missing member does not resolve");
     // 0571 (supersedes FIXME 0513's gap-less arm): a loaded-module member
     // miss now yields the gap UNCONDITIONALLY — but naming the REAL abs
@@ -601,7 +564,10 @@ fn qualified_lookup_loaded_module_missing_member_has_no_phantom_child_gap() {
     }
 
     // Control: the loaded member still resolves through the same arm.
-    let (scheme, gap) = tf.env().lookup(&tf.state, "primitives/known");
+    let (scheme, gap) = tf
+        .env()
+        .lookup(&tf.state, "primitives/known")
+        .expect("lookup");
     assert!(scheme.is_some(), "the present member resolves");
     assert!(gap.is_none(), "a winning candidate carries no gap");
 }
@@ -614,7 +580,7 @@ fn qualified_lookup_unknown_absolute_module_still_surfaces_gap() {
     let mut tf = tf();
     tf.set_current_module(ModuleFullPath::from("user"));
 
-    let (scheme, gap) = tf.env().lookup(&tf.state, "ghost/foo");
+    let (scheme, gap) = tf.env().lookup(&tf.state, "ghost/foo").expect("lookup");
     assert!(scheme.is_none());
     assert!(
         matches!(
@@ -623,6 +589,37 @@ fn qualified_lookup_unknown_absolute_module_still_surfaces_gap() {
         ),
         "an unknown absolute module surfaces its own SymbolTypechecked gap, got {gap:?}",
     );
+}
+
+// spec: 08-modules §8.6.6; design/typecheck/typecheck.md §7.3 (defect 1082)
+// — the member-absent gap names the module resolution probed: the written
+// qualifier after one alias substitution, never the alias itself.
+#[test]
+fn qualified_member_miss_through_an_alias_gaps_on_the_aliased_module() {
+    let mut tf = tf();
+    seed_module(&mut tf, "z", vec![("known", Visibility::Public)]);
+    tf.set_current_module(ModuleFullPath::from("user"));
+    tf.module_aliases.insert(
+        cranelisp_types::module_alias_key(&ModuleFullPath::from("user"), "zz"),
+        cranelisp_types::ModuleAliasEntry::new(
+            ModuleFullPath::from("z"),
+            Visibility::Public,
+            Span::SYNTHETIC,
+        ),
+    );
+
+    let (scheme, gap) = tf.env().lookup(&tf.state, "zz/nope").expect("lookup");
+    assert!(scheme.is_none(), "the missing member does not resolve");
+    match gap {
+        Some(cranelisp_types::ResolutionGap::SymbolTypechecked(fq)) => {
+            assert_eq!(
+                (fq.module.as_ref(), fq.symbol.as_ref()),
+                ("z", "nope"),
+                "the gap names the aliased module, not the written alias"
+            );
+        }
+        other => panic!("a member miss yields its gap, got {other:?}"),
+    }
 }
 
 // --- Builtin seeding in new modules ---
@@ -1201,15 +1198,18 @@ fn test_trait_method_dispatch_falls_back_to_prelude_outer_scope() {
         .try_resolve_trait_method_self(&Symbol::from("+"), &[Type::Int, Type::Int], Span::SYNTHETIC)
         .expect("dispatch must not error")
         .expect("`(+ Int Int)` must resolve to a ResolvedCall via prelude");
-    // (Num, +, Int) collapses to the inline primitive `add-i64`
-    // (primitive_for_trait_method short-circuit) — the resolution
-    // reaching this arm at all proves the prelude trait + impl were
-    // both discovered through the fallback.
+    // The dispatch to the prelude's `Num` impl for Int proves the prelude
+    // trait and impl were both discovered through the fallback.
     match resolved {
-        cranelisp_types::ResolvedCall::BuiltinFn { name } => {
-            assert_eq!(name.as_ref(), "add-i64");
+        cranelisp_types::ResolvedCall::TraitMethod {
+            trait_name,
+            impl_type,
+            ..
+        } => {
+            assert_eq!(trait_name.module.as_ref(), "prelude");
+            assert_eq!(impl_type.name.as_ref(), "Int");
         }
-        other => panic!("expected BuiltinFn(add-i64) for (Num,+,Int); got {other:?}"),
+        other => panic!("expected the prelude's Num impl for Int; got {other:?}"),
     }
 }
 
@@ -1257,7 +1257,11 @@ fn test_short_name_lookup_is_current_module_only() {
     // does not silently chain into M.
     let n_state = CheckState::new(n.clone());
     assert!(
-        tf.env().lookup(&n_state, "Foo").0.is_none(),
+        tf.env()
+            .lookup(&n_state, "Foo")
+            .expect("lookup")
+            .0
+            .is_none(),
         "Scheme-flavoured lookup of `Foo` from N MUST also fail without an Import"
     );
 
@@ -1370,7 +1374,7 @@ fn prelude_fallback_resolves_bare_value_when_bit_on() {
     set_fallback_on(&tf, "app");
 
     let state = CheckState::new(m.clone());
-    let (scheme, _gap) = tf.env().lookup(&state, "map");
+    let (scheme, _gap) = tf.env().lookup(&state, "map").expect("lookup");
     assert!(
         scheme.is_some(),
         "bare `map` must resolve via the prelude fallback when the bit is ON"
@@ -1389,7 +1393,7 @@ fn prelude_fallback_absent_when_bit_off() {
     // No `set_fallback_on` — bit is absent (== OFF).
 
     let state = CheckState::new(m.clone());
-    let (scheme, _gap) = tf.env().lookup(&state, "map");
+    let (scheme, _gap) = tf.env().lookup(&state, "map").expect("lookup");
     assert!(
         scheme.is_none(),
         "bare `map` must NOT resolve when the prelude-fallback bit is OFF/absent"
@@ -1508,7 +1512,7 @@ fn prelude_fallback_chain_follows_reexport_to_primitive() {
     // Value path: the scheme is extracted by chain-following prelude's
     // Import edge to the canonical `prims/add-i64` Def.
     let state = CheckState::new(m.clone());
-    let (scheme, _gap) = tf.env().lookup(&state, "add-i64");
+    let (scheme, _gap) = tf.env().lookup(&state, "add-i64").expect("lookup");
     assert!(
         scheme.is_some(),
         "bare `add-i64` must resolve through the prelude re-export chain via the fallback"
@@ -1568,7 +1572,10 @@ fn prelude_module_does_not_fall_back_onto_itself() {
         .insert(ModuleFullPath::from("prelude"), true);
 
     let state = CheckState::new(ModuleFullPath::from("prelude"));
-    let (scheme, _gap) = tf.env().lookup(&state, "definitely_absent");
+    let (scheme, _gap) = tf
+        .env()
+        .lookup(&state, "definitely_absent")
+        .expect("lookup");
     assert!(scheme.is_none(), "prelude must not fall back onto itself");
 }
 
@@ -1660,7 +1667,7 @@ fn prelude_private_def_not_bare_reachable_value_path() {
     set_fallback_on(&tf, "app_priv");
 
     let state = CheckState::new(m.clone());
-    let (scheme, _gap) = tf.env().lookup(&state, "secret");
+    let (scheme, _gap) = tf.env().lookup(&state, "secret").expect("lookup");
     assert!(
         scheme.is_none(),
         "a PRIVATE prelude def must NOT resolve as a bare name (I-1 visibility leak)"
@@ -1728,7 +1735,11 @@ fn prelude_public_reexport_still_reachable_after_visibility_fix() {
 
     let state = CheckState::new(m.clone());
     assert!(
-        tf.env().lookup(&state, "add-i64").0.is_some(),
+        tf.env()
+            .lookup(&state, "add-i64")
+            .expect("lookup")
+            .0
+            .is_some(),
         "a PUBLIC prelude re-export must stay reachable (no I-1 over-filter)"
     );
     let entry = tf
@@ -2289,7 +2300,11 @@ fn dotted_trait_method_resolves_through_imported_trait_head() {
         "`DotTrait.dot-op` must resolve at the imported trait's home"
     );
     assert!(
-        tf.env().lookup(&tf.state, "DotTrait.dot-op").0.is_some(),
+        tf.env()
+            .lookup(&tf.state, "DotTrait.dot-op")
+            .expect("lookup")
+            .0
+            .is_some(),
         "value-position lookup must type the dotted trait method"
     );
     assert_eq!(
@@ -2310,7 +2325,11 @@ fn dotted_trait_method_needs_its_trait_in_bare_scope() {
     seed_specific_import(&mut tf, &home, &["dot-op"]);
 
     assert!(
-        tf.env().lookup(&tf.state, "dot-op").0.is_some(),
+        tf.env()
+            .lookup(&tf.state, "dot-op")
+            .expect("lookup")
+            .0
+            .is_some(),
         "control: the bare method is imported"
     );
     assert_eq!(
@@ -2318,7 +2337,13 @@ fn dotted_trait_method_needs_its_trait_in_bare_scope() {
         None,
         "`DotTrait` is not in bare scope, so `DotTrait.dot-op` must not resolve"
     );
-    assert!(tf.env().lookup(&tf.state, "DotTrait.dot-op").0.is_none());
+    assert!(
+        tf.env()
+            .lookup(&tf.state, "DotTrait.dot-op")
+            .expect("lookup")
+            .0
+            .is_none()
+    );
 }
 
 // spec: spec/07-traits.md §7.4.2a — in the trait's own module and through the
@@ -2402,7 +2427,11 @@ fn dotted_member_under_ambiguous_trait_parent_is_rejected_listing_parents() {
     }
 
     assert!(
-        tf.env().lookup(&tf.state, "DotTrait.dot-op").0.is_none(),
+        tf.env()
+            .lookup(&tf.state, "DotTrait.dot-op")
+            .expect("lookup")
+            .0
+            .is_none(),
         "`lookup` answered `DotTrait.dot-op` under an ambiguous parent (the \
          literal key resolves to {:?})",
         tf.env()
@@ -2470,7 +2499,11 @@ fn dotted_member_under_ambiguous_type_parent_is_rejected_listing_parents() {
     );
 
     assert!(
-        tf.env().lookup(&tf.state, "DotBox.DotC").0.is_none(),
+        tf.env()
+            .lookup(&tf.state, "DotBox.DotC")
+            .expect("lookup")
+            .0
+            .is_none(),
         "`lookup` answered `DotBox.DotC` under an ambiguous parent (the literal \
          key resolves to {:?})",
         tf.env()
@@ -2503,7 +2536,11 @@ fn dotted_member_under_unique_type_parent_resolves_at_that_parent() {
     tf.infer_expr_for_test(&mut reference)
         .expect("the prelude's `DotBox` is the only parent, so `DotBox.DotC` resolves");
     assert!(
-        tf.env().lookup(&tf.state, "DotBox.DotD").0.is_some(),
+        tf.env()
+            .lookup(&tf.state, "DotBox.DotD")
+            .expect("lookup")
+            .0
+            .is_some(),
         "`lookup` resolves a sibling member of the unique parent"
     );
 }

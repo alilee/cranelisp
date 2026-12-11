@@ -23,6 +23,8 @@
 //! - [`monomorphise`] — the monomorphisation engine + the mangling primitives.
 //! - [`type_resolve`] — the `TypeExpr -> Type` resolution free functions.
 
+mod default_copy;
+mod default_names;
 mod dispatch;
 mod impl_check;
 mod monomorphise;
@@ -33,15 +35,14 @@ mod type_resolve;
 // `crate::traits::X` (unchanged from the pre-split `traits.rs` paths); the
 // sibling test modules reach the production items through `use super::*`.
 // NONE are `pub` — `mod traits` is private, so `public-api.txt` is unaffected.
+pub(crate) use default_copy::relocate_check_outcome;
+#[cfg(test)]
+pub(crate) use default_copy::{relocate_to_template, relocate_warnings};
 pub(crate) use dispatch::TraitSatisfaction;
-pub(crate) use impl_check::PendingTraitImpls;
+pub(crate) use impl_check::{ImplShellFrame, PendingTraitImpls, held_method_conformance_error};
 pub(crate) use monomorphise::*;
 pub(crate) use registry::*;
 pub(crate) use type_resolve::*;
-// `dispatch`'s `pub(crate)` free fn (`primitive_for_trait_method`) is
-// consumed internally by `dispatch.rs` directly; its tests moved to the
-// `dispatch::tests` sibling (S102 FIXME 0497 de-pool), reaching it via their
-// own `use super::*` — so the traits-root test-only re-export is retired.
 
 /// Mangle a trait-method dispatch/definition symbol with FULL nominal type
 /// identity in the `$Type` suffix (home-qualified head). Grammar:

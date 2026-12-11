@@ -12,8 +12,10 @@
 //! crate carries no shared session state and no cadence — it is a pure
 //! transform invoked synchronously by the integration layer, sitting
 //! between frontend (which builds the input) and backend (which consumes
-//! the output). It depends on `cranelisp-types` only — never on
-//! `cranelisp-frontend` or `cranelisp-backend`.
+//! the output). It depends on `cranelisp-types` and `cranelisp-frontend`,
+//! whose builders construct a trait method's default body and result type
+//! from its trailing element (`traits/registry.rs`); never on
+//! `cranelisp-backend`.
 //!
 //! See `design/arch/bounded-contexts.md` §2 (Typecheck) for the canonical
 //! cross-surface statement: the bounded-context narrative, the numbered
@@ -81,7 +83,11 @@
 //!   side products landed on the staged bindings (BC §2 invariant 3a). The
 //!   returned [`CheckResult`] carries only cluster-scope results (below).
 //!   The orchestrator commits the whole staging table atomically into live
-//!   on cluster completion.
+//!   on cluster completion. An implementation's shell, the one write outside
+//!   staging, is live in its trait's home and uncommitted; its token is held
+//!   by the staging table, and the orchestrator commits it with the
+//!   publication or rolls it back on a discard (row SH-1; see
+//!   [`check_forms`]).
 //! - `Err(CheckError::Gap(ResolutionGap::SymbolTypechecked(fq)))` — an FQ
 //!   value reference can't resolve (its module isn't yet typechecked). The
 //!   orchestrator catches, loads + typechecks `fq.module`, then **retries
@@ -96,9 +102,10 @@
 //!   non-recoverable type error. The orchestrator drops staging on the
 //!   floor; the live table is byte-identical to its pre-cluster state.
 //!
-//! **Post-`Err` state contract.** On any `Err`, no live mutation has
-//! occurred — the orchestrator commits only on whole-cluster `Ok`, and
-//! staging dissolves with the call frame. That staging-drop **is** the
+//! **Post-`Err` state contract.** On any `Err`, no live mutation remains —
+//! the orchestrator commits only on whole-cluster `Ok`, staging dissolves
+//! with the call frame, and the call has rolled back every implementation
+//! shell it staged in a trait's home, holding no token. That staging-drop **is** the
 //! whole of typecheck-state rollback: there is no caller-driven snapshot
 //! (the `snapshot`/`restore` primitive + `ReplSnapshot` were deleted as
 //! dead code in S73). The type-var pool ([`CheckState`]'s `next_id`) is
@@ -213,6 +220,15 @@
 //! Principle 15 — callers import them directly from `cranelisp-types`). See
 //! BC §2 "Types originated here" for the placement rationale.
 //!
+//! # Overlap at registration
+//!
+//! A module whose spelling holds two value declarations with overlapping
+//! schemes is refused (spec §8.6.4). One comparison has two askers. The
+//! binary's import and export installer calls [`check_exposure_overlap`]
+//! before it writes a batch; the installation itself stays the binary's.
+//! Inside the crate, finalize compares each declaration a cluster registers
+//! once its scheme is settled.
+//!
 //! # Builtin / import-export registration is not a typecheck concern
 //!
 //! There is no builtin-registration entry point. Synthetic-module assembly
@@ -235,6 +251,7 @@ mod checker;
 mod cluster;
 mod form;
 mod infer;
+mod overlap;
 mod ownership;
 mod program;
 mod resolve;
@@ -256,8 +273,9 @@ mod unify;
 // The `builtins` module is now entirely `#[cfg(test)]` test-support — the
 // minimal synthetic seed the unit suite needs (FIXME 0239 test-oracle).
 pub use checker::{CheckState, PreludeFallback, TypeCheckEnv, advance_next_id_past_table};
-pub use cluster::{SymbolTableAccess, SymbolTableMut, SymbolTableRead};
+pub use cluster::SymbolTableAccess;
 pub use form::{check_forms, check_type_expr, instantiate_demands};
+pub use overlap::check_exposure_overlap;
 pub use result::{CheckError, CheckResult, DispatchGap, UnresolvedDispatchSite};
 pub use signature_match::{signature_matches_exact, signature_matches_partial};
 pub use trace::{

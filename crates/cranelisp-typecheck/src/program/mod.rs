@@ -8,9 +8,13 @@
 //!
 //! The caller (`check_forms`) drives two passes over a cluster:
 //! - Pass 1, `register_cluster()`: register type defs, traits and signatures,
-//!   stage every implementation, then run the impl-body sweep.
-//! - Pass 2, `check_form_body()` per form: check function bodies, detect
-//!   constraints.
+//!   and stage every implementation's shell, returning the pending set.
+//! - Pass 2, `check_cluster_bodies()`: check the bodies in dependency groups
+//!   (`body_check_groups`), where each `impl` form is a node
+//!   (`design/typecheck/typecheck.md` §5.4, "Implementations are nodes of the
+//!   order"). A group checks its implementations first, then its definitions
+//!   through `check_form_body()`, then closes; the implementations' method
+//!   definitions are registered once, after the last group.
 //!
 //! `merge_form_result()` accumulates per-form results into a `ModuleCheckAccumulator`.
 //! `finalize_check_result()` runs post-passes and drains the accumulator into `CheckResult`.
@@ -40,6 +44,8 @@ mod callees;
 mod finalize;
 pub(crate) use finalize::collect_expr_spans;
 mod mono_collect;
+mod order;
+pub(crate) use order::{ImplOrderNode, Reference, body_check_groups, free_references};
 mod register;
 mod support;
 #[cfg(test)]

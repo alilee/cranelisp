@@ -173,7 +173,6 @@ fn named_type_ignores_same_spelling_trait_method_candidate() {
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: false,
     };
     let got =
         resolve_type_expr(&named("Named"), &mut HashMap::new(), &ctx, Span::SYNTHETIC).unwrap();
@@ -208,7 +207,6 @@ fn named_type_reports_all_same_spelling_type_candidates() {
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: false,
     };
     let error =
         resolve_type_expr(&named("Named"), &mut HashMap::new(), &ctx, Span::SYNTHETIC).unwrap_err();
@@ -243,7 +241,6 @@ fn resolve_via(
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: false,
     };
     resolve_type_expr(texpr, var_map, &ctx, span)
 }
@@ -506,14 +503,19 @@ fn test_resolve_applied_product_ctor_as_type() {
 
 /// Build the builtin `Vec` entry as it is seeded in production
 /// (`src/bootstrap.rs`) and the test fixture (`builtins.rs`): a
-/// `primitives/Vec` `TypeDef` with EMPTY `type_params` (no declared arity),
-/// even though `Vec` is genuinely arity-1 (`(Vec a)`, spec §3.2.7).
+/// `primitives/Vec` `TypeDef` declaring its one parameter, `(Vec a)`
+/// (spec §3.2.7, ACT-1104).
 fn builtin_vec_entry() -> Entry {
+    vec_entry_with_params(vec![Symbol::from("a")])
+}
+
+/// A `primitives/Vec` `TypeDef` with the given declared parameters.
+fn vec_entry_with_params(type_params: Vec<Symbol>) -> Entry {
     Binding::new(
         Decl::Type(TypeRecord::Defined {
             info: TypeDefInfo {
                 name: prim_fqtn("Vec"),
-                type_params: vec![],
+                type_params,
                 constructors: vec![],
             },
             docstring: Some("builtin vector type".to_string()),
@@ -523,10 +525,9 @@ fn builtin_vec_entry() -> Entry {
 }
 
 // spec: 03-types §3.11.1 / §3.2.7 — the builtin `Vec` resolves as an applied
-// type constructor `:(Vec Int)` in annotation position even though it is
-// seeded with empty `type_params`. This is the FIXME-0385 carve-out: without
-// it `(id :(Vec Int) [])` (the §3.11.1 worked-example disambiguation) is
-// unfixable ("unknown type `Vec`").
+// type constructor `:(Vec Int)` in annotation position by its declared
+// arity, so `(id :(Vec Int) [])` (the §3.11.1 worked-example disambiguation)
+// resolves.
 #[test]
 fn test_resolve_applied_builtin_vec_one_arg() {
     let mut var_map = HashMap::new();
@@ -542,8 +543,8 @@ fn test_resolve_applied_builtin_vec_one_arg() {
     assert_eq!(ty, Type::ADT(prim_fqtn("Vec"), vec![Type::Int]));
 }
 
-// spec: 03-types §3.2.7 — the builtin `Vec` carve-out still requires exactly
-// one type argument. Zero or two args is rejected (`:Vec`/`(Vec Int Bool)`).
+// spec: 03-types §3.2.7 — the builtin `Vec` requires exactly its one
+// declared type argument. Zero or two args is rejected (`:Vec`/`(Vec Int Bool)`).
 #[test]
 fn test_resolve_applied_builtin_vec_wrong_arity() {
     let mut var_map = HashMap::new();
@@ -563,6 +564,25 @@ fn test_resolve_applied_builtin_vec_wrong_arity() {
     let zero = TypeExpr::Applied(TypeRef::new(None, TypeName::from("Vec")), vec![]);
     assert!(matches!(
         resolve_via(&zero, &mut var_map, &r, None, Span::SYNTHETIC).unwrap_err(),
+        ResolveError::TypeNotFound { .. }
+    ));
+}
+
+// spec: 03-types §3.2.7 (ACT-1104) — `primitives/Vec` takes no arity from its
+// spelling: a declaration with no parameters is a nullary type like any
+// other, so `:(Vec Int)` against it is refused.
+#[test]
+fn vec_arity_comes_from_its_declaration_not_its_name() {
+    let mut var_map = HashMap::new();
+    let mut map = intrinsics_map();
+    map.insert("Vec", vec_entry_with_params(Vec::new()));
+    let r = resolver(&map);
+    let texpr = TypeExpr::Applied(
+        TypeRef::new(None, TypeName::from("Vec")),
+        vec![named("Int")],
+    );
+    assert!(matches!(
+        resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).unwrap_err(),
         ResolveError::TypeNotFound { .. }
     ));
 }
@@ -837,7 +857,6 @@ fn ctx_self_type_substitutes() {
         self_type: Some(self_ty.clone()),
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: true,
     };
     let got = resolve_type_expr(&TypeExpr::SelfType, &mut var_map, &ctx, Span::SYNTHETIC).unwrap();
     assert_eq!(got, Type::Int);
@@ -856,7 +875,6 @@ fn ctx_self_type_none_errors() {
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: true,
     };
     let err =
         resolve_type_expr(&TypeExpr::SelfType, &mut var_map, &ctx, Span::SYNTHETIC).unwrap_err();
@@ -878,7 +896,6 @@ fn ctx_trait_type_param_aliases_self() {
         self_type: Some(Type::Var(9)),
         self_params: &params,
         con_vars: ConVars::None,
-        scalar_fastpath: true,
     };
     let got = resolve_type_expr(
         &TypeExpr::TypeVar(Symbol::from("a")),
@@ -912,7 +929,6 @@ fn ctx_sig_free_var_mints_and_corefers() {
         self_type: Some(Type::Var(1)),
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: true,
     };
     // (Fn [b b] c): first b mints 800, second b co-refers, c mints 801.
     let sig = TypeExpr::FnType(
@@ -947,7 +963,6 @@ fn ctx_hkt_decl_con_var_interception() {
         self_type: None,
         self_params: &[],
         con_vars: ConVars::Decl(&cm),
-        scalar_fastpath: true,
     };
     // bare f
     let bare = resolve_type_expr(
@@ -986,7 +1001,6 @@ fn ctx_hkt_impl_con_var_substitutes_target() {
             names: &names,
             target: &target,
         },
-        scalar_fastpath: true,
     };
     let applied = TypeExpr::Applied(
         TypeRef::new(None, TypeName::from("f")),
@@ -1013,7 +1027,6 @@ fn ctx_hkt_decl_unknown_named_errors_neg() {
         self_type: None,
         self_params: &[],
         con_vars: ConVars::Decl(&cm),
-        scalar_fastpath: true,
     };
     let err =
         resolve_type_expr(&named("Ghosttype"), &mut var_map, &ctx, Span::SYNTHETIC).unwrap_err();
@@ -1043,7 +1056,6 @@ fn ctx_hkt_impl_unknown_named_errors_neg() {
             names: &names,
             target: &target,
         },
-        scalar_fastpath: true,
     };
     let err =
         resolve_type_expr(&named("Ghosttype"), &mut var_map, &ctx, Span::SYNTHETIC).unwrap_err();
@@ -1074,17 +1086,16 @@ fn ctx_hkt_impl_known_named_resolves() {
             names: &names,
             target: &target,
         },
-        scalar_fastpath: true,
     };
     let got = resolve_type_expr(&named("Color"), &mut var_map, &ctx, Span::SYNTHETIC).unwrap();
     assert_eq!(got, Type::ADT(test_fqtn("Color"), vec![]));
 }
 
-// spec: 03-types §3.1 — the intrinsic scalar fast-path (FIXME 0590 §3):
-// a bare `Int` resolves to `Type::Int` in a sig context even when the
-// resolver map cannot reach it (preserving the former mirror behaviour).
+// spec: 03-types §3.1; spec/08-modules.md §8.9.1 (defect 1097) — no scalar is
+// recognised by its spelling: in a sig context a bare `Int` the scope cannot
+// reach is unknown, never `Type::Int`.
 #[test]
-fn ctx_intrinsic_scalar_fastpath_without_terminal() {
+fn ctx_bare_scalar_outside_the_scope_is_unknown_in_a_sig_context() {
     let mut var_map = HashMap::new();
     let map: HashMap<&'static str, Entry> = HashMap::new(); // deliberately empty
     let r = resolver(&map);
@@ -1094,16 +1105,62 @@ fn ctx_intrinsic_scalar_fastpath_without_terminal() {
         self_type: Some(Type::Var(1)),
         self_params: &[],
         con_vars: ConVars::None,
-        scalar_fastpath: true,
     };
-    for (n, ty) in [
-        ("Int", Type::Int),
-        ("Bool", Type::Bool),
-        ("String", Type::String),
-    ] {
-        assert_eq!(
-            resolve_type_expr(&named(n), &mut var_map, &ctx, Span::SYNTHETIC).unwrap(),
-            ty
+    for n in ["Int", "Bool", "Float", "String"] {
+        assert!(
+            resolve_type_expr(&named(n), &mut var_map, &ctx, Span::SYNTHETIC).is_err(),
+            "`{n}` resolved by its spelling"
         );
     }
+}
+
+/// A fixture whose module `test` reaches `primitives` only by qualification.
+fn tc_without_primitives_import() -> crate::checker::TestFixture {
+    let mut tc = crate::checker::TestFixture::with_content(
+        crate::builtins::FixtureBuilder::new()
+            .with_builtin_type_names()
+            .with_primitives()
+            .with_macros_sexp()
+            .with_io(),
+    );
+    tc.set_current_module(cranelisp_types::ModuleFullPath::from("test"));
+    tc
+}
+
+fn check_in_fresh_module(src: &str) -> Result<(), cranelisp_types::CranelispError> {
+    let mut tc = tc_without_primitives_import();
+    let sexps = cranelisp_frontend::parse(src).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    tc.check_program_self(&program).map(|_| ())
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1;
+// design/typecheck/type-expr-resolver-convergence.md §3 (defect 1097) — no
+// scalar is recognised by its spelling: a trait or higher-kinded signature
+// resolves a bare scalar through the scope, so an unimported one is refused
+// and a user type spelled `Float` is that type. Control: the qualified scalar.
+#[test]
+fn trait_signature_scalar_resolves_through_the_scope() {
+    for (site, src) in [
+        (
+            "parameter",
+            "(deftrait T (f [self :Int n] primitives/Bool))",
+        ),
+        (
+            "higher-kinded argument",
+            "(deftrait (F f) (cnt [:(f Int) x] primitives/Bool))",
+        ),
+    ] {
+        let err = check_in_fresh_module(src)
+            .expect_err(&format!("{site}: an unimported bare scalar is refused"));
+        assert!(err.message().contains("Int"), "{site}: {err:?}");
+    }
+    check_in_fresh_module("(deftrait T (f [self :primitives/Int n] primitives/Bool))")
+        .expect("the qualified scalar resolves");
+    check_in_fresh_module(
+        "(deftype Float (MkF [:primitives/Int v]))\n\
+         (deftrait Tr (mk [self] Float))\n\
+         (impl Tr primitives/Int (defn mk [x] (MkF x)))",
+    )
+    .expect("a user type spelled `Float` is that type in a trait signature");
 }

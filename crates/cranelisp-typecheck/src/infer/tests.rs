@@ -1,28 +1,12 @@
 use super::*;
 use crate::checker::TestFixture;
+use crate::program::test_support::seed_glob_import;
 use cranelisp_types::{
     Binding, CallableOrigin, ConstructorDef, FQSymbol, FQTypeName, Life, ModuleFullPath,
     Realization, Scheme, Sexp, Span, Symbol, TemplateBody, TemplateKind, TypeName, VarRef,
     Visibility,
 };
 use std::collections::HashMap;
-
-/// Seed glob-import edges from `source` into the fixture's CURRENT module,
-/// mirroring `(import [source [*]])`. Import registration is no longer a
-/// typecheck concern (facade `typecheck.md`); tests seed edges directly.
-fn seed_glob_import(tc: &mut TestFixture, source: &ModuleFullPath) {
-    let candidates: Vec<(Symbol, cranelisp_types::NameCandidate)> = {
-        let src = tc.modules.get(source).expect("source module exists");
-        src.public_name_candidates()
-            .map(|(name, candidate)| (name.clone(), candidate))
-            .collect()
-    };
-    for (name, candidate) in candidates {
-        tc.symbol_table_mut()
-            .expose_candidate(name, candidate.source, Visibility::Public)
-            .unwrap();
-    }
-}
 
 /// Test helper: create an FQTypeName in the "test" module (used for types registered via
 /// register_type_def_self in tc() which has current_module = "test").
@@ -2674,10 +2658,8 @@ fn test_trait_method_plus_int_succeeds() {
     let ty = tc.infer_expr_for_test(&mut expr).unwrap();
     assert_eq!(ty, Type::Int);
 
-    // Check resolution was recorded — FIXME 0185: primitive trait-method
-    // resolution short-circuits to ResolvedCall::BuiltinFn instead of
-    // TraitMethod, so backend can inline the primitive without paying the
-    // impl-body call frame. (Num, +, Int) → add-i64.
+    // Check resolution was recorded: `+` dispatches to the `Num` impl for
+    // Int; no primitive replaces it by spelling (defect 1103).
     let resolution = tc
         .state
         .method_resolutions
@@ -2685,12 +2667,16 @@ fn test_trait_method_plus_int_succeeds() {
         .get(&span(4500, 4507))
         .unwrap();
     match resolution {
-        ResolvedCall::BuiltinFn { name } => {
-            assert_eq!(name.as_ref(), "add-i64");
-        }
-        _ => panic!(
-            "expected BuiltinFn resolution (primitive trait-method short-circuit per FIXME 0185), got {resolution:?}"
+        ResolvedCall::TraitMethod {
+            method_name,
+            impl_type,
+            ..
+        } => assert_eq!(
+            (method_name.as_ref(), impl_type.name.as_ref()),
+            ("+", "Int"),
+            "Int `+` dispatches to its implementation (defect 1103)"
         ),
+        _ => panic!("expected the Int implementation, got {resolution:?}"),
     }
 }
 
@@ -2910,12 +2896,16 @@ fn value_position_eq_string_resolves_to_str_eq() {
         .get(&value_span)
         .expect("value-position `=` Var must be resolved (§7.6)");
     match resolution {
-        ResolvedCall::BuiltinFn { name } => assert_eq!(
-            name.as_ref(),
-            "str-eq",
-            "String `=` must dispatch to str-eq, not the Int impl"
+        ResolvedCall::TraitMethod {
+            method_name,
+            impl_type,
+            ..
+        } => assert_eq!(
+            (method_name.as_ref(), impl_type.name.as_ref()),
+            ("=", "String"),
+            "String `=` dispatches to its implementation (defect 1103)"
         ),
-        other => panic!("expected BuiltinFn str-eq, got {other:?}"),
+        other => panic!("expected the String implementation, got {other:?}"),
     }
 }
 
@@ -2957,12 +2947,16 @@ fn value_position_plus_float_resolves_to_add_f64() {
         .get(&value_span)
         .expect("value-position `+` Var must be resolved (§7.6)");
     match resolution {
-        ResolvedCall::BuiltinFn { name } => assert_eq!(
-            name.as_ref(),
-            "add-f64",
-            "Float `+` must dispatch to add-f64, not the Int impl"
+        ResolvedCall::TraitMethod {
+            method_name,
+            impl_type,
+            ..
+        } => assert_eq!(
+            (method_name.as_ref(), impl_type.name.as_ref()),
+            ("+", "Float"),
+            "Float `+` dispatches to its implementation (defect 1103)"
         ),
-        other => panic!("expected BuiltinFn add-f64, got {other:?}"),
+        other => panic!("expected the Float implementation, got {other:?}"),
     }
 }
 
@@ -2997,12 +2991,16 @@ fn value_position_show_int_resolves_to_int_to_string() {
         .get(&value_span)
         .expect("value-position `show` Var must be resolved (§7.6)");
     match resolution {
-        ResolvedCall::BuiltinFn { name } => assert_eq!(
-            name.as_ref(),
-            "int-to-string",
-            "Int `show` must dispatch to int-to-string"
+        ResolvedCall::TraitMethod {
+            method_name,
+            impl_type,
+            ..
+        } => assert_eq!(
+            (method_name.as_ref(), impl_type.name.as_ref()),
+            ("show", "Int"),
+            "Int `show` dispatches to its implementation (defect 1103)"
         ),
-        other => panic!("expected BuiltinFn int-to-string, got {other:?}"),
+        other => panic!("expected the Int implementation, got {other:?}"),
     }
 }
 
@@ -3045,8 +3043,16 @@ fn value_position_eq_int_resolves_to_eq_i64() {
         .get(&value_span)
         .expect("value-position `=` Var must be resolved (§7.6)");
     match resolution {
-        ResolvedCall::BuiltinFn { name } => assert_eq!(name.as_ref(), "eq-i64"),
-        other => panic!("expected BuiltinFn eq-i64, got {other:?}"),
+        ResolvedCall::TraitMethod {
+            method_name,
+            impl_type,
+            ..
+        } => assert_eq!(
+            (method_name.as_ref(), impl_type.name.as_ref()),
+            ("=", "Int"),
+            "Int `=` dispatches to its implementation (defect 1103)"
+        ),
+        other => panic!("expected the Int implementation, got {other:?}"),
     }
 }
 
@@ -3743,4 +3749,59 @@ fn exhaustiveness_under_type_contested_by_constructor_reads_the_type() {
             && message.ends_with("missing constructor(s) Qb"),
         "the rejection must name only the missing `Qb`, got: {message}"
     );
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3; design/typecheck/inference.md
+// §2.1 (defect 1080) — a mismatch names the site's requirement as expected and
+// the expression's type as got, at every site; the application site is the
+// control that was already right.
+#[test]
+fn mismatch_names_the_requirement_expected_and_the_value_got() {
+    use crate::program::test_support::tc_with_prims;
+    let cases = [
+        (
+            "return annotation",
+            "(defn f [] :primitives/Int 3.5)",
+            "Int",
+            "Float",
+        ),
+        ("if condition", "(defn f [] (if 1 2 3))", "Bool", "Int"),
+        (
+            "value annotation",
+            "(defn f [] (let [x :primitives/Float 1] x))",
+            "Float",
+            "Int",
+        ),
+        (
+            "argument",
+            "(defn g [:primitives/Int x] x) (defn f [] (g 3.5))",
+            "Int",
+            "Float",
+        ),
+        (
+            "constructor field",
+            "(deftype P (P [:primitives/Int a])) (defn f [] (P 2.5))",
+            "Int",
+            "Float",
+        ),
+        (
+            "match arms",
+            "(deftype T A B) (defn f [b] (match b [A 1 B 2.5]))",
+            "Int",
+            "Float",
+        ),
+    ];
+    for (site, src, expected, actual) in cases {
+        let mut tc = tc_with_prims();
+        let sexps = cranelisp_frontend::parse(src).expect("parse");
+        let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+        let err = tc
+            .check_program_self(&program)
+            .expect_err(&format!("{site}: must be refused"));
+        let want = format!("expected primitives/{expected}, got primitives/{actual}");
+        assert!(
+            err.message().contains(&want),
+            "{site}: want `{want}`, got: {err:?}"
+        );
+    }
 }

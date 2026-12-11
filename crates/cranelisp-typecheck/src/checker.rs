@@ -109,17 +109,6 @@ pub(crate) fn is_type_candidate<C: cranelisp_types::CodeStore>(entry: &Binding<C
 pub(crate) struct DottedMember<'a> {
     parent: &'a str,
     member: &'a str,
-    parents: ParentScope,
-}
-
-/// Which parent candidates the dotted core may count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ParentScope {
-    /// Every type or trait the head names in bare scope.
-    InScope,
-    /// Only those whose home is the current module: the member of an
-    /// own-module spelling `cur/T.m` (typecheck §3.7, OwnDotted).
-    CurrentModule,
 }
 
 impl<'a> DottedMember<'a> {
@@ -128,11 +117,39 @@ impl<'a> DottedMember<'a> {
             return None;
         }
         let (parent, member) = name.split_once('.')?;
-        (!parent.is_empty() && !member.is_empty() && !member.contains('.')).then_some(Self {
-            parent,
-            member,
-            parents: ParentScope::InScope,
-        })
+        (!parent.is_empty() && !member.is_empty() && !member.contains('.'))
+            .then_some(Self { parent, member })
+    }
+}
+
+/// What a free (not lexically bound) value spelling may denote in a module's
+/// scope: [`TypeCheckEnv::free_value_terminals`], the one resolution both
+/// inference and the body-check order read.
+pub(crate) enum FreeValueTerminals<C: cranelisp_types::CodeStore> {
+    /// A dotted `Parent.member` (spec §8.5.2): its one member, or none.
+    Dotted(Option<Box<(FQSymbol, Binding<C>)>>),
+    /// Every terminal the scope holds for the spelling, in any role.
+    Candidates(Vec<cranelisp_types::Resolved<C>>),
+}
+
+/// A qualified walk's outcome: the winner, if any, and the gap a missing
+/// module leaves ([`TypeCheckEnv::resolve_qualified_walk`]).
+type QualifiedWalk<T> = (Option<T>, Option<ResolutionGap>);
+
+impl<C: cranelisp_types::CodeStore> FreeValueTerminals<C> {
+    /// The canonical identities of the trait methods among the terminals.
+    pub(crate) fn trait_methods(&self) -> Vec<FQSymbol> {
+        match self {
+            Self::Dotted(Some(member)) if matches!(member.1.declaration, Decl::TraitMethod(_)) => {
+                vec![member.0.clone()]
+            }
+            Self::Dotted(_) => Vec::new(),
+            Self::Candidates(candidates) => candidates
+                .iter()
+                .filter(|candidate| matches!(candidate.entry.declaration, Decl::TraitMethod(_)))
+                .map(|candidate| candidate.canonical.clone())
+                .collect(),
+        }
     }
 }
 
@@ -150,12 +167,8 @@ pub(crate) enum ValueSpelling<'n> {
     /// `cur/f` naming an overload family checked in this unit: its bare
     /// family-queue key.
     SameUnitFamily(&'n str),
-    /// `cur/T.m`: the dotted core, counting only current-module parents.
-    OwnDotted {
-        written: &'n str,
-        member: DottedMember<'n>,
-    },
-    /// Every other own-module spelling, shadowed or not: the qualified chain.
+    /// Every other own-module spelling, shadowed or not, a dotted `cur/T.m`
+    /// included: the qualified chain.
     Qualified(&'n str),
 }
 
@@ -167,7 +180,6 @@ impl<'n> ValueSpelling<'n> {
             | Self::Recursion(name)
             | Self::SameUnitFamily(name)
             | Self::Qualified(name) => name,
-            Self::OwnDotted { written, .. } => written,
         }
     }
 
@@ -175,7 +187,7 @@ impl<'n> ValueSpelling<'n> {
     pub(crate) fn is_local(self, state: &CheckState) -> bool {
         match self {
             Self::Written(name) | Self::Recursion(name) => state.env.lookup(name).is_some(),
-            Self::SameUnitFamily(_) | Self::OwnDotted { .. } | Self::Qualified(_) => false,
+            Self::SameUnitFamily(_) | Self::Qualified(_) => false,
         }
     }
 
@@ -183,14 +195,13 @@ impl<'n> ValueSpelling<'n> {
     pub(crate) fn resolves_to_carrier_identity(self, state: &CheckState) -> bool {
         match self {
             Self::Written(name) | Self::Recursion(name) => state.resolves_to_carrier_identity(name),
-            Self::SameUnitFamily(_) | Self::OwnDotted { .. } | Self::Qualified(_) => true,
+            Self::SameUnitFamily(_) | Self::Qualified(_) => true,
         }
     }
 
     /// The dotted member this spelling names, if it is dotted.
     pub(crate) fn dotted(self) -> Option<DottedMember<'n>> {
         match self {
-            Self::OwnDotted { member, .. } => Some(member),
             Self::Written(name) => DottedMember::parse(name),
             Self::Recursion(_) | Self::SameUnitFamily(_) | Self::Qualified(_) => None,
         }
@@ -286,6 +297,25 @@ pub struct CheckState {
     pub(crate) warnings: Vec<Warning>,
     /// Active type variable constraints during body checking (Ring 2).
     pub(crate) active_constraints: ActiveConstraints,
+    /// Each checked body's own scheme constraints, recorded at its body
+    /// boundary and kept for the cluster's life. The per-body reset of
+    /// `active_constraints` (FIXME 0354 Bug A) discards another body's
+    /// instantiation residue; it must not discard a definition's own
+    /// inferred bound, which finalize's generalisation publishes (S127).
+    pub(crate) body_constraints: ActiveConstraints,
+    /// The open recursive binding group, when Pass 2 is inside one (spec
+    /// §3.5.2, §3.10): each checked member's name and function type, waiting
+    /// for the group's last member. `None` outside a group of two or more.
+    pub(crate) binding_group: Option<Vec<(Symbol, Type)>>,
+    /// A concrete implementation method whose body still has work queued
+    /// for the cluster's drain (defect 1074): declared, its checked body and
+    /// callees held here, by mangled name. Finalize builds its view and
+    /// publishes it from settled state (Principle 26).
+    pub(crate) pending_impl_views: HashMap<Symbol, PendingImplView>,
+    /// Each span of an inherited default's copy, against the template span
+    /// it replaced (`design/typecheck/traits.md` §4.2): a diagnostic at a
+    /// copy span is reported where the default is written.
+    pub(crate) default_copy_spans: HashMap<cranelisp_types::Span, cranelisp_types::Span>,
     /// Pending cross-module resolution gap, recorded by the `&mut`-holding
     /// resolution caller (`infer_var` / `infer_pattern_constructor`) when a
     /// qualified-name `lookup` fails AND reported a gap in-band (an
@@ -336,6 +366,13 @@ pub struct CheckState {
     /// an imported base is rehydrated into `overloads`/`resolved_overloads`
     /// (`form.rs`); read at the drain's carrier-write to home-qualify the target.
     pub(crate) overload_homes: HashMap<Symbol, ModuleFullPath>,
+    /// The instantiating module while a body is checked in another module's
+    /// resolution scope (`monomorphisation.md` §3.7 fact 1, defect 1071).
+    /// `current_module` names where names resolve; this names where every
+    /// write and instance goes. Set only by
+    /// [`TypeCheckEnv::enter_resolution_scope`]; `None` outside such a check,
+    /// when the two coincide. Read through [`CheckState::write_module`].
+    instantiating_module: Option<ModuleFullPath>,
     /// Pending overload dispatch resolutions from call sites.
     /// `(call_span, base_name, arg_types, ret_type_var, is_self_call)`.
     ///
@@ -401,7 +438,52 @@ pub struct CheckState {
     pub(crate) current_module: ModuleFullPath,
 }
 
+/// The type a site requires — a return or value annotation, `Bool` for a
+/// condition, the callee's parameter, a constructor's field — in a
+/// unification (`inference.md` §2.1, defect 1080).
+#[derive(Clone, Copy)]
+pub(crate) struct Expected<'a>(pub(crate) &'a Type);
+
+/// The type an expression produced, unified against an [`Expected`].
+#[derive(Clone, Copy)]
+pub(crate) struct Actual<'a>(pub(crate) &'a Type);
+
+/// An implementation method held for the cluster's drain, which settles it
+/// ([`CheckState::pending_impl_views`]; `design/typecheck/traits.md` §3 step 8).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingImplView {
+    pub(crate) scheme: Scheme,
+    pub(crate) ast: cranelisp_types::DefnVariant,
+    pub(crate) callees: Vec<FQSymbol>,
+    /// The implementation the body belongs to, so a drain refusal inside it
+    /// is reported as that method's nonconformance (spec §7.1.5).
+    pub(crate) conformance: ImplMethodIdentity,
+}
+
+/// The trait, method and implementing type a conformance refusal names.
+#[derive(Clone, Debug)]
+pub(crate) struct ImplMethodIdentity {
+    pub(crate) trait_name: cranelisp_types::TraitName,
+    pub(crate) method: Symbol,
+    pub(crate) impl_type: cranelisp_types::FQTypeName,
+}
+
+/// The scope a body check in another module replaced
+/// ([`TypeCheckEnv::enter_resolution_scope`]).
+pub(crate) struct SavedResolutionScope {
+    current_module: ModuleFullPath,
+    instantiating_module: Option<ModuleFullPath>,
+}
+
 impl CheckState {
+    /// Where writes and instances go: the instantiating module during a body
+    /// check in another module's resolution scope, else `current_module`.
+    pub(crate) fn write_module(&self) -> &ModuleFullPath {
+        self.instantiating_module
+            .as_ref()
+            .unwrap_or(&self.current_module)
+    }
+
     /// Create a new empty CheckState for the given module.
     pub fn new(module: ModuleFullPath) -> Self {
         CheckState {
@@ -412,6 +494,10 @@ impl CheckState {
             body_frame: BodyFrame::default(),
             warnings: Vec::new(),
             active_constraints: ActiveConstraints::default(),
+            body_constraints: ActiveConstraints::default(),
+            binding_group: None,
+            pending_impl_views: HashMap::new(),
+            default_copy_spans: HashMap::new(),
             pending_gap: None,
             in_call_position: false,
             pending_auto_curry: Vec::new(),
@@ -419,6 +505,7 @@ impl CheckState {
             overloads: HashMap::new(),
             resolved_overloads: HashMap::new(),
             overload_homes: HashMap::new(),
+            instantiating_module: None,
             pending_overload_resolutions: Vec::new(),
             deferred_self_call_dispatch: Vec::new(),
             mono_recheck_self: None,
@@ -799,7 +886,10 @@ where
     /// runtime borrow (Cluster mode) — drop it before acquiring another guard
     /// to avoid deadlocks (see design/typecheck/typecheck.md §7.5) or
     /// `RefCell` borrow-check panics.
-    pub fn current_symbol_table<'b>(&'b self, state: &CheckState) -> SymbolTableRead<'b, 'a, C, L> {
+    pub(crate) fn current_symbol_table<'b>(
+        &'b self,
+        state: &CheckState,
+    ) -> SymbolTableRead<'b, 'a, C, L> {
         let live = self.modules.get(&state.current_module).unwrap_or_else(|| {
             unreachable!("invariant: current_module always exists in modules map")
         });
@@ -809,6 +899,59 @@ where
                 live,
             },
             _ => SymbolTableRead::Live(live),
+        }
+    }
+
+    /// Read the write module's table (`CheckState::write_module`): where
+    /// instances are installed, and so where an instance already minted is
+    /// found. Name resolution reads [`Self::current_symbol_table`].
+    pub(crate) fn instance_table<'b>(
+        &'b self,
+        state: &CheckState,
+    ) -> SymbolTableRead<'b, 'a, C, L> {
+        let module = state.write_module();
+        let live = self.modules.get(module).unwrap_or_else(|| {
+            unreachable!("invariant: the write module always exists in modules map")
+        });
+        match &self.staging {
+            Some(staging) if &staging.module == module => SymbolTableRead::Cluster {
+                staging: staging.cell.borrow(),
+                live,
+            },
+            _ => SymbolTableRead::Live(live),
+        }
+    }
+
+    /// Check a body in `home`'s resolution scope while every write still
+    /// goes to the instantiating module (`monomorphisation.md` §3.7 fact 1,
+    /// defect 1071). `None` leaves both unchanged. Pair with
+    /// [`Self::leave_resolution_scope`], unconditionally.
+    pub(crate) fn enter_resolution_scope(
+        &self,
+        state: &mut CheckState,
+        home: Option<&ModuleFullPath>,
+    ) -> Option<SavedResolutionScope> {
+        let home = home?;
+        let saved = SavedResolutionScope {
+            current_module: state.current_module.clone(),
+            instantiating_module: state.instantiating_module.clone(),
+        };
+        if state.instantiating_module.is_none() {
+            state.instantiating_module = Some(state.current_module.clone());
+        }
+        state.current_module = home.clone();
+        Some(saved)
+    }
+
+    /// Restore the scope [`Self::enter_resolution_scope`] replaced.
+    pub(crate) fn leave_resolution_scope(
+        &self,
+        state: &mut CheckState,
+        saved: Option<SavedResolutionScope>,
+    ) {
+        if let Some(saved) = saved {
+            state.current_module = saved.current_module;
+            state.instantiating_module = saved.instantiating_module;
         }
     }
 
@@ -824,22 +967,23 @@ where
     /// The 91 register-call sites in `program.rs` and the in-checker write
     /// sites continue to use this accessor uniformly — staging-vs-live is
     /// absorbed in the wrapper's `Deref`/`DerefMut` impls.
-    pub fn current_symbol_table_mut<'b>(
+    ///
+    /// The guard is the write module's (`CheckState::write_module`): a body
+    /// checked in another module's resolution scope still writes to the
+    /// instantiating module (`monomorphisation.md` §3.7 fact 1).
+    pub(crate) fn current_symbol_table_mut<'b>(
         &'b self,
         state: &CheckState,
     ) -> SymbolTableMut<'b, 'a, C, L> {
+        let module = state.write_module();
         if let Some(staging) = &self.staging
-            && staging.module == state.current_module
+            && &staging.module == module
         {
             return SymbolTableMut::Staging(staging.cell.borrow_mut());
         }
-        SymbolTableMut::Live(
-            self.modules
-                .get_mut(&state.current_module)
-                .unwrap_or_else(|| {
-                    unreachable!("invariant: current_module always exists in modules map")
-                }),
-        )
+        SymbolTableMut::Live(self.modules.get_mut(module).unwrap_or_else(|| {
+            unreachable!("invariant: current_module always exists in modules map")
+        }))
     }
 
     /// Get a write guard for an explicitly named module's symbol table.
@@ -1057,9 +1201,7 @@ where
     /// (§2.7.1 absence-is-OFF). Post-S108-Wave-G this is consulted only at the
     /// two scope constructors [`Self::scope_resolve`] / [`Self::scope_resolve_in`]
     /// (the single bit-consult per surface; the I-1 public-only filter and the
-    /// prelude retry are now intrinsic to `ResolutionScope::resolve`), plus the
-    /// bulk trait-method-declaring scan `find_trait_method_decl` (an
-    /// enumeration reader, not the resolve walk).
+    /// prelude retry are now intrinsic to `ResolutionScope::resolve`).
     pub(crate) fn prelude_fallback_target(
         &self,
         current_module: &ModuleFullPath,
@@ -1294,13 +1436,68 @@ where
         }
     }
 
-    /// Resolve the concrete `Type` for an impl target's bare type name.
-    ///
-    /// Phase B Part 1.4(3): the impl machinery needs to produce
-    /// `Type::Int` (etc.) when the target is an intrinsic scalar, and
-    /// `Type::ADT(target_fqtn, type_args)` for ADT-shaped types. Centralises
-    /// the dispatch so `check_impl_method` / `check_hkt_impl_method` don't
-    /// each replicate the kind-probe.
+    /// Resolve an impl target's head once, as written and filtered to type
+    /// candidates (spec §8.6.5 rule 2; `traits.md` §3 step 2, T-0985). The
+    /// higher-kinded gate and the conventional arity gate classify the head by
+    /// this one declaration, never by its spelling, and
+    /// [`Self::impl_target_identity`] takes its identity from it. A spelling
+    /// with no single type candidate takes the scope resolve's own result and
+    /// error.
+    pub(crate) fn resolve_impl_target_head(
+        &self,
+        state: &CheckState,
+        spelling: &str,
+        span: Span,
+    ) -> Result<cranelisp_types::Resolved<C>, ResolveError> {
+        let mut types: Vec<_> = self
+            .scope_resolve_candidates(state, spelling, span)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|candidate| is_type_candidate(&candidate.entry))
+            .collect();
+        if types.len() == 1 {
+            return Ok(types.remove(0));
+        }
+        self.scope_resolve(state, spelling, span)
+    }
+
+    /// The identity of the type an impl target's head selects through
+    /// [`Self::resolve_impl_target_head`]: a declared type's own name, or an
+    /// intrinsic's canonical `(home, name)`. Preparation resolves it once and
+    /// carries it into method checking (Principle 24), so a constructor that
+    /// shares the spelling is never a rival afterwards.
+    pub(crate) fn impl_target_identity(
+        &self,
+        state: &CheckState,
+        type_name: &TypeName,
+        span: Span,
+    ) -> Result<cranelisp_types::FQTypeName, TypePositionFailure> {
+        let type_not_found = || ResolveError::TypeNotFound {
+            name: type_name.clone(),
+            from_module: state.current_module.clone(),
+            span,
+        };
+        let resolved = self
+            .resolve_impl_target_head(state, type_name.as_ref(), span)
+            .map_err(|e| TypePositionFailure(project_not_found(e, type_not_found)))?;
+        if let Some(info) = type_def_view_of(&resolved.entry) {
+            return Ok(info.name.clone());
+        }
+        match resolved.entry.declaration {
+            Decl::Type(cranelisp_types::TypeRecord::Intrinsic { .. }) => {
+                Ok(cranelisp_types::FQTypeName::new(
+                    resolved.canonical.module,
+                    TypeName::from(resolved.canonical.symbol.as_ref()),
+                ))
+            }
+            _ => Err(TypePositionFailure(type_not_found())),
+        }
+    }
+
+    /// The concrete `Type` of the impl target whose identity preparation
+    /// selected: `Type::Int` (etc.) for an intrinsic scalar, and
+    /// `Type::ADT(target, type_args)` for an ADT-shaped type. It reads the
+    /// declaration at that identity and never resolves the spelling again.
     ///
     /// `type_args` is the resolved type-arg vector to embed in the ADT case
     /// (empty for HKT pre-unification, populated for concrete parameterised
@@ -1308,27 +1505,26 @@ where
     pub(crate) fn concrete_type_for_impl_target(
         &self,
         state: &CheckState,
-        type_name: &TypeName,
+        target: &cranelisp_types::FQTypeName,
         type_args: Vec<Type>,
         span: Span,
     ) -> Result<Type, TypePositionFailure> {
-        let type_not_found = || ResolveError::TypeNotFound {
-            name: type_name.clone(),
-            from_module: state.current_module.clone(),
-            span,
+        let not_found = || {
+            TypePositionFailure(ResolveError::TypeNotFound {
+                name: target.name.clone(),
+                from_module: state.current_module.clone(),
+                span,
+            })
         };
-        let resolved = self
-            .scope_resolve(state, type_name.as_ref(), span)
-            .map_err(|e| TypePositionFailure(project_not_found(e, type_not_found)))?;
-        if let Some(info) = type_def_view_of(&resolved.entry) {
+        let entry = self
+            .probe_module_entry_owned(&target.module, target.name.as_ref())
+            .ok_or_else(not_found)?;
+        if let Some(info) = type_def_view_of(&entry) {
             return Ok(Type::ADT(info.name.clone(), type_args));
         }
-        match resolved.entry {
-            Binding {
-                declaration: Decl::Type(cranelisp_types::TypeRecord::Intrinsic { ty, .. }),
-                ..
-            } => Ok(ty),
-            _ => Err(TypePositionFailure(type_not_found())),
+        match entry.declaration {
+            Decl::Type(cranelisp_types::TypeRecord::Intrinsic { ty, .. }) => Ok(ty),
+            _ => Err(not_found()),
         }
     }
 
@@ -1512,14 +1708,6 @@ where
             && !state.overload_homes.contains_key(&symbol)
         {
             ValueSpelling::SameUnitFamily(member)
-        } else if let Some(dotted) = DottedMember::parse(member) {
-            ValueSpelling::OwnDotted {
-                written: name,
-                member: DottedMember {
-                    parents: ParentScope::CurrentModule,
-                    ..dotted
-                },
-            }
         } else {
             ValueSpelling::Qualified(name)
         }
@@ -1570,10 +1758,10 @@ where
         &self,
         state: &CheckState,
         name: &str,
-    ) -> (Option<Scheme>, Option<ResolutionGap>) {
+    ) -> Result<(Option<Scheme>, Option<ResolutionGap>), ResolveError> {
         // Check local scope stack first
         if let Some(scheme) = state.env.lookup(name) {
-            return (Some(scheme.clone()), None);
+            return Ok((Some(scheme.clone()), None));
         }
         self.lookup_declared(state, name)
     }
@@ -1584,27 +1772,28 @@ where
         &self,
         state: &CheckState,
         name: &str,
-    ) -> (Option<Scheme>, Option<ResolutionGap>) {
+    ) -> Result<(Option<Scheme>, Option<ResolutionGap>), ResolveError> {
         if let Some(dotted) = DottedMember::parse(name) {
             let scheme = self
                 .dotted_member_identity(state, dotted, Span::default())
                 .ok()
                 .flatten()
                 .and_then(|(_, entry)| self.extract_scheme_from_entry_owned(&entry));
-            return (scheme, None);
+            return Ok((scheme, None));
         }
 
         // Fall back to current module's symbol table (following import chains)
         if let Some(scheme) = self.lookup_in_current_module(state, name) {
-            return (Some(scheme), None);
+            return Ok((Some(scheme), None));
         }
 
         // Qualified name resolution: "module/name" through the one qualified
         // walk a qualified constructor pattern also takes (§3.5).
-        self.resolve_qualified_walk(state, name, |resolved| {
-            self.extract_scheme_from_entry_owned(&resolved.entry)
-        })
-        .unwrap_or((None, None))
+        Ok(self
+            .resolve_qualified_walk(state, name, |resolved| {
+                self.extract_scheme_from_entry_owned(&resolved.entry)
+            })?
+            .unwrap_or((None, None)))
     }
 
     /// The qualified walk for a two-part `module/name` reference (spec §8.6.6;
@@ -1615,24 +1804,24 @@ where
     /// `winner` projects the resolved terminal to the caller's result — a
     /// scheme for a value, a constructor for a pattern — or rejects it.
     ///
-    /// Returns `None` when `name` is not a two-part qualified form; otherwise
-    /// `(winner, gap)`, where a winning candidate carries no gap.
+    /// Returns `Ok(None)` when `name` is not a two-part qualified form;
+    /// otherwise `(winner, gap)`, where a winning candidate carries no gap.
+    /// A refusal (a private name or a private submodule, spec §8.2.3, §8.7.3)
+    /// is not a member-absent verdict: it requests no load and is the `Err`.
     fn resolve_qualified_walk<T>(
         &self,
         state: &CheckState,
         name: &str,
         winner: impl Fn(&cranelisp_types::Resolved<C>) -> Option<T>,
-    ) -> Option<(Option<T>, Option<ResolutionGap>)> {
-        let (module, name_part) = qualified_candidate_module(name)?;
-        // A hard error (a visibility violation) is not a member-absent verdict,
-        // so it requests no load; the caller reports the miss.
-        let (resolved, gap) = self
-            .resolve_qualified(state, &module, name_part)
-            .unwrap_or((None, None));
-        Some(match resolved.as_ref().and_then(winner) {
+    ) -> Result<Option<QualifiedWalk<T>>, ResolveError> {
+        let Some((module, name_part)) = qualified_candidate_module(name) else {
+            return Ok(None);
+        };
+        let (resolved, gap) = self.resolve_qualified(state, &module, name_part)?;
+        Ok(Some(match resolved.as_ref().and_then(winner) {
             Some(found) => (Some(found), None),
             None => (None, gap),
-        })
+        }))
     }
 
     /// Record a bare/qualified reference's storage identity into the two
@@ -1717,7 +1906,7 @@ where
             // re-evaluating `is_recursion_self_ref`. Under the S114 flip totality
             // is exact: a genuine self-call records `VarRef::Global`, every other
             // local records `VarRef::Local` (binder identity), so
-            // `callee_has_keyed_carrier` discriminates `Global` from `Local`
+            // `callee_identity` discriminates `Global` from `Local`
             // (contains-key no longer suffices — every local now carries an
             // entry).
             //
@@ -1800,6 +1989,31 @@ where
         crate::candidate_selection::is_value_candidate(&resolved.entry).then_some(resolved)
     }
 
+    /// What a free value spelling denotes in `state.current_module`, decided
+    /// as `infer_var` decides it (spec §8.5.2, §8.6): a dotted
+    /// `Parent.member` through [`Self::dotted_member_identity`], whatever the
+    /// parent's import or rename; any other spelling as every candidate the
+    /// scope holds. The caller has already excluded a lexical binding. The
+    /// body-check order reads the same answer, so an edge exists exactly
+    /// where inference reaches a trait method (Principle 24).
+    pub(crate) fn free_value_terminals(
+        &self,
+        state: &CheckState,
+        spelling: ValueSpelling<'_>,
+        span: Span,
+    ) -> Result<FreeValueTerminals<C>, ResolveError> {
+        match spelling.dotted() {
+            Some(dotted) => Ok(FreeValueTerminals::Dotted(
+                self.dotted_member_identity(state, dotted, span)?
+                    .map(Box::new),
+            )),
+            None => Ok(FreeValueTerminals::Candidates(
+                self.scope_resolve_candidates(state, spelling.name(), span)
+                    .unwrap_or_default(),
+            )),
+        }
+    }
+
     /// The one resolver of a bare dotted spelling (spec §8.5.2;
     /// `design/typecheck/dotted-ctor-registration.md` §3.1): value position
     /// ([`Self::lookup`], `infer_var`), pattern position
@@ -1850,10 +2064,6 @@ where
             .filter(|candidate| {
                 is_type_candidate(&candidate.entry)
                     || matches!(candidate.entry.declaration, Decl::Trait(_))
-            })
-            .filter(|candidate| match dotted.parents {
-                ParentScope::InScope => true,
-                ParentScope::CurrentModule => candidate.canonical.module == state.current_module,
             })
             .collect();
         let parent = match parents.len() {
@@ -1965,6 +2175,22 @@ where
     /// receives owned clones of the names/entries to avoid borrow
     /// entanglement between staging (RefCell::borrow) and live (DashMap
     /// Ref).
+    /// Every spelling with a candidate in `module_path`'s table, staging
+    /// first: its own declarations and its import exposures alike.
+    pub(crate) fn spellings_in_module(&self, module_path: &ModuleFullPath) -> HashSet<Symbol> {
+        let mut spellings: HashSet<Symbol> = HashSet::new();
+        if let Some(staging) = &self.staging
+            && staging.module == *module_path
+        {
+            let borrow = staging.cell.borrow();
+            spellings.extend(borrow.all_name_candidates().map(|(name, _)| name.clone()));
+        }
+        if let Some(guard) = self.modules.get(module_path) {
+            spellings.extend(guard.all_name_candidates().map(|(name, _)| name.clone()));
+        }
+        spellings
+    }
+
     pub(crate) fn for_each_in_module<F>(&self, module_path: &ModuleFullPath, mut f: F)
     where
         F: FnMut(&Symbol, &Binding<C>),
@@ -1991,9 +2217,11 @@ where
         }
     }
 
-    /// Extract a scheme from an already-resolved terminal binding.
+    /// Extract a scheme from an already-resolved terminal binding. A family
+    /// has none: its call takes the overload queue in `infer_apply`, and
+    /// `infer_var` refuses it as a value.
     fn extract_scheme_from_entry_owned(&self, entry: &Binding<C>) -> Option<Scheme> {
-        crate::candidate_selection::language_value_scheme(entry).cloned()
+        crate::candidate_selection::single_value_scheme(entry).cloned()
     }
 
     /// Resolve a bare `name` in the current-module SCOPE to its terminal
@@ -2070,7 +2298,7 @@ where
                     .then(|| resolved.entry.clone())
             };
             Ok(self
-                .resolve_qualified_walk(state, name, is_constructor)
+                .resolve_qualified_walk(state, name, is_constructor)?
                 .unwrap_or((None, None)))
         } else {
             Ok((self.resolve_entry_scoped(state, name), None))
@@ -2190,7 +2418,7 @@ where
         state: &CheckState,
         module_path: &ModuleFullPath,
         name: &str,
-    ) -> Result<(Option<cranelisp_types::Resolved<C>>, Option<ResolutionGap>), CranelispError> {
+    ) -> Result<(Option<cranelisp_types::Resolved<C>>, Option<ResolutionGap>), ResolveError> {
         // Compose the qualified `module/symbol` form the scope resolve consumes;
         // it applies §8.6.6 longest-prefix alias substitution to the module part,
         // chain-follows the symbol within the resolved module, and runs the
@@ -2218,14 +2446,17 @@ where
             Err(ResolveError::TypeNotFound { .. })
             | Err(ResolveError::TraitNotFound { .. })
             | Err(ResolveError::ConstructorNotFound { .. }) => {
-                let own_module = cranelisp_types::substitute_module_alias(
+                // One substitution, bound once: the own-module test and the
+                // gap's module are the module resolution probed (§7.3, defect
+                // 1082), as the unknown-module arm below already reports.
+                let probed = cranelisp_types::substitute_module_alias(
                     self.module_aliases,
                     &state.current_module,
                     module_path,
-                ) == state.current_module;
-                let gap = (!own_module).then(|| {
+                );
+                let gap = (probed != state.current_module).then(|| {
                     ResolutionGap::SymbolTypechecked(FQSymbol {
-                        module: module_path.clone(),
+                        module: probed,
                         symbol: Symbol::from(name),
                     })
                 });
@@ -2244,9 +2475,13 @@ where
                     symbol: sym,
                 })),
             )),
-            // Visibility violation: a hard error (the symbol exists but is
-            // private to a module outside the accessor's subtree).
-            Err(e @ ResolveError::PrivateInaccessible { .. }) => Err(CranelispError::from(e)),
+            // Visibility violation: a hard error. The symbol exists but is
+            // private to a module outside the accessor's subtree, or the module
+            // is a private submodule the accessor may not reach (spec §8.2.3).
+            Err(
+                e @ (ResolveError::PrivateInaccessible { .. }
+                | ResolveError::PrivateSubmodule { .. }),
+            ) => Err(e),
             // `ResolveError` is `#[non_exhaustive]`: a future variant is
             // treated as a non-recoverable not-found (no gap), matching the
             // conservative "the fallback chain may still satisfy it" default.
@@ -2292,27 +2527,34 @@ where
 
     // --- Unification (delegate to unify module, borrow-splitting) ---
 
-    /// Unify two types. Wraps the free function with state's subst.
-    /// `span` is used for error context.
+    /// Unify what a site requires with what an expression produced. Wraps the
+    /// free function with state's subst; `span` is used for error context.
+    /// The two roles are distinct types, so each call site names them and a
+    /// mismatch renders `expected <E>, got <A>` (`inference.md` §2.1).
     pub(crate) fn unify(
         &self,
         state: &mut CheckState,
-        t1: &Type,
-        t2: &Type,
+        expected: Expected<'_>,
+        actual: Actual<'_>,
         span: Span,
     ) -> Result<(), CranelispError> {
-        crate::unify::unify_with_rigid(&mut state.subst, &state.body_frame.rigid_vars, t1, t2)
-            .map_err(|e| {
-                // Re-wrap with the caller's span if the error has SYNTHETIC span
-                if e.span() == Span::SYNTHETIC {
-                    CranelispError::TypeError {
-                        message: e.message().to_string(),
-                        location: ErrorLocation::from_span(span),
-                    }
-                } else {
-                    e
+        crate::unify::unify_with_rigid(
+            &mut state.subst,
+            &state.body_frame.rigid_vars,
+            expected.0,
+            actual.0,
+        )
+        .map_err(|e| {
+            // Re-wrap with the caller's span if the error has SYNTHETIC span
+            if e.span() == Span::SYNTHETIC {
+                CranelispError::TypeError {
+                    message: e.message().to_string(),
+                    location: ErrorLocation::from_span(span),
                 }
-            })
+            } else {
+                e
+            }
+        })
     }
 
     // --- Scheme operations ---
@@ -2383,7 +2625,21 @@ where
     /// `instantiate_constrained` records a constraint on a fresh var that
     /// gets unified with a different var during type checking.
     pub(crate) fn generalize(&self, state: &CheckState, ty: &Type) -> Scheme {
-        let env_fv = state.env.free_vars_in_env();
+        self.generalize_withholding(state, ty, &HashSet::new())
+    }
+
+    /// [`Self::generalize`], also leaving `withheld` unquantified, as a
+    /// variable free in the environment is: an implementation method's
+    /// variables that the cluster's drain will bind
+    /// (`design/typecheck/traits.md` §3 step 8).
+    pub(crate) fn generalize_withholding(
+        &self,
+        state: &CheckState,
+        ty: &Type,
+        withheld: &HashSet<TypeId>,
+    ) -> Scheme {
+        let mut env_fv = state.env.free_vars_in_env();
+        env_fv.extend(withheld.iter().copied());
         let mut scheme = scheme::generalize(&state.subst, ty, &env_fv);
 
         // Build a set of scheme vars for fast lookup
@@ -2395,7 +2651,11 @@ where
         let mut constraints: std::collections::HashMap<TypeId, Vec<_>> =
             std::collections::HashMap::new();
 
-        for (constrained_var, traits) in state.active_constraints.all() {
+        for (constrained_var, traits) in state
+            .active_constraints
+            .all()
+            .chain(state.body_constraints.all())
+        {
             // Resolve the constrained var through the substitution
             let resolved = apply(&state.subst, &Type::Var(*constrained_var));
             if let Type::Var(resolved_id) = resolved
@@ -2795,7 +3055,6 @@ where
             None,
             &[],
             crate::resolve::ConVars::None,
-            false,
             span,
         )
         .map_err(TypePositionFailure)
@@ -2838,7 +3097,6 @@ where
             None,
             &[],
             crate::resolve::ConVars::None,
-            false,
             span,
         )
         .map_err(TypePositionFailure)
@@ -2868,7 +3126,6 @@ where
             Some(self_type.clone()),
             self_params,
             crate::resolve::ConVars::None,
-            true,
             span,
         )
         .map_err(TypePositionFailure)
@@ -2910,7 +3167,6 @@ where
                     Some(self_type.clone()),
                     trait_type_params,
                     crate::resolve::ConVars::None,
-                    true,
                     span,
                 );
             }
@@ -2928,7 +3184,6 @@ where
                 Some(self_type),
                 trait_type_params,
                 crate::resolve::ConVars::None,
-                true,
                 span,
             )
             .is_ok()
@@ -2949,7 +3204,6 @@ where
                     None,
                     &[],
                     crate::resolve::ConVars::Decl(&con_vars),
-                    true,
                     span,
                 );
             }
@@ -2968,7 +3222,6 @@ where
                 None,
                 &[],
                 crate::resolve::ConVars::Decl(&con_vars),
-                true,
                 span,
             )
             .is_ok()
@@ -2996,7 +3249,6 @@ where
             None,
             &[],
             crate::resolve::ConVars::Decl(con_var_map),
-            true,
             span,
         )
         .map_err(TypePositionFailure)
@@ -3027,7 +3279,6 @@ where
                 names: con_var_names,
                 target,
             },
-            true,
             span,
         )
         .map_err(TypePositionFailure)
@@ -3048,7 +3299,6 @@ where
         self_type: Option<Type>,
         self_params: &[Symbol],
         con_vars: crate::resolve::ConVars,
-        scalar_fastpath: bool,
         span: Span,
     ) -> Result<Type, ResolveError> {
         // Leaf-name resolution routes through the arbitrary-root scope resolve
@@ -3090,7 +3340,6 @@ where
             self_type,
             self_params,
             con_vars,
-            scalar_fastpath,
         };
         crate::resolve::resolve_type_expr(texpr, var_map, &ctx, span)
     }
@@ -3136,7 +3385,7 @@ impl TypePositionFailure {
 /// The kind-specific `resolve_*` wrappers re-label that neutral not-found with
 /// the kind they expected (so a missing trait reads "unknown trait", a missing
 /// constructor reads "unknown constructor", etc.). The discriminating failures
-/// — `PrivateInaccessible` and `QualifiedModuleUnknown` — carry diagnostic
+/// — `PrivateInaccessible`, `PrivateSubmodule` and `QualifiedModuleUnknown` — carry diagnostic
 /// context the wrapper cannot improve on, so they pass through unchanged
 /// (`QualifiedModuleUnknown` in particular is the gap signal `resolve_qualified`
 /// promotes to a load-and-retry).
@@ -3145,9 +3394,9 @@ fn project_not_found(
     kind_specific: impl FnOnce() -> ResolveError,
 ) -> ResolveError {
     match err {
-        ResolveError::PrivateInaccessible { .. } | ResolveError::QualifiedModuleUnknown { .. } => {
-            err
-        }
+        ResolveError::PrivateInaccessible { .. }
+        | ResolveError::PrivateSubmodule { .. }
+        | ResolveError::QualifiedModuleUnknown { .. } => err,
         // Every not-found-shaped variant (and any future `#[non_exhaustive]`
         // addition) re-labels with the caller's kind-specific not-found.
         _ => kind_specific(),

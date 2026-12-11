@@ -2226,3 +2226,138 @@ fn test_build_constructor_scheme_polymorphic() {
         )
     );
 }
+
+fn typed_field(name: &str, type_expr: cranelisp_types::TypeExpr) -> cranelisp_types::FieldDef {
+    cranelisp_types::FieldDef {
+        name: Symbol::from(name),
+        type_expr,
+        span: Span::SYNTHETIC,
+    }
+}
+
+fn named_type(name: &str) -> cranelisp_types::TypeExpr {
+    cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from(name)))
+}
+
+/// Every key the registration of `type_name` added to the user table, with
+/// the visibility of each binding and of each exposure of a user-home key.
+fn registered_visibilities(
+    tc: &TestFixture,
+    before: &std::collections::HashSet<Symbol>,
+) -> Vec<(String, Visibility)> {
+    let table = tc.symbol_table();
+    let mut seen: Vec<(String, Visibility)> = table
+        .all_symbols()
+        .filter(|(name, _)| !before.contains(*name))
+        .map(|(name, binding)| (format!("binding {name}"), binding.visibility))
+        .collect();
+    seen.extend(
+        table
+            .all_name_candidates()
+            .filter(|(name, candidate)| {
+                !before.contains(*name) && candidate.source.module == table.path
+            })
+            .map(|(name, candidate)| {
+                (
+                    format!("exposure {name} -> {}", candidate.source),
+                    candidate.visibility,
+                )
+            }),
+    );
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    seen
+}
+
+// spec: 08-modules §8.7.3 — a type's derived members (constructors and
+// accessors, canonical and bare) carry the type's visibility, so `deftype-`
+// exposes none of them outside the defining subtree (S127 evidence delta
+// §17.1). Measures the guard of `cranelisp-types`' parent-split fallback:
+// every key a `deftype`/`deftype-` registers, for a monomorphic product, a
+// polymorphic product (template accessor), and a sum with a payload, in a
+// first registration, and for the products a re-registration, which takes
+// the accessor's replacement path.
+#[test]
+fn every_key_a_type_registers_carries_its_visibility() {
+    let shapes: Vec<(&str, Vec<Symbol>, Vec<ConstructorDef>)> = vec![
+        (
+            "P",
+            vec![],
+            vec![ConstructorDef {
+                name: Symbol::from("P"),
+                docstring: None,
+                fields: vec![
+                    typed_field("v", named_type("Int")),
+                    typed_field("w", named_type("Bool")),
+                ],
+                span: Span::SYNTHETIC,
+            }],
+        ),
+        (
+            "Bx",
+            vec![Symbol::from("a")],
+            vec![ConstructorDef {
+                name: Symbol::from("Bx"),
+                docstring: None,
+                fields: vec![typed_field(
+                    "x",
+                    cranelisp_types::TypeExpr::TypeVar(Symbol::from("a")),
+                )],
+                span: Span::SYNTHETIC,
+            }],
+        ),
+        (
+            "S",
+            vec![],
+            vec![
+                ConstructorDef {
+                    name: Symbol::from("A"),
+                    docstring: None,
+                    fields: vec![typed_field("n", named_type("Int"))],
+                    span: Span::SYNTHETIC,
+                },
+                make_ctor("B"),
+            ],
+        ),
+    ];
+    for visibility in [Visibility::Public, Visibility::Private] {
+        for (type_name, params, ctors) in &shapes {
+            let mut tc = tf_with_scalar_imports();
+            let before: std::collections::HashSet<Symbol> = tc
+                .symbol_table()
+                .all_name_candidates()
+                .map(|(name, _)| name.clone())
+                .chain(
+                    tc.symbol_table()
+                        .all_symbols()
+                        .map(|(name, _)| name.clone()),
+                )
+                .collect();
+            let registrations: &[&str] = if ctors.len() == 1 {
+                &["first", "re-registration"]
+            } else {
+                &["first"]
+            };
+            for registration in registrations {
+                tc.register_type_def_self(
+                    &TypeName::from(*type_name),
+                    &None,
+                    params,
+                    ctors,
+                    visibility,
+                    Span::SYNTHETIC,
+                )
+                .unwrap_or_else(|e| panic!("{type_name} {registration}: {e:?}"));
+                let seen = registered_visibilities(&tc, &before);
+                assert!(
+                    seen.len() > 1,
+                    "{type_name} {registration} registered nothing: {seen:?}"
+                );
+                let wrong: Vec<_> = seen.iter().filter(|(_, v)| *v != visibility).collect();
+                assert!(
+                    wrong.is_empty(),
+                    "{type_name} {visibility:?} {registration}: keys with another visibility: {wrong:?}"
+                );
+            }
+        }
+    }
+}

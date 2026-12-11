@@ -8,6 +8,7 @@
 
 use crate::builtins::FixtureBuilder;
 use crate::checker::TestFixture;
+pub(crate) use crate::program::test_support::seed_glob_import;
 use cranelisp_types::{
     Defn, DefnVariant, Expr, FQTraitName, FQTypeName, ModuleFullPath, Span, Symbol, TraitDecl,
     TraitImpl, TraitName, TypeExpr, TypeName, UnresolvedTraitMethodSig, Visibility,
@@ -87,24 +88,6 @@ pub(crate) fn tf_prims() -> TestFixture {
             .with_builtin_type_names()
             .with_primitives(),
     )
-}
-
-/// Seed glob-import edges from `source` into the fixture's CURRENT module,
-/// mirroring `(import [source [*]])`. Import registration is no longer a
-/// typecheck concern (facade `typecheck.md`); tests seed the edges
-/// directly. Inserts an `Import` for every public symbol of `source`.
-pub(crate) fn seed_glob_import(tc: &mut TestFixture, source: &ModuleFullPath) {
-    let candidates: Vec<(Symbol, cranelisp_types::NameCandidate)> = {
-        let src = tc.modules.get(source).expect("source module exists");
-        src.public_name_candidates()
-            .map(|(name, candidate)| (name.clone(), candidate))
-            .collect()
-    };
-    for (name, candidate) in candidates {
-        tc.symbol_table_mut()
-            .expose_candidate(name, candidate.source, Visibility::Public)
-            .expect("test import must install");
-    }
 }
 
 /// Test helper: create an FQTraitName in the "test" module.

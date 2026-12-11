@@ -37,6 +37,7 @@ fn sentinel_body_frame(module: &ModuleFullPath) -> crate::checker::BodyFrame {
                 call_span: Span::new(82, 83),
                 argument_types: vec![Type::Int],
                 result_type: Type::Int,
+                direct: true,
             }],
         }],
         pending_pattern_uses: vec![crate::candidate_selection::PendingPatternUse {
@@ -1736,4 +1737,514 @@ fn foreign_module_qualified_miss_still_yields_gap() {
         ))),
         "a foreign-module member miss must keep its load gap"
     );
+}
+
+/// `p` declares `inner` with `visibility`; `p.inner` defines a public `f` and
+/// a public type `T`; the current module is `test`, outside `p`'s subtree.
+fn tc_with_submodule_of_p(visibility: cranelisp_types::Visibility) -> TestFixture {
+    let mut tc = tc_with_prims();
+    tc.set_current_module(ModuleFullPath::from("p.inner"));
+    check_src(
+        &mut tc,
+        "(defn f [:primitives/Int n] n) (deftype T (MkT [:primitives/Int v])) \
+         (deftrait Tr (tm [self] primitives/Int))",
+    );
+    tc.clear_transient_state();
+    tc.set_current_module(ModuleFullPath::from("p"));
+    tc.symbol_table_mut()
+        .submodules
+        .push(cranelisp_types::ModDecl {
+            name: cranelisp_types::ModuleName::from("inner"),
+            visibility,
+            inline_body: None,
+            span: Span::SYNTHETIC,
+        });
+    tc.set_current_module(ModuleFullPath::from("test"));
+    tc
+}
+
+// spec: spec/08-modules.md §8.2.3 — a qualified reference through a private
+// submodule from outside its declaring subtree is refused as such, in value
+// and type position: typecheck carries `ResolveError::PrivateSubmodule`
+// through rather than collapsing it to a not-found or a load gap. The public
+// declaration is the control. Positions: a value, a type annotation, an impl
+// target and an impl's trait.
+#[test]
+fn qualified_reference_through_private_submodule_is_refused_as_private() {
+    for source in [
+        "(defn g [] (p.inner/f 1))",
+        "(defn g [:p.inner/T x] 1)",
+        "(deftrait Sz (sz [self] primitives/Int)) (impl Sz p.inner/T (defn sz [self] 1))",
+        "(impl p.inner/Tr primitives/Int (defn tm [self] self))",
+    ] {
+        let mut tc = tc_with_submodule_of_p(cranelisp_types::Visibility::Private);
+        let sexps = cranelisp_frontend::parse(source).expect("parse");
+        let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+        let err = tc
+            .check_program_self(&program)
+            .expect_err("a private submodule is not reachable from `test`");
+        let message = err.message().to_string();
+        assert!(
+            message.contains("private submodule of `p`") && message.contains("p.inner"),
+            "`{source}` must be refused as a private submodule; got {message}"
+        );
+        assert_eq!(
+            tc.state.pending_gap, None,
+            "`{source}`: a refusal is no load gap"
+        );
+
+        let mut control = tc_with_submodule_of_p(cranelisp_types::Visibility::Public);
+        check_src(&mut control, source);
+    }
+}
+
+/// `p` defines `T` (constructor `MkT`) and trait `Tr` with an `Int` impl; the
+/// current module `x` holds `T` and `Tr` as exposures of `exposure`.
+fn tc_with_p_members_in_x(exposure: cranelisp_types::Visibility) -> TestFixture {
+    let mut tc = tc_with_prims();
+    tc.set_current_module(ModuleFullPath::from("p"));
+    check_src(
+        &mut tc,
+        "(deftype T (MkT [:primitives/Int v])) \
+         (deftrait Tr (tm [self] primitives/Int)) \
+         (impl Tr primitives/Int (defn tm [self] self))",
+    );
+    tc.clear_transient_state();
+    tc.set_current_module(ModuleFullPath::from("x"));
+    for name in ["T", "Tr"] {
+        tc.symbol_table_mut()
+            .expose_candidate(Symbol::from(name), fq_sym("p", name), exposure)
+            .expect("exposure installs");
+    }
+    tc
+}
+
+// spec: spec/08-modules.md §8.5.2, §8.7.3 — ACT-1123's inside face (condition
+// 50): inside `x`, which re-exports `p`'s `T` and `Tr`, the own-module dotted
+// spellings `x/T.MkT` (value and pattern) and `x/Tr.tm` name `p`'s members,
+// answered by the one qualified rule (row AC-1 rule 5). With the parents only
+// imported, the own-module spelling reaches nothing (§8.6.5 rule 1).
+#[test]
+fn own_module_dotted_member_through_reexported_parent() {
+    let mut tc = tc_with_p_members_in_x(cranelisp_types::Visibility::Public);
+    check_src(
+        &mut tc,
+        "(defn g [] (match (x/T.MkT 4) [(x/T.MkT v) v])) (defn h [] (x/Tr.tm 4))",
+    );
+    assert_eq!(return_type_of(&tc, "g"), Type::Int);
+    assert_eq!(return_type_of(&tc, "h"), Type::Int);
+    assert_eq!(
+        var_resolutions_named(&tc, "g", "x/T.MkT"),
+        vec![cranelisp_types::VarRef::Global(fq_sym("p", "T.MkT"))],
+    );
+
+    for source in ["(defn g [] (x/T.MkT 4))", "(defn h [] (x/Tr.tm 4))"] {
+        let mut imported = tc_with_p_members_in_x(cranelisp_types::Visibility::Private);
+        let sexps = cranelisp_frontend::parse(source).expect("parse");
+        let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+        let err = imported
+            .check_program_self(&program)
+            .expect_err("an imported parent is not the module's own");
+        assert!(
+            err.message().contains("undefined variable"),
+            "`{source}` with imported parents; got {err}"
+        );
+    }
+}
+
+/// `m` and `n` each define a family `f` from source; `test` imports both.
+fn tc_with_two_families(m_family: &str, n_family: &str) -> TestFixture {
+    let mut tc = tc_with_prims();
+    for (module, source) in [("m", m_family), ("n", n_family)] {
+        tc.set_current_module(ModuleFullPath::from(module));
+        check_src(&mut tc, source);
+        tc.clear_transient_state();
+    }
+    // Each module was checked as its own unit; `test` starts with no family
+    // of its own.
+    tc.state.overloads.clear();
+    tc.state.resolved_overloads.clear();
+    tc.state.overload_homes.clear();
+    tc.set_current_module(ModuleFullPath::from("test"));
+    for module in ["m", "n"] {
+        seed_specific_import(&mut tc, &ModuleFullPath::from(module), &["f"]);
+    }
+    tc
+}
+
+const INT_UNARY_FIRST: &str =
+    "(defn f ([:primitives/Int x] 11) ([:primitives/Int x :primitives/Int y] 12))";
+const INT_BINARY_FIRST: &str =
+    "(defn f ([:primitives/Int x :primitives/Int y] 12) ([:primitives/Int x] 11))";
+const BOOL_FAMILY: &str =
+    "(defn f ([:primitives/Bool x] true) ([:primitives/Bool x :primitives/Bool y] false))";
+
+// spec: spec/08-modules.md §8.6.5 rule 3, spec/05-definitions.md §5.1.2 —
+// T-MSIG: a family is compatible with a use when any one of its clauses is,
+// whatever the clause order. Each call selects `m/f` by the clause its
+// arguments fit, and the drain picks that clause.
+#[test]
+fn contested_family_survives_by_any_clause_in_either_order() {
+    for m_family in [INT_UNARY_FIRST, INT_BINARY_FIRST] {
+        let mut tc = tc_with_two_families(m_family, BOOL_FAMILY);
+        check_src(&mut tc, "(defn g1 [] (f 0)) (defn g2 [] (f 0 0))");
+        assert_eq!(return_type_of(&tc, "g1"), Type::Int, "{m_family}");
+        assert_eq!(return_type_of(&tc, "g2"), Type::Int, "{m_family}");
+        for defn in ["g1", "g2"] {
+            assert_eq!(
+                var_resolutions_named(&tc, defn, "f"),
+                vec![cranelisp_types::VarRef::Global(fq_sym("m", "f"))],
+                "{m_family}: `{defn}` selects m's family"
+            );
+        }
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5 — T-MSIG, replay commits no clause: before
+// the overload drain runs, a selected family has bound its use to the call's
+// own shape and queued the call, so the call's type is still open. A replayed
+// first clause (`[Int Int] Int`) would type `(f 0)` as a partial application.
+#[test]
+fn selected_family_replay_commits_no_clause() {
+    let mut tc = tc_with_two_families(INT_BINARY_FIRST, BOOL_FAMILY);
+    let call_span = Span::new(10, 15);
+    let callee_span = Span::new(11, 12);
+    let mut call = Expr::Apply {
+        callee: Box::new(Expr::var(Symbol::from("f"), callee_span)),
+        args: vec![Expr::IntLit {
+            value: 0,
+            span: Span::new(13, 14),
+            inferred_type: None,
+        }],
+        span: call_span,
+        resolved_call: None,
+        inferred_type: None,
+    };
+    let call_type = tc
+        .infer_expr_for_test(&mut call)
+        .expect("the call selects m/f");
+    assert!(
+        matches!(call_type, Type::Var(_)),
+        "the drain, not the replay, chooses the clause; the call was typed {call_type:?}"
+    );
+    assert!(
+        tc.state
+            .pending_overload_resolutions
+            .iter()
+            .any(|pending| pending.0 == call_span),
+        "the selected family's call is queued for the drain"
+    );
+    assert_eq!(
+        tc.state.method_resolutions.var_refs.get(&callee_span),
+        Some(&cranelisp_types::VarRef::Global(fq_sym("m", "f")))
+    );
+}
+
+// spec: spec/05-definitions.md §5.1.2, use-site selection §5.5 — a family is
+// not a first-class value: at a site used as a value, or through a `let`
+// alias, it is no candidate, even where a clause would fit the alias's call.
+#[test]
+fn contested_family_is_no_candidate_as_a_value() {
+    for source in ["(defn g [] (let [a f] (a 0)))", "(defn g [] f)"] {
+        let mut tc = tc_with_two_families(INT_UNARY_FIRST, BOOL_FAMILY);
+        let sexps = cranelisp_frontend::parse(source).expect("parse");
+        let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+        let err = tc
+            .check_program_self(&program)
+            .expect_err("a family used as a value has no candidate");
+        assert!(
+            err.message().contains("no matching declaration for 'f'"),
+            "`{source}`: got {err}"
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5, use-site selection §5.5 — in an isolated
+// impl body, a contested value use `f` whose candidates are a `Bool` family
+// and an implemented trait method selects the method once the family, which
+// a value use never admits, is excluded; the method's value-position dispatch
+// is settled before the body is published.
+#[test]
+fn unapplied_family_exclusion_settles_trait_method_value_in_isolated_body() {
+    let mut tc = tc_with_prims();
+    for (module, source) in [
+        ("m", BOOL_FAMILY),
+        (
+            "n",
+            "(deftrait Tr (f [self] primitives/Int)) \
+             (impl Tr primitives/Int (defn f [self] self))",
+        ),
+    ] {
+        tc.set_current_module(ModuleFullPath::from(module));
+        check_src(&mut tc, source);
+        tc.clear_transient_state();
+    }
+    tc.state.overloads.clear();
+    tc.state.resolved_overloads.clear();
+    tc.state.overload_homes.clear();
+    tc.set_current_module(ModuleFullPath::from("test"));
+    for module in ["m", "n"] {
+        seed_specific_import(&mut tc, &ModuleFullPath::from(module), &["f"]);
+    }
+    assert_eq!(
+        tc.symbol_table().name_candidates(&Symbol::from("f")).len(),
+        2,
+        "the use is contested"
+    );
+    check_src(
+        &mut tc,
+        "(deftrait Get (get [self] (Fn [primitives/Int] primitives/Int))) \
+         (impl Get primitives/Int (defn get [self] f))",
+    );
+    let table = tc.symbol_table();
+    let uses: Vec<_> = table
+        .all_symbols()
+        .filter_map(|(_, binding)| binding.codegen_view())
+        .filter_map(|view| match &view.body {
+            MonoExpr::Var {
+                name,
+                resolved_call,
+                resolution,
+                ..
+            } if name.as_ref() == "f" => Some((resolution.clone(), resolved_call.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uses.len(), 1, "the impl method's body is the use of `f`");
+    let (resolution, dispatched) = &uses[0];
+    assert!(
+        matches!(resolution, cranelisp_types::VarRef::Global(fq) if fq.module.as_ref() == "n"),
+        "`f` selects n's trait method: {resolution:?}"
+    );
+    assert!(
+        *dispatched,
+        "the selected method's value-position dispatch is settled before publication"
+    );
+}
+
+// spec: spec/03-types.md §3.3.2; spec/05-definitions.md §5.13.1;
+// design/typecheck/monomorphisation.md §5.1 (T-NARROW) — a constrained
+// function's scheme is written back at its body boundary like any other, so
+// one later caller instantiates it at `Int` and at `Float`, and each use
+// mints its own instance.
+#[test]
+fn constrained_scheme_written_back_so_a_caller_instantiates_it_twice() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(deftrait Ad (ad [:self x :self y] self)) \
+         (impl Ad primitives/Int (defn ad [x y] (add-i64 x y))) \
+         (impl Ad primitives/Float (defn ad [x y] (add-f64 x y))) \
+         (defn g [x] (ad x x)) \
+         (defn main [] (if (eq-i64 (g 3) 6) (eq-f64 (g 1.5) 3.0) false))",
+    );
+    for instance in ["(test/g [primitives/Int]", "(test/g [primitives/Float]"] {
+        assert!(
+            !symbol_names_containing(&tc, instance).is_empty(),
+            "{instance} is minted from its own use site; minted: {:?}",
+            symbol_names_containing(&tc, "g")
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.3.2, §3.5.2; spec/05-definitions.md §5.13.1 — a
+// definition's inferred trait constraint survives the checks of the bodies
+// after it: the published scheme is constrained wherever the definition sits
+// in its cluster. Control: the same body checked last.
+#[test]
+fn inferred_constraint_survives_later_bodies_into_the_published_scheme() {
+    const AD: &str = "(deftrait Ad (ad [:self x :self y] self)) \
+                      (impl Ad primitives/Int (defn ad [x y] (add-i64 x y)))";
+    for (order, source) in [
+        ("first", format!("{AD} (defn g [x] (ad x x)) (defn h [] 1)")),
+        ("last", format!("{AD} (defn h [] 1) (defn g [x] (ad x x))")),
+    ] {
+        let mut tc = tc_with_prims();
+        check_src(&mut tc, &source);
+        let table = tc.symbol_table();
+        let callable = table
+            .get("g")
+            .and_then(Binding::callable)
+            .expect("g is published");
+        let constraints: Vec<_> = callable.arm.scheme.constraints.values().flatten().collect();
+        assert!(
+            constraints.iter().any(|t| t.name.as_ref() == "Ad"),
+            "g {order}: published scheme keeps `Ad`: {:?}",
+            callable.arm.scheme
+        );
+        assert!(
+            matches!(
+                callable.arm.life,
+                Life::Template {
+                    kind: TemplateKind::Constrained(_),
+                    ..
+                }
+            ),
+            "g {order}: a constrained template"
+        );
+    }
+}
+
+fn check_cluster_source(tc: &mut TestFixture, source: &str) -> Result<(), CranelispError> {
+    let sexps = cranelisp_frontend::parse(source).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    tc.check_program_self(&program).map(|_| ())
+}
+
+// spec: spec/03-types.md §3.5.2 (Q-D, "dependency order decided"); spec/05-
+// definitions.md §5.13.1; design/typecheck/monomorphisation.md §5.1
+// (condition 54) — a helper written after its users is checked and
+// generalised before them, so each user instantiates it at its own type,
+// constrained or not. Control: the helper written first.
+#[test]
+fn helper_written_after_its_users_is_generalised_before_them() {
+    const PASS: &str = "(deftrait Pass (pass [:self x] self)) \
+                        (impl Pass primitives/Int (defn pass [x] x)) \
+                        (impl Pass primitives/Bool (defn pass [x] x))";
+    for (shape, source) in [
+        (
+            "generalised",
+            "(defn a [] (id 40)) (defn b [] (id true)) (defn id [x] x)".to_string(),
+        ),
+        (
+            "constrained",
+            format!(
+                "{PASS} (defn a [] (id 40)) (defn b [] (id true)) (defn id [:Pass x] (pass x))"
+            ),
+        ),
+        (
+            "control",
+            "(defn id [x] x) (defn a [] (id 40)) (defn b [] (id true))".to_string(),
+        ),
+    ] {
+        let mut tc = tc_with_prims();
+        if let Err(error) = check_cluster_source(&mut tc, &source) {
+            panic!("{shape}: helper generalised before its users: {error}");
+        }
+    }
+}
+
+// spec: spec/03-types.md §3.5.2, §3.10 — negative leg: a mutually recursive
+// group is checked together, its recursive references monomorphic, whatever
+// the order; an outside caller still instantiates it freshly.
+#[test]
+fn recursive_group_stays_monomorphic_inside_under_dependency_order() {
+    let mut tc = tc_with_prims();
+    let error = check_cluster_source(
+        &mut tc,
+        "(defn f [x] (if (g true) (g 1) 0)) (defn g [x] (f x))",
+    )
+    .expect_err("g is one monomorphic binding inside its group");
+    assert!(error.to_string().contains("mismatch"), "{error}");
+
+    let mut outside = tc_with_prims();
+    check_cluster_source(
+        &mut outside,
+        "(defn a [] (f 40 2)) (defn b [] (g true 2)) \
+         (defn f [x n] (if (eq-i64 n 0) x (g x (sub-i64 n 1)))) \
+         (defn g [x n] (if (eq-i64 n 0) x (f x (sub-i64 n 1))))",
+    )
+    .expect("the group generalises for its outside callers");
+}
+
+// spec: spec/03-types.md §3.5.2, §3.10 (review finding 1) — a later member of
+// a recursive group must not instantiate an earlier, already-checked member
+// polymorphically: the group generalises only once every member is checked.
+#[test]
+fn recursive_group_generalises_only_after_every_member_is_checked() {
+    let mut tc = tc_with_prims();
+    let error = check_cluster_source(
+        &mut tc,
+        "(defn f [x] (if true true (g x))) (defn g [x] (if (f true) (f 1) true))",
+    )
+    .expect_err("f is one monomorphic binding inside its group, used from g");
+    assert!(error.to_string().contains("mismatch"), "{error}");
+}
+
+// spec: spec/03-types.md §3.5.2 (review finding 2) — a parameter spelled like
+// a cluster definition is a local, not a reference: `id` does not depend on
+// `use`, so `id` generalises first and `use` instantiates it twice.
+#[test]
+fn a_local_named_like_a_definition_adds_no_dependency() {
+    let mut tc = tc_with_prims();
+    check_cluster_source(
+        &mut tc,
+        "(defn use [] (if (id true) (id 1) 0)) (defn id [use] use)",
+    )
+    .expect("id is independent of use and generalises before it");
+}
+
+// spec: spec/03-types.md §3.5.2; design/typecheck/typecheck.md §5.4
+// "Implementation bodies come last" (§19.29) — an implementation body is
+// checked after every binding group, so a generic helper is generalised before
+// it, wherever either is written: an impl uses `id` at `Int` beside a
+// definition using it at `Float`, and two impls use it at `Int` and `Bool`.
+#[test]
+fn impl_bodies_are_checked_after_every_binding_group() {
+    const TRAIT: &str = "(deftrait T (f [x] primitives/Int))";
+    const HELPER: &str = "(defn id [x] x)";
+    for (shape, users) in [
+        (
+            "impl and definition",
+            "(impl T primitives/Int (defn f [x] (id x))) (defn g [] (id 1.5))",
+        ),
+        (
+            "two impls",
+            "(impl T primitives/Int (defn f [x] (id x))) \
+             (impl T primitives/Bool (defn f [x] (if (id x) 1 2)))",
+        ),
+    ] {
+        for (order, source) in [
+            ("helper last", format!("{TRAIT} {users} {HELPER}")),
+            ("helper first", format!("{TRAIT} {HELPER} {users}")),
+        ] {
+            let mut tc = tc_with_prims();
+            if let Err(error) = check_cluster_source(&mut tc, &source) {
+                panic!("{shape}, {order}: `id` is generalised before the impl bodies: {error}");
+            }
+        }
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5, §3.11; design/typecheck/typecheck.md §5.4
+// "Implementations are nodes of the order" — a definition calling a method
+// whose trait leaves the result unannotated takes that result from the
+// implementation's checked body, so the implementation is checked first:
+// `main`'s result is `Int`, inherited or written, though `main` is written
+// first. Control: an annotated trait result needs no edge.
+#[test]
+fn unannotated_inherited_result_is_settled_before_its_caller() {
+    for (shape, source) in [
+        (
+            "inherited",
+            "(defn main [] (value 0)) (deftrait Defaults (value [self] 17)) \
+             (impl Defaults primitives/Int)",
+        ),
+        (
+            "written override",
+            "(defn main [] (value 0)) (deftrait Defaults (value [self] 17)) \
+             (impl Defaults primitives/Int (defn value [x] 19))",
+        ),
+        (
+            "annotated control",
+            "(defn main [] (value 0)) \
+             (deftrait Defaults (value [self] :primitives/Int 17)) \
+             (impl Defaults primitives/Int)",
+        ),
+    ] {
+        let mut tc = tc_with_prims();
+        check_cluster_source(&mut tc, source)
+            .unwrap_or_else(|error| panic!("{shape}: the caller's result is settled: {error}"));
+        let scheme = tc
+            .symbol_table()
+            .get("main")
+            .and_then(Binding::callable)
+            .map(|callable| callable.arm.scheme.ty.clone())
+            .expect("main is a callable");
+        assert_eq!(
+            scheme,
+            Type::Fn(vec![], Box::new(Type::Int)),
+            "{shape}: `main` returns the implementation's `Int`"
+        );
+    }
 }

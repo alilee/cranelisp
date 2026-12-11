@@ -510,3 +510,24 @@ fn pinned_return_dispatch_is_admitted_for_every_spelling() {
 //   unrelated siblings. Consumer: the S101 R3 dependent-recompilation
 //   transaction's reverse index (design/int/session-transaction.md §3.2).
 // =====================================================================
+
+// spec: spec/07-traits.md §7.1.4; design/typecheck/traits.md §7 step 2
+// (defect 1076, part B review finding 3) — the ambiguity backstop reads the
+// same `self` binding dispatch does: `self` nested in a function result is
+// bound by the annotation, so the call dispatches and no site is unresolved.
+#[test]
+fn backstop_reads_the_self_binding_nested_in_the_result() {
+    let source = "(deftrait Make (make [] (Fn [self] primitives/Int)))\n\
+                  (impl Make primitives/Bool (defn make [] (fn [b] 1)))\n\
+                  (defn g [] :(Fn [primitives/Bool] primitives/Int) (make))";
+    let sexps = cranelisp_frontend::parse(source).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let result = tc_with_prims()
+        .check_program_self(&program)
+        .unwrap_or_else(|error| panic!("the annotated call dispatches: {error:?}"));
+    assert!(
+        result.unresolved_dispatch.is_empty(),
+        "{:?}",
+        result.unresolved_dispatch
+    );
+}

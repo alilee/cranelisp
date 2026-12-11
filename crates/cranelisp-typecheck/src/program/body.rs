@@ -44,25 +44,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Gated on the `Trait.method$Type` name pattern to avoid false positives
         // on REPL-transient `__expr` or regular user defns whose ast was
         // annotated by a prior evaluation.
-        if is_trait_impl_mangled_name(defn.name.as_ref()) {
-            let r = self.current_symbol_table(state);
-            let v = r.view();
-            if v.lookup(&defn.name)
-                .and_then(Binding::callable)
-                .is_some_and(|c| {
-                    matches!(c.origin, CallableOrigin::TraitMethod { .. })
-                        && matches!(
-                            &c.arm.life,
-                            Life::Concrete { ast: Some(_), .. }
-                                | Life::Template {
-                                    body: TemplateBody::Ast(_),
-                                    ..
-                                }
-                        )
-                })
-            {
-                return Ok(FormCheckResult::empty());
-            }
+        if self.impl_method_checked(state, &defn.name) {
+            return Ok(FormCheckResult::empty());
         }
 
         let body_handle = accumulator
@@ -152,41 +135,76 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .collect(),
             Box::new(self.apply_subst(state, ret_ty)),
         );
+        // Inside a recursive binding group the member's scheme waits for the
+        // group's last member (`close_binding_group`): until then every
+        // reference to it, from any member, is monomorphic (spec §3.10).
+        if let Some(group) = state.binding_group.as_mut() {
+            group.push((defn.name.clone(), fn_type));
+            return Ok(None);
+        }
         let trial_scheme = self.generalize(state, &fn_type);
 
-        // FIXME 0344 — generalize-before-cross-defn-use (PURE-parametric only).
-        // Write the generalized scheme back to this defn's symbol-table entry
-        // NOW, immediately after its body is checked, so a later-source sibling
-        // in the same cluster that calls it instantiates a FRESH (polymorphic)
-        // copy rather than monomorphising the defn's own still-`mono` Pass-1
-        // vars. Without this, a fold helper threading a polymorphic accumulator
-        // distinct from the element type (`vec-reduce`) collapses `b`, `a`, and
-        // `Vec` onto one var when a sibling Vec-accumulator use is checked.
-        //
-        // Gated on `trial_scheme.constraints.is_empty()`: this writeback is for
-        // PURE parametric polymorphism (the 0344 fold shape). A *constrained*
-        // fn (one whose scheme carries trait constraints) MUST keep its `mono`
-        // Pass-1 entry so a same-program caller monomorphises it through the
-        // shared substitution (the established constrained-fn-vs-same-program
-        // behaviour the monomorphisation pipeline depends on); generalizing a
-        // constrained fn here would suppress that call-site pinning. The
-        // recursion-name binding itself stays `mono(fn_type)` (set in
-        // `check_defn_body`) in both cases — we do NOT make the self-reference
-        // polymorphic (polymorphic recursion is undecidable in HM). This
-        // writeback is idempotent with `finalize`'s Phase-2 writeback
-        // (`finalize_check_result_inner` ~line 1109): both recompute from the
-        // same registered body monotypes + the same global `subst`, so the
-        // later pass writes the identical scheme.
-        if trial_scheme.constraints.is_empty() {
-            self.current_symbol_table_mut(state)
-                .update_declared_scheme(&defn.name, trial_scheme.clone())
-                .map_err(crate::result::lifecycle_error)?;
-        }
+        // Generalise-before-cross-defn-use (FIXME 0344; S127 T-NARROW,
+        // `monomorphisation.md` §5.1). Write the generalised scheme back to
+        // this defn's entry now, so a later sibling instantiates a fresh copy
+        // rather than unifying with the Pass-1 variables. Constrained and
+        // unconstrained schemes take the one rule: a constrained scheme kept
+        // monomorphic was narrowed by its first concrete use, refusing a
+        // second use at another type. Same-cluster demands come from each use
+        // site's type, as for an imported constrained scheme. The recursion
+        // binding stays `mono(fn_type)` (no polymorphic recursion). Idempotent
+        // with finalize's writeback: both read the same monotypes and `subst`.
+        self.current_symbol_table_mut(state)
+            .update_declared_scheme(&defn.name, trial_scheme.clone())
+            .map_err(crate::result::lifecycle_error)?;
+        Self::retain_body_constraints(state, &trial_scheme);
 
         if !trial_scheme.constraints.is_empty() {
             Ok(Some(defn.name.clone()))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Open a recursive binding group of `members` definitions. A single
+    /// definition is its own group and is written back as it is checked.
+    pub(crate) fn open_binding_group(state: &mut CheckState, members: usize) {
+        state.binding_group = (members > 1).then(Vec::new);
+    }
+
+    /// Close the open binding group: generalise every member together, now
+    /// that all are checked, and write each scheme back for later groups
+    /// (spec §3.5.2). Returns the members whose schemes are constrained.
+    pub(crate) fn close_binding_group(
+        &self,
+        state: &mut CheckState,
+    ) -> Result<Vec<Symbol>, CranelispError> {
+        let Some(members) = state.binding_group.take() else {
+            return Ok(Vec::new());
+        };
+        let mut constrained = Vec::new();
+        for (name, fn_type) in members {
+            let scheme = self.generalize(state, &self.apply_subst(state, &fn_type));
+            self.current_symbol_table_mut(state)
+                .update_declared_scheme(&name, scheme.clone())
+                .map_err(crate::result::lifecycle_error)?;
+            Self::retain_body_constraints(state, &scheme);
+            if !scheme.constraints.is_empty() {
+                constrained.push(name);
+            }
+        }
+        Ok(constrained)
+    }
+
+    /// Keep a body's own scheme constraints past the next body's reset of
+    /// `active_constraints`, so finalize's generalisation publishes them. Each
+    /// is keyed by one of this body's quantified variables, which no later
+    /// sibling unifies: a sibling instantiates the written-back scheme.
+    fn retain_body_constraints(state: &mut CheckState, trial_scheme: &cranelisp_types::Scheme) {
+        for (var, traits) in &trial_scheme.constraints {
+            for fq_trait in traits {
+                state.body_constraints.add(*var, fq_trait.clone());
+            }
         }
     }
 
@@ -303,17 +321,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             );
             let trial_scheme = self.generalize(state, &fn_type);
 
-            // FIXME 0344 — generalize-before-cross-defn-use, mirrored at the
-            // multi-sig variant site (PURE-parametric only): write the
-            // generalized scheme back to the variant's `__vN` entry now so a
-            // sibling that references it sees a polymorphic, instantiable view.
-            // A constrained variant keeps its `mono` entry for same-program
-            // call-site monomorphisation. Idempotent with `finalize` Phase 2.
-            if trial_scheme.constraints.is_empty() {
-                self.current_symbol_table_mut(state)
-                    .update_declared_scheme(&internal_name, trial_scheme.clone())
-                    .map_err(crate::result::lifecycle_error)?;
-            }
+            // Generalise-before-cross-defn-use at the variant site, under the
+            // one rule for constrained and unconstrained schemes (FIXME 0344;
+            // S127 T-NARROW). Idempotent with `finalize`'s writeback.
+            self.current_symbol_table_mut(state)
+                .update_declared_scheme(&internal_name, trial_scheme.clone())
+                .map_err(crate::result::lifecycle_error)?;
+            Self::retain_body_constraints(state, &trial_scheme);
 
             let callees = self.harvest_callees(state, &variant_mr, &user_fn_refs);
             body_handle.finish(annotated_variant, callees);
@@ -445,7 +459,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             let body_ty = self.infer_expr(state, defn.body())?;
 
             // Unify body type with return type variable.
-            self.unify(state, &body_ty, ret_ty, defn.span)?;
+            self.unify(
+                state,
+                crate::checker::Expected(ret_ty),
+                crate::checker::Actual(&body_ty),
+                defn.span,
+            )?;
             self.settle_body_work(
                 state,
                 defn.body(),

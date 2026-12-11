@@ -95,7 +95,7 @@ fn test_collect_constrained_calls_finds_direct_call() {
     );
 
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0.as_ref(), "add");
+    assert_eq!(calls[0].0.symbol.as_ref(), "add");
     assert_eq!(calls[0].1.len(), 2); // two arg spans
     assert_eq!(calls[0].2, span(0, 9)); // call span
 }
@@ -160,7 +160,7 @@ fn test_collect_constrained_calls_recurses_into_let() {
     );
 
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0.as_ref(), "add");
+    assert_eq!(calls[0].0.symbol.as_ref(), "add");
 }
 
 // spec: 03-types §3.6 — collect_constrained_calls recurses into if branches
@@ -1227,16 +1227,22 @@ fn autocurry_over_trait_operator_never_carries_the_decl_fq() {
         "(defn g [x] (+ x))\n\
          (defn h [] ((g 3) 4))",
     );
-    let view = main_codegen_view_of(&tc, "g");
+    // `h` instantiates `g`; the settled curry lives in the minted instance
+    // (S127 T-NARROW).
+    let instance = symbol_names_containing(&tc, "(test/g [primitives/Int]");
+    let [instance] = instance.as_slice() else {
+        panic!("exactly one Int instance of g: {instance:?}");
+    };
+    let view = main_codegen_view_of(&tc, instance);
     match autocurry_dispatch_in(&view) {
         cranelisp_types::ApplyRef::Dispatch(fq) => {
             assert_eq!(
                 fq,
                 FQSymbol {
-                    module: ModuleFullPath::from("primitives"),
-                    symbol: Symbol::from("add-i64"),
+                    module: ModuleFullPath::from("test"),
+                    symbol: Symbol::from("Num.+$primitives/Int"),
                 },
-                "the settled operator curry must retain the exact builtin storage \
+                "the settled operator curry must retain its implementation's storage \
                  identity, never the trait declaration or a reconstructed name"
             );
         }
@@ -1394,4 +1400,168 @@ fn autocurry_in_a_multi_sig_clause_never_carries_the_decl_fq() {
             "expected a slotted dispatch carrier for the settled operator curry; got {other:?}"
         ),
     }
+}
+
+/// Modules `m` (a polymorphic `conv`) and `n` (a `String` `conv`), and a
+/// caller `p` that imports both and `primitives`.
+fn contested_conv_world() -> TestFixture {
+    let mut tc = tc_with_prims();
+    for (module, source) in [
+        ("m", "(defn conv [a f] (f (primitives/add-i64 a 100)))"),
+        ("n", "(defn conv [s] (primitives/str-len s))"),
+    ] {
+        tc.set_current_module(ModuleFullPath::from(module));
+        check_src(&mut tc, source);
+    }
+    tc.set_current_module(ModuleFullPath::from("p"));
+    seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
+    for module in ["m", "n"] {
+        seed_specific_import(&mut tc, &ModuleFullPath::from(module), &["conv"]);
+    }
+    tc
+}
+
+// spec: spec/08-modules.md §8.6.5; design/typecheck/monomorphisation.md §3.1
+// (defect 1075) — a collector takes the callee from its selection verdict:
+// the polymorphic `m/conv` selected from two candidates of `conv`, called
+// and passed as a value, is minted. Control: with one candidate it already is.
+#[test]
+fn selected_imported_template_from_a_shared_spelling_is_minted() {
+    for (label, source) in [
+        ("call", "(defn main [] (conv 5 (fn [x] (add-i64 x 1))))"),
+        (
+            "value",
+            "(defn app [g] (g 5 (fn [x] (add-i64 x 1)))) (defn main [] (app conv))",
+        ),
+    ] {
+        let mut tc = contested_conv_world();
+        check_src(&mut tc, source);
+        assert!(
+            !symbol_names_containing(&tc, "(m/conv [primitives/Int").is_empty(),
+            "{label}: the selected `m/conv` is minted; symbols: {:?}",
+            symbol_names_containing(&tc, "conv"),
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5; design/typecheck/monomorphisation.md §3.1
+// (defect 1075, review finding 3) — the constrained-call collector keeps the
+// verdict's whole identity: a qualified call to the local constrained
+// `test/f`, beside an imported constrained `m/f` of a disjoint signature, is
+// minted from the verdict, never from a second lookup of the bare `f`.
+#[test]
+fn qualified_local_constrained_call_beside_an_import_is_minted() {
+    let mut tc = tc_with_prims();
+    let m = ModuleFullPath::from("m");
+    tc.set_current_module(m.clone());
+    seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
+    check_src(
+        &mut tc,
+        "(deftrait D (d [self] primitives/Int))\n\
+         (impl D primitives/Int (defn d [x] x))\n\
+         (defn f [:primitives/Bool b :D y] (d y))",
+    );
+    tc.state = crate::checker::CheckState::new(ModuleFullPath::from("test"));
+    tc.set_current_module(ModuleFullPath::from("test"));
+    seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
+    seed_specific_import(&mut tc, &m, &["D", "d", "f"]);
+    check_src(
+        &mut tc,
+        "(defn f [:primitives/Int n :D y] (d y))\n\
+         (defn main [] (test/f 0 1))",
+    );
+    assert!(
+        !symbol_names_containing(&tc, "(test/f [primitives/Int primitives/Int]").is_empty(),
+        "the local constrained `test/f` is minted at Int; symbols: {:?}",
+        symbol_names_containing(&tc, "f ["),
+    );
+}
+
+// spec: design/typecheck/monomorphisation.md §3.7 fact 1; spec/05-definitions
+// §5.1.2 (S127 default-body fix, re-review finding) — an imported recursive
+// overload's instance is minted in the caller's module, and its recursive
+// self-call dispatches to that instance where it is stored, never to the
+// template's home.
+#[test]
+fn imported_recursive_overload_instance_dispatches_to_its_storage_owner() {
+    for (shape, recursion) in [
+        ("same arity", "(loop (sub-i64 n 1) x)"),
+        (
+            "cross arity",
+            "(if (eq-i64 n 1) (loop x) (loop (sub-i64 n 1) x))",
+        ),
+    ] {
+        imported_recursive_overload_case(shape, recursion);
+    }
+}
+
+fn imported_recursive_overload_case(shape: &str, recursion: &str) {
+    let mut tc = tc_with_prims();
+    let home = ModuleFullPath::from("th");
+    let user = ModuleFullPath::from("user");
+    tc.set_current_module(home.clone());
+    seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
+    check_src(
+        &mut tc,
+        &format!("(defn loop ([x] x) ([n x] (if (eq-i64 n 0) x {recursion})))"),
+    );
+    tc.set_current_module(user.clone());
+    seed_specific_import(&mut tc, &home, &["loop"]);
+    tc.state = crate::checker::CheckState::new(user.clone());
+    check_src(&mut tc, "(defn main [] (th/loop 1 73))");
+    let module = tc.modules.get(&user).unwrap();
+    let (instance, entry) = module
+        .all_symbols()
+        .find(|(name, _)| {
+            name.as_ref()
+                .starts_with("(th/loop [primitives/Int primitives/Int]")
+        })
+        .unwrap_or_else(|| panic!("{shape}: the instance is minted in `user`"));
+    let view = entry
+        .codegen_view()
+        .cloned()
+        .unwrap_or_else(|| panic!("{instance} has a codegen view"));
+    fn dispatch_owners(e: &MonoExpr, out: &mut Vec<FQSymbol>) {
+        let rc = match e {
+            MonoExpr::Apply {
+                callee,
+                args,
+                resolved_call,
+                ..
+            } => {
+                dispatch_owners(callee, out);
+                args.iter().for_each(|a| dispatch_owners(a, out));
+                resolved_call.as_deref()
+            }
+            MonoExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                dispatch_owners(cond, out);
+                dispatch_owners(then_branch, out);
+                dispatch_owners(else_branch, out);
+                None
+            }
+            _ => None,
+        };
+        if let Some(ResolvedCall::SigDispatch {
+            target: CallableTarget::Binding(owner) | CallableTarget::OverloadArm { owner, .. },
+        }) = rc
+        {
+            out.push(owner.clone());
+        }
+    }
+    let mut owners = Vec::new();
+    dispatch_owners(&view.body, &mut owners);
+    let instance_fq = FQSymbol {
+        module: user.clone(),
+        symbol: instance.clone(),
+    };
+    assert!(
+        owners.contains(&instance_fq) && owners.iter().all(|owner| owner.module == user),
+        "{shape}: {instance}'s recursive calls dispatch to instances where they are \
+         stored, in `user`: {owners:?}"
+    );
 }

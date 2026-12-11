@@ -24,6 +24,10 @@ fn parsed_trait(source: &str) -> TraitDecl {
 #[test]
 fn classifier_records_required_type_tail() {
     let mut tc = tf_prims();
+    crate::program::test_support::seed_glob_import(
+        &mut tc,
+        &cranelisp_types::ModuleFullPath::from("primitives"),
+    );
     tc.register_trait_decl_self(&parsed_trait("(deftrait T (m [x] Int))"))
         .unwrap();
     let decl = tc.lookup_trait_decl(&TraitName::from("T")).unwrap();
@@ -31,6 +35,22 @@ fn classifier_records_required_type_tail() {
         decl.methods[0].kind,
         TraitMethodKind::Required { .. }
     ));
+}
+
+// spec: 07-traits §7.1, §7.1.5; spec/08-modules.md §8.9.1 (defect 1097) — a
+// tail is a return type iff it resolves as a type: an unimported bare `Int`
+// does not, so it is a default body, never a scalar by its spelling.
+#[test]
+fn classifier_unimported_bare_scalar_tail_is_a_default_body() {
+    let mut tc = tf_prims();
+    tc.register_trait_decl_self(&parsed_trait("(deftrait T (m [x] Int))"))
+        .unwrap();
+    let decl = tc.lookup_trait_decl(&TraitName::from("T")).unwrap();
+    assert!(
+        matches!(decl.methods[0].kind, TraitMethodKind::Default { .. }),
+        "{:?}",
+        decl.methods[0].kind
+    );
 }
 
 // spec: 07-traits §7.1, §7.1.5 — an ordinary expression tail is a default.
@@ -53,6 +73,10 @@ fn classifier_records_unannotated_default_body() {
 #[test]
 fn classifier_records_annotated_default_constraint() {
     let mut tc = tf_prims();
+    crate::program::test_support::seed_glob_import(
+        &mut tc,
+        &cranelisp_types::ModuleFullPath::from("primitives"),
+    );
     tc.register_trait_decl_self(&parsed_trait("(deftrait T (m [x] :Int 1))"))
         .unwrap();
     let decl = tc.lookup_trait_decl(&TraitName::from("T")).unwrap();
@@ -77,6 +101,10 @@ fn default_occurrence_accepts_bare_parameter() {
 #[test]
 fn default_occurrence_accepts_self_result_constraint() {
     let mut tc = tf_prims();
+    crate::program::test_support::seed_glob_import(
+        &mut tc,
+        &cranelisp_types::ModuleFullPath::from("primitives"),
+    );
     tc.register_trait_decl_self(&parse_trait_decl("(deftrait T (m [:Int x] :self x))"))
         .unwrap();
 }
@@ -773,4 +801,29 @@ fn deftrait_bare_head_registers_conventional_not_hkt() {
         info.methods[0].hkt_param_index, None,
         "the conventional path never sets hkt_param_index"
     );
+}
+
+// spec: spec/07-traits.md §7.2.2 (S125-Q3); design/typecheck/hkt.md §4 step 4
+// (ACT-0985 item 3) — a higher-kinded method whose constructor variable
+// occurs only in its result is refused at the method, with no impl or call.
+// Control: `fmap` applies `f` in a parameter and records that index.
+#[test]
+fn hkt_method_with_result_only_constructor_variable_is_refused_at_the_method() {
+    let decl = parsed_trait("(deftrait (Applic f) (inject [:a x] (f a)))");
+    let method_span = decl.methods[0].span;
+    let mut tc = tc_with_prims();
+    let error = tc
+        .register_trait_decl_self(&decl)
+        .expect_err("a result-only constructor variable is refused");
+    assert_eq!(error.span(), method_span, "located at the method: {error}");
+    let message = error.to_string();
+    for needle in ["inject", "`f`", "parameter"] {
+        assert!(message.contains(needle), "missing {needle}: {message}");
+    }
+
+    let functor = parsed_trait("(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))");
+    let mut control = tc_with_prims();
+    control
+        .register_trait_decl_self(&functor)
+        .expect("fmap applies `f` in its second parameter");
 }

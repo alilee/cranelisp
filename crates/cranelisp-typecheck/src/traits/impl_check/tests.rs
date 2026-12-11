@@ -520,6 +520,10 @@ fn omitted_default_for_user_adt_keeps_receiver_type() {
 #[test]
 fn annotated_default_result_mismatch_rejects_without_enrollment() {
     let mut tc = tf_prims();
+    crate::program::test_support::seed_glob_import(
+        &mut tc,
+        &cranelisp_types::ModuleFullPath::from("primitives"),
+    );
     tc.register_trait_decl_self(&parse_trait_decl(
         "(deftrait ConstrainedDefault (flag [x] :Bool 1))",
     ))
@@ -612,11 +616,24 @@ fn impl_of_prelude_globbed_trait_resolves_via_outer_scope_hop() {
     let prelude = ModuleFullPath::from("prelude");
     let user = ModuleFullPath::from("user");
 
-    // 1. Prelude declares trait `Display` (method `show`). Glob primitives into
-    //    prelude so the impl body (`add-i64`) and the bare type name `Int`
-    //    resolve there (and, from `user`, via the prelude fallback).
+    // 1. Prelude declares trait `Display` (method `show`). The prelude exports
+    //    primitives, as `(export [primitives [*]])` would, so the impl body
+    //    (`add-i64`) and the bare type name `Int` resolve there and, from
+    //    `user`, through the prelude fallback. An import would not reach
+    //    `user`: it is local to the prelude (spec §8.7.3).
     tc.set_current_module(prelude.clone());
-    seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
+    let exported: Vec<_> = tc
+        .modules
+        .get(&ModuleFullPath::from("primitives"))
+        .expect("primitives exists")
+        .public_name_candidates()
+        .map(|(name, candidate)| (name.clone(), candidate.source))
+        .collect();
+    for (name, source) in exported {
+        tc.symbol_table_mut()
+            .expose_candidate(name, source, Visibility::Public)
+            .expect("export installs");
+    }
     tc.register_trait_decl_self(&unary_trait_decl("Display", "show"))
         .unwrap();
 
@@ -811,9 +828,7 @@ fn test_generate_default_methods_produces_real_bodies() {
         cranelisp_types::ModuleFullPath::from("primitives"),
         TypeName::from("Int"),
     );
-    let defaults = tc
-        .generate_default_methods(&tc.state, &decl, &impl_, &fq_int)
-        .unwrap();
+    let defaults = tc.generate_default_methods(&decl, &impl_, &fq_int).unwrap();
 
     assert_eq!(defaults.len(), 1, "should generate 1 default method (!=)");
     let neq = &defaults[0];
@@ -1035,6 +1050,12 @@ fn conventional_impl_parenthesized_head_rejected() {
 #[test]
 fn hkt_impl_on_primitive_rejected() {
     let mut tc = tf_prims();
+    // `Int` is in scope by import: the head is classified by its intrinsic
+    // declaration, not its spelling (T-0985).
+    crate::program::test_support::seed_glob_import(
+        &mut tc,
+        &cranelisp_types::ModuleFullPath::from("primitives"),
+    );
     tc.register_trait_decl_self(&functor_decl()).unwrap();
 
     let impl_ = functor_impl(
@@ -1557,13 +1578,15 @@ fn impl_body_dispatch_with_no_impl_in_cluster_is_still_refused() {
 // implementation at another instantiation is an ordinary dispatch; template
 // check runs no recursion judgment (monomorphisation.md §3.10.5 row 8). Each
 // re-entry shape checks and the implementation registers; with no caller, the
-// growing shape finalizes without error.
+// growing shape finalizes without error. `Int` writes its own `deep`: an
+// inherited copy there would be a concrete caller of `size` at `(Opt Int)`
+// (traits.md §4.2 gives each copy its own identity).
 #[test]
 fn reentry_shapes_check_at_template_time_without_a_caller() {
     let header = "(deftype (Opt a) Nope (Yep [:a v]))\n\
                   (deftrait Size (size [self] Int) (scale [self :Int k] Int) (deep [x] (size (Yep x))))\n\
                   (defn ap [f v] (f v))\n\
-                  (impl Size Int (defn size [n] n) (defn scale [n k] k))\n";
+                  (impl Size Int (defn size [n] n) (defn scale [n k] k) (defn deep [x] 0))\n";
     for (shape, body) in [
         ("growing", "(size (Yep o))"),
         ("constant", "(size (Yep 0))"),
@@ -1740,5 +1763,1021 @@ fn written_records_of_heads_differing_by_qualifier_have_distinct_labels() {
             ("Display.a/Box".to_string(), "a/Box".to_string()),
             ("Display.b/Box".to_string(), "b/Box".to_string()),
         ]
+    );
+}
+
+// --- Row SH-1: cleanup attempts every staged shell (review finding, S127) ---
+
+/// A fixture holding `(deftrait Tr ...)` and types `T`, `U` and `V` in module
+/// `test`, with nothing implemented.
+fn shell_cleanup_fixture() -> crate::checker::TestFixture {
+    let mut tc = tc_with_prims();
+    let program = {
+        let sexps = cranelisp_frontend::parse(
+            "(deftrait Tr (tr [x] self)) (deftype T C) (deftype U D) (deftype V E)",
+        )
+        .expect("parse");
+        cranelisp_frontend::build_forms(&sexps).expect("build_forms")
+    };
+    tc.check_program_self(&program)
+        .expect("the declarations check");
+    tc
+}
+
+fn tr_key(ty: &str) -> Symbol {
+    cranelisp_types::trait_impl_key(
+        &cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from(ty)),
+        &cranelisp_types::FQTraitName::new(ModuleFullPath::from("test"), TraitName::from("Tr")),
+    )
+}
+
+fn tr_impl(ty: &str) -> TraitImpl {
+    parse_trait_impl(&format!("(impl Tr {ty} (defn tr [x] x))"))
+}
+
+/// Replace the shell at `ty`'s key with another binding, so a rollback of
+/// the shell staged there is refused (the key changed meanwhile). A shell is
+/// installed only through the types crate's impl-shell funnels (IC-1), so the
+/// replacement is a non-shell binding: the type `ty`'s own declaration.
+fn touch_shell(tc: &crate::checker::TestFixture, ty: &str) {
+    let mut table = tc
+        .modules
+        .get_mut(&ModuleFullPath::from("test"))
+        .expect("module test");
+    let key = tr_key(ty);
+    assert!(table.get(key.as_ref()).is_some(), "a staged shell");
+    let other = table.get(ty).expect("the type's binding").clone();
+    table
+        .install_binding(key, other)
+        .expect("replace the shell");
+}
+
+fn holds_shell(tc: &crate::checker::TestFixture, ty: &str) -> bool {
+    tc.modules
+        .get(&ModuleFullPath::from("test"))
+        .expect("module test")
+        .get(tr_key(ty).as_ref())
+        .is_some()
+}
+
+// spec: design/arch/interfaces.md row SH-1 ("a rollback refused because the
+// key changed meanwhile is reported; it is not dropped"); traits.md §3 step 8
+// — when one pending shell's rollback is refused, every other staged shell,
+// pending or held, is still rolled back, and the first refusal is the one
+// reported.
+#[test]
+fn refused_rollback_does_not_stop_cleanup_and_first_refusal_is_reported() {
+    let mut tc = shell_cleanup_fixture();
+    let env = crate::checker::TypeCheckEnv::new(
+        &tc.modules,
+        &tc.next_id,
+        &tc.module_aliases,
+        &tc.prelude_fallback,
+    );
+    let mut frame = crate::traits::ImplShellFrame::default();
+    let mut checked = Vec::new();
+
+    // `V` checks, so its shell is held by the frame.
+    let mut held = crate::traits::PendingTraitImpls::default();
+    env.stage_pending_trait_impl(&mut tc.state, &tr_impl("V"), &mut held)
+        .expect("stage V");
+    let constraints = tc.state.active_constraints.clone();
+    env.check_pending_trait_impls(&mut tc.state, held, &constraints, &mut checked, &mut frame)
+        .expect("V checks");
+
+    // `T` then `U` are pending when the cluster fails.
+    let mut pending = crate::traits::PendingTraitImpls::default();
+    for ty in ["T", "U"] {
+        env.stage_pending_trait_impl(&mut tc.state, &tr_impl(ty), &mut pending)
+            .expect("stage");
+    }
+    // The latest pending shell and the held one both refuse rollback.
+    touch_shell(&tc, "U");
+    touch_shell(&tc, "V");
+
+    env.abandon_pending_trait_impls(pending, &mut frame);
+    let closed = env.close_impl_shell_frame(&tc.state, frame, false);
+
+    assert!(!holds_shell(&tc, "T"), "T is rolled back after U's refusal");
+    let refusal = closed.expect_err("a refusal is reported");
+    assert!(
+        refusal.to_string().contains(tr_key("U").as_ref()),
+        "the first refusal, U's, is reported: {refusal}"
+    );
+}
+
+// spec: design/arch/interfaces.md row SH-1 — a refusal recorded by an
+// earlier cleanup is reported on the failing exit in place of the cluster's
+// own error (review finding: a per-form failure returned before the frame
+// closed). The same exit, on success with no refusal, returns the outcome.
+#[test]
+fn failing_exit_reports_the_recorded_refusal_in_place_of_its_error() {
+    let mut tc = shell_cleanup_fixture();
+    let env = crate::checker::TypeCheckEnv::new(
+        &tc.modules,
+        &tc.next_id,
+        &tc.module_aliases,
+        &tc.prelude_fallback,
+    );
+    let mut frame = crate::traits::ImplShellFrame::default();
+    let mut pending = crate::traits::PendingTraitImpls::default();
+    env.stage_pending_trait_impl(&mut tc.state, &tr_impl("T"), &mut pending)
+        .expect("stage T");
+    touch_shell(&tc, "T");
+    env.abandon_pending_trait_impls(pending, &mut frame);
+
+    let own = cranelisp_types::CranelispError::TypeError {
+        message: "the cluster's own error".to_string(),
+        location: cranelisp_types::ErrorLocation::from_span(Span::SYNTHETIC),
+    };
+    let reported = env
+        .close_impl_shell_frame_with(&tc.state, frame, Err::<(), _>(own))
+        .expect_err("the exit fails");
+    assert!(
+        reported.to_string().contains(tr_key("T").as_ref()),
+        "the recorded refusal is reported: {reported}"
+    );
+
+    let clean = crate::traits::ImplShellFrame::default();
+    assert_eq!(
+        env.close_impl_shell_frame_with(&tc.state, clean, Ok(7))
+            .ok(),
+        Some(7)
+    );
+}
+
+fn check_forms_of(
+    tc: &mut crate::checker::TestFixture,
+    source: &str,
+) -> (
+    Vec<cranelisp_types::TopLevel>,
+    Result<(), cranelisp_types::CranelispError>,
+) {
+    let sexps = cranelisp_frontend::parse(source).expect("parse");
+    let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+    let result = tc.check_program_self(&program).map(|_| ());
+    (program, result)
+}
+
+// spec: spec/05-definitions.md §5.4.5; design/typecheck/traits.md §3 step 7
+// (ACT-0985 item 1) — two forms of one `(trait, type)` pair in a cluster
+// refuse it with a located error at the later form that says `duplicate`
+// and names the trait and the type; no shell of either remains. Control:
+// two pairs that differ by type are accepted.
+#[test]
+fn duplicate_impl_pair_in_one_cluster_is_refused_at_the_later_form() {
+    let mut tc = shell_cleanup_fixture();
+    let (program, result) = check_forms_of(
+        &mut tc,
+        "(impl Tr T (defn tr [x] x)) (impl Tr T (defn tr [x] x))",
+    );
+    let error = result.expect_err("a duplicate pair refuses the cluster");
+    let message = error.to_string();
+    for needle in ["duplicate", "test/Tr", "test/T"] {
+        assert!(message.contains(needle), "missing {needle}: {message}");
+    }
+    for absent in ["staging token", "impl$", "ModuleError"] {
+        assert!(
+            !message.contains(absent),
+            "internal text {absent}: {message}"
+        );
+    }
+    let cranelisp_types::TopLevel::TraitImpl(second) = &program[1] else {
+        panic!("an impl")
+    };
+    assert_eq!(error.span(), second.span, "located at the later form");
+    assert!(!holds_shell(&tc, "T"), "no shell of either form remains");
+
+    let mut control = shell_cleanup_fixture();
+    check_forms_of(
+        &mut control,
+        "(impl Tr T (defn tr [x] x)) (impl Tr U (defn tr [x] x))",
+    )
+    .1
+    .expect("distinct pairs are accepted");
+}
+
+// spec: 05-definitions §5.13.1; design/typecheck/traits.md §3 step 8 (defect
+// 1074) — an implementation body may call a same-cluster multi-signature
+// function, in either order: its overload work joins the cluster's drain,
+// after every family has settled. Control: a free definition doing the same.
+#[test]
+fn impl_body_calls_a_same_cluster_multi_signature_function_in_either_order() {
+    let helper = "(defn h3 ([x] 1) ([x k] 2))\n";
+    let size = "(impl Size (Opt a) (defn size [o] (match o [Nope 0 (Yep x) (h3 x)])))\n";
+    let free = "(defn g [o] (match o [Nope 0 (Yep x) (h3 x)]))\n";
+    for (order, src) in [
+        ("helper first", format!("{SIZE_OPT_HEADER}{helper}{size}")),
+        ("impl first", format!("{SIZE_OPT_HEADER}{size}{helper}")),
+        ("free control", format!("{SIZE_OPT_HEADER}{free}{helper}")),
+    ] {
+        check_cluster(&src).unwrap_or_else(|e| panic!("{order}: {e}"));
+    }
+}
+
+// spec: spec/07-traits.md §7.2.3; design/typecheck/traits.md §3 step 2
+// (T-0985) — the impl-target head is classified by its declaration, never its
+// spelling: a user type named `Float` is a constructor, bare or qualified, and
+// the intrinsic `primitives/Int` is not a type constructor.
+#[test]
+fn impl_target_head_is_classified_by_declaration_not_spelling() {
+    let header = "(deftype (Float a) (Wrap [:a v]))\n\
+                  (deftrait (Fun f) (get [:(f primitives/Int) x] primitives/Int))\n";
+    // As the e2e program: `primitives` is reached by qualification only.
+    let check = |src: String| {
+        let mut tc = tf_prims();
+        tc.set_current_module(ModuleFullPath::from("test"));
+        let sexps = cranelisp_frontend::parse(&src).expect("parse");
+        let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
+        tc.check_program_self(&program).map(|_| ())
+    };
+    for written in ["Float", "test/Float"] {
+        check(format!(
+            "{header}(impl (Fun f) (Fun {written}) (defn get [x] (match x [(Wrap v) v])))"
+        ))
+        .unwrap_or_else(|e| panic!("`{written}` is the user's constructor: {e}"));
+    }
+    let err = check(format!(
+        "{header}(impl (Fun f) (Fun primitives/Int) (defn get [x] 0))"
+    ))
+    .expect_err("an intrinsic is not a type constructor");
+    assert!(err.message().contains("not a type constructor"), "{err:?}");
+}
+
+// spec: spec/07-traits.md §7.2; spec/08-modules.md §8.9.1 (defect 1097) — an
+// implementation's method signature is the trait's, so its names resolve in
+// the trait's home: an implementing module that never imports `Bool` may
+// implement a trait whose signature names it, conventional or higher-kinded.
+#[test]
+fn impl_method_signature_resolves_in_the_trait_home() {
+    use crate::program::test_support::{check_src, seed_glob_import, seed_specific_import};
+    let mut tc = tf_prims();
+    let home = ModuleFullPath::from("home");
+    tc.set_current_module(home.clone());
+    seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
+    check_src(
+        &mut tc,
+        "(deftrait Same (same? [a b] Bool))\n\
+         (deftrait (Probe f) (probe [:(f Int) x] Bool))",
+    );
+    tc.state = crate::checker::CheckState::new(ModuleFullPath::from("user"));
+    tc.set_current_module(ModuleFullPath::from("user"));
+    seed_specific_import(&mut tc, &home, &["Same", "same?", "Probe", "probe"]);
+    check_src(
+        &mut tc,
+        "(deftype Unit [])\n\
+         (deftype (Box a) (Box [:a v]))\n\
+         (impl Same Unit (defn same? [a b] (primitives/eq-i64 0 0)))\n\
+         (impl (Probe f) (Probe Box) (defn probe [x] (primitives/eq-i64 0 0)))",
+    );
+}
+
+// spec: 05-definitions §5.13.1; design/typecheck/traits.md §3 step 8 (defect
+// 1074, part B review finding 1) — a concrete implementation's method view is
+// built from settled state: its call to a same-cluster multi-signature
+// function written later dispatches through the cluster's drain.
+#[test]
+fn concrete_impl_body_calls_a_later_multi_signature_function() {
+    for (shape, src) in [
+        // Selection settles only in the drain: `k` is checked after the sweep.
+        (
+            "deferred",
+            "(deftrait T (f [x] primitives/Int))\n\
+             (impl T primitives/Int (defn f [x] (h (k x))))\n\
+             (defn h ([:primitives/Int x] 1) ([:primitives/String x] 2))\n\
+             (defn k [y] y)",
+        ),
+        // Control: selection by arity, settled at the call.
+        (
+            "arity",
+            "(deftrait T (f [x] primitives/Int))\n\
+             (impl T primitives/Int (defn f [x] (h x)))\n\
+             (defn h ([x] 1) ([x y] 2))",
+        ),
+    ] {
+        check_cluster(src)
+            .unwrap_or_else(|e| panic!("{shape}: the concrete method's view waits: {e}"));
+    }
+}
+
+// spec: spec/07-traits.md §7.2.3; spec/08-modules.md §8.6.5 rule 2;
+// design/typecheck/traits.md §3 step 2 (T-0985, part B review finding 2) —
+// the implementation target is the type the kind gate selected, carried
+// through: a constructor `Other.Target` spelled like the type is not a rival.
+#[test]
+fn impl_target_selected_once_beside_a_same_named_constructor() {
+    check_cluster(
+        "(deftype Target A)\n\
+         (deftype Other Target)\n\
+         (deftrait T (f [x] self))\n\
+         (impl T Target (defn f [x] x))",
+    )
+    .unwrap_or_else(|e| panic!("`Target` is the type the gate selected: {e}"));
+}
+
+/// Check a trait home `th` (`pick` plus the trait `HomeDefault`, whose
+/// `choose` default calls `pick`), then an implementing module `user` that
+/// imports the trait — and `pick` too when `import_pick` — and implements it
+/// for `Int`. Returns the user module's check result.
+fn inherited_default_calling_home(
+    tc: &mut crate::checker::test_support::TestFixture,
+    pick: &str,
+    import_pick: bool,
+) -> Result<crate::result::CheckResult, cranelisp_types::CranelispError> {
+    let home = ModuleFullPath::from("th");
+    tc.set_current_module(home.clone());
+    let home_src = format!(
+        "{pick}\n(deftrait HomeDefault (req [self] self) (choose [x] :primitives/Int (pick x)))"
+    );
+    let home_program =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&home_src).expect("parse th"))
+            .expect("build th");
+    tc.check_program_self(&home_program).expect("th checks");
+    tc.set_current_module(ModuleFullPath::from("user"));
+    let mut names = vec!["HomeDefault", "req", "choose"];
+    if import_pick {
+        names.push("pick");
+    }
+    crate::program::test_support::seed_specific_import(tc, &home, &names);
+    let user_program = cranelisp_frontend::build_forms(
+        &cranelisp_frontend::parse("(impl HomeDefault primitives/Int (defn req [x] x))")
+            .expect("parse user"),
+    )
+    .expect("build user");
+    tc.state = crate::checker::CheckState::new(ModuleFullPath::from("user"));
+    tc.check_program_self(&user_program)
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 (S127 default-body
+// defect, overloaded face) — an inherited default resolves its names in the
+// trait's home: an overloaded `pick` of that home is the overload the body
+// calls, whether or not the implementing module also imports it.
+#[test]
+fn inherited_default_calls_an_overloaded_definition_of_the_trait_home() {
+    for import_pick in [false, true] {
+        let mut tc = tc_with_prims();
+        inherited_default_calling_home(
+            &mut tc,
+            "(defn pick ([:primitives/Int x] x) ([:primitives/String x] 0))",
+            import_pick,
+        )
+        .unwrap_or_else(|e| panic!("import_pick={import_pick}: the home overload is found: {e}"));
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 (S127 default-body
+// defect, generic face) — an inherited default's call to a generic definition
+// of the trait's home demands its instance in the implementing module, as any
+// body's call does: `choose$Int` calls a minted `th/pick` at `Int`.
+#[test]
+fn inherited_default_calling_a_generic_home_definition_mints_its_instance() {
+    for import_pick in [false, true] {
+        let mut tc = tc_with_prims();
+        inherited_default_calling_home(&mut tc, "(defn pick [x] x)", import_pick)
+            .unwrap_or_else(|e| panic!("import_pick={import_pick}: checks: {e}"));
+        let user = tc.modules.get(&ModuleFullPath::from("user")).unwrap();
+        let minted: Vec<String> = user
+            .all_symbols()
+            .map(|(name, _)| name.as_ref().to_string())
+            .filter(|name| name.contains("(th/pick ["))
+            .collect();
+        assert_eq!(
+            minted.len(),
+            1,
+            "import_pick={import_pick}: one `th/pick` instance in `user`, got {minted:?}"
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.6; spec/07-traits.md §7.1.5 (S127 default-body
+// fix, review finding) — the trait home's overload an inherited default calls
+// is keyed by its canonical identity, so it never captures the implementing
+// module's own same-named `pick`: `(pick 1)` there is the writer's definition.
+#[test]
+fn inherited_default_overload_does_not_capture_the_writers_same_named_definition() {
+    let mut tc = tc_with_prims();
+    let home = ModuleFullPath::from("th");
+    tc.set_current_module(home.clone());
+    let home_program = cranelisp_frontend::build_forms(
+        &cranelisp_frontend::parse(
+            "(defn pick ([:primitives/Int x] x) ([:primitives/String x] 0))\n\
+             (deftrait HomeDefault (req [self] self) (choose [x] :primitives/Int (pick x)))",
+        )
+        .expect("parse th"),
+    )
+    .expect("build th");
+    tc.check_program_self(&home_program).expect("th checks");
+    let user = ModuleFullPath::from("user");
+    tc.set_current_module(user.clone());
+    crate::program::test_support::seed_specific_import(
+        &mut tc,
+        &home,
+        &["HomeDefault", "req", "choose"],
+    );
+    let user_src = "(impl HomeDefault primitives/Int (defn req [x] x))\n\
+                    (defn pick [:primitives/Int x] 73)\n\
+                    (defn main [] (pick 1))";
+    let user_program =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(user_src).expect("parse"))
+            .expect("build user");
+    tc.state = crate::checker::CheckState::new(user.clone());
+    tc.check_program_self(&user_program).expect("user checks");
+    let callees = crate::program::test_support::callees_of(&tc, "user", "main");
+    assert_eq!(
+        callees,
+        vec![cranelisp_types::FQSymbol {
+            module: user,
+            symbol: Symbol::from("pick"),
+        }],
+        "`(pick 1)` in `user` is the writer's `pick`, never `th/pick`'s overload"
+    );
+}
+
+// spec: spec/07-traits.md §7.3 "Impl coherence and declaring module";
+// design/typecheck/traits.md (typecheck adds only the location) — the
+// refusal of a second module's implementation of a pair another module holds
+// is reported at the refused `impl` form, its variant and message kept.
+#[test]
+fn a_pair_held_by_another_module_is_refused_at_the_impl_form() {
+    let mut tc = crate::program::test_support::tc_with_prims();
+    let home = ModuleFullPath::from("th");
+    let build = |src: &str| {
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(src).expect("parse"))
+            .expect("build")
+    };
+    tc.set_current_module(home.clone());
+    tc.check_program_self(&build("(deftrait T (f [x] self))"))
+        .expect("th checks");
+    let mut refusal = None;
+    for module in ["a", "b"] {
+        tc.set_current_module(ModuleFullPath::from(module));
+        crate::program::test_support::seed_specific_import(&mut tc, &home, &["T", "f"]);
+        tc.state = crate::checker::CheckState::new(ModuleFullPath::from(module));
+        let forms = build("(defn g [] 0)\n(impl T primitives/Int (defn f [x] x))");
+        let cranelisp_types::TopLevel::TraitImpl(impl_) = &forms[1] else {
+            unreachable!("the second form is the impl")
+        };
+        let span = impl_.span;
+        match tc.check_program_self(&forms) {
+            Ok(_) => assert_eq!(module, "a", "the first module's impl checks"),
+            Err(error) => refusal = Some((module, span, error)),
+        }
+    }
+    let (module, span, error) = refusal.expect("the second module's impl is refused");
+    assert_eq!(module, "b");
+    assert!(
+        matches!(error, cranelisp_types::CranelispError::ModuleError { .. }),
+        "the variant is kept: {error:?}"
+    );
+    assert_eq!(error.span(), span, "located at the refused `impl` form");
+    assert!(
+        error.message().contains("`a`") && error.message().contains("`b`"),
+        "the message names both modules: {}",
+        error.message()
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/05 §5.1.2; S127 evidence delta §19.49
+// (regression of defect 1074's drain deferral) — a generated default whose
+// body calls an overload family is registered with the result the cluster's
+// overload drain selects for each impl, never generalised over the result
+// variable that was waiting on that selection.
+#[test]
+fn generated_default_result_is_the_family_clause_the_drain_selects() {
+    let mut tc = tc_with_prims();
+    let source = "(defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] true))\n\
+                  (deftrait T (req [self] self) (value [self] (pick self)))\n\
+                  (impl T primitives/Int (defn req [x] x))\n\
+                  (impl T primitives/Bool (defn req [x] x))";
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+        .expect("build");
+    tc.check_program_self(&forms).expect("the cluster checks");
+    for (target, result) in [("Int", Type::Int), ("Bool", Type::Bool)] {
+        let fq = cranelisp_types::FQTypeName::new(
+            ModuleFullPath::from("primitives"),
+            TypeName::from(target),
+        );
+        let key = crate::traits::mangle_trait_method("T", "value", &fq);
+        let scheme = tc
+            .modules
+            .get(&tc.state.current_module)
+            .expect("module")
+            .get(key.as_str())
+            .and_then(|binding| binding.callable().map(|c| c.arm.scheme.clone()))
+            .unwrap_or_else(|| panic!("{key} is registered"));
+        let param = if target == "Int" {
+            Type::Int
+        } else {
+            Type::Bool
+        };
+        assert!(scheme.type_vars.is_empty(), "{key}: {scheme:?}");
+        assert_eq!(scheme.ty, Type::Fn(vec![param], Box::new(result)), "{key}");
+    }
+}
+
+// spec: spec/05-definitions.md §5.13.1 (defect 1074); traits.md (F2) — an
+// implementation for a generic target whose body calls a family stays a
+// template over its receiver's variable at writeback, so monomorphisation can
+// mint its instances; only a result variable its parameters do not bind waits
+// for the cluster's drain.
+#[test]
+fn generic_receiver_method_calling_a_family_stays_a_template() {
+    let mut tc = tc_with_prims();
+    let source = "(deftype (Opt a) Nope (Yep [:a v]))\n\
+                  (deftrait Size (size [self] primitives/Int))\n\
+                  (defn h3 ([x] 1) ([x k] 2))\n\
+                  (impl Size (Opt a) (defn size [o] (match o [Nope 0 (Yep x) (h3 x)])))\n\
+                  (defn main [] (size (Yep 3)))";
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+        .expect("build");
+    tc.check_program_self(&forms).expect("the cluster checks");
+    let fq = cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Opt"));
+    let key = crate::traits::mangle_trait_method("Size", "size", &fq);
+    let table = tc.modules.get(&tc.state.current_module).expect("module");
+    let callable = table
+        .get(key.as_str())
+        .and_then(|binding| binding.callable().cloned())
+        .unwrap_or_else(|| panic!("{key} is registered"));
+    assert!(
+        matches!(callable.arm.life, Life::Template { .. }),
+        "{key}: {:?}",
+        callable.arm.scheme
+    );
+    assert_eq!(
+        callable.arm.scheme.type_vars.len(),
+        1,
+        "{key}: {:?}",
+        callable.arm.scheme
+    );
+    let instances: Vec<String> = table
+        .all_symbols()
+        .map(|(name, _)| name.to_string())
+        .filter(|name| name.starts_with(&format!("(test/{key} ")))
+        .collect();
+    assert!(!instances.is_empty(), "the call mints an instance of {key}");
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/03-types.md §3.11.3; S127 evidence
+// delta §19.53 (review finding on the drain deferral) — pending family work
+// that does not determine a result variable leaves that variable the
+// template's own: a generic-receiver default with an independent pending call
+// is a template within the monomorphisation window, and its same-cluster
+// caller gets an instance. The control has nothing pending.
+#[test]
+fn independent_pending_work_leaves_a_generic_default_a_template_for_its_caller() {
+    for body in ["(let [unused (pick 1)] [])", "[]"] {
+        let mut tc = tc_with_prims();
+        let source = format!(
+            "(deftype (Opt a) None (Some [:a v]))\n\
+             (defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] 73))\n\
+             (deftrait T (values [self] {body}))\n\
+             (impl T (Opt a))\n\
+             (defn int-use [] (let [v :(primitives/Vec primitives/Int) (values (Some 1))] \
+             (primitives/vec-len v)))"
+        );
+        let forms =
+            cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).expect("parse"))
+                .expect("build");
+        tc.check_program_self(&forms)
+            .unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        let fq =
+            cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Opt"));
+        let key = crate::traits::mangle_trait_method("T", "values", &fq);
+        let table = tc.modules.get(&tc.state.current_module).expect("module");
+        let instances = table
+            .all_symbols()
+            .filter(|(name, _)| name.as_ref().starts_with(&format!("(test/{key} ")))
+            .count();
+        assert_eq!(instances, 1, "{body}: the caller's instance of {key}");
+    }
+}
+
+/// One cell of the deferral matrix (design/typecheck/traits.md §3 step 8):
+/// a producer cluster in `test` declaring `T` with default `value` over
+/// `body` and implementing it for `receiver`, and a consumer `use`
+/// evaluating `consumer`, in the same cluster or in a later cluster of a
+/// module importing `value`, `Some` and `None`. Returns the settled scheme of the
+/// implementation method, the scheme of `use`, and how many instances of the
+/// method were minted in either module.
+fn deferral_cell(
+    receiver: &str,
+    body: &str,
+    consumer: &str,
+    later: bool,
+) -> Result<(cranelisp_types::Scheme, cranelisp_types::Scheme, usize), String> {
+    let mut tc = tc_with_prims();
+    let home = tc.state.current_module.clone();
+    let producer = format!(
+        "(deftype (Opt a) None (Some [:a v]))\n\
+         (defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] 73))\n\
+         (defn h ([x] x) ([x k] k))\n\
+         (deftrait T (value [self] {body}))\n\
+         (impl T {receiver})"
+    );
+    let consumer = format!("(defn use [] {consumer})");
+    let build = |src: &str| {
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(src).expect("parse"))
+            .expect("build")
+    };
+    let user = ModuleFullPath::from("user");
+    if later {
+        tc.check_program_self(&build(&producer))
+            .map_err(|e| format!("producer: {e:?}"))?;
+        tc.set_current_module(user.clone());
+        crate::program::test_support::seed_specific_import(
+            &mut tc,
+            &home,
+            &["value", "Some", "None"],
+        );
+        tc.state = crate::checker::CheckState::new(user.clone());
+        tc.check_program_self(&build(&consumer))
+            .map_err(|e| format!("consumer: {e:?}"))?;
+    } else {
+        tc.check_program_self(&build(&format!("{producer}\n{consumer}")))
+            .map_err(|e| format!("cluster: {e:?}"))?;
+    }
+    let target = if receiver.starts_with('(') {
+        cranelisp_types::FQTypeName::new(home.clone(), TypeName::from("Opt"))
+    } else {
+        cranelisp_types::FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Int"))
+    };
+    let key = crate::traits::mangle_trait_method("T", "value", &target);
+    let scheme_of = |module: &ModuleFullPath, name: &str| {
+        tc.modules
+            .get(module)
+            .and_then(|table| {
+                table
+                    .get(name)
+                    .and_then(|binding| binding.callable().map(|c| c.arm.scheme.clone()))
+            })
+            .ok_or_else(|| format!("{module}/{name} is not registered"))
+    };
+    let prefix = format!("(test/{key} ");
+    let instances = [&home, &user]
+        .into_iter()
+        .filter_map(|module| tc.modules.get(module))
+        .map(|table| {
+            table
+                .all_symbols()
+                .filter(|(name, _)| name.as_ref().starts_with(&prefix))
+                .count()
+        })
+        .sum();
+    let use_module = if later { &user } else { &home };
+    Ok((
+        scheme_of(&home, key.as_str())?,
+        scheme_of(use_module, "use")?,
+        instances,
+    ))
+}
+
+const GENERIC: &str = "(Opt a)";
+const CONCRETE: &str = "primitives/Int";
+const INDEPENDENT: &str = "(let [unused (pick 1)] [])";
+const INDEPENDENT_USE_GENERIC: &str =
+    "(let [v :(primitives/Vec primitives/Int) (value (Some 1))] (primitives/vec-len v))";
+const INDEPENDENT_USE_CONCRETE: &str =
+    "(let [v :(primitives/Vec primitives/Int) (value 1)] (primitives/vec-len v))";
+const INT_USE: Type = Type::Int;
+
+fn int_fn() -> Type {
+    Type::Fn(vec![], Box::new(INT_USE))
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/03-types.md §3.5.2; design
+// typecheck/traits.md §3 step 8 (matrix row 1) — a concrete receiver whose
+// result is independent of its pending work: both consumers instantiate it.
+#[test]
+fn deferral_concrete_receiver_independent_result() {
+    for later in [false, true] {
+        let (method, use_, _) =
+            deferral_cell(CONCRETE, INDEPENDENT, INDEPENDENT_USE_CONCRETE, later)
+                .unwrap_or_else(|e| panic!("later={later}: {e}"));
+        let Type::Fn(params, _) = &method.ty else {
+            panic!("later={later}: {method:?}")
+        };
+        assert_eq!(params, &vec![Type::Int], "later={later}");
+        assert_eq!(use_.ty, int_fn(), "later={later}");
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/05-definitions.md §5.1.2; traits.md §3
+// step 8 (row 2) — a concrete receiver whose result a closed item decides
+// settles concrete at the drain's clause.
+#[test]
+fn deferral_concrete_receiver_result_decided_by_a_closed_item() {
+    for later in [false, true] {
+        let (method, use_, _) = deferral_cell(CONCRETE, "(pick 1)", "(value 1)", later)
+            .unwrap_or_else(|e| panic!("later={later}: {e}"));
+        assert!(method.type_vars.is_empty(), "later={later}: {method:?}");
+        assert_eq!(
+            method.ty,
+            Type::Fn(vec![Type::Int], Box::new(Type::Int)),
+            "later={later}"
+        );
+        assert_eq!(use_.ty, int_fn(), "later={later}");
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/03-types.md §3.11.3; traits.md §3 step
+// 8 (row 3) — a generic receiver with an independent result is a template
+// before the harvest, so each consumer's instance is minted.
+#[test]
+fn deferral_generic_receiver_independent_result() {
+    for later in [false, true] {
+        let (method, use_, instances) =
+            deferral_cell(GENERIC, INDEPENDENT, INDEPENDENT_USE_GENERIC, later)
+                .unwrap_or_else(|e| panic!("later={later}: {e}"));
+        assert_eq!(method.type_vars.len(), 2, "later={later}: {method:?}");
+        assert_eq!(use_.ty, int_fn(), "later={later}");
+        assert_eq!(instances, 1, "later={later}: the consumer's instance");
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/03-types.md §3.5.2; traits.md §3 step 8
+// (row 4; S127 evidence delta §19.57) — a generic receiver whose result a
+// closed item decides: the receiver stays quantified and the result is the
+// drain's `Int`, so either consumer derives its instance.
+#[test]
+fn deferral_generic_receiver_result_decided_by_a_closed_item() {
+    for later in [false, true] {
+        let (method, use_, instances) =
+            deferral_cell(GENERIC, "(pick 1)", "(value (Some 1))", later)
+                .unwrap_or_else(|e| panic!("later={later}: {e}"));
+        assert_eq!(method.type_vars.len(), 1, "later={later}: {method:?}");
+        let Type::Fn(_, result) = &method.ty else {
+            panic!("later={later}: {method:?}")
+        };
+        assert_eq!(**result, Type::Int, "later={later}: {method:?}");
+        assert_eq!(use_.ty, int_fn(), "later={later}");
+        assert_eq!(instances, 1, "later={later}: the consumer's instance");
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/03-types.md §3.5.2; traits.md §3 step 8
+// (row 4 control) — the annotated result pins the clause without the drain.
+#[test]
+fn deferral_generic_receiver_annotated_result_control() {
+    for later in [false, true] {
+        let (method, use_, instances) = deferral_cell(
+            GENERIC,
+            ":primitives/Int (pick 1)",
+            "(value (Some 1))",
+            later,
+        )
+        .unwrap_or_else(|e| panic!("later={later}: {e}"));
+        assert_eq!(method.type_vars.len(), 1, "later={later}: {method:?}");
+        assert_eq!(use_.ty, int_fn(), "later={later}");
+        assert_eq!(instances, 1, "later={later}: the consumer's instance");
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5, spec/03-types.md §3.11.3; traits.md §3 step
+// 8 (row 5) — a generic receiver whose result an open item decides: the
+// result is fresh per use and each instance's recheck decides it.
+#[test]
+fn deferral_generic_receiver_result_decided_by_an_open_item() {
+    for later in [false, true] {
+        let (method, use_, instances) = deferral_cell(
+            GENERIC,
+            "(h self)",
+            "(match (value (Some 1)) [None 0 (Some n) (primitives/add-i64 n 1)])",
+            later,
+        )
+        .unwrap_or_else(|e| panic!("later={later}: {e}"));
+        assert!(!method.type_vars.is_empty(), "later={later}: {method:?}");
+        assert_eq!(use_.ty, int_fn(), "later={later}");
+        assert_eq!(instances, 1, "later={later}: the consumer's instance");
+    }
+}
+
+/// Check `source` in `test` and return the refusal's message.
+fn refusal_message(source: &str) -> String {
+    let mut tc = tc_with_prims();
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+        .expect("build");
+    match tc.check_program_self(&forms) {
+        Ok(_) => panic!("refused: {source}"),
+        Err(error) => error.message().to_string(),
+    }
+}
+
+const PICK_AND_OPT: &str = "(deftype (Opt a) None (Some [:a v]))\n\
+     (defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] 73))\n";
+
+// spec: spec/07-traits.md §7.1.5 (an overload that cannot be selected at a
+// generic implementation's target type is refused at the implementation); S127
+// evidence delta §19.60 — the cluster drain's refusal inside a held method's
+// body names the trait, the method and the implementing type, for an
+// inherited default and for a written method alike.
+#[test]
+fn a_drain_refusal_in_an_impl_body_names_the_impl_and_method() {
+    let mut failures = Vec::new();
+    for (form, source) in [
+        (
+            "inherited",
+            "(deftrait T (req [self] self) (value [self] (match self [None 0 (Some x) (pick x)])))\n\
+             (impl T (Opt a) (defn req [x] x))",
+        ),
+        (
+            "written",
+            "(deftrait T (value [self] primitives/Int))\n\
+             (impl T (Opt a) (defn value [o] (match o [None 0 (Some x) (pick x)])))",
+        ),
+    ] {
+        let message = refusal_message(&format!("{PICK_AND_OPT}{source}"));
+        if !message.starts_with(
+            "impl of trait `T` for `test/Opt`: method `value` does not conform: \
+             ambiguous call to 'pick'",
+        ) {
+            failures.push(format!("{form}: {message}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: spec/07-traits.md §7.1.5; S127 evidence delta §19.60 (negative leg) —
+// a drain refusal outside every implementation body keeps its own message,
+// even beside a held method.
+#[test]
+fn a_drain_refusal_outside_impl_bodies_is_not_attributed_to_an_impl() {
+    let message = refusal_message(&format!(
+        "{PICK_AND_OPT}(deftrait T (value [self] (pick 1)))\n\
+         (impl T (Opt a))\n\
+         (defn f [x] (pick x))"
+    ));
+    assert!(message.starts_with("ambiguous call to 'pick'"), "{message}");
+}
+
+// spec: spec/07-traits.md §7.1.5; S127 evidence delta §19.62 — with two
+// implementations held in one cluster, a drain refusal in the second one's
+// body names the second's trait, type and method, never the first's.
+#[test]
+fn a_drain_refusal_names_the_held_method_whose_body_it_is_in() {
+    let message = refusal_message(&format!(
+        "{PICK_AND_OPT}(deftrait S (size [self] (pick 1)))\n\
+         (impl S primitives/Int)\n\
+         (deftrait T (req [self] self) (value [self] (match self [None 0 (Some x) (pick x)])))\n\
+         (impl T (Opt a) (defn req [x] x))"
+    ));
+    assert!(
+        message.starts_with(
+            "impl of trait `T` for `test/Opt`: method `value` does not conform: \
+             ambiguous call to 'pick'"
+        ),
+        "{message}"
+    );
+}
+
+/// The published body of `name` in `test`, with every node's annotations.
+fn published_body(tc: &crate::checker::test_support::TestFixture, name: &str) -> DefnVariant {
+    let table = tc
+        .modules
+        .get(&ModuleFullPath::from("test"))
+        .expect("module");
+    let callable = table
+        .get(name)
+        .and_then(|binding| binding.callable().cloned())
+        .unwrap_or_else(|| panic!("{name} is registered"));
+    match callable.arm.life {
+        Life::Concrete { ast: Some(ast), .. } => ast,
+        Life::Template {
+            body: cranelisp_types::TemplateBody::Ast(ast),
+            ..
+        } => ast,
+        other => panic!("{name} has no checked body: {other:?}"),
+    }
+}
+
+/// Every span in `expr`, nodes and patterns and arms alike.
+fn every_span(expr: &Expr, spans: &mut Vec<Span>) {
+    spans.push(expr.span());
+    if let Expr::Match { arms, .. } = expr {
+        for arm in arms {
+            spans.push(arm.span);
+            spans.push(match &arm.pattern {
+                cranelisp_types::Pattern::Constructor { span, .. }
+                | cranelisp_types::Pattern::Wildcard { span }
+                | cranelisp_types::Pattern::Var { span, .. } => *span,
+            });
+        }
+    }
+    crate::program::for_each_child_expr(expr, |child| every_span(child, spans));
+}
+
+/// The callee each `eq2` call in `expr` was resolved to.
+fn eq2_callees(expr: &Expr, callees: &mut Vec<String>) {
+    if let Expr::Apply {
+        callee,
+        resolved_call,
+        ..
+    } = expr
+        && matches!(callee.as_ref(), Expr::Var { name, .. } if name.as_ref() == "eq2")
+    {
+        callees.push(format!("{resolved_call:?}"));
+    }
+    crate::program::for_each_child_expr(expr, |child| eq2_callees(child, callees));
+}
+
+const EQ2: &str = "(deftrait E (eq2 [a b] primitives/Bool) \
+                   (ne2 [a b] :primitives/Bool (if (eq2 a b) false true)))\n";
+
+// spec: spec/07-traits.md §7.1.5; design typecheck/traits.md §4.2; S127
+// evidence delta §19.68 — two concrete implementations inheriting one default
+// in one cluster each get a copy with its own node identity: each copy's call
+// is resolved to its own implementation's sibling, and the copies share no
+// span.
+#[test]
+fn inherited_copies_in_one_cluster_call_their_own_siblings() {
+    let mut tc = tc_with_prims();
+    let source = format!(
+        "{EQ2}(impl E primitives/Bool (defn eq2 [a b] true))\n\
+         (impl E primitives/Int (defn eq2 [a b] false))"
+    );
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).expect("parse"))
+            .expect("build");
+    tc.check_program_self(&forms).expect("the cluster checks");
+    let mut spans = Vec::new();
+    for target in ["Bool", "Int"] {
+        let body = published_body(&tc, &format!("E.ne2$primitives/{target}"));
+        let mut callees = Vec::new();
+        eq2_callees(&body.body, &mut callees);
+        assert_eq!(callees.len(), 1, "{target}: {callees:?}");
+        assert!(
+            callees[0].contains(&format!("E.eq2$primitives/{target}")),
+            "{target}'s copy calls its own `eq2`: {}",
+            callees[0]
+        );
+        let mut own = Vec::new();
+        every_span(&body.body, &mut own);
+        spans.push(own);
+    }
+    let first: std::collections::HashSet<Span> = spans[0].iter().copied().collect();
+    let shared: Vec<&Span> = spans[1]
+        .iter()
+        .filter(|span| first.contains(span))
+        .collect();
+    assert!(shared.is_empty(), "the copies share spans: {shared:?}");
+}
+
+// spec: spec/07-traits.md §7.1.5; traits.md §4.2; S127 evidence delta §19.69
+// item 3 — each copy's recorded expression types are its own: a default's
+// local is `Int` in the `Int` copy and `String` in the `String` copy.
+#[test]
+fn inherited_copies_in_one_cluster_record_their_own_types() {
+    let mut tc = tc_with_prims();
+    let source = "(deftrait E (eq2 [a b] primitives/Bool) \
+                  (ne2 [a b] :primitives/Bool (let [y a] (eq2 y b))))\n\
+                  (impl E primitives/Int (defn eq2 [a b] true))\n\
+                  (impl E primitives/String (defn eq2 [a b] true))";
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+        .expect("build");
+    tc.check_program_self(&forms).expect("the cluster checks");
+    for (target, expected) in [("Int", Type::Int), ("String", Type::String)] {
+        let body = published_body(&tc, &format!("E.ne2$primitives/{target}"));
+        let mut binding = None;
+        fn find_let(expr: &Expr, out: &mut Option<Option<Type>>) {
+            if let Expr::Let { bindings, .. } = expr {
+                *out = Some(bindings[0].1.inferred_type().cloned());
+            }
+            crate::program::for_each_child_expr(expr, |child| find_let(child, out));
+        }
+        find_let(&body.body, &mut binding);
+        assert_eq!(
+            binding.flatten(),
+            Some(expected),
+            "{target}: the local `y` has its own copy's type"
+        );
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5; traits.md §4.2 — a type error inside an
+// inherited copy is reported where the default is written, not at the copy's
+// synthetic position, with the implementation and method named.
+#[test]
+fn an_error_in_an_inherited_copy_is_located_at_the_template() {
+    let mut tc = tc_with_prims();
+    let trait_src = "(deftrait E (eq2 [a b] primitives/Bool) \
+                     (ne2 [a b] :primitives/Bool (primitives/add-i64 a true)))";
+    let source = format!("{trait_src}\n(impl E primitives/Int (defn eq2 [a b] true))");
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).expect("parse"))
+            .expect("build");
+    let error = tc
+        .check_program_self(&forms)
+        .expect_err("the inherited copy does not conform");
+    let span = error.span();
+    let default_start = trait_src.find("(primitives/add-i64").expect("default body") as u32;
+    assert!(
+        span.start >= default_start && span.end <= trait_src.len() as u32,
+        "located in the written default ({default_start}..{}): {span:?} {}",
+        trait_src.len(),
+        error.message()
+    );
+    assert!(
+        error.message().contains("`E`") && error.message().contains("`ne2`"),
+        "{}",
+        error.message()
     );
 }

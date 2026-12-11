@@ -318,7 +318,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 "Immutable UTF-8 text value (spec §3.1).",
             ),
         ];
-        let typedef_builtins: Vec<(&str, &str)> = vec![("Vec", "builtin vector type")];
+        // `Vec` declares its one parameter, `(Vec a)`, as the production seed
+        // in `src/bootstrap.rs` does (ACT-1104); annotations resolve it by
+        // that declared arity.
+        let typedef_builtins: Vec<(&str, &str, Vec<Symbol>)> =
+            vec![("Vec", "builtin vector type", vec![Symbol::from("a")])];
 
         // Per spec §8.9.1: builtin types live in `primitives` and require
         // explicit import. They are NOT seeded into `user`.
@@ -343,7 +347,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .unwrap_or_else(|e| unreachable!("intrinsic fixture must install: {e}"));
         }
 
-        for (name, desc) in typedef_builtins {
+        for (name, desc, type_params) in typedef_builtins {
             primitives_table
                 .install_binding(
                     Symbol::from(name),
@@ -351,7 +355,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         Decl::Type(TypeRecord::Defined {
                             info: TypeDefInfo {
                                 name: primitives_fqtn(name),
-                                type_params: vec![],
+                                type_params,
                                 constructors: vec![],
                             },
                             docstring: Some(desc.to_string()),
@@ -2137,6 +2141,19 @@ mod tests {
                 Type::Fn(vec![sexp_type.clone()], Box::new(sexp_type)),
             );
         }
+    }
+
+    // spec: 03-types §3.2.7 (ACT-1104) — the builtin `Vec` is declared with
+    // its one parameter, `(Vec a)`, matching the production seed in
+    // `src/bootstrap.rs`; annotations resolve it by its declared arity.
+    #[test]
+    fn test_vec_type_declares_one_parameter() {
+        let tf = TestFixture::with_content(FixtureBuilder::new().with_builtin_type_names());
+        let info = tf
+            .lookup_type_def_in_module(&ModuleFullPath::from("primitives"), &TypeName::from("Vec"))
+            .expect("Vec type should be registered");
+        assert_eq!(info.name, primitives_fqtn("Vec"));
+        assert_eq!(info.type_params, vec![Symbol::from("a")]);
     }
 
     // -----------------------------------------------------------------------

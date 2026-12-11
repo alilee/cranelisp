@@ -520,7 +520,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             &mangled_name,
             &mono_expr_types,
             &mut resolutions,
-            &state.current_module,
+            state.write_module(),
         );
 
         // === P6 — build annotated mono defn ===
@@ -733,8 +733,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             concrete_ret_ty,
             home,
         )?;
-        let successors =
-            self.instance_successors(state, wrap_defn, &mono_expr_types, &resolutions, home);
+        let successors = self.instance_successors(state, wrap_defn, &mono_expr_types, &resolutions);
         Ok(Box::new(RecheckHarvest {
             resolutions,
             mono_expr_types,
@@ -791,7 +790,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // NO SigDispatch, NO carrier → the Apply reaches the backend fully bare
             // → `compile_var_apply` → `variables` → indirect local call (fixes the
             // TCO-self-loop hang + the non-tail wrong-value sibling).
-            if !crate::program::callee_has_keyed_carrier(&resolutions.var_refs, *callee_span) {
+            if crate::program::callee_identity(&resolutions.var_refs, *callee_span).is_none() {
                 continue;
             }
             let Some(use_type) =
@@ -1053,7 +1052,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let scheme = crate::scheme::mono(fn_ty);
 
         let already_installed = {
-            let table = self.current_symbol_table(state);
+            let table = self.instance_table(state);
             let view = table.view();
             view.lookup(&instance_key)
                 .and_then(|binding| binding.callable())
@@ -1154,7 +1153,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
         let (inst_type, var_mapping) = self.fresh_mono_signature(scheme);
         for (id, ty) in ordered.iter().zip(type_args) {
-            self.unify(state, &Type::Var(var_mapping[id]), &ty.to_type(), call_span)?;
+            self.unify(
+                state,
+                crate::checker::Expected(&Type::Var(var_mapping[id])),
+                crate::checker::Actual(&ty.to_type()),
+                call_span,
+            )?;
         }
 
         Ok((self.apply_subst(state, &inst_type), var_mapping))
@@ -1190,8 +1194,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     continue;
                 }
                 // `fq_trait` is already FQ; render the impl type FQ too so the
-                // message disambiguates two same-named ADTs (S87-1).
-                let fq_impl_type = match concrete_type_name(&resolved_var) {
+                // message disambiguates two same-named ADTs (S87-1). An applied
+                // type renders whole, arguments included, as the definition-site
+                // bound check does: its `Type::ADT` head is already FQ.
+                let applied = matches!(&resolved_var, Type::ADT(_, args) if !args.is_empty());
+                let fq_impl_type = match concrete_type_name(&resolved_var).filter(|_| !applied) {
                     Some(impl_type) => {
                         self.fq_type_name_for_diagnostics(state, &impl_type, call_span)
                     }
@@ -1243,13 +1250,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // for a D3-harvest recheck that runs AFTER that drain — be dropped
         // entirely (the residual-unbound-var wrong-reject, Important 1b).
         let saved_pending_overloads = std::mem::take(&mut state.pending_overload_resolutions);
-        // Switch into the defining module for an imported callee so the body's
-        // bare-name references resolve in its import context (FIXME 0355).
-        let saved_current_module =
-            home.map(|h| std::mem::replace(&mut state.current_module, h.clone()));
+        // Resolve in the defining module for an imported callee so the body's
+        // bare-name references use its import context (FIXME 0355); every
+        // write still goes to the instantiating module (§3.7 fact 1, 1071).
+        let saved_scope = self.enter_resolution_scope(state, home);
 
-        let result =
-            self.check_defn_body_with_types(state, defn, concrete_param_types, concrete_ret_ty);
+        let result = self.check_defn_body_with_types(
+            state,
+            defn,
+            concrete_param_types,
+            concrete_ret_ty,
+            crate::candidate_selection::BodySettlementScope::Isolated,
+        );
 
         let resolutions = std::mem::take(&mut state.method_resolutions);
         let mono_expr_types: HashMap<Span, Type> = state
@@ -1262,11 +1274,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         state.expr_types = saved_expr_types;
         state.pending_auto_curry = saved_pending_auto_curry;
         state.pending_overload_resolutions = saved_pending_overloads;
-        // Restore the caller's module unconditionally (mirrors the side-state
+        // Restore the caller's scope unconditionally (mirrors the side-state
         // save/restore discipline above).
-        if let Some(prev) = saved_current_module {
-            state.current_module = prev;
-        }
+        self.leave_resolution_scope(state, saved_scope);
 
         result?;
         Ok((resolutions, mono_expr_types))
@@ -1279,33 +1289,23 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// complete demand is derived from that recheck's captured maps.
     ///
     /// For each inner `Apply`-of-bare-`Var` call read through its callee whose
-    /// callee resolves to a monomorphisable polymorphic `Def` (constrained OR
-    /// pure-parametric) or to a template of the window, with its full use type
-    /// settled in `mono_expr_types`, the demand is collected. The callee's
-    /// HOME is the recheck module for an inner hop reached from an imported
-    /// hop; a callee in a different module than the recheck scope gets
-    /// `Some(its_home)` so its own body re-checks in the right import context
-    /// (the 0355 module switch).
+    /// verdict names a monomorphisable polymorphic `Def` (constrained OR
+    /// pure-parametric) or a template of the window, with its full use type
+    /// settled in `mono_expr_types`, the demand is collected. The callee is
+    /// the recheck's verdict identity (defect 1075); a callee in another
+    /// module than the cluster's gets `Some(its_home)` so its own body
+    /// re-checks in the right import context (the 0355 module switch).
     fn parametric_hop_successors(
         &self,
         state: &CheckState,
         defn: &Defn,
         mono_expr_types: &HashMap<Span, Type>,
         resolutions: &MethodResolutions,
-        home: Option<&ModuleFullPath>,
         successors: &mut Successors,
     ) {
-        // The scope the body was re-checked in: `home` for an imported hop, else
-        // the caller's current module.
-        let recheck_module = home
-            .cloned()
-            .unwrap_or_else(|| state.current_module.clone());
-
-        let mut inner_sites: Vec<(Symbol, Vec<Span>, Span)> = Vec::new();
-        // FIXME 0653 — gate the name-scan on the recheck's carriers: a §4.6 local
-        // shadow of a parametric hop carries `VarRef::Local`, not the
-        // `VarRef::Global` `callee_has_keyed_carrier` admits (S114 carrier flip —
-        // was "no `resolved_targets` carrier").
+        let mut inner_sites: Vec<(FQSymbol, Vec<Span>, Span)> = Vec::new();
+        // Each inner callee is its recheck verdict's identity (defect 1075); a
+        // §4.6 local shadow carries `VarRef::Local` and is not collected.
         collect_apply_var_calls(
             defn.body(),
             &defn.name,
@@ -1313,7 +1313,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             &mut inner_sites,
         );
 
-        for (inner_name, arg_spans, inner_span) in &inner_sites {
+        for (callee, arg_spans, inner_span) in &inner_sites {
             // A `Dispatch` verdict classifies the site by itself: a template
             // target is the dispatch hop's, a concrete one is settled. Only a
             // site read through its callee is a free-function hop.
@@ -1324,15 +1324,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             {
                 continue;
             }
-            // Resolve the inner callee's terminal entry + its home, rooted in the
-            // module the body was re-checked in.
-            let resolved = self
-                .scope_resolve_in(&recheck_module, inner_name.as_ref(), Span::SYNTHETIC)
-                .ok();
-            let (entry, callee) = match resolved {
-                Some(resolved) => (resolved.entry, resolved.canonical),
-                None => continue,
+            // The inner callee's entry, read by its identity's key.
+            let Some(entry) = self.probe_module_entry_owned(&callee.module, callee.symbol.as_ref())
+            else {
+                continue;
             };
+            let callee = callee.clone();
             // Same-cluster checked templates stay `Declared` until final
             // settlement; the window's set answers for them, by identity.
             let local_core = state
@@ -1460,17 +1457,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         defn: &Defn,
         mono_expr_types: &HashMap<Span, Type>,
         resolutions: &MethodResolutions,
-        home: Option<&ModuleFullPath>,
     ) -> Successors {
         let mut successors = Vec::new();
-        self.parametric_hop_successors(
-            state,
-            defn,
-            mono_expr_types,
-            resolutions,
-            home,
-            &mut successors,
-        );
+        self.parametric_hop_successors(state, defn, mono_expr_types, resolutions, &mut successors);
         self.function_value_successors(state, defn, mono_expr_types, resolutions, &mut successors);
         self.dispatch_hop_successors(state, defn, mono_expr_types, resolutions, &mut successors);
         successors
@@ -1548,7 +1537,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
     #[inline(never)]
     fn instance_installed(&self, state: &CheckState, key: &Symbol) -> bool {
-        self.current_symbol_table(state)
+        self.instance_table(state)
             .view()
             .lookup(key)
             .and_then(cranelisp_types::Binding::callable)
@@ -1797,17 +1786,20 @@ pub(super) fn collect_apply_var_calls(
     expr: &Expr,
     self_name: &Symbol,
     var_refs: &HashMap<Span, VarRef>,
-    out: &mut Vec<(Symbol, Vec<Span>, Span)>,
+    out: &mut Vec<(FQSymbol, Vec<Span>, Span)>,
 ) {
-    if let Expr::Apply { callee, args, span, .. } = expr
+    // The callee is its verdict's identity (defect 1075); a §4.6 local
+    // shadow carries `VarRef::Local`, no identity, and is skipped (FIXME
+    // 0653). A self-call is the recursion, not a hop.
+    if let Expr::Apply {
+        callee, args, span, ..
+    } = expr
         && let Expr::Var { name, .. } = callee.as_ref()
         && name != self_name
-        // FIXME 0653 — skip a §4.6 LOCAL shadow of a top-level parametric fn: a
-        // callee whose verdict is `VarRef::Local` resolved to a local.
-        && crate::program::callee_has_keyed_carrier(var_refs, callee.span())
+        && let Some(callee_fq) = crate::program::callee_identity(var_refs, callee.span())
     {
         let arg_spans: Vec<Span> = args.iter().map(|a| a.span()).collect();
-        out.push((name.clone(), arg_spans, *span));
+        out.push((callee_fq.clone(), arg_spans, *span));
     }
     crate::program::for_each_child_expr(expr, |child| {
         collect_apply_var_calls(child, self_name, var_refs, out)
@@ -1863,7 +1855,8 @@ fn record_successor(
     site: SuccessorSite,
     instance: Symbol,
 ) {
-    let module = &state.current_module;
+    // The instance is in the write module (§3.7 fact 1, defect 1071).
+    let module = state.write_module();
     match site {
         SuccessorSite::Call(span) => record_instance_dispatch(resolutions, module, span, &instance),
         SuccessorSite::Value(span) => {

@@ -88,6 +88,9 @@ impl<'a, C: CodeStore, L: LinkerStore> SymbolTableAccess<'a, C, L> {
         }
     }
 
+    // Crate-private and test-only since row TE-1: no consumer outside
+    // `cluster/tests.rs` reads the cluster tables through the context.
+    #[cfg(test)]
     /// Read accessor: returns a `SymbolTableRead` borrow guard over the
     /// current module's symbol table. Call `.view()` on the returned guard to
     /// obtain the `View<'_, C, L>` used by lookup code.
@@ -99,7 +102,7 @@ impl<'a, C: CodeStore, L: LinkerStore> SymbolTableAccess<'a, C, L> {
     ///   to avoid deadlocks or `RefCell` borrow-check panics.
     /// - In `Live` mode: `SymbolTableRead::Live(...)` — `.view()` returns
     ///   `View::single(live)`. Guard holds a DashMap per-shard read guard.
-    pub fn current_symbol_table<'b>(&'b self) -> SymbolTableRead<'b, 'a, C, L> {
+    pub(crate) fn current_symbol_table<'b>(&'b self) -> SymbolTableRead<'b, 'a, C, L> {
         match self {
             SymbolTableAccess::Live {
                 modules,
@@ -132,6 +135,9 @@ impl<'a, C: CodeStore, L: LinkerStore> SymbolTableAccess<'a, C, L> {
         }
     }
 
+    // Crate-private and test-only since row TE-1: no consumer outside
+    // `cluster/tests.rs` reads the cluster tables through the context.
+    #[cfg(test)]
     /// Write accessor: returns a `SymbolTableMut` borrow guard that
     /// transparently derefs to `&mut SymbolTable<C, L>` via `Deref`/`DerefMut`.
     ///
@@ -140,7 +146,7 @@ impl<'a, C: CodeStore, L: LinkerStore> SymbolTableAccess<'a, C, L> {
     ///   staging table.
     /// - In `Live` mode: `SymbolTableMut::Live(...)` — wraps the DashMap
     ///   per-module write guard for the per-module live table.
-    pub fn current_symbol_table_mut<'b>(&'b mut self) -> SymbolTableMut<'b, 'a, C, L> {
+    pub(crate) fn current_symbol_table_mut<'b>(&'b mut self) -> SymbolTableMut<'b, 'a, C, L> {
         match self {
             SymbolTableAccess::Live {
                 modules,
@@ -175,7 +181,7 @@ impl<'a, C: CodeStore, L: LinkerStore> SymbolTableAccess<'a, C, L> {
 /// (the guard); `'b` is the lifetime of the orchestrator's underlying
 /// `&'b mut SymbolTable<C, L>` reference held inside the staging `RefCell`.
 /// In `Live` mode `'b` is unused on the variant payload.
-pub enum SymbolTableRead<'a, 'b, C: CodeStore, L: LinkerStore> {
+pub(crate) enum SymbolTableRead<'a, 'b, C: CodeStore, L: LinkerStore> {
     /// Live mode: read guard over the per-module live table.
     Live(dashmap::mapref::one::Ref<'a, ModuleFullPath, SymbolTable<C, L>>),
     /// Cluster mode: staging `RefCell::borrow()` guard + live read guard.
@@ -220,7 +226,7 @@ impl<'a, 'b, C: CodeStore, L: LinkerStore> SymbolTableRead<'a, 'b, C, L> {
 /// Lifetimes: `'a` is the guard borrow; `'b` is the lifetime of the
 /// underlying `&'b mut SymbolTable<C, L>` reference held inside the staging
 /// `RefCell` (unused in `Live`).
-pub enum SymbolTableMut<'a, 'b, C: CodeStore, L: LinkerStore> {
+pub(crate) enum SymbolTableMut<'a, 'b, C: CodeStore, L: LinkerStore> {
     /// Live mode: write guard from the DashMap.
     Live(dashmap::mapref::one::RefMut<'a, ModuleFullPath, SymbolTable<C, L>>),
     /// Staging mode: `RefCell::borrow_mut()` guard over the orchestrator-handed

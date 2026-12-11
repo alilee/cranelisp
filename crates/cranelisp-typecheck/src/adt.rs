@@ -58,39 +58,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Allocate fresh type vars for type parameters
         let (var_map, type_var_ids) = self.allocate_type_params(type_params);
 
-        // Build the fully-qualified type name
-        let fqtn = FQTypeName::new(state.current_module.clone(), name.clone());
-
-        // Pre-seed the type name in the symbol table so recursive constructor
-        // fields (e.g., `:(List a) tail` inside a `(deftype (List a) ...)`) can
-        // resolve the type during `build_constructor_infos`. The full TypeDefInfo
-        // replaces this placeholder below.
-        let type_already_resolves = self
-            .probe_module_entry_owned(&state.current_module, name.as_ref())
-            .as_ref()
-            .and_then(Binding::type_def_info)
-            .is_some_and(|info| info.name == fqtn);
-        if !type_already_resolves {
-            self.current_symbol_table_mut(state)
-                .install_binding(
-                    Symbol::from(name.as_ref()),
-                    Binding::new(
-                        Decl::Type(TypeRecord::Defined {
-                            info: TypeDefInfo {
-                                name: fqtn.clone(),
-                                type_params: type_params.to_vec(),
-                                constructors: vec![],
-                            },
-                            docstring: None,
-                        }),
-                        visibility,
-                    ),
-                )
-                .map_err(|error| CranelispError::TypeError {
-                    message: error.to_string(),
-                    location: ErrorLocation::from_span(span),
-                })?;
-        }
+        // Pre-seed the type name so recursive constructor fields (e.g.
+        // `:(List a) tail` inside a `(deftype (List a) ...)`) resolve during
+        // `build_constructor_infos`. A cluster has already seeded every type's
+        // header (declaration tier 1); the full TypeDefInfo replaces it below.
+        self.seed_type_header(state, name, type_params, visibility, span)?;
 
         // Build constructor infos with resolved field types.
         // If resolution fails, remove the pre-seeded placeholder so it
@@ -117,6 +89,51 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         )?;
 
         Ok(())
+    }
+
+    /// Install a type definition's header — its name and type parameters,
+    /// with no constructor and no type resolved — unless the name already
+    /// resolves to this type (`design/typecheck/typecheck.md` §5 item 1,
+    /// declaration tier 1). Every written type of the cluster may then name
+    /// it, wherever it is declared (spec §5.13.1); its full registration
+    /// replaces the header.
+    pub(crate) fn seed_type_header(
+        &self,
+        state: &mut CheckState,
+        name: &TypeName,
+        type_params: &[Symbol],
+        visibility: Visibility,
+        span: Span,
+    ) -> Result<(), CranelispError> {
+        let fqtn = FQTypeName::new(state.current_module.clone(), name.clone());
+        let type_already_resolves = self
+            .probe_module_entry_owned(&state.current_module, name.as_ref())
+            .as_ref()
+            .and_then(Binding::type_def_info)
+            .is_some_and(|info| info.name == fqtn);
+        if type_already_resolves {
+            return Ok(());
+        }
+        self.current_symbol_table_mut(state)
+            .install_binding(
+                Symbol::from(name.as_ref()),
+                Binding::new(
+                    Decl::Type(TypeRecord::Defined {
+                        info: TypeDefInfo {
+                            name: fqtn,
+                            type_params: type_params.to_vec(),
+                            constructors: vec![],
+                        },
+                        docstring: None,
+                    }),
+                    visibility,
+                ),
+            )
+            .map(|_| ())
+            .map_err(|error| CranelispError::TypeError {
+                message: error.to_string(),
+                location: ErrorLocation::from_span(span),
+            })
     }
 
     /// Register a type definition using pre-resolved constructor builds.
@@ -497,8 +514,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let qualified_key = member_key(&fqtn.name, accessor_name.as_ref());
 
         // The canonical accessor binding is minted unconditionally — whatever
-        // else shares the bare spelling — as an always-Public callable with
-        // `CallableOrigin::Accessor`, which `committed_accessor_kind`
+        // else shares the bare spelling — as a callable with the type's
+        // visibility (spec §8.7.3) and `CallableOrigin::Accessor`, which `committed_accessor_kind`
         // recognises (`fixme-0365-field-accessor-dotted.md` §1.6.1). A concrete
         // type installs a concrete callable carrying its codegen view; a generic
         // type installs a template carrying its synthesis recipe.
@@ -556,7 +573,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         origin,
                         SynthSpec::new(ast),
                         accessor_view,
-                        Visibility::Public,
+                        visibility,
                     )
                     .map(|_| ())
             } else {
@@ -574,7 +591,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         },
                         Some(ast),
                         Vec::new(),
-                        Visibility::Public,
+                        visibility,
                     )
                     .map(|_| ())
             }
@@ -586,7 +603,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 docstring,
                 origin,
                 SynthSpec::new(ast),
-                Visibility::Public,
+                visibility,
             )
         } else {
             table.install_template(
@@ -599,7 +616,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 TemplateBody::Synth(SynthSpec::new(ast)),
                 TemplateKind::Parametric,
                 Vec::new(),
-                Visibility::Public,
+                visibility,
             )
         };
         result.map_err(|error| CranelispError::TypeError {

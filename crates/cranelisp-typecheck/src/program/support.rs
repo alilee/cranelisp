@@ -1,39 +1,29 @@
 use super::*;
 use cranelisp_types::Scheme;
 
-/// FIXME 0653 — the ruled name-scan discipline (the Fix-1 template generalised).
-/// A name-scan mono collector's AST callee NAME is only a TRIGGER; the identity
-/// is the per-span recorded carrier. A callee `Var` whose recorded verdict is a
-/// §4.6 LOCAL (`VarRef::Local`) resolved to a `let`/`fn`/param binding shadowing
-/// a top-level constrained/parametric fn — because `record_reference_target`'s
-/// frame-guarded shadow gate declined the table reference. Such a call MUST NOT
-/// be minted/dispatched by name-match (it would silently wrong-value the shadow
-/// to the top-level fn). Returns TRUE when the collector should PROCEED (a real
-/// keyed TABLE reference), FALSE to SKIP.
+/// The callee identity a collector reads: the canonical `FQSymbol` of the
+/// `VarRef::Global` verdict recorded at `callee_span`, or `None` for a local
+/// (`VarRef::Local`, a §4.6 shadow) or an unrecorded span.
 ///
-/// **S114 carrier flip.** The old test was `resolved_targets.contains_key(span)`:
-/// pre-flip the map carried an entry ONLY for a table reference, so
-/// contains-key ⇔ "resolved Global". Post-flip `var_refs` is TOTAL — every local
-/// carries a `VarRef::Local` entry too — so the test discriminates the variant:
-/// `VarRef::Global` is the table reference (incl. the self-recursion carve-out),
-/// `VarRef::Local` is the §4.6 shadow. This preserves the exact pre-flip
-/// behaviour (a local resolved to no entry ⇒ false; a Global carrier ⇒ true).
-/// The consumers guard `Expr::Var` callees, so the span is always a `Var` span
-/// (`var_refs`), never an `Apply` span.
+/// The verdict is the identity selection chose (candidate selection §8;
+/// Principle 24). A collector reads the entry by this key and never
+/// re-resolves the written spelling: when several declarations share a
+/// spelling (spec §8.6.4) a re-resolution misses the selected one, so the
+/// selected template is never minted (defect 1075; `monomorphisation.md`
+/// §3.1). The span is always a callee `Var` span (`var_refs`), never an
+/// `Apply` span.
 ///
-/// The ONE shared guard (P7): consumed by `collect_local_parametric_calls`,
-/// `collect_imported_constrained_calls`, `collect_constrained_calls_excluding_self`
-/// (pass-4 top-level collectors, reading `state.method_resolutions.var_refs`),
-/// and `resolve_inner_constrained_calls` / `parametric_hop_successors`
-/// (mono-recheck epilogue, reading the harvested `resolutions.var_refs`).
-pub(crate) fn callee_has_keyed_carrier(
+/// The one reader (Principle 7) of the local, imported and constrained-call
+/// collectors, the instance's free-function hop (`parametric_hop_successors`),
+/// and the guards that only ask whether a callee is a table reference.
+pub(crate) fn callee_identity(
     var_refs: &HashMap<Span, cranelisp_types::VarRef>,
     callee_span: Span,
-) -> bool {
-    matches!(
-        var_refs.get(&callee_span),
-        Some(cranelisp_types::VarRef::Global(_))
-    )
+) -> Option<&FQSymbol> {
+    match var_refs.get(&callee_span) {
+        Some(cranelisp_types::VarRef::Global(fq)) => Some(fq),
+        _ => None,
+    }
 }
 
 // --- Shared Expr child traversal (the single child-enumeration helper) ---
@@ -697,3 +687,33 @@ pub(crate) fn select_unique_overload_variant<'v>(
 
 #[cfg(test)]
 mod tests;
+
+impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
+    /// Whether `name` is an implementation method the impl sweep has already
+    /// checked: published with its checked body, or held until the cluster's
+    /// drain settles its view (defect 1074). Pass 1 neither re-registers nor
+    /// re-declares it, and Pass 2 does not re-check it.
+    pub(super) fn impl_method_checked(&self, state: &CheckState, name: &Symbol) -> bool {
+        if !is_trait_impl_mangled_name(name.as_ref()) {
+            return false;
+        }
+        if state.pending_impl_views.contains_key(name) {
+            return true;
+        }
+        self.current_symbol_table(state)
+            .view()
+            .lookup(name)
+            .and_then(Binding::callable)
+            .is_some_and(|callable| {
+                matches!(callable.origin, CallableOrigin::TraitMethod { .. })
+                    && matches!(
+                        callable.arm.life,
+                        Life::Concrete { ast: Some(_), .. }
+                            | Life::Template {
+                                body: TemplateBody::Ast(_),
+                                ..
+                            }
+                    )
+            })
+    }
+}

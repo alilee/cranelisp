@@ -23,6 +23,39 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         ctx: &CompileContext,
         strategy: ModuleStrategy,
     ) -> Result<CheckResult, CranelispError> {
+        // The cluster frame, closed on the one exit as `check_forms` closes
+        // it (row SH-1). The driver then stands in for the binary and
+        // publishes the held shells of a live-mode check; a staging table it
+        // was handed keeps them, for its caller.
+        let mut frame = crate::traits::ImplShellFrame::default();
+        let outcome = self.check_via_forms_in_frame(state, program, ctx, strategy, &mut frame);
+        let outcome = self.close_impl_shell_frame_with(state, frame, outcome);
+        // As at `check_forms`' exit: a diagnostic inside an inherited
+        // default's copy is reported at its template (traits.md §4.2).
+        let outcome = match outcome {
+            Ok(mut result) => {
+                crate::traits::relocate_warnings(state, &mut result.warnings);
+                Ok(result)
+            }
+            Err(error) => Err(crate::traits::relocate_to_template(state, error)),
+        };
+        if outcome.is_ok() && self.staging.is_none() {
+            crate::checker::test_support::publish_held_impl_shells(
+                &mut self.current_symbol_table_mut(state),
+            );
+        }
+        outcome
+    }
+
+    #[cfg(test)]
+    fn check_via_forms_in_frame(
+        &self,
+        state: &mut CheckState,
+        program: &[TopLevel],
+        ctx: &CompileContext,
+        strategy: ModuleStrategy,
+        frame: &mut crate::traits::ImplShellFrame<C>,
+    ) -> Result<CheckResult, CranelispError> {
         // Ensure the module's symbol table exists (DashMap interior mutation).
         self.ensure_module_exists(&ctx.module);
 
@@ -36,28 +69,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Create per-module accumulator
         let mut accumulator = ModuleCheckAccumulator::new();
 
-        self.register_cluster(state, &working_program, &mut accumulator)?;
+        let pending = self.register_cluster(state, &working_program, &mut accumulator, frame)?;
 
-        // Pass 2: Check bodies for all forms.
-        // FIXME 0354 Bug A: mirror `check_forms`' production path — restore the
-        // post-Pass-1 bound-param constraints before each form's body check so a
-        // prior form's body-instantiation residue (e.g. a `Display`-only var
-        // from `show`) does not bleed into this form's generalize.
-        let pass1_constraints = state.active_constraints.clone();
-        for form in &working_program {
-            state.active_constraints = pass1_constraints.clone();
-            let result = self.check_form_body(state, form, &mut accumulator)?;
-            self.merge_form_result_inner(state, &mut accumulator, result);
-        }
-
-        // Check bodies of default method defns too.
-        let defaults_for_body: Vec<Defn> = accumulator.default_method_defns.clone();
-        for defn in &defaults_for_body {
-            state.active_constraints = pass1_constraints.clone();
-            let form = TopLevel::Defn(defn.clone());
-            let result = self.check_form_body(state, &form, &mut accumulator)?;
-            self.merge_form_result_inner(state, &mut accumulator, result);
-        }
+        // Pass 2, as `check_forms`: bodies in dependency order, each group's
+        // implementations first.
+        self.check_cluster_bodies(state, &working_program, pending, &mut accumulator, frame)?;
 
         // Finalize: run post-passes (generalization, overload resolution, monomorphisation,
         // auto-curry) and build CheckResult.

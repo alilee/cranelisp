@@ -1366,25 +1366,21 @@ fn assert_no_impl_at(
     );
 }
 
-// spec: spec/03-types.md §3.9.2, §3.3.2, §3.5.2 — a same-cluster caller pins a
-// declared-bound parameter to a type without an impl; the unused bound is still
-// checked, at the declaring definition, naming the parameter.
+// spec: spec/03-types.md §3.9.2, §3.3.2, §3.5.2 — a same-cluster caller
+// instantiates a declared-bound definition at a type without an impl; the
+// bound is checked at the call, as for a caller in a later cluster. The
+// caller no longer pins the definition (S127 T-NARROW,
+// `monomorphisation.md` §5.1), so the instance's mint refuses it.
 #[test]
-fn declared_bound_pinned_in_cluster_without_impl_rejected_at_definition() {
+fn declared_bound_same_cluster_caller_without_impl_rejected_at_the_call() {
     let mut tc = tc_with_prims();
     let src = format!("{DECLARED_BOUND_WORLD} (defn f [:Ts x] 7) (defn main [] (f (U 1)))");
     let result = check_cluster(&mut tc, &src);
-    if let Err(CranelispError::TypeError { message, .. }) = &result {
-        assert!(
-            message.contains("`x`") && message.contains("`f`"),
-            "{message}"
-        );
-    }
-    assert_no_impl_at(result, &src, "(defn f", "test/Ts", "test/U");
+    assert_no_impl_at(result, &src, "(f (U 1))", "test/Ts", "test/U");
 }
 
 // spec: spec/03-types.md §3.9.2 — a stacked bound is a conjunction: the member
-// the pinned type does not satisfy is the one reported.
+// the instantiated type does not satisfy is the one reported, at the call.
 #[test]
 fn declared_stacked_bound_second_member_unsatisfied_rejected() {
     let mut tc = tc_with_prims();
@@ -1393,7 +1389,7 @@ fn declared_stacked_bound_second_member_unsatisfied_rejected() {
          (defn f [:Ts :Tr x] 7) (defn main [] (f (U 1)))"
     );
     let result = check_cluster(&mut tc, &src);
-    assert_no_impl_at(result, &src, "(defn f", "test/Tr", "test/U");
+    assert_no_impl_at(result, &src, "(f (U 1))", "test/Tr", "test/U");
 }
 
 // spec: spec/03-types.md §3.9.2 — negative leg: a pinned type satisfying every
@@ -1490,8 +1486,9 @@ fn declared_bound_without_caller_stays_constrained_template() {
     );
 }
 
-// spec: spec/03-types.md §3.9.2 — the check is by the settled type's head: a
-// parametric ADT with no impl of the trait is rejected whatever its arguments.
+// spec: spec/03-types.md §3.9.2 — the check is by the instantiated type's
+// head: a parametric ADT with no impl of the trait is rejected whatever its
+// arguments, and the report renders them.
 #[test]
 fn declared_bound_pinned_to_parametric_adt_without_impl_rejected() {
     let mut tc = tc_with_prims();
@@ -1503,7 +1500,7 @@ fn declared_bound_pinned_to_parametric_adt_without_impl_rejected() {
     assert_no_impl_at(
         result,
         &src,
-        "(defn f",
+        "(f (Some 1))",
         "test/Ts",
         "(test/Option primitives/Int)",
     );
@@ -1519,7 +1516,7 @@ fn declared_bound_pinned_to_function_type_rejected() {
     assert_no_impl_at(
         result,
         &src,
-        "(defn f",
+        "(f (fn [:Int y] y))",
         "test/Ts",
         "(Fn [primitives/Int] primitives/Int)",
     );
@@ -1560,5 +1557,27 @@ fn declared_bound_cross_cluster_function_type_rejected_at_call_site() {
         "(f (fn",
         "test/Ts",
         "(Fn [primitives/Int] primitives/Int)",
+    );
+}
+
+// spec: spec/03-types.md §3.9.2, §3.5.2 (§19.29 detection) — a call inside a
+// recursive group pins the bounded parameter before generalisation. When the
+// body never passes that parameter to a trait method, only the declared-bound
+// check sees the missing implementation: `x` is pinned to `Bool` through `q`,
+// and the refusal names the declaration.
+#[test]
+fn declared_bound_pinned_through_recursive_group_checked_without_a_trait_call() {
+    let mut tc = tc_with_prims();
+    let src = format!(
+        "{DECLARED_BOUND_WORLD} (defn p [:Ts x n] (if (eq-i64 n 0) 0 (q n))) \
+         (defn q [n] (p true (sub-i64 n 1)))"
+    );
+    let Err(CranelispError::TypeError { message, .. }) = check_cluster(&mut tc, &src) else {
+        panic!("the declared bound refuses `Bool`");
+    };
+    assert!(
+        message.contains("no impl of trait test/Ts for type primitives/Bool")
+            && message.contains("declared bound of parameter `x` of `p`"),
+        "{message}"
     );
 }

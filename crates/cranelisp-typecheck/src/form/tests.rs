@@ -1,4 +1,5 @@
 use super::*;
+use crate::checker::test_support::{publish_held_impl_shells, publish_live_impl_shells};
 use cranelisp_types::{
     Binding, CallableArmId, CallableOrigin, ConstructorDef, Decl, Defn, DefnVariant, Expr,
     FieldDef, Life, ModuleFullPath, Span, Symbol, TraitImpl, TypeExpr, TypeName, TypeRecord,
@@ -22,7 +23,10 @@ fn no_fallback() -> PreludeFallback {
     PreludeFallback::default()
 }
 
-fn modules() -> Arc<DashMap<ModuleFullPath, SymbolTable<(), ()>>> {
+/// The session's module tables, as the form tests build them.
+type TestModules = Arc<DashMap<ModuleFullPath, SymbolTable<(), ()>>>;
+
+fn modules() -> TestModules {
     let m: DashMap<ModuleFullPath, SymbolTable<(), ()>> = DashMap::new();
     m.insert(
         module_path(),
@@ -395,6 +399,7 @@ fn check_forms_handles_mixed_form_cluster() {
     // Macros and constructors are no-ops at this surface. Trait and impl both
     // carry a method because spec/07-traits.md §7.1 requires `method_sig+`.
     assert!(r.is_ok(), "mixed cluster should typecheck: {r:?}");
+    publish_live_impl_shells(&modules);
 
     let guard = modules.get(&module_path()).expect("module exists");
     // Defn registered
@@ -926,13 +931,15 @@ fn check_source_in(
     source: &str,
 ) -> Result<CheckResult, CheckError> {
     let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(modules, module);
-    check_forms::<(), ()>(
+    let result = check_forms::<(), ()>(
         source_entries(source),
         &mut ctx,
         modules,
         aliases,
         &no_fallback(),
-    )
+    );
+    publish_live_impl_shells(modules);
+    result
 }
 
 /// Module `b` declares `Tr`; with `int_impl`, it imports the scalar `Int` from
@@ -1509,6 +1516,7 @@ fn staged_lookup_dependencies(
         )
         .map_err(|error| format!("{error:?}"))?;
     }
+    publish_held_impl_shells(&mut staging);
     Ok(staging
         .lookup_dependencies()
         .map(ToString::to_string)
@@ -2798,4 +2806,223 @@ fn instantiate_demands_propagates_template_body_invariant_failure() {
         }
         other => panic!("template-body invariant failure must propagate: {other:?}"),
     }
+}
+
+// ---- Row SH-1: an impl shell is published with its cluster (defect 1073) ----
+
+/// Check `source` as a cluster of `module_path()` in cluster mode, beside a
+/// module `b` that declares `Tr` and implements nothing.
+fn check_impl_cluster(
+    source: &str,
+) -> (
+    TestModules,
+    SymbolTable<(), ()>,
+    Result<CheckResult, CheckError>,
+) {
+    let modules = modules();
+    seed_trait_module_b(&modules, false);
+    let mut staging = SymbolTable::<(), ()>::new_with_params(module_path());
+    let result = {
+        let mut ctx: SymbolTableAccess<'_, (), ()> =
+            SymbolTableAccess::cluster(&modules, &mut staging, module_path());
+        check_forms::<(), ()>(
+            source_entries(source),
+            &mut ctx,
+            &modules,
+            &no_aliases(),
+            &no_fallback(),
+        )
+    };
+    (modules, staging, result)
+}
+
+/// The key of `b/Tr`'s implementation for the cluster's `T`.
+fn tr_for_t_key() -> Symbol {
+    cranelisp_types::trait_impl_key(
+        &cranelisp_types::FQTypeName::new(module_path(), TypeName::from("T")),
+        &cranelisp_types::FQTraitName::new(
+            ModuleFullPath::from("b"),
+            cranelisp_types::TraitName::from("Tr"),
+        ),
+    )
+}
+
+fn b_holds_tr_for_t(modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>) -> bool {
+    modules
+        .get(&ModuleFullPath::from("b"))
+        .expect("module b")
+        .get(tr_for_t_key().as_ref())
+        .is_some_and(|binding| matches!(binding.declaration, Decl::ImplShell(_)))
+}
+
+const IMPL_CLUSTER: &str = "(deftype T C) (impl b/Tr T (defn tr [x] x))";
+
+// spec: design/arch/interfaces.md row SH-1; design/typecheck/traits.md §3 step 8
+// — on `Ok`, the shell is live in the trait's home and uncommitted: its token
+// is held by the staging table checked into, in staging order, and rolling
+// it back there removes the shell.
+#[test]
+fn check_forms_ok_holds_impl_shell_uncommitted_in_staging() {
+    let (modules, mut staging, result) = check_impl_cluster(IMPL_CLUSTER);
+    result.expect("the cluster checks");
+    assert!(b_holds_tr_for_t(&modules), "the shell is live in b");
+    let held = staging.take_staged_impl_shells();
+    assert_eq!(held.len(), 1, "one token is held by staging");
+    assert_eq!(held[0].trait_home(), &ModuleFullPath::from("b"));
+    for shell in held.into_iter().rev() {
+        let home = shell.trait_home().clone();
+        modules
+            .get_mut(&home)
+            .expect("trait home")
+            .rollback_trait_impl_shell(shell)
+            .expect("an uncommitted shell rolls back");
+    }
+    assert!(
+        !b_holds_tr_for_t(&modules),
+        "the rollback removed the shell"
+    );
+}
+
+// spec: design/arch/interfaces.md row SH-1; design/typecheck/traits.md §3 step 8
+// — on `Err` after the impl's bodies checked, a type error or a gap return,
+// the frame rolls the shell back itself and staging holds no token: the
+// live table is unchanged.
+#[test]
+fn check_forms_err_rolls_back_impl_shell_and_holds_none() {
+    for (tail, gap) in [
+        ("(defn bad [] (no-such-name))", false),
+        ("(defn bad [] (absent.module/f))", true),
+    ] {
+        let (modules, mut staging, result) = check_impl_cluster(&format!("{IMPL_CLUSTER} {tail}"));
+        assert!(
+            match &result {
+                Err(CheckError::Gap(_)) => gap,
+                Err(CheckError::TypeError { .. }) => !gap,
+                Ok(_) => false,
+            },
+            "{tail}: {result:?}"
+        );
+        assert!(
+            !b_holds_tr_for_t(&modules),
+            "{tail}: the shell is rolled back"
+        );
+        assert!(
+            staging.take_staged_impl_shells().is_empty(),
+            "{tail}: staging holds no token"
+        );
+    }
+}
+
+// spec: spec/07-traits.md §7.3 "Impl coherence and declaring module";
+// design/typecheck/traits.md (typecheck adds only the location) — a
+// `ModuleError` reaching the `check_forms` boundary, such as the coherence
+// refusal located at its `impl` form, keeps its message and location; it is
+// never Debug-dumped.
+#[test]
+fn module_error_crosses_the_boundary_with_its_message_and_location() {
+    let message = "conflicting implementations of `t/Size` for `t/A` in modules `a` and `b`";
+    let error = cranelisp_types::CranelispError::ModuleError {
+        message: message.to_string(),
+        location: ErrorLocation::from_span(Span::new(31, 63)),
+    };
+    match map_cranelisp_error(error) {
+        CheckError::TypeError {
+            message: mapped,
+            location,
+        } => {
+            assert_eq!(mapped, message, "the message verbatim");
+            assert_eq!(location.span, Span::new(31, 63), "the location kept");
+        }
+        other => panic!("expected a located TypeError, got {other:?}"),
+    }
+}
+
+/// `check_forms` over the type `T` and the trait, implementation and
+/// definition forms of `source`, through the production entry.
+fn check_forms_over(source: &str) -> Result<CheckResult, CheckError> {
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+        .expect("build");
+    let mut parsed = vec![empty_typedef("T")];
+    for form in forms {
+        parsed.push(match form {
+            TopLevel::TraitDecl(decl) => ParsedEntry::TraitDecl { decl },
+            TopLevel::TraitImpl(impl_) => ParsedEntry::TraitImpl { impl_ },
+            TopLevel::Defn(defn) => ParsedEntry::Def {
+                name: defn.name,
+                variants: defn.variants,
+                visibility: defn.visibility,
+                docstring: defn.docstring,
+                span: defn.span,
+            },
+            other => panic!("unexpected form {other:?}"),
+        });
+    }
+    let modules = modules();
+    let mut ctx = SymbolTableAccess::live(&modules, module_path());
+    check_forms(parsed, &mut ctx, &modules, &no_aliases(), &no_fallback())
+}
+
+/// A trait whose default `bad` calls `eq2` with one argument too many.
+const BAD_DEFAULT: &str = "(deftrait E (eq2 [a b] self) (bad [a b] (eq2 a b a)))";
+
+// spec: spec/07-traits.md §7.1.5; design typecheck/traits.md §4.2 — at
+// `check_forms`' exit, a type error inside an inherited default's copy is
+// located where the default is written, not at the copy's synthetic span.
+#[test]
+fn check_forms_locates_an_error_in_an_inherited_copy_at_the_template() {
+    let source = format!("{BAD_DEFAULT}\n(impl E T (defn eq2 [a b] a))");
+    let Err(CheckError::TypeError { message, location }) = check_forms_over(&source) else {
+        panic!("the inherited copy does not conform")
+    };
+    let default_start = BAD_DEFAULT.find("(eq2 a b a)").expect("default body") as u32;
+    assert!(
+        location.span.start >= default_start && location.span.end <= BAD_DEFAULT.len() as u32,
+        "located in the written default ({default_start}..{}): {:?} {message}",
+        BAD_DEFAULT.len(),
+        location.span
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5; traits.md §4.2 (negative leg) — an ordinary
+// error outside every copy keeps its own span, though the cluster holds a
+// copy.
+#[test]
+fn check_forms_leaves_an_ordinary_error_where_it_is() {
+    let good = "(deftrait E (eq2 [a b] self) (same [a b] (eq2 a b)))";
+    let source = format!("{good}\n(impl E T (defn eq2 [a b] a))\n(defn f [x] (undefined-name x))");
+    let Err(CheckError::TypeError { message, location }) = check_forms_over(&source) else {
+        panic!("`f` is refused")
+    };
+    let at = source.find("undefined-name").expect("call") as u32;
+    assert!(
+        location.span.start == at,
+        "the error stays at `f`'s own span ({at}): {:?} {message}",
+        location.span
+    );
+}
+
+// spec: traits.md §4.2 — the exit relocates a warning at a copy span to its
+// template span, and leaves any other warning's span alone. No pass today
+// raises a warning inside a body, so the exit's warning leg is driven here
+// directly with a recorded copy span.
+#[test]
+fn the_check_exit_relocates_warnings_at_copy_spans_only() {
+    let mut state = crate::checker::CheckState::new(module_path());
+    let copy = Span::new(5_000_000, 5_000_000);
+    let template = Span::new(40, 52);
+    let ordinary = Span::new(7, 9);
+    state.default_copy_spans.insert(copy, template);
+    let warning = |span| cranelisp_types::Warning {
+        kind: cranelisp_types::WarningKind::Other,
+        message: String::from("w"),
+        span,
+    };
+    let result = CheckResult {
+        warnings: vec![warning(copy), warning(ordinary)],
+        display: None,
+        unresolved_dispatch: vec![],
+    };
+    let relocated = crate::traits::relocate_check_outcome(&state, Ok(result)).expect("ok");
+    let spans: Vec<Span> = relocated.warnings.iter().map(|w| w.span).collect();
+    assert_eq!(spans, vec![template, ordinary]);
 }

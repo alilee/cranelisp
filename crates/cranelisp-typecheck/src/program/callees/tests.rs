@@ -559,7 +559,11 @@ fn default_sig_dispatch_callee_keeps_trait_home_module() {
         }],
         span: Span::new(980, 993),
     };
-    tc.register_trait_impl_self(&impl_).unwrap();
+    // Through the cluster entry: the default body's overload call joins the
+    // cluster's finalize drain (defect 1074), and its callee harvest takes
+    // that late resolution.
+    tc.check_program_self(&[TopLevel::TraitImpl(impl_)])
+        .unwrap();
     assert_eq!(
         callees_of(&tc, "test", "HomeDefault.choose$primitives/Int"),
         vec![FQSymbol {

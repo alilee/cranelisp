@@ -1,11 +1,10 @@
 use cranelisp_types::{
-    CranelispError, Decl, ErrorLocation, FQSymbol, FQTraitName, JitSymbol, ModuleFullPath,
-    ResolvedCall, Span, Symbol, TraitMethodRecord, TraitMethodSig, TraitName, TraitRecord, Type,
-    TypeName,
+    CranelispError, Decl, ErrorLocation, FQSymbol, FQTraitName, JitSymbol, ResolvedCall, Span,
+    Symbol, TraitMethodRecord, TraitMethodSig, Type,
 };
 
 use super::*;
-use crate::checker::{CheckState, DottedMember, PendingDispatch, ResolvedBuiltin, TypeCheckEnv};
+use crate::checker::{CheckState, DottedMember, PendingDispatch, TypeCheckEnv};
 
 // ---------------------------------------------------------------------------
 // Method Resolution
@@ -65,6 +64,47 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         self.try_resolve_trait_method_decl(state, selected, &record, arg_types, span)
     }
 
+    /// What the method's scheme binds its `self` variable to at this call
+    /// (`traits.md` §7 step 2): the scheme's one variable constrained by its
+    /// own trait, matched against the argument types present, position by
+    /// position, then against the call's recorded result type. A binding with
+    /// a receiver identity is preferred; `None` defers the call.
+    fn self_binding(
+        &self,
+        state: &CheckState,
+        record: &TraitMethodRecord,
+        arg_types: &[Type],
+        span: Span,
+    ) -> Option<Type> {
+        let mut self_vars = record
+            .scheme
+            .constraints
+            .iter()
+            .filter(|(_, traits)| traits.contains(&record.trait_name))
+            .map(|(var, _)| *var);
+        let self_var = self_vars.next()?;
+        if self_vars.next().is_some() {
+            return None;
+        }
+        let Type::Fn(params, result) = &record.scheme.ty else {
+            return None;
+        };
+        let recorded_result = state
+            .expr_types
+            .get(&span)
+            .map(|ty| self.apply_subst(state, ty));
+        params
+            .iter()
+            .zip(
+                arg_types
+                    .iter()
+                    .map(|argument| self.apply_subst(state, argument)),
+            )
+            .chain(recorded_result.map(|ty| (result.as_ref(), ty)))
+            .filter_map(|(declared, actual)| bind_var(self_var, declared, &actual))
+            .find(|binding| receiver_identity(binding).is_some())
+    }
+
     /// The member name and declared signature of the trait method stored at
     /// `canonical`. The name is the member segment of its `Trait.method` key;
     /// the signature is read off the trait declaration at the trait's home.
@@ -109,31 +149,21 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let trait_defining_module = &record.trait_name.module;
         let (callee_name, method_sig) = self.trait_method_member(canonical, record);
         let callee_name = &callee_name;
-        // Use hkt_param_index for dispatch argument selection (defaults to 0)
-        let param_idx = method_sig
+        // Step 2 (defect 1076): a higher-kinded method dispatches on its
+        // recorded constructor-bearing parameter; any other method on what its
+        // own scheme binds `self` to at this call. No default position.
+        let resolved_arg = match method_sig
             .as_ref()
             .and_then(|method| method.hkt_param_index)
-            .unwrap_or_else(|| self.hkt_param_idx_for_method(state, callee_name));
-        let resolved_arg = match arg_types.get(param_idx) {
-            Some(a) => self.apply_subst(state, a),
-            // No dispatch argument at this position. This is the nullary
-            // return-type-polymorphic case (e.g. `(deftrait T (z [] self))`):
-            // the method's only type information is its `self` return, so
-            // dispatch on the call's *return type* fixed by the call context
-            // (`(add-i64 (z) 5)` fixes `(z)` to Int). Only valid when the
-            // method's signature actually puts `Self` in return position —
-            // otherwise return-type dispatch would be unsound.
-            None => {
-                let self_in_return = method_sig.as_ref().is_some_and(returns_self);
-                let Some(recorded) = state.expr_types.get(&span) else {
-                    return Ok(None);
-                };
-                let ret_ty = self.apply_subst(state, recorded);
-                if !self_in_return || receiver_identity(&ret_ty).is_none() {
-                    return Ok(None);
-                }
-                ret_ty
-            }
+        {
+            Some(index) => match arg_types.get(index) {
+                Some(argument) => self.apply_subst(state, argument),
+                None => return Ok(None),
+            },
+            None => match self.self_binding(state, record, arg_types, span) {
+                Some(binding) => binding,
+                None => return Ok(None),
+            },
         };
 
         // A non-nominal head (still a variable) defers resolution; batch mode
@@ -160,20 +190,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             });
         };
 
-        // Primitive trait-method short-circuit (FIXME 0185).
-        //
-        // When the resolved (trait, method, impl_type) names a primitive
-        // operator on a primitive type (e.g., (Num, +, Int) → "add-i64"),
-        // emit `ResolvedCall::BuiltinFn` directly so backend inlines via
-        // `try_emit_inline_primitive` instead of routing through the
-        // trait-impl body wrapper. This preserves the pre-D43 inline
-        // optimisation while keeping backend trait-free (the dispatch is
-        // monomorphisation-keyed in typecheck, not trait-keyed in backend).
-        if let Some(builtin) =
-            resolved_builtin_for_trait_method(trait_name, callee_name, &impl_type_name)
-        {
-            return Ok(Some(PendingDispatch::Builtin(builtin)));
-        }
+        // No primitive short-circuit (defect 1103, `traits.md` §7 step 5): no
+        // trait is known to the compiler, so every trait method dispatches to
+        // its implementation's body, whose own body calls any primitive.
 
         // The receiver identity is the mangle's `FQTypeName`, so dispatch and
         // the impl-method definition in `impl_check` mint the same symbol
@@ -193,93 +212,30 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     }
 }
 
-// ---------------------------------------------------------------------------
-// Primitive trait-method dispatch table (FIXME 0185)
-// ---------------------------------------------------------------------------
-
-/// Map `(trait, method, impl_type) → primitive jit name` for the small set
-/// of Ring-0 operator impls that the typecheck-side optimisation collapses
-/// from `ResolvedCall::TraitMethod` to `ResolvedCall::BuiltinFn`.
-///
-/// Per FIXME 0185 (filed by /dev (backend) Sprint 67 Wave 3), this restores
-/// the inline-substitution optimisation that the backend's
-/// `primitive_for_trait_method` deletion removed (Decision 43 close — backend
-/// has no trait knowledge). The dispatch lives here because the resolution
-/// is monomorphisation-keyed (which `(impl_type, method)` resolves to which
-/// primitive name) and that information is available at typecheck time.
-///
-/// **Monomorphisation-keyed**, not **trait-keyed** — Decision 43 compatible.
-/// Backend continues to handle `ResolvedCall::BuiltinFn { name }` via
-/// `try_emit_inline_primitive(name)` without any trait knowledge.
-///
-/// The mapping mirrors the pre-D43 `primitive_for_trait_method` table in
-/// `crates/cranelisp-backend/src/primitives_inline.rs` (deleted in Wave 3 row 6).
-pub(crate) fn primitive_for_trait_method(
-    trait_name: &TraitName,
-    method_name: &Symbol,
-    impl_type: &TypeName,
-) -> Option<&'static str> {
-    let t = trait_name.as_ref();
-    let m = method_name.as_ref();
-    let i = impl_type.as_ref();
-
-    match (t, m, i) {
-        // Num trait: arithmetic operators
-        ("Num", "+", "Int") => Some("add-i64"),
-        ("Num", "-", "Int") => Some("sub-i64"),
-        ("Num", "*", "Int") => Some("mul-i64"),
-        ("Num", "/", "Int") => Some("div-i64"),
-        ("Num", "+", "Float") => Some("add-f64"),
-        ("Num", "-", "Float") => Some("sub-f64"),
-        ("Num", "*", "Float") => Some("mul-f64"),
-        ("Num", "/", "Float") => Some("div-f64"),
-
-        // Eq trait: equality operators
-        ("Eq", "=", "Int") => Some("eq-i64"),
-        ("Eq", "=", "Float") => Some("eq-f64"),
-        ("Eq", "=", "Bool") => Some("eq-bool"),
-        ("Eq", "=", "String") => Some("str-eq"),
-
-        // Ord trait: comparison operators
-        ("Ord", "<", "Int") => Some("lt-i64"),
-        ("Ord", "<", "Float") => Some("lt-f64"),
-        ("Ord", ">", "Int") => Some("gt-i64"),
-        ("Ord", ">", "Float") => Some("gt-f64"),
-        ("Ord", "<=", "Int") => Some("le-i64"),
-        ("Ord", "<=", "Float") => Some("le-f64"),
-        ("Ord", ">=", "Int") => Some("ge-i64"),
-        ("Ord", ">=", "Float") => Some("ge-f64"),
-
-        // Eq trait: inequality (default method)
-        ("Eq", "!=", "Int") => Some("neq-i64"),
-        ("Eq", "!=", "Float") => Some("neq-f64"),
-        ("Eq", "!=", "Bool") => Some("neq-bool"),
-        ("Eq", "!=", "String") => Some("neq-string"),
-
-        // Display trait: show (string conversion)
-        ("Display", "show", "Int") => Some("int-to-string"),
-        ("Display", "show", "Float") => Some("float-to-string"),
-        ("Display", "show", "Bool") => Some("bool-to-string"),
-        ("Display", "show", "String") => Some("string-identity"),
-
+/// The type `actual` holds at `var`'s first occurrence in `declared`,
+/// matched structurally.
+fn bind_var(var: cranelisp_types::TypeId, declared: &Type, actual: &Type) -> Option<Type> {
+    match (declared, actual) {
+        (Type::Var(id), _) if *id == var => Some(actual.clone()),
+        (Type::Fn(declared_params, declared_result), Type::Fn(params, result))
+            if declared_params.len() == params.len() =>
+        {
+            declared_params
+                .iter()
+                .zip(params)
+                .chain(std::iter::once((declared_result.as_ref(), result.as_ref())))
+                .find_map(|(declared, actual)| bind_var(var, declared, actual))
+        }
+        (Type::ADT(declared_name, declared_args), Type::ADT(name, args))
+            if declared_name == name && declared_args.len() == args.len() =>
+        {
+            declared_args
+                .iter()
+                .zip(args)
+                .find_map(|(declared, actual)| bind_var(var, declared, actual))
+        }
         _ => None,
     }
-}
-
-fn resolved_builtin_for_trait_method(
-    trait_name: &TraitName,
-    method_name: &Symbol,
-    impl_type: &TypeName,
-) -> Option<ResolvedBuiltin> {
-    let jit_name = primitive_for_trait_method(trait_name, method_name, impl_type)?;
-    let jit_name = Symbol::from(jit_name);
-    Some(ResolvedBuiltin {
-        jit_name: jit_name.clone(),
-        storage_fq: cranelisp_types::FQSymbol {
-            module: ModuleFullPath::from("primitives"),
-            symbol: jit_name,
-        },
-    })
 }
 
 // Continuation impl for the original trait-method block — split by the
@@ -368,35 +324,6 @@ fn returns_self(method: &TraitMethodSig) -> bool {
 // ---------------------------------------------------------------------------
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
-    /// Get the HKT param index for a method name, defaulting to 0.
-    /// For mangled names like "Functor.fmap$Option", extracts the base method name first.
-    ///
-    /// Per Principle 17 — current-module-rooted; trait declarations reach
-    /// here via the prelude's per-symbol `ModuleEntry::Import` bindings (or
-    /// the user's explicit imports), which the underlying chain-follow
-    /// follows back to the trait's defining module.
-    fn hkt_param_idx_for_method(&self, state: &CheckState, name: &Symbol) -> usize {
-        let name_str = name.as_ref();
-        // Try direct lookup
-        if let Some(idx) = self.find_hkt_param_index_in_registry(state, name_str) {
-            return idx;
-        }
-        // For mangled names like "Functor.fmap$Option", extract the method name
-        if let Some(dollar_pos) = name_str.find('$') {
-            let prefix = &name_str[..dollar_pos];
-            // Handle trait-qualified names: "Trait.method" -> "method"
-            let base = if let Some(dot_pos) = prefix.rfind('.') {
-                &prefix[dot_pos + 1..]
-            } else {
-                prefix
-            };
-            if let Some(idx) = self.find_hkt_param_index_in_registry(state, base) {
-                return idx;
-            }
-        }
-        0
-    }
-
     /// Return the dispatch type for a **nullary return-type-polymorphic** trait
     /// method — one with no parameter to dispatch on, whose `self` lives in the
     /// return position (e.g. `(deftrait T (z [] self))`, `(default)`, `(zero)`).
@@ -424,12 +351,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         if !self.method_self_in_return(selected) {
             return None;
         }
-        let recorded = state.expr_types.get(&span)?;
-        let resolved = self.apply_subst(state, recorded);
-        // Only dispatch when the return type is concrete; a residual var means
-        // the call context has not fixed it yet — defer.
-        receiver_identity(&resolved)?;
-        Some(resolved)
+        // The same structural binding dispatch reads (`traits.md` §7 step 2,
+        // defect 1076): `self` matched in the recorded result wherever it
+        // occurs, `(Fn [self] Int)` included. A still-unbound `self` means the
+        // call context has not fixed it yet — defer.
+        let record = match self
+            .probe_module_entry_owned(&selected.module, selected.symbol.as_ref())?
+            .declaration
+        {
+            Decl::TraitMethod(record) => record,
+            _ => return None,
+        };
+        self.self_binding(state, &record, &[], span)
     }
 
     /// Whether the trait-method declaration stored at `selected` has `Self` in
@@ -441,155 +374,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 _ => None,
             })
             .is_some_and(|method| returns_self(&method))
-    }
-
-    /// Walk trait declarations visible from `state.current_module` to find a
-    /// method's `hkt_param_index`, via the shared bulk trait-decl scan
-    /// ([`Self::find_trait_method_decl`]).
-    ///
-    /// The read returns the method's own `hkt_param_index: Option<usize>`, so
-    /// the scan yields `Option<Option<usize>>` which is `.flatten()`ed:
-    /// "method absent from every visible decl" (outer `None`) is DISTINCT from
-    /// "method present but `hkt_param_index: None`" (inner `None`) — the HKT
-    /// dispatch path relies on this distinction (`design/typecheck/traits.md` §1.6).
-    fn find_hkt_param_index_in_registry(
-        &self,
-        state: &CheckState,
-        method_name: &str,
-    ) -> Option<usize> {
-        self.find_trait_method_decl(state, method_name, |m| m.hkt_param_index)
-            .flatten()
-    }
-
-    /// Shared bulk trait-decl scan (S87 Finding S87-5 dedup): find the first
-    /// `TraitDecl` visible from `state.current_module` (with the implicit-prelude
-    /// fallback) that declares a method named `method_name`, and
-    /// return `read(method)`.
-    ///
-    /// Per Principle 17 shape 4 (bulk introspection — current-module-only):
-    /// iterates the current module's symbol table; `Import`/`Reexport` entries
-    /// are chain-followed to their terminal `TraitDecl` so traits imported
-    /// (e.g. via the prelude) are reachable. On a current-module miss, consults
-    /// the prelude fallback iff the bit is ON (`prelude_fallback_target`;
-    /// absence-is-OFF, never self-fallback) with `public_only = true` — only
-    /// PUBLIC prelude `TraitDecl`s are reachable as a bare method (`/review`
-    /// I-1).
-    ///
-    /// Returns `None` when no visible trait decl declares `method_name`. The
-    /// caller decides the not-found default — `Self::find_hkt_param_index_in_registry`
-    /// reads an `Option<usize>` field (so it sees `Option<Option<usize>>` and
-    /// distinguishes absent from field-`None`; `design/typecheck/traits.md` §1.6).
-    /// The single I-1 public-head filter lives here (one chokepoint, Principle 7).
-    fn find_trait_method_decl<R>(
-        &self,
-        state: &CheckState,
-        method_name: &str,
-        read: impl Fn(&TraitMethodSig) -> R,
-    ) -> Option<R> {
-        if let Some(r) = self.find_trait_method_decl_in_module(
-            state,
-            &state.current_module,
-            method_name,
-            false,
-            None,
-            &read,
-        ) {
-            return Some(r);
-        }
-        // Inner miss — consult the prelude fallback iff the bit is ON.
-        if let Some(prelude) = self.prelude_fallback_target(&state.current_module)
-            && let Some(r) = self.find_trait_method_decl_in_module(
-                state,
-                &prelude,
-                method_name,
-                true,
-                None,
-                &read,
-            )
-        {
-            return Some(r);
-        }
-        // D2 (§7.0.1) — method-only import: the trait DECL lives at the method's
-        // `trait_origin` HOME, invisible to the current-module + prelude scan when
-        // only the method (not its trait) is imported. Root the decl scan at that
-        // home too (P24 — reaching the method reaches its trait's home), so a
-        // method imported method-only still finds its declaring trait's decl.
-        let (tn, home) = self.method_to_trait_with_state(state, &Symbol::from(method_name))?;
-        if home != state.current_module {
-            // Tighten to the method's OWN trait `tn` (Suggestion 6): read the
-            // method off that specific trait's decl, not any home-resident trait.
-            return self.find_trait_method_decl_in_module(
-                state,
-                &home,
-                method_name,
-                false,
-                Some(&tn),
-                &read,
-            );
-        }
-        None
-    }
-
-    /// Iterate `module_path`'s symbol table for a `TraitDecl` carrying
-    /// `method_name`, returning `read(method)`. Shared by the current-module
-    /// probe and the prelude fallback in
-    /// [`Self::find_trait_method_decl`].
-    ///
-    /// `public_only` filters the scanned `module_path` bindings to PUBLIC heads
-    /// only — set for the prelude fallback hop so a Private prelude
-    /// `TraitDecl` does not leak its methods as bare names (`/review` I-1).
-    ///
-    /// `trait_filter` (Some in the D2 home-hop) additionally requires the
-    /// carrying `TraitDecl`'s name to match — the home-hop reached this module
-    /// via the method's `trait_origin`, so it MUST read the method off THAT trait,
-    /// not merely any home-resident trait that happens to declare a same-named
-    /// method (defence-in-depth even though §8.6.4 makes a method name unique per
-    /// module). `None` keeps the current-module / prelude scans method-name-only.
-    fn find_trait_method_decl_in_module<R>(
-        &self,
-        state: &CheckState,
-        module_path: &ModuleFullPath,
-        method_name: &str,
-        public_only: bool,
-        trait_filter: Option<&TraitName>,
-        read: &impl Fn(&TraitMethodSig) -> R,
-    ) -> Option<R> {
-        // Staging-aware (FIXME 0179): iterate the unioned View when probing the
-        // current module so in-cluster TraitDecl registrations are visible. For
-        // the prelude fallback the prelude is never the staging module, so a
-        // plain owned-name snapshot is sufficient. When `public_only`, drop
-        // non-public head bindings before chain-following (I-1).
-        let names: Vec<Symbol> = if *module_path == state.current_module {
-            let r = self.current_symbol_table(state);
-            r.view()
-                .iter()
-                .filter(|(_, entry)| !public_only || entry.is_public())
-                .map(|(name, _)| name.clone())
-                .collect()
-        } else {
-            let mut names = Vec::new();
-            self.for_each_in_module(module_path, |name, entry| {
-                if !public_only || entry.is_public() {
-                    names.push(name.clone());
-                }
-            });
-            names
-        };
-        for name in &names {
-            if let Some(terminal) = self
-                .resolve_terminal_entry_and_home(module_path, name.as_ref())
-                .map(|(e, _home)| e)
-                && let Decl::Trait(TraitRecord { info, .. }) = terminal.declaration
-                && trait_filter.is_none_or(|tn| &info.name == tn)
-            {
-                for method in &info.methods {
-                    if method.name.as_ref() == method_name {
-                        return Some(read(method));
-                    }
-                }
-            }
-        }
-        None
     }
 }
 

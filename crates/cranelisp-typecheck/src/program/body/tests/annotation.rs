@@ -148,13 +148,14 @@ fn test_ast_annotation_trait_method_resolved_call() {
         "annotated ASTs should carry a resolution for + call"
     );
 
-    // Verify the AST has the same resolution. FIXME 0185: primitive
-    // trait-method resolution short-circuits to ResolvedCall::BuiltinFn
-    // when the impl_type is a Ring 0 primitive and the (trait, method,
-    // impl_type) tuple is in the inline-substitution table. (Num.+ on
-    // Int) → BuiltinFn { name: "add-i64" }.
+    // Verify the AST has the same resolution: `+` dispatches to the Num
+    // impl for Int, never a primitive by spelling (defect 1103).
     let st = tc.symbol_table();
-    let entry = st.get("double").expect("double should be in symbol table");
+    // A same-cluster caller instantiates the template; the annotated concrete
+    // body is the instance its use mints (S127 T-NARROW).
+    let entry = st
+        .get("(test/double [primitives/Int] primitives/Int)")
+        .expect("the Int instance of double is minted");
     if let Some(defn) = concrete_ast(entry) {
         let body = &defn.body;
         let rc = find_resolved_call(body, plus_span);
@@ -163,13 +164,18 @@ fn test_ast_annotation_trait_method_resolved_call() {
             "Apply (+ x x) should have resolved_call on AST node"
         );
         match rc.unwrap() {
-            ResolvedCall::BuiltinFn { name } => {
-                assert_eq!(name.as_ref(), "add-i64");
+            ResolvedCall::TraitMethod {
+                method_name,
+                impl_type,
+                ..
+            } => {
+                assert_eq!(
+                    (method_name.as_ref(), impl_type.name.as_ref()),
+                    ("+", "Int"),
+                    "`+` dispatches to the Int implementation (defect 1103)"
+                );
             }
-            other => panic!(
-                "expected BuiltinFn (primitive trait-method short-circuit per FIXME 0185), got {:?}",
-                other
-            ),
+            other => panic!("expected the Int implementation of `+`, got {other:?}"),
         }
 
         // All types should be concrete
@@ -385,14 +391,14 @@ fn test_ast_annotation_self_recursive_all_resolved() {
     }
 }
 
-// spec: design/arch/ast-annotation-examples.md §3.2 — constrained fn with shared subst
+// spec: design/arch/ast-annotation-examples.md §3.2 — constrained fn instantiated by a same-cluster caller
 #[test]
 fn test_ast_annotation_constrained_fn_pinned_by_call_site() {
     // (defn add [x y] (+ x y))
     // (defn main [] (add 1 2))
-    // Within the same program, the shared substitution pins add's type vars
-    // to Int. The AST on ModuleEntry::Def.ast for `add` should have fully
-    // concrete types (Int), and the + Apply should have a TraitMethod resolution.
+    // Within the same program, the call instantiates add's scheme at Int and
+    // mints that instance; its AST has fully concrete types (Int), and the +
+    // Apply carries its resolution.
     let mut tc = tc_with_prims();
     register_num_trait_inline(&mut tc);
 
@@ -447,7 +453,11 @@ fn test_ast_annotation_constrained_fn_pinned_by_call_site() {
     // The `add` function should have a fully annotated AST on ModuleEntry::Def.ast.
     // The shared substitution pins add's type vars to Int.
     let st = tc.symbol_table();
-    let entry = st.get("add").expect("add should be in symbol table");
+    // The use mints the instance; `add` itself stays a template (S127
+    // T-NARROW, `monomorphisation.md` §5.1).
+    let entry = st
+        .get("(test/add [primitives/Int primitives/Int] primitives/Int)")
+        .expect("the Int instance of add is minted");
     if let Some(defn) = concrete_ast(entry) {
         let body = &defn.body;
 
@@ -468,21 +478,25 @@ fn test_ast_annotation_constrained_fn_pinned_by_call_site() {
 
         // The + call should have resolved_call set (resolved via
         // deferred trait call resolution after the call site pins types).
-        // FIXME 0185: (Num, +, Int) short-circuits to BuiltinFn so backend
-        // emits the primitive inline without paying the impl-body call frame.
+        // It dispatches to the Num impl for Int (defect 1103).
         let rc = find_resolved_call(body, plus_span);
         assert!(
             rc.is_some(),
             "Apply (+ x x) should have resolved_call on AST node"
         );
         match rc.unwrap() {
-            ResolvedCall::BuiltinFn { name } => {
-                assert_eq!(name.as_ref(), "add-i64");
+            ResolvedCall::TraitMethod {
+                method_name,
+                impl_type,
+                ..
+            } => {
+                assert_eq!(
+                    (method_name.as_ref(), impl_type.name.as_ref()),
+                    ("+", "Int"),
+                    "`+` dispatches to the Int implementation (defect 1103)"
+                );
             }
-            other => panic!(
-                "expected BuiltinFn (primitive trait-method short-circuit per FIXME 0185), got {:?}",
-                other
-            ),
+            other => panic!("expected the Int implementation of `+`, got {other:?}"),
         }
     } else {
         panic!("add should have ast: Some(..), got {entry:?}");

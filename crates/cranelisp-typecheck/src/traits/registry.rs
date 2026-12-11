@@ -302,11 +302,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let mut method_entries = Vec::with_capacity(methods.len());
         for mi in 0..methods.len() {
             let method = methods[mi].clone();
-            // Determine which param index carries the type constructor
-            // find_hkt_param_index now expects &[(Symbol, TypeExpr)] per spec
-            // — pass `method.params` directly.
-            let param_idx = find_hkt_param_index(&method.params, &decl.type_params);
-            methods[mi].hkt_param_index = Some(param_idx);
 
             // Create fresh regular type vars for any type variables in the signature
             // that are NOT constructor params
@@ -335,6 +330,29 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     decl.span,
                 )
                 .map_err(|failure| failure.into_form_error(state))?;
+
+            // The parameter that carries the type constructor, judged after the
+            // signature resolves so a bad written type reports itself. A method whose
+            // constructor variable occurs only in its result is refused at the
+            // method (spec §7.2.2, S125-Q3; ACT-0985 item 3).
+            let Some(param_idx) = find_hkt_param_index(&method.params, &decl.type_params) else {
+                let variables = decl
+                    .type_params
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CranelispError::TypeError {
+                    message: format!(
+                        "method `{}` of higher-kinded trait `{}` applies its constructor \
+                         variable {variables} in no parameter; a parameter must carry it \
+                         (spec §7.2.2)",
+                        method.name, decl.name
+                    ),
+                    location: ErrorLocation::from_span(method.span),
+                });
+            };
+            methods[mi].hkt_param_index = Some(param_idx);
 
             // Collect all var IDs (constructor + regular)
             let mut all_vars: Vec<TypeId> = con_var_map.values().copied().collect();

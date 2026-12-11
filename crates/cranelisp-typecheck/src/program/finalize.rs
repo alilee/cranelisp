@@ -15,6 +15,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// Called after each per-form pass to accumulate the remaining per-form
     /// products. Resolution, expression and callee facts have longer-lived
     /// owners and do not travel through this carrier.
+    #[cfg(test)]
     pub(crate) fn merge_form_result(
         &self,
         _module: &ModuleFullPath,
@@ -186,6 +187,15 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             {
                 continue;
             }
+            // A member of the open recursive binding group stays monomorphic
+            // until the group closes (spec §3.10, `close_binding_group`).
+            if state.binding_group.as_ref().is_some_and(|group| {
+                group
+                    .iter()
+                    .any(|(name, _)| *name == registration.publication_name)
+            }) {
+                continue;
+            }
             let fn_type = Type::Fn(
                 registration
                     .param_types
@@ -209,11 +219,16 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
     /// Discharge every declared parameter bound in the cluster's body ledger
     /// against the parameter's settled type (`design/typecheck/typecheck.md`
-    /// §9.2.1). A same-cluster caller pins a constrained definition's parameter
-    /// through the shared substitution; generalisation then drops the bound and
-    /// no instance is minted, so no other step checks it. A still-variable
-    /// parameter is left to generalisation and the mint. Visits the ledger in
-    /// source order, so the reported failure is deterministic; records nothing.
+    /// §9.2.1). Bodies are checked callees first, so an ordinary caller sees a
+    /// generalised scheme and cannot pin a constrained definition's parameter.
+    /// Two routes still pin it through the shared substitution before
+    /// generalisation: a call between members of one recursive group, which are
+    /// generalised together after the last is checked; and a sibling self-call
+    /// from one clause of a multi-signature definition to another. Either way
+    /// generalisation then drops the bound and no instance is minted, so no
+    /// other step checks it. A still-variable parameter is left to
+    /// generalisation and the mint. Visits the ledger in source order, so the
+    /// reported failure is deterministic; records nothing.
     #[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
     pub(super) fn check_declared_bounds(
         &self,
@@ -413,7 +428,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // mono` runs a SECOND, SCOPED invocation over the isolated pendings a mono
         // body defers, so its inner multi-sig dispatch carriers land in the mono
         // view — the outer pendings here are unaffected by that scoped drain.
-        self.resolve_pending_overloads(state, Some(&accumulator.bodies))?;
+        // A refusal inside a held implementation method's body is that
+        // method's nonconformance (spec §7.1.5), named as at its body check.
+        self.resolve_pending_overloads(state, Some(&accumulator.bodies))
+            .map_err(|error| {
+                crate::traits::held_method_conformance_error(&state.pending_impl_views, error)
+            })?;
         // S115 W4 — the SETTLED auto-curry window. Re-admit every entry a
         // pre-settlement body drain held back because its only carrier was a
         // trait-method-declaration FQ (`mono_collect::AutoCurryDrain`); by here
@@ -425,6 +445,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let deferred = std::mem::take(&mut state.deferred_auto_curry);
         state.pending_auto_curry.splice(0..0, deferred);
         self.resolve_auto_curry(state, AutoCurryDrain::Final);
+        // The settlement point of every held implementation method
+        // (design/typecheck/traits.md §3 step 8): after the final drain, so
+        // each scheme is read from the drained substitution, and before both
+        // harvest windows, so a template's demands are minted.
+        self.settle_held_impl_methods(state, accumulator)?;
 
         // S110 C-4 — re-settle any caller whose stored scheme was left spuriously
         // `Polymorphic` because the call in its body was an overloaded/multi-arity
@@ -451,6 +476,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // [])`, scheme stays `(Fn [] (Vec a))`) are non-concrete after
         // re-generalize and stay `Polymorphic`.
         self.regeneralize_only_polymorphic(state, accumulator)?;
+
+        // Overlap at registration (spec §8.6.4; typecheck §5.3): no later step
+        // changes a cluster declaration's scheme, and every later error
+        // follows the overlap.
+        self.check_cluster_overlaps(state, working_program)?;
 
         // Test entry roots are the final scheme refinement for their checked
         // ledger records. Run after every source-monotype re-generalization so
@@ -566,9 +596,21 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // post-settlement / pre-sweep window as the D3 MultiSig harvest above (the
         // §11.8.3 "one parameterized fn at two settlement points" precedent, extended
         // to the single-sig consumer face). `class=carrier-loss`.
+        // Implementation-method bodies (written and inherited) are cluster
+        // defns too, held in `default_method_defns` rather than the source
+        // program. Their calls demand instances like any body's: an inherited
+        // default calling a generic definition of the trait's home mints that
+        // instance in the writer's module (spec §7.1.5, §8.6). Constrained-name
+        // detection above stays over the source program.
+        let impl_method_defns = &accumulator.default_method_defns;
+        let harvested: Vec<&Defn> = single_sig_defns
+            .iter()
+            .copied()
+            .chain(impl_method_defns.iter().filter(|defn| !defn.is_multi_sig()))
+            .collect();
         self.pass4_monomorphise(
             state,
-            &single_sig_defns,
+            &harvested,
             &constrained_fn_names,
             &mut accumulator.bodies,
         )?;
@@ -610,6 +652,83 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         };
 
         Ok(result)
+    }
+
+    /// Settle every implementation method held at writeback because its body
+    /// has drain work (design/typecheck/traits.md §3 step 8; defect 1074;
+    /// Principle 26). Each scheme becomes `generalize(apply(subst, declared))`:
+    /// a concrete one builds its strict view and settles concrete, anything
+    /// still open settles as a template. Publication then refreshes it like
+    /// any settled method and never sees the writeback scheme.
+    fn settle_held_impl_methods(
+        &self,
+        state: &mut CheckState,
+        accumulator: &ModuleCheckAccumulator,
+    ) -> Result<(), CranelispError> {
+        let mut held: Vec<(Symbol, crate::checker::PendingImplView)> =
+            std::mem::take(&mut state.pending_impl_views)
+                .into_iter()
+                .collect();
+        held.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (name, pending) in held {
+            let scheme = self.generalize(state, &apply(&state.subst, &pending.scheme.ty));
+            let mut ast = pending.ast;
+            let mut body_spans = HashSet::new();
+            collect_expr_spans(&ast.body, &mut body_spans);
+            let expr_types: HashMap<Span, Type> = accumulator
+                .expr_types
+                .iter()
+                .chain(&state.expr_types)
+                .filter(|(span, _)| body_spans.contains(span))
+                .map(|(span, ty)| (*span, apply(&state.subst, ty)))
+                .collect();
+            let late: HashMap<Span, ResolvedCall> = state
+                .method_resolutions
+                .resolved_calls
+                .iter()
+                .filter(|(span, _)| body_spans.contains(span))
+                .map(|(span, resolution)| (*span, resolution.clone()))
+                .collect();
+            annotate_variant_from_maps(&mut ast, &expr_types, &late);
+            apply_subst_to_variant(&state.subst, &mut ast);
+            let mut callees = pending.callees;
+            callees.extend(self.harvest_callees(state, &late, &HashMap::new()));
+            callees.sort_by(|a, b| {
+                a.module
+                    .as_ref()
+                    .cmp(b.module.as_ref())
+                    .then(a.symbol.as_ref().cmp(b.symbol.as_ref()))
+            });
+            callees.dedup();
+            if scheme.ty.is_concrete() {
+                let Some(view) = build_concrete_codegen_view(
+                    &name,
+                    &ast,
+                    &scheme,
+                    &state.method_resolutions.pattern_ctors,
+                    &state.method_resolutions.var_refs,
+                    &state.method_resolutions.apply_refs,
+                )?
+                else {
+                    continue;
+                };
+                self.current_symbol_table_mut(state)
+                    .settle_checked_concrete(&name, scheme, ast, view, callees)
+                    .map_err(crate::result::lifecycle_error)?;
+            } else {
+                let kind = if scheme.constraints.is_empty() {
+                    TemplateKind::Parametric
+                } else {
+                    TemplateKind::Constrained(Box::new(ConstrainedMeta::new(
+                        scheme.constraints.clone(),
+                    )))
+                };
+                self.current_symbol_table_mut(state)
+                    .settle_checked_template(&name, scheme, ast, kind, callees)
+                    .map_err(crate::result::lifecycle_error)?;
+            }
+        }
+        Ok(())
     }
 
     /// Phase 5 (finalize) tail — the AST re-annotation / re-key / publish pass
@@ -654,6 +773,43 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // so the codegen-view rebuild inside the closure cannot also read
             // `state.method_resolutions` (§10.2 requires the sidecar to reach
             // `from_expr`). The map is per-cluster (spans → FQSymbols), cheap.
+            // An implementation method's body settles in the cluster's drain
+            // (defect 1074), so its callees take the late resolutions as a
+            // checked body's do. Harvested before the table's write guard.
+            let mut late_impl_callees: HashMap<Symbol, Vec<FQSymbol>> = HashMap::new();
+            // Held methods settled before the harvest windows
+            // (`settle_held_impl_methods`); nothing is pending here.
+            debug_assert!(state.pending_impl_views.is_empty());
+            for defn in &accumulator.default_method_defns {
+                let ast = {
+                    self.current_symbol_table(state)
+                        .view()
+                        .lookup(&defn.name)
+                        .and_then(Binding::callable)
+                        .and_then(|callable| match &callable.arm.life {
+                            Life::Concrete { ast: Some(ast), .. } => Some(ast.clone()),
+                            Life::Template {
+                                body: TemplateBody::Ast(ast),
+                                ..
+                            } => Some(ast.clone()),
+                            _ => None,
+                        })
+                };
+                let Some(ast) = ast else { continue };
+                let mut body_spans = HashSet::new();
+                collect_expr_spans(&ast.body, &mut body_spans);
+                let late: HashMap<Span, ResolvedCall> = accumulator
+                    .resolutions
+                    .resolved_calls
+                    .iter()
+                    .filter(|(span, _)| body_spans.contains(span))
+                    .map(|(span, resolution)| (*span, resolution.clone()))
+                    .collect();
+                late_impl_callees.insert(
+                    defn.name.clone(),
+                    self.harvest_callees(state, &late, &HashMap::new()),
+                );
+            }
             let pattern_ctors_for_views = accumulator.resolutions.pattern_ctors.clone();
             let var_refs_for_views = accumulator.resolutions.var_refs.clone();
             let apply_refs_for_views = accumulator.resolutions.apply_refs.clone();
@@ -678,7 +834,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     return Ok(());
                 };
                 let scheme = callable.arm.scheme.clone();
-                let (mut existing, kind, callees) = match callable.arm.life {
+                let (mut existing, kind, mut callees) = match callable.arm.life {
                     Life::Concrete {
                         ast: Some(ast),
                         callees,
@@ -693,6 +849,16 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 };
                 annotate_variant_from_maps(&mut existing, resolved_expr_types, method_resolutions);
                 apply_subst_to_variant(subst, &mut existing);
+                if let Some(late) = late_impl_callees.get(name) {
+                    callees.extend(late.iter().cloned());
+                    callees.sort_by(|a, b| {
+                        a.module
+                            .as_ref()
+                            .cmp(b.module.as_ref())
+                            .then(a.symbol.as_ref().cmp(b.symbol.as_ref()))
+                    });
+                    callees.dedup();
+                }
                 if let Some(kind) = kind {
                     sym_table
                         .settle_checked_template(name, scheme, existing, kind, callees)

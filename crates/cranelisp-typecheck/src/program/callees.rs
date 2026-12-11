@@ -133,7 +133,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// Unlike [`Self::resolved_call_to_fqsymbol`] (the `callees` projection,
     /// which drops builtins as non-dependencies) this INCLUDES the `BuiltinFn`
     /// arm: the primitive/operator leg is the named W1 failure scenario
-    /// (`(+ 1 2)` — operators are trait methods short-circuited to `add-i64`).
+    /// (`(+ 1 2)` — operators are trait methods, dispatched to their impl).
     /// The module derivation for TraitMethod / SigDispatch / AutoCurry is
     /// single-sourced on `resolved_call_to_fqsymbol` (Principle 7), so the
     /// carrier and the `callees` edge agree on the mangled entry's home.

@@ -660,3 +660,56 @@ fn result_context_canonical_substitution_order_and_replay() {
         use_type
     );
 }
+
+/// `p` instantiates `lib`'s implementation, whose body calls `h`'s
+/// multi-signature `helper` and so selects one of its polymorphic arms.
+fn imported_impl_overload_world() -> crate::checker::TestFixture {
+    use crate::program::test_support::{check_src, seed_specific_import, tc_with_prims};
+    let mut tc = tc_with_prims();
+    tc.set_current_module(ModuleFullPath::from("h"));
+    check_src(
+        &mut tc,
+        "(defn helper ([x] 7) ([x k] (primitives/add-i64 k 41)))",
+    );
+    // Each cluster starts from fresh state, as `check_forms` does.
+    tc.state = crate::checker::CheckState::new(ModuleFullPath::from("lib"));
+    tc.set_current_module(ModuleFullPath::from("lib"));
+    seed_specific_import(&mut tc, &ModuleFullPath::from("h"), &["helper"]);
+    check_src(
+        &mut tc,
+        "(deftype (Opt a) Nope (Yep [:a v])) \
+         (deftrait Size (size [self] primitives/Int)) \
+         (impl Size primitives/Int (defn size [n] n)) \
+         (impl Size (Opt :Size a) (defn size [o] (match o [Nope 0 (Yep x) (helper x 1)])))",
+    );
+    // Each cluster starts from fresh state, as `check_forms` does.
+    tc.state = crate::checker::CheckState::new(ModuleFullPath::from("p"));
+    tc.set_current_module(ModuleFullPath::from("p"));
+    seed_specific_import(
+        &mut tc,
+        &ModuleFullPath::from("lib"),
+        &["size", "Yep", "Opt"],
+    );
+    tc
+}
+
+// spec: spec/07-traits.md §7.3.3; design/typecheck/monomorphisation.md §3.7
+// fact 1 (defect 1071) — a recheck resolves in its home and writes to the
+// instantiating module: the overload arm minted inside `lib`'s implementation
+// instance, instantiated by `p`, is installed in `p` and dispatched there,
+// and `lib`'s table gains nothing.
+#[test]
+fn recheck_in_home_mints_its_overload_arm_into_the_instantiating_module() {
+    use crate::program::test_support::{check_src, symbol_names_containing};
+    let mut tc = imported_impl_overload_world();
+    check_src(&mut tc, "(defn main [] (size (Yep 41)))");
+    let arm = "(h/helper [primitives/Int primitives/Int]";
+    let in_p = symbol_names_containing(&tc, arm);
+    tc.set_current_module(ModuleFullPath::from("lib"));
+    let in_lib = symbol_names_containing(&tc, arm);
+    assert!(
+        in_lib.is_empty(),
+        "nothing is written to the home `lib`: {in_lib:?}"
+    );
+    assert!(!in_p.is_empty(), "the arm is minted into `p`");
+}

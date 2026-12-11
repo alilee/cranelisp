@@ -9,6 +9,32 @@ use dashmap::DashMap;
 
 use super::*;
 
+/// Stand in for the binary's publication (row SH-1): take every
+/// implementation-shell token `table` holds and commit it.
+pub(crate) fn publish_held_impl_shells<
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+>(
+    table: &mut SymbolTable<C, L>,
+) {
+    for shell in table.take_staged_impl_shells() {
+        shell.commit();
+    }
+}
+
+/// [`publish_held_impl_shells`] over every live table of `modules`: a
+/// live-mode check deposits its tokens in the live table it checked into.
+pub(crate) fn publish_live_impl_shells<
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+>(
+    modules: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+) {
+    for mut table in modules.iter_mut() {
+        publish_held_impl_shells(&mut table);
+    }
+}
+
 /// Bare-name-rooted impl-existence predicates for the chain-follow unit cells.
 /// They re-resolve a bare trait name from a module and match a bare type name,
 /// so they exist only here. Production resolves the trait once and probes by
@@ -147,7 +173,7 @@ impl TestFixture {
 
     /// Look up a name using current state.
     pub fn lookup(&self, name: &str) -> Option<Scheme> {
-        self.env().lookup(&self.state, name).0
+        self.env().lookup(&self.state, name).ok()?.0
     }
 
     /// Resolve qualified using current state.
@@ -158,6 +184,7 @@ impl TestFixture {
     ) -> Result<Option<Scheme>, CranelispError> {
         let env = self.env();
         env.resolve_qualified(&self.state, module_path, name)
+            .map_err(CranelispError::from)
             .map(|(resolved, _gap)| {
                 resolved.and_then(|resolved| env.extract_scheme_from_entry_owned(&resolved.entry))
             })
@@ -215,7 +242,13 @@ impl TestFixture {
             &self.module_aliases,
             &self.prelude_fallback,
         );
-        env.register_trait_impl(&mut self.state, impl_)
+        // A cluster of one; the fixture stands in for the binary and
+        // publishes its shell (row SH-1).
+        let mut frame = crate::traits::ImplShellFrame::default();
+        let registered = env.register_trait_impl(&mut self.state, impl_, &mut frame);
+        let registered = env.close_impl_shell_frame_with(&self.state, frame, registered);
+        publish_live_impl_shells(&self.modules);
+        registered
     }
 
     /// Seed `CheckState.expr_types` at `span` (test convenience). Used to
@@ -498,7 +531,9 @@ impl TestFixture {
             &self.module_aliases,
             &self.prelude_fallback,
         );
-        env.check_form_register(&mut self.state, form, accumulator)
+        let registered = env.check_form_register(&mut self.state, form, accumulator);
+        publish_live_impl_shells(&self.modules);
+        registered
     }
 
     /// Check one form's body, Pass 2 (test convenience).
@@ -740,8 +775,7 @@ impl TestFixture {
     /// the trait-method FQ-key cure); the isolated caller supplies it directly
     /// rather than depending on the fixture having the target type in scope.
     pub fn generate_default_methods(
-        &self,
-        _state: &CheckState,
+        &mut self,
         decl: &cranelisp_types::TraitDeclInfo,
         impl_: &cranelisp_types::TraitImpl,
         fq_impl_type: &cranelisp_types::FQTypeName,
@@ -754,7 +788,7 @@ impl TestFixture {
         );
         let fq_trait_name =
             cranelisp_types::FQTraitName::new(self.state.current_module.clone(), decl.name.clone());
-        env.generate_default_methods(&self.state, decl, impl_, &fq_trait_name, fq_impl_type)
+        env.generate_default_methods(&mut self.state, decl, impl_, &fq_trait_name, fq_impl_type)
     }
 
     // ---------------------------------------------------------------------

@@ -506,10 +506,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // call site — its arg types are the defn's own generic vars).
         let mut local_calls = Vec::new();
         for defn in defns {
+            let self_fq = FQSymbol {
+                module: state.current_module.clone(),
+                symbol: defn.name.clone(),
+            };
             for body in mono_scan_bodies(defn) {
                 Self::collect_constrained_calls_excluding_self(
                     body,
-                    &defn.name,
+                    &self_fq,
                     constrained_fn_names,
                     &state.method_resolutions.var_refs,
                     &mut local_calls,
@@ -518,9 +522,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
         let mut call_sites: Vec<MonoCallSite> = local_calls
             .into_iter()
-            .filter_map(|(name, spans, span)| {
-                let resolved = self.resolve_terminal_fq_scoped(state, name.as_ref())?;
-                self.mono_demand_from_spans(state, resolved.canonical, &spans, span, bodies)
+            .filter_map(|(callee, spans, span)| {
+                self.mono_demand_from_spans(state, callee, &spans, span, bodies)
             })
             .collect();
 
@@ -530,13 +533,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // `ModuleEntry::Import`), so the local collection above never sees them.
         for defn in defns {
             for body in mono_scan_bodies(defn) {
-                self.collect_imported_constrained_calls(
-                    state,
-                    body,
-                    constrained_fn_names,
-                    &mut call_sites,
-                    bodies,
-                );
+                self.collect_imported_constrained_calls(state, body, &mut call_sites, bodies);
             }
         }
 
@@ -799,7 +796,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         &self,
         state: &CheckState,
         expr: &Expr,
-        constrained_fn_names: &HashSet<Symbol>,
         out: &mut Vec<MonoDemand>,
         bodies: &BodyLedger,
     ) {
@@ -815,14 +811,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // the cross-module mono path fires exactly as it does for the
         // explicit-import control (S78 prelude-fallback discipline; the
         // mono-collection chokepoint had been missed).
-        if let Expr::Apply { callee, args, span, .. } = expr
-            && let Expr::Var { name, .. } = callee.as_ref()
-            // FIXME 0653 — skip a §4.6 LOCAL shadow (see collect_local_parametric_calls).
-            && callee_has_keyed_carrier(&state.method_resolutions.var_refs, callee.span())
-            && !constrained_fn_names.contains(name)
-            && let Some(resolved) = self.resolve_terminal_fq_scoped(state, name.as_ref())
-            && resolved.canonical.module != state.current_module
-            && Self::entry_is_monomorphisable_polymorphic(&resolved.entry)
+        // Defect 1075: the callee is the selection verdict's identity, read by
+        // key, never the spelling re-resolved (a §4.6 local carries no
+        // `Global` verdict and is skipped).
+        if let Expr::Apply {
+            callee, args, span, ..
+        } = expr
+            && let Some(callee_fq) =
+                callee_identity(&state.method_resolutions.var_refs, callee.span())
+            && callee_fq.module != state.current_module
+            && let Some(entry) =
+                self.probe_module_entry_owned(&callee_fq.module, callee_fq.symbol.as_ref())
+            && Self::entry_is_monomorphisable_polymorphic(&entry)
         {
             // FIXME 0488 sig a (cross-module FQ): record the canonical terminal
             // (`resolved.canonical`), not the raw reference `name` — a qualified
@@ -831,13 +831,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // resolver already split `mod/sym` and resolved the module alias.
             let arg_spans: Vec<Span> = args.iter().map(|a| a.span()).collect();
             if let Some(demand) =
-                self.mono_demand_from_spans(state, resolved.canonical, &arg_spans, *span, bodies)
+                self.mono_demand_from_spans(state, callee_fq.clone(), &arg_spans, *span, bodies)
             {
                 out.push(demand);
             }
         }
         for_each_child_expr(expr, |child| {
-            self.collect_imported_constrained_calls(state, child, constrained_fn_names, out, bodies)
+            self.collect_imported_constrained_calls(state, child, out, bodies)
         });
     }
 
@@ -946,23 +946,22 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         out: &mut Vec<MonoDemand>,
         bodies: &BodyLedger,
     ) {
-        if let Expr::Apply { callee, args, span, .. } = expr
-            && let Expr::Var { name, .. } = callee.as_ref()
-            && name != self_name
-            // FIXME 0653 — skip a §4.6 LOCAL shadow: a callee whose `var_refs`
-            // verdict is `VarRef::Local` (S114 carrier flip — was "no keyed
-            // `resolved_targets` carrier") resolved to a let/fn/param binding
-            // (the shadow gate declined a table target), NOT the top-level
-            // parametric fn the name-scan would mint. The name is a trigger, not
-            // the identity; `callee_has_keyed_carrier` returns TRUE only for a
-            // `VarRef::Global` verdict.
-            && callee_has_keyed_carrier(&state.method_resolutions.var_refs, callee.span())
-            && !constrained_fn_names.contains(name)
+        // The callee is its selection verdict's identity (defect 1075); a
+        // §4.6 local shadow carries `VarRef::Local`, no identity, and is
+        // skipped (FIXME 0653).
+        if let Expr::Apply {
+            callee, args, span, ..
+        } = expr
+            && let Some(callee_fq) =
+                callee_identity(&state.method_resolutions.var_refs, callee.span())
+            && callee_fq.module == state.current_module
+            && callee_fq.symbol != *self_name
+            && !constrained_fn_names.contains(&callee_fq.symbol)
             && Self::local_parametric_call_triggers(state, span, args)
-            && let Some(resolved) = self.resolve_terminal_fq_scoped(state, name.as_ref())
-            && resolved.canonical.module == state.current_module
-            && (local_template_names.contains(&resolved.canonical.symbol)
-                || Self::entry_is_monomorphisable_polymorphic(&resolved.entry))
+            && (local_template_names.contains(&callee_fq.symbol)
+                || self
+                    .probe_module_entry_owned(&callee_fq.module, callee_fq.symbol.as_ref())
+                    .is_some_and(|entry| Self::entry_is_monomorphisable_polymorphic(&entry)))
         {
             // FIXME 0488 sig a (same-module FQ): resolve via the `/`-splitting
             // fallback resolver (the raw `resolve_terminal_entry_and_home` probe
@@ -973,7 +972,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // collector; a prelude fn likewise (home == prelude != current).
             let arg_spans: Vec<Span> = args.iter().map(|a| a.span()).collect();
             if let Some(demand) =
-                self.mono_demand_from_spans(state, resolved.canonical, &arg_spans, *span, bodies)
+                self.mono_demand_from_spans(state, callee_fq.clone(), &arg_spans, *span, bodies)
             {
                 out.push(demand);
             }
@@ -1061,7 +1060,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         local_template_names: &HashSet<Symbol>,
         out: &mut Vec<(FQSymbol, Span, Type)>,
     ) {
-        if let Expr::Var { name, span, .. } = var_expr
+        // The fn-value is its selection verdict's identity, read by key
+        // (defect 1075); a local carries no `Global` verdict.
+        if let Expr::Var { span, .. } = var_expr
             && let Some(ty) = state.expr_types.get(span)
             && let Type::Fn(param_types, ret_ty) = apply(&state.subst, ty)
             // The fn-value's full signature must be concrete — the instantiation
@@ -1069,11 +1070,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // `Type::Var`.
             && param_types.iter().all(|p| p.is_concrete())
             && ret_ty.is_concrete()
-            && let Some(resolved) = self.resolve_terminal_fq_scoped(state, name.as_ref())
-            && (local_template_names.contains(&resolved.canonical.symbol)
-                || Self::entry_is_monomorphisable_polymorphic(&resolved.entry))
+            && let Some(callee) = callee_identity(&state.method_resolutions.var_refs, *span)
+            && ((callee.module == state.current_module
+                && local_template_names.contains(&callee.symbol))
+                || self
+                    .probe_module_entry_owned(&callee.module, callee.symbol.as_ref())
+                    .is_some_and(|entry| Self::entry_is_monomorphisable_polymorphic(&entry)))
         {
-            out.push((resolved.canonical, *span, Type::Fn(param_types, ret_ty)));
+            out.push((callee.clone(), *span, Type::Fn(param_types, ret_ty)));
         }
     }
 
@@ -1103,18 +1107,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         expr: &Expr,
         constrained_fn_names: &HashSet<Symbol>,
         var_refs: &HashMap<Span, cranelisp_types::VarRef>,
-        out: &mut Vec<(Symbol, Vec<Span>, Span)>,
+        out: &mut Vec<(FQSymbol, Vec<Span>, Span)>,
     ) {
         // Per-node action: record a call site when this node is an Apply whose
         // callee is a bare reference to a constrained fn.
-        if let Expr::Apply { callee, args, span, .. } = expr
-            && let Expr::Var { name, .. } = callee.as_ref()
-            && constrained_fn_names.contains(name)
-            // FIXME 0653 — skip a §4.6 LOCAL shadow of a top-level constrained fn.
-            && callee_has_keyed_carrier(var_refs, callee.span())
+        if let Expr::Apply {
+            callee, args, span, ..
+        } = expr
+            && let Some(callee_fq) = callee_identity(var_refs, callee.span())
+            && constrained_fn_names.contains(&callee_fq.symbol)
         {
             let arg_spans: Vec<Span> = args.iter().map(|a| a.span()).collect();
-            out.push((name.clone(), arg_spans, *span));
+            out.push((callee_fq.clone(), arg_spans, *span));
         }
         // Recurse into children via the shared enumeration helper.
         for_each_child_expr(expr, |child| {
@@ -1132,27 +1136,32 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// constrained fns from within a constrained fn) IS a real call site and must
     /// be collected, so a forward-referenced helper gets its mono variant created
     /// regardless of source definition order.
+    ///
+    /// The verdict's whole identity is kept (Principle 24, defect 1075): a
+    /// callee counts as local only when its module is the cluster's, and the
+    /// demand is built from that identity, never a second lookup of the name.
     pub(super) fn collect_constrained_calls_excluding_self(
         expr: &Expr,
-        self_name: &Symbol,
+        self_fq: &FQSymbol,
         constrained_fn_names: &HashSet<Symbol>,
         var_refs: &HashMap<Span, cranelisp_types::VarRef>,
-        out: &mut Vec<(Symbol, Vec<Span>, Span)>,
+        out: &mut Vec<(FQSymbol, Vec<Span>, Span)>,
     ) {
-        if let Expr::Apply { callee, args, span, .. } = expr
-            && let Expr::Var { name, .. } = callee.as_ref()
-            && constrained_fn_names.contains(name)
-            && name != self_name
-            // FIXME 0653 — skip a §4.6 LOCAL shadow of a top-level constrained fn.
-            && callee_has_keyed_carrier(var_refs, callee.span())
+        if let Expr::Apply {
+            callee, args, span, ..
+        } = expr
+            && let Some(callee_fq) = callee_identity(var_refs, callee.span())
+            && callee_fq.module == self_fq.module
+            && constrained_fn_names.contains(&callee_fq.symbol)
+            && *callee_fq != *self_fq
         {
             let arg_spans: Vec<Span> = args.iter().map(|a| a.span()).collect();
-            out.push((name.clone(), arg_spans, *span));
+            out.push((callee_fq.clone(), arg_spans, *span));
         }
         for_each_child_expr(expr, |child| {
             Self::collect_constrained_calls_excluding_self(
                 child,
-                self_name,
+                self_fq,
                 constrained_fn_names,
                 var_refs,
                 out,
@@ -1211,12 +1220,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // a callee resolved to a §4.6 LOCAL shadow (`(let [+ (fn [a b] 0)]
             // ((+ 1) 2))`) has `VarRef::Local`, so it must curry the LOCAL closure,
             // NOT re-derive the trait/primitive dispatch by raw name (mis-dispatch
-            // → 3). `callee_has_keyed_carrier` is the shared P7 carrier guard (TRUE
-            // only for `VarRef::Global`); a `None` inner resolution then transports
+            // → 3). `callee_identity` is the shared P7 carrier reader (an
+            // identity only for `VarRef::Global`); a `None` inner resolution then transports
             // the local carrier downstream (below), currying the closure.
             if pending_dispatch.is_none()
                 && callee_var_span.is_none_or(|sp| {
-                    callee_has_keyed_carrier(&state.method_resolutions.var_refs, sp)
+                    callee_identity(&state.method_resolutions.var_refs, sp).is_some()
                 })
             {
                 let resolved_callee = self.apply_subst(state, &callee_ty);

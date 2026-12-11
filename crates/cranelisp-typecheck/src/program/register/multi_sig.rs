@@ -602,7 +602,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         .collect();
                     if let [only] = arity_only.as_slice() {
                         for (p, a) in only.0.iter().zip(concrete_args.iter()) {
-                            self.unify(state, p, a, span)?;
+                            self.unify(
+                                state,
+                                crate::checker::Expected(p),
+                                crate::checker::Actual(a),
+                                span,
+                            )?;
                         }
                     }
                     return Err(CranelispError::TypeError {
@@ -657,9 +662,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // 2-arg clause is itself pinned by its call to the concrete 3-arg
             // sibling). This unify IS the back-flow and MUST run during the drain.
             for (p, a) in param_types.iter().zip(concrete_args.iter()) {
-                self.unify(state, p, a, span)?;
+                self.unify(
+                    state,
+                    crate::checker::Expected(p),
+                    crate::checker::Actual(a),
+                    span,
+                )?;
             }
-            self.unify(state, ret_type_var, &ret_ty, span)?;
+            self.unify(
+                state,
+                crate::checker::Expected(&ret_ty),
+                crate::checker::Actual(ret_type_var),
+                span,
+            )?;
             // B1 fix (§11.3.2, Option (1) DEFERRAL): record NO `SigDispatch` here.
             // Deriving the dispatch name mid-drain is order-dependent — in a ≥2-hop
             // delegation chain the selected clause's params may still be `Var` at
@@ -751,9 +766,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // name `finalize_multi_sig_concrete_variants` registers the entry
             // under (one `mangle_sig` source, Principle 7 ⇒ no SigDispatch rewrite).
             for (p, a) in param_types.iter().zip(concrete_args.iter()) {
-                self.unify(state, p, a, span)?;
+                self.unify(
+                    state,
+                    crate::checker::Expected(p),
+                    crate::checker::Actual(a),
+                    span,
+                )?;
             }
-            self.unify(state, ret_type_var, &ret_ty, span)?;
+            self.unify(
+                state,
+                crate::checker::Expected(&ret_ty),
+                crate::checker::Actual(ret_type_var),
+                span,
+            )?;
             // Fix A (MC-X2 qualified face) — mangle the concrete dispatch identity
             // from the BARE base name (strip any module qualifier), NEVER the
             // WRITTEN reference. This matches `finalize_multi_sig_variant_types`
@@ -850,7 +875,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // instance-key witness used by the pass-4 driver; no name scan or
             // alternate dispatch authority is introduced.
             let already_minted = self
-                .current_symbol_table(state)
+                .instance_table(state)
                 .view()
                 .lookup(&expected_instance)
                 .and_then(Binding::callable)
@@ -900,18 +925,24 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             };
             // Pin the caller's deferred return var to the instance's concrete
             // return so the caller generalises over the settled type.
-            let cm = state.current_module.clone();
+            // The instance is in the write module (§3.7 fact 1, defect 1071).
+            let cm = state.write_module().clone();
             if let Some(callable) = self
                 .probe_module_entry_owned(&cm, instance.as_ref())
                 .and_then(|entry| entry.callable().cloned())
                 && let Type::Fn(_, ret) = &callable.arm.scheme.ty
             {
                 let ret = *ret.clone();
-                self.unify(state, ret_type_var, &ret, span)?;
+                self.unify(
+                    state,
+                    crate::checker::Expected(&ret),
+                    crate::checker::Actual(ret_type_var),
+                    span,
+                )?;
             }
             let resolution = ResolvedCall::SigDispatch {
                 target: CallableTarget::Binding(FQSymbol {
-                    module: state.current_module.clone(),
+                    module: state.write_module().clone(),
                     symbol: instance,
                 }),
             };
