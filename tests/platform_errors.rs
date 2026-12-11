@@ -221,12 +221,12 @@ const SHAPES_MODULE: &str = "(deftype Rectangle [:primitives/Int w :primitives/I
 // { expected, found }`, and BOTH values MUST appear in the stderr message so a
 // user can see what they have vs. what the runtime expects. The DLL
 // (`platforms/shapes-badabi/`) is hand-rolled with the immediately preceding
-// `abi_version` literal (= 10). Per the §5.5.5 DEF-5 invariant it exports the
+// `abi_version` literal (= 11). Per the §5.5.5 DEF-5 invariant it exports the
 // per-platform-namespaced
 // manifest symbol `cranelisp_platform_manifest_shapes-badabi` (matching
 // `platform_manifest_symbol("shapes-badabi")`), so the host FINDS the manifest,
 // reads the stale ABI, and rejects on the mismatch — NOT a missing-symbol error.
-// Host expected = 11 (S122 `Effect` thunk contract); DLL found = 10.
+// Host expected = 12 (S127 host free callback); DLL found = 11.
 #[test]
 fn platform_abi_version_mismatch_e2e() {
     let out = Cranelisp::new()
@@ -274,9 +274,9 @@ fn platform_abi_version_mismatch_e2e() {
     );
     assert!(
         out.stderr
-            .contains("ABI version 10 does not match expected 11"),
+            .contains("ABI version 11 does not match expected 12"),
         "ABI-version-mismatch error MUST report the adjacent DLL/runtime pair \
-         exactly (`10` found, `11` expected), without passing on unrelated digits; \
+         exactly (`11` found, `12` expected), without passing on unrelated digits; \
          got stderr:\n{}",
         out.stderr
     );
@@ -516,6 +516,11 @@ fn platform_placement(module: Option<&str>) -> helpers::e2e::CrOutput {
         .use_workspace_platforms()
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .cli_flag("--no-cache");
+    let cr = if module == Some("nested.helper") {
+        cr.file("nested.cl", "(mod helper)\n")
+    } else {
+        cr
+    };
     let cr = match module {
         None => cr.user(
             "(platform stdio) (import [platform.stdio [print]]) (defn main [] (print \"loaded\"))",
@@ -574,6 +579,11 @@ fn platform_nested_non_entry_declaration_rejected_neg() {
 
 fn s124_platform_placement(module: Option<&str>, mode: &str) {
     let cr = Cranelisp::new().use_workspace_platforms();
+    let cr = if module == Some("nested.helper") {
+        cr.file("nested.cl", "(mod helper)\n")
+    } else {
+        cr
+    };
     let cr = match module {
         None => cr.user(
             "(platform stdio) (import [platform.stdio [print]]) (defn main [] (print \"loaded\"))",

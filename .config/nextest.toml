@@ -69,6 +69,7 @@ setup = 'link-prereqs'
 # ---------------------------------------------------------------------------
 [test-groups]
 cpu-perf = { max-threads = 1 }
+process-resource-failures = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'test(/^(lenient_vec_map_reduce_parallelizes|lenient_vec_map_reduce_prior_binding_stays_serial|apply_arg_single_expensive_stays_serial|apply_arg_par_map_parallelizes|budget_naive_fib_floor_not_slower_than_serial|budget_three_regime_result_equivalence)$/)'
@@ -78,3 +79,8 @@ threads-required = 'num-cpus'
 [[profile.default.overrides]]
 filter = 'package(cranelisp) & kind(lib)'
 slow-timeout = { period = "5s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(process_resource_failures)'
+test-group = 'process-resource-failures'
+threads-required = 'num-cpus'

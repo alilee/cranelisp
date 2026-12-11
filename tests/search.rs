@@ -1474,7 +1474,8 @@ fn s124_child_index_offering_library_child() {
 }
 
 // spec: spec/08-modules.md §8.11.2 — T-MOD-CHILD-INDEX clause 3
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_child_index_import_calls_library_value() {
     let out = s124_child_index_session(true).assert_ok();
@@ -1489,7 +1490,8 @@ fn s124_child_index_import_calls_library_value() {
 }
 
 // spec: spec/08-modules.md §8.11.2 — T-MOD-CHILD-INDEX clause 4, library member
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_child_index_qualified_library_member_returns_value() {
     let out = s124_child_index_session(true).assert_ok();
@@ -1504,7 +1506,8 @@ fn s124_child_index_qualified_library_member_returns_value() {
 }
 
 // spec: spec/08-modules.md §8.11.2 — T-MOD-CHILD-INDEX clause 4, project member
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_child_index_qualified_project_member_not_callable() {
     let out = s124_child_index_session(true).assert_ok();
@@ -1636,4 +1639,59 @@ fn s125_empty_import_search_existing_module_control() {
     s125_empty_import_search("existing")
         .assert_stdout_contains("(import [m [null-marker]])")
         .assert_stderr_empty();
+}
+
+fn s127_unreferenced_depth_session(depth: usize) -> Cranelisp {
+    let quoted = format!("'{}0{}", "(".repeat(depth), ")".repeat(depth));
+    Cranelisp::new()
+        .env_remove("RUST_MIN_STACK")
+        .file("deep.cl", &format!("(defn depth-marker [] {quoted})\n"))
+}
+
+fn s127_assert_unreferenced_file_keeps_session(out: helpers::e2e::CrOutput) {
+    let evaluated = out.stdout.contains(":primitives/Int 3");
+    let exhausted =
+        out.stdout.contains("stack exhausted") || out.stderr.contains("stack exhausted");
+    assert!(
+        evaluated && !exhausted && out.status.code() == Some(0),
+        "unreferenced deep.cl must preserve evaluation and exit 0 without stack exhaustion: \
+         evaluated={evaluated}, exhausted={exhausted}, status={}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: spec/02-grammar.md §2.3 — C-INDEX-DEPTH: unreferenced source nesting cannot end a REPL session.
+// defect: class=input-depth-stack-exhaustion locus=src/ found=S127 owner=/dev
+#[test]
+fn s127_unreferenced_depth_64_not_end_repl() {
+    s127_assert_unreferenced_file_keeps_session(
+        s127_unreferenced_depth_session(64)
+            .stdin("(primitives/add-i64 1 2)\n/quit\n")
+            .output(),
+    );
+}
+
+// spec: spec/02-grammar.md §2.3 — C-INDEX-DEPTH: a larger stack must not merely move the crashing depth.
+// defect: class=input-depth-stack-exhaustion locus=src/ found=S127 owner=/dev
+#[test]
+fn s127_unreferenced_depth_512_not_end_repl() {
+    s127_assert_unreferenced_file_keeps_session(
+        s127_unreferenced_depth_session(512)
+            .stdin("(primitives/add-i64 1 2)\n/quit\n")
+            .output(),
+    );
+}
+
+// spec: spec/02-grammar.md §2.3; repl/spec/17a-agent-language-awareness.md §17.19 — C-INDEX-DEPTH: shallow control remains indexed without import.
+#[test]
+fn s127_unreferenced_depth_4_indexed_control() {
+    let out = s127_unreferenced_depth_session(4).staged_output(&[
+        Stage::Line("(primitives/add-i64 1 2)"),
+        Stage::LineUntilOutput("/search depth-marker", "(import [deep [depth-marker]])"),
+        Stage::Line("/quit"),
+    ]);
+    let out = out.assert_stdout_contains("(import [deep [depth-marker]])");
+    s127_assert_unreferenced_file_keeps_session(out);
 }

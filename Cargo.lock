@@ -459,6 +459,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranelisp-adt-probe"
+version = "0.1.0"
+dependencies = [
+ "cranelisp-platform",
+]
+
+[[package]]
 name = "cranelisp-async-demo"
 version = "0.1.0"
 dependencies = [

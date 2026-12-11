@@ -19,6 +19,24 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+pub const COMPILATION_NESTING_LIMIT: usize = cranelisp_frontend::COMPILATION_NESTING_LIMIT;
+
+/// Output of the single turn bracketed by evaluated integer sentinels.
+/// Place `818181` before the turn and `919191` immediately after it.
+pub fn marked_repl_turn(out: &CrOutput) -> &str {
+    marked_turn_text(&out.stdout)
+}
+
+pub fn marked_turn_text(stdout: &str) -> &str {
+    let (_, tail) = stdout
+        .split_once(":primitives/Int 818181")
+        .expect("opening sentinel evaluated");
+    let (turn, _) = tail
+        .split_once(":primitives/Int 919191")
+        .expect("closing sentinel evaluated");
+    turn
+}
+
 // =============================================================================
 // Errors
 // =============================================================================

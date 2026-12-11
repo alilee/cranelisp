@@ -747,14 +747,10 @@ fn platform_repr_c_field_order_frozen() {
          #[repr(C)] byte-offset change. ABI_VERSION bump + table update required."
     );
     let host_cb_fields = fields_in_order(&api, "cranelisp_platform::HostCallbacks");
-    // Frozen field-set table for ABI_VERSION = 3 (Sprint 76, FIXME 0288):
-    // `validate_schema` was removed — the v3 ABI surface is
-    // `HostCallbacks { alloc, alloc_with_tag }` (see
-    // crates/cranelisp-platform/src/lib.rs:185-190). The ABI_VERSION bump is
-    // the recorded layout-discipline gate for the removal; table updated.
+    // HF-1 adds the host free callback at ABI 12.
     assert_eq!(
         host_cb_fields,
-        vec!["alloc", "alloc_with_tag"],
+        vec!["alloc", "alloc_with_tag", "free"],
         "FIXME 0227 (audit C4): HostCallbacks field SET drifted — a #[repr(C)] \
          byte-offset change. ABI_VERSION bump + frozen-table update required."
     );

@@ -123,7 +123,7 @@ immediately before its opening fence:
     :primitives/Int 42
     ```
 
-- `kind` is exactly `repl`, `definition`, or `illustrative`.
+- `kind` is exactly `repl`, `definition`, `argv`, or `illustrative`.
 - `definition` contains source that must load without diagnostics. Definition
   feedback is checked for errors but is not an exact-output claim.
 - `repl` contains input prefixed by `> ` (also accepts a displayed timing/module
@@ -132,8 +132,20 @@ immediately before its opening fence:
   meaningful. Inline explanatory comments in expected output are literal;
   move explanations into surrounding prose. Source comments remain source.
 - `group` shares definitions and REPL state in document order within one file.
-  Omit it for an independent block. Each group gets a fresh temporary directory
-  and compiler process; there is no implicit setup from another group or file.
+  Omit it for an independent block. Each group gets a fresh temporary directory;
+  REPL groups share one compiler process. There is no implicit setup from
+  another group or file.
+- `argv` runs the compiler with the JSON string list `args`, without a shell,
+  and checks the integer `exit` status. For example,
+  `<!-- sample: {"kind":"argv","args":["--run","a.b"],"exit":7,"files":{"a/b.cl":"(defn main [] (primitives/pure 7))\n"}} -->`
+  followed by an empty fence checks a silent dotted-entry run. The fence body
+  is exact combined stdout/stderr: each body line includes its final newline;
+  an empty body expects no output. Only the temporary-directory path is replaced
+  by `{{ROOT}}`; whitespace, ANSI escapes and diagnostics are not discarded.
+  Each invocation has closed stdin, a 60-second timeout, and the existing
+  environment isolation. `files` and `group` work as above, with one fresh
+  compiler process per invocation in the group's directory; an `argv` group
+  cannot contain `definition` or `repl` blocks.
 - Optional `files` maps named relative fixture paths to complete UTF-8 source
   strings, for example `"files":{"math.cl":"(defn value [] 10)\n"}`.
   Files are installed before the group starts; duplicate paths must agree.
@@ -157,6 +169,8 @@ immediately before its opening fence:
 The fixture detection proof in `user_samples.rs` runs a sound corpus, plants a
 wrong expected value and an unclassified block separately, then restores the
 sound corpus. Missing metadata fails the census before any group executes.
+The argument-list proof separately plants a wrong exit and a wrong output line,
+then restores its sound corpus.
 
 ## Test helpers
 
@@ -542,7 +556,7 @@ never pollutes the frequency counts.
 | `projection-mirror` | Two derivations of one type-level projection disagree, so a consumer of the hand-rolled one acts on a fact the canonical one does not state. Instance: the backend's match lowering paired a constructor's type arguments with type variables in order of first appearance in the fields, while drop glue and `cranelisp_types::ctor_field_types_at` use the declared parameters; a field binder then took another parameter's type (S124, ACT-1062). Class the divergent derivation, not the face (`scalar-as-pointer`, `uaf`). The type-level sibling of `resolver-mirror` and `display-envelope-mirror` (added S124, /qa) |
 | `node-span-collision` | A rewrite gives two nodes of different meaning one source span, and a span-keyed record then holds one fact for both. Instance: the binary's bind-chain rewrite gave a rebuilt `bind` callee, its continuation `Lambda` and the application one span, so the `Lambda` lost its function type in typecheck's span-keyed table and its unused heap parameter was never released (S124, ACT-1050 (closed)). Class the node producer. Distinct from `binder-name-underkey` (lexical binders keyed by name) and `carrier-loss` (a carrier never written; here it is overwritten) (added S124, /qa) |
 | `notification-only-detection` | A state change that the specification requires to be observed by a stated point is detected only from an asynchronous notification, whose delivery by that point is not guaranteed. A late notification makes the observation late, and a withheld one makes it absent, although the observer could have read the state directly. Instance: a watched save made by a turn's own `/sh` is rebuilt only if the watcher's event has arrived when the post-turn poll runs, so the `[updated: …]` report follows the next prompt or never appears (S124, ACT-1061 (closed S124)). Class the DETECTION site. Distinct from `lost-wakeup` (the notification preceded the registration; here registration is sound and delivery is late or absent) and `shared-state-write-race` (two actors write one substrate; here nothing is written concurrently) (added S124, /qa) |
-| `input-depth-stack-exhaustion` | Compiler recursion follows source nesting against a fixed worker stack and aborts without a located diagnostic (S124, ACT-1067); stage attribution remains provisional. |
+| `input-depth-stack-exhaustion` | Compiler recursion follows source nesting against a fixed stack and aborts without a located diagnostic. Instances: a compile worker on a deeply nested form (S124, ACT-1067), and the REPL's index worker on a nested file no module references, which ends the session (S127, C-INDEX-DEPTH). Class the recursing walk. |
 | `check-domain-overreach` | A diagnostic or debug check judges a value outside the population it can judge, and stops a correct program. Historical examples (stack placement is retired): the debug build's drop-glue liveness assertion and the armed `CRANELISP_RC_DEC_CHECK` each treated a release of an immortal-header value as a release of a non-live heap pointer (S124, ACT-1066; S123, ACT-1049; both closed at S124). Class the CHECK, not the value's producer. Distinct from `wrong-reject` (a compile-time gate refuses a conforming program), `missing-runtime-check` (a required check is absent; here an unrequired one over-fires) and `uaf` (no freed value is involved) (added S124, /qa) |
 | `jit-call-out-of-range` | A JIT-compiled direct call whose target lies beyond the instruction's displacement range, because code placement is left to the general allocator; the displacement wraps to an unrelated address, or the JIT's range check stops the compile (S124 ACT-1070: a `bl` across more than 128 MB on aarch64) (added S124, /qa) |
 | `diagnostic-role-swap` | A diagnostic states the right facts in exchanged roles, so it reads as the opposite claim. Instance: a return-annotation mismatch reports the body's type as expected and the annotation as actual (S124, ACT-1080). Class the site that orders the operands. Distinct from `display-envelope-mirror` (two formatters over one fact disagree) and `error-swallow` (the diagnostic is lost) (added S124, /qa) |
@@ -554,6 +568,22 @@ never pollutes the frequency counts.
 | `spelling-keyed-decision` | A compiler decision is keyed on a declaration's bare spelling where its resolved identity is required, so an unrelated declaration that shares the spelling takes the decision. Instance: a trait spelled `Num`, `Eq`, `Ord` or `Display`, declared in the user's own module, has its implementation for a primitive type replaced by a primitive, whatever the body says (S124, ACT-1103). Class the DECISION site. Distinct from `wrong-scope-lookup` (a lookup rooted at the wrong scope; here no lookup happens), `binder-name-underkey` (two lexical binders share one entry) and `artifact-underkey` (a compiled artifact served under an incomplete key) (added S124, /qa) |
 | `decode-stops-on-data` | A disassembler stops at inline data and omits the instructions that follow it. Instance: `/disasm` on aarch64 stops at a literal embedded in a trace-bearing function before reaching `ret` ([S126 condition 44](plan/s126-evidence-delta.md#44-c-disasm-whole-disasm-shows-the-whole-function-intake)). Class the DECODER site. Distinct from `partial-record-update` (the address and size describe different compilations; here decoding stops within the supplied code) (added S126, /qa) |
 | `aggregate-as-member` | A value computed over a set is recorded as a fact of each member, so every member reports the set. Class the WRITER. Distinct from `partial-record-update` (the carriers disagree on generation; here they agree and are wrong) and `artifact-underkey` (a cached artifact served under an incomplete key) ([S126 condition 45](plan/s126-evidence-delta.md#45-c-intro-per-fn-each-member-of-a-multi-function-compile-introspects-as-itself-lead-1), /qa). |
+| `unanchored-expansion-diagnostic` | A diagnostic raised on macro-expansion output leaves through a build site that does not re-anchor it to the written form, so it reports a synthetic offset and no expansion frame. Instance: a malformed clause in a `defmacro` that another macro generates is reported at a line past the end of the file, where a `defmacro` written directly and an ordinary expansion are both located ([S127 record](plan/s127-evidence-delta.md#87-third-intake-tests-delivery-and-the-design-returns)). Class the BUILD site. Distinct from `error-swallow` (the diagnostic is lost; here it arrives without its location) and `diagnostic-role-swap` (right facts in exchanged roles) (added S127, /qa) |
+| `wrong-diagnostic` | A program is refused, as the specification requires, and the diagnostic names a cause that is not the fault. Instance: an unknown type in a trait method's parameter was reported as a forbidden higher-kinded default body, a rule about the valid return type beside it (S116). Class the site that chooses the reported cause. Distinct from `wrong-reject` (the program is valid), `diagnostic-role-swap` (the right facts in exchanged roles) and `unanchored-expansion-diagnostic` (the right cause at the wrong location). |
+| `detection-gap` | An assurance instrument is relied on and has no executing proof that it reports the fault it guards, so a silent run does not show the fault is absent. Instance: the runtime's reference-count parity check had no planted leak that it was observed to stop (S115). Class the instrument. The repro is the planted fault, and it is green once the instrument reports it. |
+| `value-depth-stack-exhaustion` | Runtime recursion follows the nesting depth of a live value against a fixed stack, so a program whose own recursion is bounded dies when the value is released or walked. Distinct from `input-depth-stack-exhaustion`, where the compiler recurses over source. Instance: generated drop functions recurse once per level, so releasing a long linked list exhausts the stack (S127, `arch` ruling; evidence delta §19.35) (added S127, /qa) |
+| `claim-before-hold` | An actor waits for a resource to be free and then takes exclusive hold of it as two operations, and a second actor claims the resource between them. The hold resets the resource's state without ending the claimant's work, so the claimant's later reports land on the holder. Instance: a module load claimed between a rebuild's settle wait and its hold fails the registration the rebuild holds, and the save reports a failure its source does not have (S127, ACT-1127). Class the site that separates the wait from the hold. Distinct from `shared-state-write-race` (no hold is taken at all), `lost-update` (the writer never checks) and `lost-wakeup` (a notification is missed, nothing is overwritten) (added S127, /qa) |
+
+**Retired synonyms.** A tag found in source under one of these names is
+re-pointed to the class beside it when its owner next edits the test; no row
+is added for it.
+
+| Found in source | Class |
+|---|---|
+| `stack-overflow` | `input-depth-stack-exhaustion` |
+| `drop-glue-underkey` | `artifact-underkey` |
+| `partial-commit` | `partial-record-update` |
+| `stale-realization` | `partial-record-update` |
 
 **Rules:**
 

@@ -615,7 +615,7 @@ fn s126_trace_reenter_work_margin_control() {
         "C-REENTER margin: A={} ns, B delay={} ns, ratio={}",
         values[0],
         values[1],
-        values[0] / values[1].max(1)
+        values[0] as f64 / values[1].max(1) as f64
     );
     assert!(
         values[1] >= 20_000_000 && values[0] >= 10 * values[1],

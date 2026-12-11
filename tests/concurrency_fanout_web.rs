@@ -194,11 +194,20 @@ fn web_server_fans_out_concurrent_requests_overlap() {
     const K: usize = 4;
     let start = Instant::now();
     let handles: Vec<_> = (0..K)
-        .map(|_| std::thread::spawn(move || http_request(port, "GET", SLOW_ROUTE)))
+        .map(|_| {
+            std::thread::spawn(move || {
+                let request_start = Instant::now();
+                let body = http_request(port, "GET", SLOW_ROUTE);
+                (body, request_start.elapsed())
+            })
+        })
         .collect();
     let mut bodies = Vec::new();
+    let mut request_times = Vec::new();
     for h in handles {
-        bodies.push(h.join().expect("client thread"));
+        let (body, duration) = h.join().expect("client thread");
+        bodies.push(body);
+        request_times.push(duration);
     }
     let elapsed = start.elapsed();
 
@@ -219,12 +228,19 @@ fn web_server_fans_out_concurrent_requests_overlap() {
         let _ = http_request(port, "GET", SLOW_ROUTE);
         s.elapsed()
     };
+    let serial_estimate = one * K as u32;
+    eprintln!(
+        "fan-out timings: wall={elapsed:?}, requests={request_times:?}, single={one:?}, serial_estimate={serial_estimate:?}"
+    );
+    let failure = if elapsed > serial_estimate {
+        "stalled: wall time exceeds the serial estimate"
+    } else {
+        "insufficient overlap: wall time approaches the serial estimate"
+    };
     assert!(
-        elapsed < one * (K as u32) - one / 2,
-        "K={K} concurrent slow requests must OVERLAP (≈1·D, wall-clock {elapsed:?}) \
-         not serialise (≈K·D ≈ {:?}); the serve loop did not fan out (launch-and-\
-         continue not firing — 0470 / E1-E3 sub-tree launch)",
-        one * (K as u32),
+        elapsed < serial_estimate - one / 2,
+        "K={K} concurrent slow requests {failure}; wall={elapsed:?}, \
+         requests={request_times:?}, single={one:?}, serial_estimate={serial_estimate:?}"
     );
 }
 

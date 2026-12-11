@@ -74,7 +74,7 @@ fn ensure_platform_cdylibs_built() {
     // qa-ratified S96 B1: the A4c neutralization is sound — no coverage hole. The
     // platforms this helper formerly built (stdio, test-capture) are both in
     // `tests/scripts/build-link-prereqs.sh`'s single `cargo build -p …` (9
-    // platforms incl. them), so the IO examples (21-24) still resolve their DLLs;
+    // platforms incl. them), so the IO examples (29-32) still resolve their DLLs;
     // the call sites are preserved (inert) so the structure reads unchanged. The
     // forbidden per-test `cargo build` band-aid (which broke parallel `--link`
     // with mismatched crate disambiguators under the single-ABI cutover) is gone.
@@ -88,8 +88,8 @@ const TYPED_FAILURE_INPUT: &str = "4\nnot-a-number\n0\n";
 
 fn example_input(path: &Path) -> Option<&'static str> {
     match path.file_name().and_then(|name| name.to_str()) {
-        Some("24-io-echo.cl") => Some(ECHO_INPUT),
-        Some("24a-typed-failure.cl") => Some(TYPED_FAILURE_INPUT),
+        Some("31-io-echo.cl") => Some(ECHO_INPUT),
+        Some("32-typed-failure.cl") => Some(TYPED_FAILURE_INPUT),
         _ => None,
     }
 }
@@ -139,102 +139,48 @@ fn run_example_with_stdin(path: &Path, input: Option<&str>) -> Output {
 }
 
 /// Expected exit-code table — one entry per top-level `examples/*.cl`.
-/// Carried forward verbatim from `legacy/examples_run.rs::expected_exits`
-/// (the more recent, more comprehensive version per audit recommendation A).
-/// `16-modules` is a sub-directory, not a top-level file, so it is absent.
+/// Directory projects have separate rows below.
 fn expected_exits() -> Vec<(&'static str, &'static [i32])> {
     vec![
         ("01-integers.cl", &[68]),
-        ("02-booleans.cl", &[5]),
-        ("03-let-bindings.cl", &[97]),
-        ("04-functions.cl", &[135]),
-        ("05-recursion.cl", &[111]),
-        ("06-enums.cl", &[104]),
-        // 07: polymorphism. S115 6b added `test-many-instantiations` (one `id`
-        // at Bool/String/Int plus `first-of` at two type pairs, in one body),
-        // contributing 1: 42 + 10 + 10 + 20 + 7 + 30 + 1 = 120 (was 119).
-        ("07-polymorphism.cl", &[120]),
-        ("08-floats.cl", &[13]),
-        ("09-strings.cl", &[55]),
-        ("10-adts.cl", &[9]),
-        ("11-destructuring.cl", &[71]),
-        ("12-closures.cl", &[7]),
-        ("13-higher-order.cl", &[203]),
-        // 14: vecs. S101 6b added a vec-ops-as-values section (one
-        // instantiation per HOF per FIXME 0483); sum of sub-test pass
-        // counts 29 → 81.
-        ("14-vecs.cl", &[81]),
-        ("15-traits.cl", &[58]),
-        // 16-modules/ is a directory, not a top-level .cl file.
-        ("17-display.cl", &[176]),
-        ("18-macros.cl", &[89]),
-        ("19-threading.cl", &[130]),
-        ("20-adt-traits.cl", &[39]),
-        // 21: hello-io prints but does not read stdin. Sum = 457 (pure IO
-        // parts) + 49 (platform print parts) = 506; the low byte is 250. Its
-        // stdout is pinned by `hello_io_example_prints_its_lines_in_order`.
-        ("21-hello-io.cl", &[250]),
-        ("22-io-hello.cl", &[99]),
-        // 24: scripted stdin passes greeting, combination, nonempty response
-        // and exhaustion checks: 1 + 1 + 1 + 1 = 4. Closed stdin passes only
-        // exhaustion (exit 1); both transcripts are pinned below.
-        ("24-io-echo.cl", &[4]),
-        ("24a-typed-failure.cl", &[3]),
-        // 25: curry. S115 6b added two sub-tests — currying a local closure
-        // VALUE (`((g 1) 2)` = 13) and a trait-operator partial (`(+ 5)` then
-        // applied = 8) — and the example now consumes `examples/lib/operators.cl`
-        // instead of declaring a fourth inline `Num`. Sum of pass counts
-        // 42 + 42 + 42 + 10 + 35 + 203 + 13 + 8 = 395; the exit code is the LOW
-        // BYTE, 395 mod 256 = 139 (was 374 → 118).
-        //
-        // 139 is also what `128 + SIGSEGV(11)` would render as, so this row
-        // could accidentally accept a crash.
-        // It cannot: a signal-killed child is reported by
-        // `every_example_runs_with_documented_exit` as `signal N` and never
-        // matches an allowed *exit* code (see the `Outcome` split below).
-        // Verified 2026-07-21 as a NORMAL exit(139) via `ExitStatus::code()`.
-        ("25-curry.cl", &[139]),
-        // 26: functor. Sum 42 + 99 + 42 + 22 + 99 + 42 + 1 + 42 = 389 (the
-        // IO instance's `check-fmap-io` included); the low byte is 133.
-        ("26-functor.cl", &[133]),
-        ("27-lazy-seq.cl", &[183]),
-        ("28-parallel.cl", &[67]),
-        ("28a-trace.cl", &[5]),
-        // 29: type annotations (:Type binds the following form). Sum of
-        // sub-test pass counts = 7 + 1 + 42 + 5 + 64 + 1 = 120 (the S114
-        // `space-form` sub-test — `: Int` whitespace tolerance — adds +1 over
-        // the prior 119; verified 120 both modes by /examples).
-        ("29-annotations.cl", &[120]),
-        // 30: self-parallelising map-reduce (lenient eval). main returns
-        // 8 * fib(38) / 1_000_000 = 312; process exit truncates to u8 => 56.
-        ("30-parallel-map-reduce.cl", &[56]),
-        // 31: bitwise integer operations. main returns the sum of sub-test
-        // pass counts = 19 → exit 19.
-        ("31-bitwise.cl", &[19]),
-        // 32: explicit-control concurrency combinators (race / select / sleep +
-        // the inline timeout pattern). main returns the sum of 7 sub-test pass
-        // counts = 7 → exit 7.
-        ("32-concurrency-combinators.cl", &[7]),
-        // 33: direct calls, forward references, and dependency chains within
-        // one compilation cluster, including trait dispatch: six pass counts.
-        ("33-definition-ordering.cl", &[6]),
-        // 34: async-io platform-leaf demo (poll-shape reactor via the
-        // `async-demo` DLL, built suite-wide by build-link-prereqs.sh; the
-        // harness sets CRANELISP_PLATFORM_PATH=target/debug). main returns the
-        // sum of sub-test pass counts = 4 → exit 4 (verified by /examples on the
-        // direct run and reproduced under the harness, 2026-07-10).
-        ("34-async-io-leaf.cl", &[4]),
-        ("35-ctor-disambiguation.cl", &[100]),
-        // 36: multi-signature `defn` dispatch (spec §5.1.2), unblocked by the
-        // S110 C-4 fix (303df28a) — an entry `main` calling an overloaded fn
-        // dispatches and returns cleanly, mode-uniform (`--run` == `--link`).
-        // Eight `pass=1` sub-tests (arity dispatch ×3, type dispatch ×3,
-        // default-overload ×2) → exit 8; a drop below 8 signals a regression.
-        ("36-multi-arity.cl", &[8]),
-        // 38: program tests. Under `--run`, `main` counts the four passing
-        // test functions → exit 4. The `--test` report is pinned by
-        // `program_tests_example_reports_four_passes_under_test_mode`.
-        ("38-program-tests.cl", &[4]),
+        ("02-booleans.cl", &[9]),
+        ("03-let-bindings.cl", &[6]),
+        ("04-functions.cl", &[8]),
+        ("05-recursion.cl", &[6]),
+        ("06-floats.cl", &[13]),
+        ("07-bitwise.cl", &[19]),
+        ("08-strings.cl", &[14]),
+        ("09-enums.cl", &[6]),
+        ("10-adts.cl", &[8]),
+        ("11-destructuring.cl", &[8]),
+        ("12-pattern-boundaries.cl", &[4]),
+        ("13-ctor-disambiguation.cl", &[5]),
+        ("14-polymorphism.cl", &[7]),
+        ("15-closures.cl", &[11]),
+        ("16-reader.cl", &[5]),
+        ("17-higher-order.cl", &[9]),
+        ("18-vecs.cl", &[13]),
+        ("19-program-tests.cl", &[4]),
+        ("20-traits.cl", &[30]),
+        ("21-display.cl", &[12]),
+        ("22-adt-traits.cl", &[23]),
+        ("23-definition-ordering.cl", &[7]),
+        ("24-annotations.cl", &[6]),
+        ("27-macros.cl", &[19]),
+        ("28-threading.cl", &[12]),
+        ("29-hello-io.cl", &[17]),
+        ("30-io-hello.cl", &[3]),
+        ("31-io-echo.cl", &[4]),
+        ("32-typed-failure.cl", &[3]),
+        ("33-curry.cl", &[8]),
+        ("34-multi-arity.cl", &[8]),
+        ("35-functor.cl", &[8]),
+        ("36-lazy-seq.cl", &[7]),
+        ("37-parallel.cl", &[5]),
+        ("38-trace.cl", &[5]),
+        ("39-parallel-map-reduce.cl", &[2]),
+        ("40-concurrency-combinators.cl", &[7]),
+        ("41-async-io-leaf.cl", &[4]),
     ]
 }
 
@@ -251,7 +197,7 @@ fn collect_example_files() -> Vec<PathBuf> {
     out
 }
 
-// spec: examples/plan-examples.md §"Learning Sequence Design" (sub-test
+// spec: examples/plan-examples.md §2 Worked-program rules (sub-test
 //       exit-code convention is a project-level testing pattern; FIXME(/spec)
 //       above flags lack of normative spec for it). Each example's `main`
 //       returns the sum of its sub-test pass counts; that integer IS the
@@ -259,7 +205,7 @@ fn collect_example_files() -> Vec<PathBuf> {
 //
 // (carry: legacy/examples.rs::example_NN_* x15 + legacy/examples_run.rs::every_example_file_runs_under_examples_prelude)
 // defect: class=wrong-reject locus=crates/cranelisp-backend/src/drop_glue.rs::ctor_shapes found=S118 owner=/dev
-//   At S118 close, `21-hello-io.cl` was rejected
+//   At S118 close, `29-hello-io.cl` was rejected
 //   because concrete IO releases disagreed on Bind's declared parameter
 //   identity. Historical census: tests/plan/s118-test-plan.md §11.1;
 //   minimal repro: spec_10_io::pure_pattern_accepted.
@@ -315,8 +261,8 @@ fn every_example_runs_with_documented_exit() {
 
 /// The documented exits of the two directory-project entries, which the
 /// top-level table cannot hold.
-const MODULES_EXIT: i32 = 47;
-const METHOD_IMPORT_EXIT: i32 = 5;
+const MODULES_EXIT: i32 = 9;
+const METHOD_IMPORT_EXIT: i32 = 6;
 
 /// Link the entry `path` from `examples/` into `artifact`, then execute it with
 /// the cwd, platform path and scripted stdin `run_example` uses. A link that fails
@@ -383,10 +329,10 @@ fn link_and_execute_example_with_stdin(
     ))
 }
 
-// spec: examples/plan-examples.md §"Learning Sequence Design" — the
+// spec: examples/plan-examples.md §4 Verification and handoff — the
 //       `--link`-then-execute cell of the learning-sequence verification
 //       (examples/AGENTS.md §Verification): every top-level entry in
-//       `expected_exits()` plus the `16-modules` and `37-method-import`
+//       `expected_exits()` plus the `25-modules` and `26-method-import`
 //       directory projects links into a per-test directory and the executable
 //       exits with the documented code; a signal never matches. A maintenance
 //       check on the learning sequence, not acceptance for language rows: a
@@ -399,9 +345,9 @@ fn every_example_links_and_executes_with_documented_exit() {
         .into_iter()
         .map(|(name, allowed)| (name.to_string(), allowed))
         .collect();
-    entries.push(("16-modules/main.cl".to_string(), &[MODULES_EXIT]));
+    entries.push(("25-modules/main.cl".to_string(), &[MODULES_EXIT]));
     entries.push((
-        "37-method-import/main.cl".to_string(),
+        "26-method-import/main.cl".to_string(),
         &[METHOD_IMPORT_EXIT],
     ));
 
@@ -441,8 +387,7 @@ fn every_example_links_and_executes_with_documented_exit() {
 /// The exit code an example produces is `main`'s sum-of-pass-counts taken
 /// mod 256 (`spec/10-io.md §10`), so legitimate values reach into the
 /// `128..=255` band that a `128 + signal` normalisation also occupies —
-/// `25-curry` legitimately exits **139**, which is
-/// exactly what SIGSEGV would render as. Folding both into one `i32` (the
+/// a legitimate exit can equal `128 + signal`. Folding both into one `i32` (the
 /// pre-S115 shape) would have let a real segfault silently satisfy the table.
 /// `ExitStatus::code()` is `Some` only for a normal exit, so the distinction is
 /// available for free — this type just refuses to throw it away.
@@ -484,7 +429,7 @@ impl std::fmt::Display for Outcome {
 // 0337 CI-coverage corrective — multi-file DIRECTORY example
 //
 // The `every_example_runs_with_documented_exit` umbrella above only covers
-// top-level single-file `examples/*.cl`; it explicitly EXCLUDES `16-modules/`
+// top-level single-file `examples/*.cl`; it explicitly EXCLUDES `25-modules/`
 // ("a directory, not a top-level .cl file"). That exclusion is exactly why the
 // multi-file module-resolution breakage behind FIXME 0337 sailed through every
 // per-crate sweep undetected — there was ZERO CI coverage for a multi-file
@@ -560,21 +505,21 @@ fn multi_file_nested_directory_example_runs_with_documented_exit() {
     );
 }
 
-// spec: spec/08-modules.md §8.2.5 — the checked-in `16-modules` nested
+// spec: spec/08-modules.md §8.2.5 — the checked-in `25-modules` nested
 // directory project exercises mod/import/export/private definitions end-to-end.
 #[test]
-fn modules_directory_example_runs_with_documented_exit_47() {
+fn modules_directory_example_runs_with_documented_exit_9() {
     // read-only on project_root — runs the checked-in learning-sequence example.
-    let main = examples_dir().join("16-modules").join("main.cl");
+    let main = examples_dir().join("25-modules").join("main.cl");
     assert!(
         main.exists(),
-        "examples/16-modules/main.cl not found at {main:?}"
+        "examples/25-modules/main.cl not found at {main:?}"
     );
     let out = run_example(&main);
     assert_eq!(
         out.status.code(),
         Some(MODULES_EXIT),
-        "16-modules MUST exit 47; got {:?}\nstdout: {}\nstderr: {}",
+        "25-modules MUST exit 9; got {:?}\nstdout: {}\nstderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -582,45 +527,43 @@ fn modules_directory_example_runs_with_documented_exit_47() {
 }
 
 // spec: spec/07-traits.md §7.11.2 — the method-import dispatch example is a
-//       multi-file DIRECTORY project (`37-method-import/main.cl` + `main/traits.cl`
+//       multi-file DIRECTORY project (`26-method-import/main.cl` + `main/traits.cl`
 //       via `(mod traits)`); it dispatches trait methods with the METHOD (not the
 //       trait) in scope, and implements the trait through a qualified trait
-//       reference, and runs to a documented exit 5 (1+1+1+1+1 sub-test pass
-//       counts). Directory-project row like 16-modules.
+//       reference, and runs to a documented exit 6. Directory-project row like 25-modules.
 #[test]
-fn method_import_directory_example_runs_exit_5() {
-    // read-only on project_root — runs the checked-in examples/37-method-import.
-    let main = examples_dir().join("37-method-import").join("main.cl");
+fn method_import_directory_example_runs_exit_6() {
+    // read-only on project_root — runs the checked-in examples/26-method-import.
+    let main = examples_dir().join("26-method-import").join("main.cl");
     assert!(
         main.exists(),
-        "examples/37-method-import/main.cl not found at {main:?}"
+        "examples/26-method-import/main.cl not found at {main:?}"
     );
     let out = run_example(&main);
     assert_eq!(
         out.status.code(),
         Some(METHOD_IMPORT_EXIT),
-        "37-method-import (unary ×2 + nullary return-dispatch ×2 + qualified-trait \
-         impl, one pass each) MUST exit 5; got {:?}\nstdout: {}\nstderr: {}",
+        "26-method-import (documented checks) MUST exit 6; got {:?}\nstdout: {}\nstderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
 }
 
-// spec: spec/10-io.md §10.3 `bind` — the platform `print` actions of example 21 run
+// spec: spec/10-io.md §10.3 `bind` — the platform `print` actions of example 29 run
 //       in bind order, once per sequencing: the reused `again` value prints
 //       twice, every other line once. An effect that ran early, twice or not
 //       at all changes the pinned transcript.
 #[test]
 fn hello_io_example_prints_its_lines_in_order() {
-    // read-only on project_root — runs the checked-in examples/21-hello-io.cl.
-    let out = run_example(&examples_dir().join("21-hello-io.cl"));
+    // read-only on project_root — runs the checked-in examples/29-hello-io.cl.
+    let out = run_example(&examples_dir().join("29-hello-io.cl"));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         (out.status.code(), lines.as_slice()),
         (
-            Some(250),
+            Some(17),
             [
                 "Hello, world!",
                 "Hello,",
@@ -636,17 +579,17 @@ fn hello_io_example_prints_its_lines_in_order() {
             ]
             .as_slice()
         ),
-        "21-hello-io MUST exit 250 and print exactly its eleven lines in order\nstderr: {}",
+        "21-hello-io MUST exit 17 and print exactly its eleven lines in order\nstderr: {}",
         String::from_utf8_lossy(&out.stderr),
     );
 }
 
-// spec: examples/plan-examples.md §"Learning Sequence Design" — example 24's
+// spec: examples/plan-examples.md §4 Verification and handoff — example 31's
 //       scripted and closed-stdin transcripts, including input exhaustion.
 #[test]
 fn echo_example_reads_scripted_input_and_handles_closed_stdin() {
     // read-only on project_root — runs/copies the checked-in example project.
-    let path = examples_dir().join("24-io-echo.cl");
+    let path = examples_dir().join("31-io-echo.cl");
     let artifacts = tempfile::tempdir().expect("echo example artifacts");
     for (label, input, exit, stdout) in [
         (
@@ -684,10 +627,10 @@ fn echo_example_reads_scripted_input_and_handles_closed_stdin() {
 //       exits 0. Its `--run` exit (4) is the umbrella row.
 #[test]
 fn program_tests_example_reports_four_passes_under_test_mode() {
-    // read-only on project_root — runs the checked-in examples/38-program-tests.cl.
+    // read-only on project_root — runs the checked-in examples/19-program-tests.cl.
     let binary = binary_path();
     let out = Command::new(&binary)
-        .args(["--no-cache", "--test", "38-program-tests.cl"])
+        .args(["--no-cache", "--test", "19-program-tests.cl"])
         .current_dir(examples_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -720,8 +663,8 @@ fn program_tests_example_reports_four_passes_under_test_mode() {
     ]) {
         let head = line.trim_start();
         assert!(
-            head.starts_with(&format!("38-program-tests/{test} ")) && head.ends_with(" ok"),
-            "expected `38-program-tests/{test} … ok`, got {line:?}\n{diag}"
+            head.starts_with(&format!("19-program-tests/{test} ")) && head.ends_with(" ok"),
+            "expected `19-program-tests/{test} … ok`, got {line:?}\n{diag}"
         );
     }
     assert_eq!(lines[4], "", "a blank line precedes the summary\n{diag}");
@@ -732,7 +675,7 @@ fn program_tests_example_reports_four_passes_under_test_mode() {
     );
     assert!(
         !stderr.contains("warning"),
-        "no function of 38 is a mistyped test, so --test MUST NOT warn\n{diag}"
+        "no function of 19 is a mistyped test, so --test MUST NOT warn\n{diag}"
     );
 }
 
@@ -740,7 +683,7 @@ fn program_tests_example_reports_four_passes_under_test_mode() {
 #[test]
 fn typed_failure_example_reads_scripted_input_and_handles_closed_stdin() {
     // read-only on project_root — runs/copies the checked-in example project.
-    let path = examples_dir().join("24a-typed-failure.cl");
+    let path = examples_dir().join("32-typed-failure.cl");
     let artifacts = tempfile::tempdir().expect("typed-failure example artifacts");
     for (label, input, exit, stdout) in [
         (

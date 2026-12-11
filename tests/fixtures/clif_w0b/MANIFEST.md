@@ -26,7 +26,9 @@ free-standing program that reaches codegen, so it has no e2e golden here.
 ## Capture contract
 
 - **Mechanism:** `CRANELISP_CODEGEN_DUMP='*'`, cold-cache `--run --no-cache`,
-  one invocation per corpus entry in an isolated tmpdir (self-importing —
+  except entry 04, which sends the corpus as REPL turns because file-level
+  expressions are forbidden (spec §2.1). One invocation per corpus entry in an
+  isolated tmpdir (self-importing —
   `(import [primitives [*]])`, no prelude file). `--no-cache` eliminates the
   nice-worker `.o` cache-write pass, so each symbol dumps exactly once. A
   **duplicate frame is a hard error**, never deduped.
@@ -45,7 +47,9 @@ free-standing program that reaches codegen, so it has no e2e golden here.
   nondeterministic class is an ordering bug to investigate, not a reason to
   canonicalize.
 - **Outcome:** every capture asserts the entry's exit against the Entries pin.
-  Entry 04 retains its top-level expression and has a zero-returning `main`.
+  Entry 04 evaluates its expression interactively and defines a zero-returning
+  `main`; its REPL process exits 0. S127 moved this capture to REPL turns without
+  changing any golden CLIF bytes.
 - **Determinism self-test:** `assert_golden_clif` double-captures each entry
   and byte-compares before the golden compare, on every run.
 - **Config pins:** the same emission-affecting and trace variables are unset

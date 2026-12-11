@@ -2589,3 +2589,161 @@ fn s126_float_division_zero_ieee_all_modes() {
         helpers::e2e::run_through_all_modes(&program, PreludeVariant::None).assert_all_equal(73);
     }
 }
+
+fn value_release_child(link: bool, size: usize, flat: bool) -> helpers::e2e::CrOutput {
+    let program = if flat {
+        format!(
+            "(defn build [n xs] (if (primitives/eq-i64 n 0) xs \
+             (build (primitives/sub-i64 n 1) (primitives/vec-push xs 42))))\n\
+             (defn main [] (primitives/pure (let [xs (build {size} [])] \
+             (if (primitives/eq-i64 (primitives/vec-len xs) {size}) \
+             42 91))))\n"
+        )
+    } else {
+        format!(
+            "(deftype L Nil (Cons [:primitives/Int h :L t]))\n\
+             (defn build [n xs] (if (primitives/eq-i64 n 0) xs \
+             (build (primitives/sub-i64 n 1) (Cons 42 xs))))\n\
+             (defn main [] (primitives/pure (let [xs (build {size} Nil)] \
+             (match xs [Nil 91 (Cons h t) h]))))\n"
+        )
+    };
+    value_release_program_child(link, &program)
+}
+
+fn value_release_program_child(link: bool, program: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1")
+        .user(program);
+    if link {
+        cr.link_then_run("user.cl").output()
+    } else {
+        cr.run("user.cl").output()
+    }
+}
+
+fn value_release_succeeded(out: &helpers::e2e::CrOutput, link: bool) -> bool {
+    out.status.code() == Some(42)
+        && (!link || out.linked_execution_elapsed.is_some())
+        && !out.stdout.contains("stack exhausted")
+        && !out.stderr.contains("stack exhausted")
+}
+
+fn assert_value_release(link: bool, size: usize, flat: bool) {
+    let out = value_release_child(link, size, flat);
+    assert!(
+        value_release_succeeded(&out, link),
+        "{}: size={size}, flat={flat}: expected exit 42 without stack exhaustion; \
+         status {:?}\nstdout:\n{}\nstderr:\n{}",
+        if link { "--link" } else { "--run" },
+        out.status,
+        out.stdout,
+        out.stderr,
+    );
+}
+
+fn assert_long_list_release(link: bool) {
+    let mut failures = Vec::new();
+    for size in [10_000, 100_000, 1_000_000] {
+        let out = value_release_child(link, size, false);
+        eprintln!(
+            "{}: list depth {size}: status {:?}\nstdout:\n{}\nstderr:\n{}",
+            if link { "--link" } else { "--run" },
+            out.status,
+            out.stdout,
+            out.stderr,
+        );
+        if !value_release_succeeded(&out, link) {
+            failures.push(size);
+        }
+    }
+    if failures.is_empty() {
+        assert_value_release(link, 10_000_000, false);
+    }
+    assert!(
+        failures.is_empty(),
+        "{}: smallest failing tested list depth {:?}; failing depths {failures:?}",
+        if link { "--link" } else { "--run" },
+        failures.first(),
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release has no stated value-depth limit;
+// design/backend/transitive-drop-glue.md §1 promises release at any finite depth.
+// S127 measurement: --run passes 10^4 and 10^5; smallest failing size 10^6
+// (SIGSEGV with `error: stack exhausted`). The backend locus is provisional.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S127 owner=/dev
+#[test]
+fn long_list_release_does_not_exhaust_the_stack_run() {
+    assert_long_list_release(false);
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — the linked executable must release
+// finite values; design/backend/transitive-drop-glue.md §1 promises no depth bound.
+// S127 measurement: --link passes 10^4 and 10^5; smallest failing size 10^6
+// (SIGSEGV with `error: stack exhausted`). The backend locus is provisional.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S127 owner=/dev
+#[test]
+fn long_list_release_does_not_exhaust_the_stack_link() {
+    assert_long_list_release(true);
+}
+
+fn assert_long_loop_allocating_without_nesting(link: bool) {
+    // Keep the deep-release builder's tail call, but replace rather than nest xs.
+    let out = value_release_program_child(
+        link,
+        "(deftype L Nil (Cons [:primitives/Int h :L t]))\n\
+         (defn build [n xs] (if (primitives/eq-i64 n 0) xs \
+         (build (primitives/sub-i64 n 1) (Cons n Nil))))\n\
+         (defn main [] (primitives/pure (let [xs (build 1000000 Nil)] \
+         (match xs [Nil 91 (Cons h t) (if (primitives/eq-i64 h 1) 42 91)]))))\n",
+    );
+    assert!(
+        value_release_succeeded(&out, link),
+        "{}: one million iterations retaining a one-cell list: expected exit 42 \
+         without stack exhaustion; status {:?}\nstdout:\n{}\nstderr:\n{}",
+        if link { "--link" } else { "--run" },
+        out.status,
+        out.stdout,
+        out.stderr,
+    );
+}
+
+// spec: spec/12-runtime.md §12.5 — self-recursive tail calls use constant stack;
+// S127 evidence delta §19.37: separate builder recursion from deep-value release.
+#[test]
+fn long_loop_allocating_without_nesting_run() {
+    assert_long_loop_allocating_without_nesting(false);
+}
+
+// spec: spec/12-runtime.md §12.5 — linked self-recursive tail calls use constant stack;
+// S127 evidence delta §19.37: separate builder recursion from deep-value release.
+#[test]
+fn long_loop_allocating_without_nesting_link() {
+    assert_long_loop_allocating_without_nesting(true);
+}
+
+// spec: spec/12-runtime.md §12.3.1 — short recursive values release normally.
+#[test]
+fn short_list_release_run() {
+    assert_value_release(false, 1_000, false);
+}
+
+// spec: spec/12-runtime.md §12.3.1 — short recursive values release when linked.
+#[test]
+fn short_list_release_link() {
+    assert_value_release(true, 1_000, false);
+}
+
+// spec: spec/12-runtime.md §12.3.1 — size without recursive depth releases normally.
+#[test]
+fn long_flat_vec_release_run() {
+    assert_value_release(false, 1_000_000, true);
+}
+
+// spec: spec/12-runtime.md §12.3.1 — a large flat value releases when linked.
+#[test]
+fn long_flat_vec_release_link() {
+    assert_value_release(true, 1_000_000, true);
+}

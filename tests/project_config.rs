@@ -94,13 +94,16 @@ fn scaffold_resolution_unchanged_lib_still_loads() {
         .expect("write env_lib/foo.cl");
 
     let out = Cranelisp::new()
-        .file("myproject/user.cl", "(import [foo [val]])\n(val)\n")
+        .file(
+            "myproject/user.cl",
+            "(import [foo [val]])\n(defn loaded-val [] (val))\n",
+        )
         .cli_flag("myproject")
         .env(
             "CRANELISP_LIB",
             env_lib_td.path().to_str().expect("env_lib path utf8"),
         )
-        .stdin("(val)\n")
+        .stdin("(loaded-val)\n")
         .output();
     // The scaffold was created AND the env-tier module still resolves.
     out.assert_stdout_contains_all(&["[created Cranelisp.toml]", ":primitives/Int 77"]);

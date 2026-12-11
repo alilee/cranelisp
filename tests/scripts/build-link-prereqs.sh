@@ -11,6 +11,7 @@
 #   * `cranelisp-stdio`       -> target/debug/libcranelisp_stdio.{rlib,so}
 #   * `cranelisp-test-capture`-> target/debug/libcranelisp_test_capture.{rlib,so}
 #   * `cranelisp-shapes`      -> target/debug/libcranelisp_shapes.{rlib,so}  (ADT platform fixture)
+#   * `cranelisp-adt-probe`   -> target/debug/libcranelisp_adt_probe.{rlib,so} (S127 ADT boundary probes)
 #   * `cranelisp-shapes-badabi`-> target/debug/libcranelisp_shapes_badabi.{rlib,so}
 #   * `cranelisp-pool-demo`   -> target/debug/libcranelisp_pool_demo.{rlib,so}  (blocking capacity leaf; S95 slice-3 nt-reactor-e2e)
 #   * `cranelisp-async-demo`  -> target/debug/libcranelisp_async_demo.{rlib,so}  (poll-shape reactor leaf; nt-reactor-e2e)
@@ -46,6 +47,7 @@ cargo build \
   -p cranelisp-test-capture \
   -p cranelisp-shapes \
   -p cranelisp-shapes-badabi \
+  -p cranelisp-adt-probe \
   -p cranelisp-boom \
   -p cranelisp-pool-demo \
   -p cranelisp-web \

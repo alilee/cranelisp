@@ -107,11 +107,9 @@ fn is_private_module(components: &[&str], stdlib: &Path) -> bool {
     false
 }
 
-/// Public modules that `--run` must refuse under REPL §16.6: `testing.runner`
-/// compiles functions that reference `discover-tests`, and `testing` declares
-/// it as a public child. A compiled reference spreading into any other module
-/// fails that module's exit-0 condition.
-const REFUSED_UNDER_RUN: [&str; 2] = ["testing", "testing.runner"];
+/// `test-runner` is excluded from batch success under REPL §16.6 because it
+/// references `discover-tests`; the REPL leg below compiles its public surface.
+const REFUSED_UNDER_RUN: [&str; 1] = ["test-runner"];
 
 /// The §16.6 diagnostic names the reference (`src/exe.rs`
 /// `refuse_dev_session_externs`).
@@ -197,6 +195,12 @@ fn stdlib_all_public_modules_compile_and_run() {
             failures.push((m.clone(), first_err()));
         }
     }
+
+    let runner = stdlib_repl("(import [test-runner [*]])\n(tally-line (tally []))\n/quit\n");
+    runner
+        .assert_ok()
+        .assert_stdout_does_not_contain("error:")
+        .assert_stdout_contains(":primitives/String \"0 passed, 0 failed\"");
 
     if !failures.is_empty() {
         let report = failures
@@ -1180,7 +1184,7 @@ fn s124_stdlib_adt_traits_across_modes() {
 fn stdlib_selftest_recipe(module: &str, symbol: &str) -> String {
     format!(
         "(import [{module} [{symbol}]])\n\
-         (import [testing.runner [run-one tally tally-line]])\n\
+         (import [test-runner [run-one tally tally-line]])\n\
          (import [collections.vec [vec-map]])\n\
          (import [primitives [discover-tests]])\n\
          (tally-line (tally (vec-map run-one (discover-tests [\"{module}.test\"]))))\n"
@@ -1407,4 +1411,227 @@ fn s126_reference_library_refuses_int_division() {
         .output()
         .assert_ok()
         .assert_stdout_contains(":primitives/Float 3.5");
+}
+
+const RUNNER_ENTRY: &str = "(import [primitives [pure Option String None]])\n(defn test-entry [] :(Option String) None)\n(defn main [] (pure 37))\n";
+
+fn isolated_runner_session() -> helpers::e2e::CrOutput {
+    Cranelisp::new()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .cli_flag("entry.cl")
+        .file("entry.cl", RUNNER_ENTRY)
+        .file("scratch.cl", "")
+        .stdin("/mod scratch\n(import [test-runner [run-all report discover-here]])\n(defn test-scratch [] :(primitives/Option primitives/String) primitives/None)\n818181\n(report (run-all))\n919191\n(discover-here \"entry\")\n/quit\n")
+        .output()
+}
+
+// spec: repl/spec/16-test-discovery.md §16.3; repl/spec/15-session-persistence.md §15.4; spec/08-modules.md §8.1.1 — discovery and persistence in an isolated root leave the entry runnable.
+#[test]
+fn runner_from_an_isolated_root_module_leaves_the_entry_runnable() {
+    let out = isolated_runner_session();
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert!(
+        !format!("{}{}", out.stdout, out.stderr).contains("error:"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let report = helpers::e2e::marked_repl_turn(&out);
+    assert!(report.contains("scratch/test-scratch ... ok"), "{report}");
+    assert!(!report.contains("entry/test-entry"), "{report}");
+    assert!(
+        out.stdout
+            .split(":primitives/Int 919191")
+            .nth(1)
+            .unwrap()
+            .contains("entry/test-entry"),
+        "{}",
+        out.stdout
+    );
+    let saved = fs::read_to_string(out.tmpdir.join("scratch.cl")).unwrap();
+    assert!(
+        saved.contains("test-runner") && saved.contains("import") && saved.contains("test-scratch"),
+        "{saved}"
+    );
+    assert_eq!(
+        fs::read_to_string(out.tmpdir.join("entry.cl")).unwrap(),
+        RUNNER_ENTRY
+    );
+    let run = out
+        .run_again()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .run("entry.cl")
+        .output()
+        .assert_exit(37);
+    run.run_again()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .link_then_run("entry.cl")
+        .output()
+        .assert_exit(37);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6; spec/08-modules.md §8.3 — direct and transitive imports of the REPL-only runner are located refusals in batch modes.
+#[test]
+fn entry_importing_the_runner_module_refused_neg() {
+    let mut failures = Vec::new();
+    for module in ["scratch", "test-runner"] {
+        for mode in ["run", "link"] {
+            let symbol = if module == "scratch" {
+                "marker"
+            } else {
+                "run-all"
+            };
+            let cr = Cranelisp::new()
+                .use_workspace_stdlib_for_stdlib_conformance_only()
+                .file(
+                    "scratch.cl",
+                    "(import [test-runner [run-all]])\n(defn marker [] 1)\n",
+                )
+                .file(
+                    "entry.cl",
+                    &format!(
+                        "(import [{module} [{symbol}]])\n(defn main [] (primitives/pure 0))\n"
+                    ),
+                );
+            let out = if mode == "run" {
+                cr.run("entry.cl")
+            } else {
+                cr.link("entry.cl")
+            }
+            .output();
+            let text = format!("{}{}", out.stdout, out.stderr);
+            eprintln!("{module}/{mode}: {text}");
+            let required = ["discover-tests", "REPL", "test-runner", "test-runner.cl:"];
+            let missing: Vec<_> = required
+                .into_iter()
+                .filter(|word| !text.contains(word))
+                .collect();
+            if out.status.success() || !missing.is_empty() || out.tmp_exists("entry") {
+                failures.push(format!(
+                    "{module}/{mode}: status={:?}, missing={missing:?}, executable={}: {text}",
+                    out.status.code(),
+                    out.tmp_exists("entry")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: repl/spec/16-test-discovery.md §16.3 — the in-language runner reports current-module passes and failures once each.
+#[test]
+fn run_all_at_the_repl_runs_the_current_modules_tests() {
+    let out = stdlib_repl(
+        "(import [test-runner [run-all report]])\n(defn test-pass [] :(primitives/Option primitives/String) primitives/None)\n(defn test-fail [] :(primitives/Option primitives/String) (primitives/Some \"intentional failure\"))\n818181\n(report (run-all))\n919191\n/quit\n",
+    );
+    let report = helpers::e2e::marked_repl_turn(&out);
+    assert_eq!(
+        report.matches("user/test-pass ... ok").count(),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        report
+            .matches("user/test-fail ... FAIL: intentional failure")
+            .count(),
+        1,
+        "{report}"
+    );
+    out.assert_ok().assert_stdout_does_not_contain("error:");
+}
+
+// spec: repl/spec/15-session-persistence.md §15.4; repl/spec/03-slash-commands.md §3.9 — a saved isolated runner module remains usable after restart.
+#[test]
+fn session_restart_with_the_isolated_runner_module_saved() {
+    let first = isolated_runner_session()
+        .assert_ok()
+        .assert_stdout_does_not_contain("error:");
+    first
+        .run_again()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .cli_flag("entry.cl")
+        .stdin("23\n/mod scratch\n(report (run-all))\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_does_not_contain("error:")
+        .assert_stdout_contains(":primitives/Int 23")
+        .assert_stdout_contains("scratch/test-scratch ... ok");
+}
+
+// spec: repl/spec/03-slash-commands.md §3.9 — a missing root is refused without creation or lock, and becomes switchable once its file exists.
+#[test]
+fn mod_onto_a_root_module_with_no_file_is_refused_neg() {
+    use helpers::e2e::Stage;
+    let out = Cranelisp::new()
+        .use_workspace_stdlib_for_stdlib_conformance_only()
+        .cli_flag("entry.cl")
+        .file("entry.cl", RUNNER_ENTRY)
+        .staged_output(&[
+            Stage::Line("/mod scratch"),
+            Stage::Observe(|root| {
+                if root.join("scratch.cl").exists() {
+                    Err("/mod created scratch.cl".into())
+                } else {
+                    Ok(())
+                }
+            }),
+            Stage::Line("(main)"),
+            Stage::Line("(defn before [] 29)"),
+            Stage::Write("scratch.cl", b""),
+            Stage::Line("/mod scratch"),
+            Stage::Line("(defn after [] 31)"),
+            Stage::Line("(after)"),
+            Stage::Line("/quit"),
+        ]);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(text.contains("Module 'scratch' not found"), "{text}");
+    assert_eq!(text.to_lowercase().matches("error:").count(), 1, "{text}");
+    assert!(text.contains(":primitives/Int 31"), "{text}");
+    let entry = fs::read_to_string(out.tmpdir.join("entry.cl")).unwrap();
+    let scratch = fs::read_to_string(out.tmpdir.join("scratch.cl")).unwrap();
+    assert!(
+        entry.contains("before") && !entry.contains("after"),
+        "{entry}"
+    );
+    assert!(
+        scratch.contains("after") && !scratch.contains("before"),
+        "{scratch}"
+    );
+    out.assert_ok();
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — importing testing assertions leaves a batch entry runnable.
+#[test]
+fn program_importing_testing_compiles_under_run_and_link() {
+    let source = "(import [testing [*]])\n(import [testing.assertions [assert-true]])\n(defn main [] (match (assert-true true) [primitives/None (primitives/pure 37) (primitives/Some _) (primitives/pure 91)]))\n";
+    for mode in ["run", "link"] {
+        let cr = Cranelisp::new()
+            .use_workspace_stdlib_for_stdlib_conformance_only()
+            .file("entry.cl", source);
+        let out = if mode == "run" {
+            cr.run("entry.cl")
+        } else {
+            cr.link_then_run("entry.cl")
+        }
+        .output();
+        out.assert_exit(37);
+    }
+}
+
+// spec: spec/08-modules.md §8.3 — the retired testing.runner path has no fallback.
+#[test]
+fn testing_no_longer_declares_the_runner_neg() {
+    let out = stdlib_repl("(import [testing.runner [run-all]])\n/quit\n");
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        text.to_lowercase().contains("error:") && text.contains("testing.runner"),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown module")
+            || text.contains("not found")
+            || text.contains("does not declare"),
+        "{text}"
+    );
+    assert!(!text.contains("references `discover-tests`"), "{text}");
 }

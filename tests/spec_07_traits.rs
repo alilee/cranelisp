@@ -261,7 +261,7 @@ fn s124_trait_spelling_renamed_display_control() {
 }
 
 // spec: spec/07-traits.md §7.3.5 — T-VEC-IMPL concrete target; spec/03-types.md §3.2.7
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S124 owner=/dev
+// defect: class=wrong-reject locus=src/bootstrap.rs found=S124 owner=/dev — Vec seeded with no type parameter (ACT-1104)
 #[test]
 fn s124_vec_impl_concrete_applied_target_dispatches() {
     s124_trait_program(
@@ -272,7 +272,7 @@ fn s124_vec_impl_concrete_applied_target_dispatches() {
 }
 
 // spec: spec/07-traits.md §7.3.5 — T-VEC-IMPL polymorphic target; spec/03-types.md §3.2.7
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S124 owner=/dev
+// defect: class=wrong-reject locus=src/bootstrap.rs found=S124 owner=/dev — Vec seeded with no type parameter (ACT-1104)
 #[test]
 fn s124_vec_impl_polymorphic_applied_target_dispatches() {
     s124_trait_program(
@@ -1010,13 +1010,13 @@ fn trait_deftrait_impl_in_child_module_imported_dispatch_from_parent() {
         )
         // b1-migration (S112): the conventional (kind-`*`) trait moves off the
         // never-applied `(Classify a)`-head mismodel to the settled bare-head +
-        // `self` form — `(deftrait Classify (classify [self] Int))`. Assertion
+        // `self` form — `(deftrait Classify (classify [self] primitives/Int))`. Assertion
         // subject UNCHANGED: cross-module deftrait/impl/import/dispatch (exit 2).
         // `a` was only ever a bare method-param type (never applied `(a …)`), so
         // it IS the implementing type → `self`; the impl body is untouched.
         .file(
             "types.cl",
-            "(deftrait Classify (classify [self] Int))\n\
+            "(deftrait Classify (classify [self] primitives/Int))\n\
              (deftype Color Red Green Blue)\n\
              (impl Classify Color (defn classify [c] (match c [Red 1 Green 2 Blue 3])))",
         )
@@ -4925,63 +4925,63 @@ fn s124_imported_impl_overload(leg: &str, mode: &str) {
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 subject
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_subject_run() {
     s124_imported_impl_overload("subject", "run");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 subject
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_subject_link() {
     s124_imported_impl_overload("subject", "link");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 subject
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_subject_repl() {
     s124_imported_impl_overload("subject", "repl");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 dispatch
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_dispatch_run() {
     s124_imported_impl_overload("dispatch", "run");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 dispatch
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_dispatch_link() {
     s124_imported_impl_overload("dispatch", "link");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 dispatch
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_dispatch_repl() {
     s124_imported_impl_overload("dispatch", "repl");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 back_edge
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_back_edge_run() {
     s124_imported_impl_overload("back_edge", "run");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 back_edge
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_back_edge_link() {
     s124_imported_impl_overload("back_edge", "link");
 }
 
 // spec: spec/07-traits.md §7.3.3 — ACT-1071 back_edge
-// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs::record_successor found=S124 owner=/dev
+// defect: class=null-got-slot locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S124 owner=/dev — recheck write target, monomorphisation §3.7
 #[test]
 fn s124_1071_back_edge_repl() {
     s124_imported_impl_overload("back_edge", "repl");
@@ -5141,7 +5141,7 @@ fn s124_sibling_members(count: usize, self_first: bool, mode: &str) {
     if mode == "repl" {
         out.assert_ok()
             .assert_stdout_contains(":primitives/Int 7")
-            .assert_stdout_does_not_contain("error:");
+            .assert_stdout_does_not_contain("Error:");
     } else {
         out.assert_exit(7);
     }
@@ -5634,7 +5634,7 @@ const S124_FUNCTOR: &str = "(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x]
 const S124_VEC_GO: &str = "(defn go [g v i acc] (match (primitives/vec-get v i) [primitives/None acc (primitives/Some x) (go g v (primitives/add-i64 i 1) (primitives/vec-push acc (g x)))]))";
 
 // spec: spec/07-traits.md §7.2.3 — T-VEC-FUNCTOR higher-kinded Vec target
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S124 owner=/dev (ACT-1104)
+// defect: class=wrong-reject locus=src/bootstrap.rs found=S124 owner=/dev — Vec seeded with no type parameter (ACT-1104)
 #[test]
 fn s124_vec_functor_maps_builtin_vec() {
     s124_trait_program(
@@ -5665,38 +5665,66 @@ fn s124_vec_functor_helper_control() {
 const S124_DEFAULT_UNDEFINED: &str =
     "(import [primitives [Int]])\n(deftrait T (req [self] Int) (dflt [self] (nosuch self)))\n";
 
-// spec: spec/07-traits.md §7.1.5 — T-DEFAULT-UNDEFINED declaration is a template
+fn s127_assert_default_name_error(
+    out: &helpers::e2e::CrOutput,
+    name: &str,
+    location: &str,
+    errors: usize,
+) {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        text.lines()
+            .filter(|line| line.to_lowercase().contains("error:"))
+            .count()
+            == errors
+            && text.lines().any(|line| line.contains("undefined name")
+                && line.contains(name)
+                && line.contains(location))
+            && !text.contains("impl of trait"),
+        "expected {errors} declaration error(s), undefined name {name} at {location}: {text}"
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, declaration refusal leaves the next turn usable.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
 #[test]
-fn s124_default_undefined_declaration_accepted() {
+fn s124_default_undefined_refused_at_declaration_repl_neg() {
     let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
         .stdin(&format!(
             "{S124_DEFAULT_UNDEFINED}(primitives/add-i64 5 5)\n"
         ))
         .output()
-        .assert_ok();
-    assert!(
-        !out.stdout.to_lowercase().contains("error:"),
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    out.assert_stdout_contains(":primitives/Int 10");
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 10");
+    let start = S124_DEFAULT_UNDEFINED
+        .lines()
+        .nth(1)
+        .unwrap()
+        .find("nosuch")
+        .unwrap();
+    s127_assert_default_name_error(&out, "nosuch", &format!("at {start}..{}:", start + 6), 1);
 }
 
-// spec: spec/07-traits.md §7.1.5 — T-DEFAULT-UNDEFINED inheriting impl reports undefined name
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, inherited default reports only at its declaration.
+// defect: class=wrong-diagnostic locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
 #[test]
 fn s124_default_undefined_inherited_reports_name() {
-    Cranelisp::new().file("main.cl", &format!("{S124_DEFAULT_UNDEFINED}(deftype X Mk)\n(impl T X (defn req [self] 5))\n(defn main [] (primitives/pure (req Mk)))\n"))
-        .run("main.cl").output().assert_exit(1).assert_stderr_contains("error:").assert_stderr_contains("nosuch");
+    let out = Cranelisp::new().with_prelude(PreludeVariant::None)
+        .file("main.cl", &format!("{S124_DEFAULT_UNDEFINED}(deftype X Mk)\n(impl T X (defn req [self] 5))\n(defn main [] (primitives/pure (req Mk)))\n"))
+        .run("main.cl").output().assert_exit(1);
+    s127_assert_default_name_error(&out, "nosuch", "main.cl:2:44", 1);
 }
 
-// spec: spec/07-traits.md §7.1.5 — T-DEFAULT-UNDEFINED overriding impl never instantiates template
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, overriding does not suppress declaration errors.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
 #[test]
-fn s124_default_undefined_override_dispatches() {
-    s124_trait_program(
+fn s124_default_undefined_override_still_refused_neg() {
+    let out = s124_trait_program(
         "(deftrait T (req [self] Int) (dflt [self] (nosuch self)))\n(deftype X Mk)\n(impl T X (defn req [self] 5) (defn dflt [self] 7))",
         "(dflt Mk)",
-    ).assert_exit(7);
+    ).assert_exit(1);
+    s127_assert_default_name_error(&out, "nosuch", "user.cl:2:44", 1);
 }
 
 // spec: spec/07-traits.md §7.1.1
@@ -5923,4 +5951,1728 @@ fn s125_0985_primitives_int_repl_neg() {
         text.contains("not a type constructor"),
         "invalid primitive constructor refused: {text}"
     );
+}
+
+fn s127_hkt_declaration(mode: &str, control: bool) {
+    let declaration = if control {
+        "(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))"
+    } else {
+        "(deftrait (Applic f) (inject [:a x] (f a)))"
+    };
+    let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+    let out = if mode == "run" {
+        cr.file(
+            "main.cl",
+            &format!("{declaration}\n(defn main [] (primitives/pure 0))\n"),
+        )
+        .run("main.cl")
+        .output()
+    } else {
+        cr.stdin(&format!("{declaration}\n/quit\n")).output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    if control {
+        assert!(!text.to_lowercase().contains("error"), "{text}");
+        out.assert_ok();
+    } else {
+        assert!(
+            text.to_lowercase().contains("error"),
+            "must refuse at declaration, without an impl or call: {text}"
+        );
+        if mode == "run" {
+            assert!(
+                text.contains("main.cl:1:") && text.contains("type error"),
+                "must locate the declaration: {text}"
+            );
+            out.assert_exit(1);
+        } else {
+            let re = regex::Regex::new(r"type error at (\d+)\.\.(\d+)").unwrap();
+            let span = re.captures(&text).expect("located declaration type error");
+            let start: usize = span[1].parse().unwrap();
+            let end: usize = span[2].parse().unwrap();
+            assert!(
+                start < end && end <= declaration.len(),
+                "declaration span: {text}"
+            );
+            out.assert_ok();
+        }
+    }
+}
+
+// spec: spec/07-traits.md §7.2.2 — ACT-0985 item 3, constructor-bearing parameter
+// defect: class=silent-accept locus=crates/cranelisp-typecheck/src/traits found=S127 owner=/dev — provisional
+#[test]
+fn s127_hkt_result_only_constructor_neg_run() {
+    s127_hkt_declaration("run", false);
+}
+
+// spec: spec/07-traits.md §7.2.2 — ACT-0985 item 3, constructor-bearing parameter
+#[test]
+fn s127_hkt_fmap_declaration_control_run() {
+    s127_hkt_declaration("run", true);
+}
+
+// spec: spec/07-traits.md §7.2.2 — ACT-0985 item 3, constructor-bearing parameter
+// defect: class=silent-accept locus=crates/cranelisp-typecheck/src/traits found=S127 owner=/dev — provisional
+#[test]
+fn s127_hkt_result_only_constructor_neg_repl() {
+    s127_hkt_declaration("repl", false);
+}
+
+// spec: spec/07-traits.md §7.2.2 — ACT-0985 item 3, constructor-bearing parameter
+#[test]
+fn s127_hkt_fmap_declaration_control_repl() {
+    s127_hkt_declaration("repl", true);
+}
+
+fn home_default(mode: &str, overloaded: bool, home_impl: bool, import_pick: bool) {
+    let pick = if overloaded {
+        "(defn pick ([:primitives/Int x] x) ([:primitives/String x] 0))"
+    } else {
+        "(defn pick [x] x)"
+    };
+    let implementation = "(impl HomeDefault primitives/Int (defn req [x] x))";
+    let th = format!(
+        "{pick}\n(deftrait HomeDefault (req [self] self) (choose [x] :primitives/Int (pick x)))\n{}\n",
+        if home_impl { implementation } else { "" }
+    );
+    let forms = format!(
+        "(import [th [HomeDefault req choose{}]])\n{}\n",
+        if import_pick { " pick" } else { "" },
+        if home_impl { "" } else { implementation }
+    );
+    let expr = "(primitives/add-i64 40 (choose 1))";
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("th.cl", &th);
+    let out = match mode {
+        "repl" => cr.stdin(&format!("{forms}{expr}\n/quit\n")).output(),
+        _ => {
+            let cr = cr.file(
+                "main.cl",
+                &format!("{forms}(defn main [] (primitives/pure {expr}))\n"),
+            );
+            if mode == "run" {
+                cr.run("main.cl").output()
+            } else {
+                cr.link_then_run("main.cl").output()
+            }
+        }
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        !text.contains("error") && !text.contains("undefined function"),
+        "home default must resolve pick: {text}"
+    );
+    if mode == "repl" {
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(out.stdout.contains(":primitives/Int 41"), "{text}");
+    } else {
+        assert_eq!(out.status.code(), Some(41), "{text}");
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — inherited body resolves in its home.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_calls_home_module_function() {
+    home_default("run", false, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — inherited body resolves in its home.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_calls_home_module_function_link() {
+    home_default("link", false, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — inherited body resolves in its home.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_calls_home_module_function_repl() {
+    home_default("repl", false, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — inherited body resolves in its home.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_calls_home_module_overloaded_function() {
+    home_default("run", true, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — inherited body resolves in its home.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_calls_home_module_overloaded_function_link() {
+    home_default("link", true, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — inherited body resolves in its home.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_calls_home_module_overloaded_function_repl() {
+    home_default("repl", true, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+#[test]
+fn default_body_home_function_impl_in_home_module_control() {
+    home_default("run", false, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+#[test]
+fn default_body_home_function_impl_in_home_module_control_link() {
+    home_default("link", false, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+#[test]
+fn default_body_home_function_impl_in_home_module_control_repl() {
+    home_default("repl", false, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+#[test]
+fn default_body_home_function_impl_in_home_module_control_overloaded() {
+    home_default("run", true, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+#[test]
+fn default_body_home_function_impl_in_home_module_control_overloaded_link() {
+    home_default("link", true, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+#[test]
+fn default_body_home_function_impl_in_home_module_control_overloaded_repl() {
+    home_default("repl", true, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — importing the home callee does not change the inherited body target.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_home_function_also_imported() {
+    home_default("run", false, false, true);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — importing the home callee does not change the inherited body target.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_home_function_also_imported_link() {
+    home_default("link", false, false, true);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — importing the home callee does not change the inherited body target.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_home_function_also_imported_repl() {
+    home_default("repl", false, false, true);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — importing the home callee does not change the inherited body target.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_home_function_also_imported_overloaded() {
+    home_default("run", true, false, true);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — importing the home callee does not change the inherited body target.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_home_function_also_imported_overloaded_link() {
+    home_default("link", true, false, true);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — home scope discriminator.
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — importing the home callee does not change the inherited body target.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::generate_default_methods found=S127 owner=/dev — provisional
+#[test]
+fn default_body_home_function_also_imported_overloaded_repl() {
+    home_default("repl", true, false, true);
+}
+
+fn home_default_impl_name(mode: &str, variant: &str) {
+    let home_pick = if variant == "plain" {
+        "(defn pick [x] x)"
+    } else {
+        "(defn pick ([:primitives/Int x] x) ([:primitives/String x] 0))"
+    };
+    let th = format!(
+        "{home_pick}\n(deftrait HomeDefault (req [self] self) (choose [x] :primitives/Int (pick x)))\n"
+    );
+    let implementation = if variant == "override" {
+        "(impl HomeDefault primitives/Int (defn req [x] x) (defn choose [x] 1))"
+    } else {
+        "(impl HomeDefault primitives/Int (defn req [x] x))"
+    };
+    let local = "(defn pick [:primitives/Int x] 73)";
+    let forms = match variant {
+        "before" => format!("{local}\n(defn local-value [] (pick 1))\n{implementation}"),
+        "unimported" => implementation.to_string(),
+        _ => format!("{implementation}\n{local}"),
+    };
+    let local_call = if variant == "before" {
+        "(local-value)"
+    } else {
+        "(pick 1)"
+    };
+    let expr = format!("(primitives/add-i64 {local_call} (choose 1))");
+    let forms = format!("(import [th [HomeDefault req choose]])\n{forms}\n");
+    let result_line = forms.lines().count() + 1;
+    let source =
+        format!("{forms}(defn result [] {expr})\n(defn main [] (primitives/pure (result)))\n");
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("th.cl", &th)
+        .file("main.cl", &source);
+    let out = match mode {
+        "repl" if variant == "unimported" => cr.stdin("(import [main [result]])\n/quit\n").output(),
+        "repl" => cr
+            .stdin("(import [main [result]])\n818181\n(result)\n919191\n/quit\n")
+            .output(),
+        "run" => cr.run("main.cl").output(),
+        "link" => cr.link_then_run("main.cl").output(),
+        _ => unreachable!(),
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    if variant == "unimported" {
+        assert_eq!(
+            out.status.code(),
+            Some(if mode == "repl" { 0 } else { 1 }),
+            "refusal status: {text}"
+        );
+        let diagnostic = text
+            .lines()
+            .find(|line| {
+                line.to_lowercase().contains("error:") && line.contains("undefined variable: pick")
+            })
+            .unwrap_or_else(|| panic!("must refuse undefined name pick: {text}"));
+        let call_start = source.find("(pick 1)").unwrap() + 1;
+        if mode == "repl" {
+            assert!(
+                diagnostic.contains("main.cl:")
+                    && diagnostic.contains(&format!("at {call_start}..{}:", call_start + 4)),
+                "refusal must locate pick at its source span in main.cl: {text}"
+            );
+            assert!(
+                !text.contains(":primitives/Int"),
+                "refused import has no value: {text}"
+            );
+        } else {
+            let call_line = source.lines().nth(result_line - 1).unwrap();
+            let column = call_line.find("(pick 1)").unwrap() + 2;
+            assert!(
+                diagnostic.contains(&format!("main.cl:{result_line}:{column}:")),
+                "refusal must locate pick at its call in main.cl: {text}"
+            );
+        }
+        assert!(
+            !text.contains("Verifier errors") && !text.contains("panicked"),
+            "name refusal must precede codegen: {text}"
+        );
+    } else {
+        assert!(
+            !text.to_lowercase().contains("error") && !text.to_lowercase().contains("warning"),
+            "both module scopes must resolve without diagnostics: {text}"
+        );
+        if mode == "repl" {
+            assert_eq!(out.status.code(), Some(0), "session survives: {text}");
+            let turn = helpers::e2e::marked_repl_turn(&out);
+            assert!(
+                turn.lines()
+                    .any(|line| line.trim_end().ends_with(":primitives/Int 74")),
+                "local pick must give 73 and home pick 1: {text}"
+            );
+        } else {
+            assert_eq!(
+                out.status.code(),
+                Some(74),
+                "local pick must give 73 and home pick 1: {text}"
+            );
+        }
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name() {
+    home_default_impl_name("run", "after");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_link() {
+    home_default_impl_name("link", "after");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_repl() {
+    home_default_impl_name("repl", "after");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_in_either_form_order() {
+    home_default_impl_name("run", "before");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_in_either_form_order_link() {
+    home_default_impl_name("link", "before");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_in_either_form_order_repl() {
+    home_default_impl_name("repl", "before");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_plain_helper() {
+    home_default_impl_name("run", "plain");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_plain_helper_link() {
+    home_default_impl_name("link", "plain");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_home_overload_does_not_capture_impl_module_name_plain_helper_repl() {
+    home_default_impl_name("repl", "plain");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_impl_module_name_without_inherited_default() {
+    home_default_impl_name("run", "override");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_impl_module_name_without_inherited_default_link() {
+    home_default_impl_name("link", "override");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_impl_module_name_without_inherited_default_repl() {
+    home_default_impl_name("repl", "override");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_impl_module_calls_unimported_home_name_neg() {
+    home_default_impl_name("run", "unimported");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_impl_module_calls_unimported_home_name_neg_link() {
+    home_default_impl_name("link", "unimported");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.6 — each form resolves names in its own module.
+#[test]
+fn default_body_impl_module_calls_unimported_home_name_neg_repl() {
+    home_default_impl_name("repl", "unimported");
+}
+
+fn check_impl_inherits_defaults(repl: bool, override_one: bool) {
+    let forms = if override_one {
+        "(deftrait Defaults (value [self] 17) (other [self] 25))\n(impl Defaults primitives/Int (defn other [x] 31))"
+    } else {
+        "(deftrait Defaults (value [self] 17))\n(impl Defaults primitives/Int)"
+    };
+    let expr = if override_one {
+        "(primitives/add-i64 (value 0) (other 0))"
+    } else {
+        "(value 0)"
+    };
+    let expected = if override_one { 48 } else { 17 };
+    let c = Cranelisp::new().with_prelude(PreludeVariant::None);
+    let out = if repl {
+        c.stdin(&format!("{forms}\n{expr}\n")).output()
+    } else {
+        c.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expr}))\n"
+        ))
+        .run("user.cl")
+        .output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        !text.to_lowercase().contains("error"),
+        "impl must inherit the default: {text}"
+    );
+    if repl {
+        out.assert_exit(0)
+            .assert_stdout_contains(&format!(":primitives/Int {expected}\n"));
+    } else {
+        out.assert_exit(expected);
+    }
+}
+
+// spec: spec/02-grammar.md §2.2.4; spec/07-traits.md §7.1.5 — a method-free impl inherits its default.
+// defect: class=wrong-reject locus=crates/cranelisp-frontend/src/ast_builder.rs found=S127 owner=/dev
+#[test]
+fn impl_with_no_methods_inherits_every_default() {
+    check_impl_inherits_defaults(false, false);
+}
+
+// spec: spec/02-grammar.md §2.2.4; spec/07-traits.md §7.1.5 — a method-free impl inherits its default at the REPL.
+// defect: class=wrong-reject locus=crates/cranelisp-frontend/src/ast_builder.rs found=S127 owner=/dev
+#[test]
+fn impl_with_no_methods_inherits_every_default_repl() {
+    check_impl_inherits_defaults(true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5 — an override changes only its own method; the remaining default dispatches.
+#[test]
+fn impl_with_one_override_inherits_the_rest() {
+    for repl in [false, true] {
+        check_impl_inherits_defaults(repl, true);
+    }
+}
+
+fn s127_part_b_trait_output(
+    declarations: &str,
+    expression: &str,
+    mode: &str,
+) -> helpers::e2e::CrOutput {
+    let compiler = Cranelisp::new().with_prelude(PreludeVariant::None);
+    if mode == "repl" {
+        compiler
+            .stdin(&format!("(begin\n{declarations}\n{expression})\n"))
+            .output()
+    } else {
+        let compiler = compiler.user(&format!(
+            "{declarations}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "run" {
+            compiler.run("user.cl").output()
+        } else {
+            compiler.link_then_run("user.cl").output()
+        }
+    }
+}
+
+fn s127_part_b_trait_value(declarations: &str, expression: &str, mode: &str, expected: i32) {
+    let out = s127_part_b_trait_output(declarations, expression, mode);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(!text.to_lowercase().contains("error"), "{text}");
+    if mode == "repl" {
+        out.assert_exit(0)
+            .assert_stdout_contains(&format!(":primitives/Int {expected}\n"));
+    } else {
+        out.assert_exit(expected);
+    }
+}
+
+const S127_IMPL_HEAD_NAMESAKE: &str =
+    "(deftype Target A)\n(deftype Other Target)\n(deftrait T (f [x] self))";
+
+fn s127_impl_head_namesake(mode: &str, negative: bool) {
+    let target = if negative { "A" } else { "Target" };
+    let declarations = format!("{S127_IMPL_HEAD_NAMESAKE}\n(impl T {target} (defn f [x] x))");
+    if negative {
+        let out = s127_part_b_trait_output(&declarations, "0", mode);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        out.assert_exit(if mode == "repl" { 0 } else { 1 });
+        assert!(
+            text.contains("unknown type `A`") || text.contains("`A` is not a type"),
+            "constructor-only head: {text}"
+        );
+    } else {
+        s127_part_b_trait_value(&declarations, "(match (f A) [A 41])", mode, 41);
+    }
+}
+
+const S127_SELF_IN_FUNCTION_RESULT: &str = "(deftrait Make (make [] (Fn [self] primitives/Int)))\n(impl Make primitives/Bool (defn make [] (fn [x] 41)))\n(impl Make primitives/Int (defn make [] (fn [x] 73)))";
+
+fn s127_self_in_function_result(mode: &str, negative: bool) {
+    if negative {
+        let out =
+            s127_part_b_trait_output(S127_SELF_IN_FUNCTION_RESULT, "(let [f (make)] 0)", mode);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        out.assert_exit(if mode == "repl" { 0 } else { 1 });
+        assert!(
+            text.to_lowercase().contains("ambiguous"),
+            "unfixed self: {text}"
+        );
+    } else {
+        s127_part_b_trait_value(
+            S127_SELF_IN_FUNCTION_RESULT,
+            "(let [f :(Fn [primitives/Bool] primitives/Int) (make)] (f true))",
+            mode,
+            41,
+        );
+    }
+}
+
+// spec: spec/07-traits.md §7.3 — impl head selects the type category beside a constructor.
+// spec: spec/08-modules.md §8.6.4 — non-value category separation.
+#[test]
+fn s127_impl_head_type_named_like_a_constructor_run() {
+    s127_impl_head_namesake("run", false);
+}
+
+// spec: spec/07-traits.md §7.3 — impl head selects the type category beside a constructor.
+// spec: spec/08-modules.md §8.6.4 — non-value category separation.
+#[test]
+fn s127_impl_head_type_named_like_a_constructor_link() {
+    s127_impl_head_namesake("link", false);
+}
+
+// spec: spec/07-traits.md §7.3 — impl head selects the type category beside a constructor.
+// spec: spec/08-modules.md §8.6.4 — non-value category separation.
+#[test]
+fn s127_impl_head_type_named_like_a_constructor_repl() {
+    s127_impl_head_namesake("repl", false);
+}
+
+// spec: spec/07-traits.md §7.3 — a constructor alone is not an impl target type.
+#[test]
+fn s127_impl_head_constructor_only_refused_neg_run() {
+    s127_impl_head_namesake("run", true);
+}
+
+// spec: spec/07-traits.md §7.3 — a constructor alone is not an impl target type.
+#[test]
+fn s127_impl_head_constructor_only_refused_neg_link() {
+    s127_impl_head_namesake("link", true);
+}
+
+// spec: spec/07-traits.md §7.3 — a constructor alone is not an impl target type.
+#[test]
+fn s127_impl_head_constructor_only_refused_neg_repl() {
+    s127_impl_head_namesake("repl", true);
+}
+
+// spec: spec/07-traits.md §7.4 — annotated function result fixes self and selects the Bool impl.
+#[test]
+fn s127_1076_self_inside_function_result_dispatches_run() {
+    s127_self_in_function_result("run", false);
+}
+
+// spec: spec/07-traits.md §7.4 — annotated function result fixes self and selects the Bool impl.
+#[test]
+fn s127_1076_self_inside_function_result_dispatches_link() {
+    s127_self_in_function_result("link", false);
+}
+
+// spec: spec/07-traits.md §7.4 — annotated function result fixes self and selects the Bool impl.
+#[test]
+fn s127_1076_self_inside_function_result_dispatches_repl() {
+    s127_self_in_function_result("repl", false);
+}
+
+// spec: spec/07-traits.md §7.4 — a function result without self-fixing context is ambiguous.
+#[test]
+fn s127_1076_self_inside_function_result_unfixed_neg_run() {
+    s127_self_in_function_result("run", true);
+}
+
+// spec: spec/07-traits.md §7.4 — a function result without self-fixing context is ambiguous.
+#[test]
+fn s127_1076_self_inside_function_result_unfixed_neg_link() {
+    s127_self_in_function_result("link", true);
+}
+
+// spec: spec/07-traits.md §7.4 — a function result without self-fixing context is ambiguous.
+#[test]
+fn s127_1076_self_inside_function_result_unfixed_neg_repl() {
+    s127_self_in_function_result("repl", true);
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, file completion includes later helpers.
+#[test]
+fn default_body_helper_defined_later_in_file() {
+    let source = "(deftrait Later (value [self] (helper self)))\n(defn helper [x] 42)\n(impl Later primitives/Int)\n(defn main [] (primitives/pure (value 1)))\n";
+    let run = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user(source)
+        .run("user.cl")
+        .output();
+    let link = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user(source)
+        .link_then_run("user.cl")
+        .output();
+    run.assert_exit(42);
+    link.assert_exit(42);
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, one begin is one REPL turn.
+#[test]
+fn default_body_helper_defined_later_in_one_repl_turn() {
+    Cranelisp::new().with_prelude(PreludeVariant::None)
+        .stdin("(begin (deftrait Later (value [self] (helper self))) (defn helper [x] 42) (impl Later primitives/Int))\n(value 1)\n/quit\n")
+        .output().assert_ok().assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty().assert_stdout_contains(":primitives/Int 42");
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, later turns cannot supply a default's names.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
+#[test]
+fn default_body_helper_defined_in_a_later_turn_refused_repl_neg() {
+    let declaration = "(deftrait Later (value [self] (helper self)))";
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{declaration}\n(defn helper [x] 42)\n(helper 1)\n/quit\n"
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 42");
+    let start = declaration.find("helper").unwrap();
+    s127_assert_default_name_error(&out, "helper", &format!("at {start}..{}:", start + 6), 1);
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, earlier turns supply default names.
+#[test]
+fn default_body_helper_defined_in_an_earlier_turn_control() {
+    Cranelisp::new().with_prelude(PreludeVariant::None)
+        .stdin("(defn helper [x] 42)\n(deftrait Later (value [self] (helper self)))\n(impl Later primitives/Int)\n(value 1)\n/quit\n")
+        .output().assert_ok().assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty().assert_stdout_contains(":primitives/Int 42");
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q5/Q6, the implementing module cannot supply missing names.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
+#[test]
+fn default_body_name_defined_only_in_the_implementing_module_refused_neg() {
+    let out = Cranelisp::new().with_prelude(PreludeVariant::None)
+        .file("th.cl", "(deftrait Home (value [self] (pick self)))\n")
+        .file("main.cl", "(import [th [Home value]])\n(defn pick [x] 42)\n(impl Home primitives/Int)\n(defn main [] (primitives/pure (value 1)))\n")
+        .run("main.cl").output().assert_exit(1);
+    s127_assert_default_name_error(&out, "pick", "th.cl:1:31", 1);
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, each declaration error is emitted once regardless of impl count.
+// defect: class=wrong-diagnostic locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
+#[test]
+fn default_body_undefined_name_reported_once_with_many_impls_neg() {
+    let out = Cranelisp::new().with_prelude(PreludeVariant::None)
+        .user("(deftrait T (value [self] (nosuch self)))\n(impl T primitives/Int)\n(impl T primitives/Bool)\n(impl T primitives/String (defn value [x] 7))\n(defn main [] (primitives/pure 0))\n")
+        .run("user.cl").output().assert_exit(1);
+    s127_assert_default_name_error(&out, "nosuch", "user.cl:1:28", 1);
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, all legitimate default-body name scopes remain accepted.
+#[test]
+fn default_body_defined_names_are_not_reported() {
+    for (label, declaration, expression, expected) in [
+        (
+            "self",
+            "(deftrait T (value [self] (let [x self] x)))",
+            "(value 42)",
+            42,
+        ),
+        (
+            "parameter",
+            "(deftrait T (value [self n] (let [x n] x)))",
+            "(value 1 42)",
+            42,
+        ),
+        (
+            "let",
+            "(deftrait T (value [self] (let [n 42] n)))",
+            "(value 1)",
+            42,
+        ),
+        (
+            "sibling-before",
+            "(deftrait T (other [self] 42) (value [self] :primitives/Int (other self)))",
+            "(value 1)",
+            42,
+        ),
+        (
+            "sibling-after",
+            "(deftrait T (value [self] :primitives/Int (other self)) (other [self] 42))",
+            "(value 1)",
+            42,
+        ),
+        (
+            "import",
+            "(import [helpers [pick]])\n(deftrait T (value [self] (pick self)))",
+            "(value 1)",
+            42,
+        ),
+        (
+            "qualified",
+            "(import [helpers [pick]])\n(deftrait T (value [self] (helpers/pick self)))",
+            "(value 1)",
+            42,
+        ),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let cr = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .file("helpers.cl", "(defn pick [x] 42)\n");
+            let forms = format!("{declaration}\n(impl T primitives/Int)\n");
+            let out = match mode {
+                "repl" => cr.stdin(&format!("{forms}{expression}\n/quit\n")).output(),
+                "run" => cr
+                    .user(&format!(
+                        "{forms}(defn main [] (primitives/pure {expression}))\n"
+                    ))
+                    .run("user.cl")
+                    .output(),
+                "link" => cr
+                    .user(&format!(
+                        "{forms}(defn main [] (primitives/pure {expression}))\n"
+                    ))
+                    .link_then_run("user.cl")
+                    .output(),
+                _ => unreachable!(),
+            };
+            let text = format!("{}{}", out.stdout, out.stderr);
+            assert!(!text.contains("error:"), "{label}/{mode}: {text}");
+            assert_eq!(
+                out.status.code(),
+                Some(if mode == "repl" { 0 } else { expected }),
+                "{label}/{mode}: {text}"
+            );
+            if mode == "repl" {
+                out.assert_stdout_contains(":primitives/Int 42");
+            }
+        }
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5 — defined names are checked at declaration, constraints only per inheriting impl.
+#[test]
+fn default_body_with_a_per_impl_constraint_is_accepted_at_declaration() {
+    for implementation in ["", "(impl Loud primitives/Int (defn shout [x] 42))"] {
+        let forms = format!(
+            "(import [primitives [Int]])\n(deftrait Show (show [self] Int))\n(deftrait Loud (shout [self] (show self)))\n{implementation}\n"
+        );
+        run_through_all_modes(
+            &format!("{forms}(defn main [] (primitives/pure 0))\n"),
+            PreludeVariant::None,
+        )
+        .assert_all_equal(0);
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5 — undefined names are reported one at a time, consistently across modes.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
+#[test]
+fn default_body_two_undefined_names_reported_one_at_a_time_neg() {
+    let declaration = "(deftrait T (value [self] (let [x (missing-a self)] (missing-b x))))";
+    let mut first_name = None;
+    for supplied in [0, 1] {
+        let forms = if supplied == 0 {
+            declaration.to_string()
+        } else {
+            format!("{declaration}\n(defn {} [x] x)", first_name.unwrap())
+        };
+        for (mode, out) in s127_default_outputs(&[], &forms, "10") {
+            let text = format!("{}{}", out.stdout, out.stderr);
+            let name = ["missing-a", "missing-b"]
+                .into_iter()
+                .find(|name| {
+                    text.lines().any(|line| {
+                        line.contains("undefined name") && line.contains(&format!("`{name}`"))
+                    })
+                })
+                .unwrap_or_else(|| panic!("{mode}: no missing name: {text}"));
+            if supplied == 0 {
+                if let Some(first) = first_name {
+                    assert_eq!(name, first, "modes must agree: {text}");
+                }
+                first_name = Some(name);
+            } else {
+                assert_ne!(
+                    Some(name),
+                    first_name,
+                    "the other name must be reported: {text}"
+                );
+            }
+            s127_default_refusal(&mode, &out, &forms, name);
+        }
+    }
+    s127_default_accepts(
+        &[],
+        &format!(
+            "{declaration}\n(defn missing-a [x] x)\n(defn missing-b [x] x)\n(impl T primitives/Int)"
+        ),
+        "(value 42)",
+        42,
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — a refused trait declaration does not declare the trait; subsequent turns remain usable.
+#[test]
+fn impl_after_a_refused_deftrait_turn_reports_the_trait_unknown_repl() {
+    let declaration = "(deftrait T (f [self] Int))";
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{declaration}\n(impl T primitives/Bool (defn f [x] 7))\n10\n/quit\n"
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 10");
+    let text = format!("{}{}", out.stdout, out.stderr);
+    let errors: Vec<_> = text
+        .lines()
+        .filter(|line| line.to_lowercase().contains("error:"))
+        .collect();
+    assert_eq!(errors.len(), 2, "{text}");
+    let start = declaration.find("Int").unwrap();
+    assert!(
+        errors[0].contains("undefined name `Int`")
+            && errors[0].contains(&format!("at {start}..{}:", start + 3)),
+        "{text}"
+    );
+    assert!(errors[1].contains("unknown trait: T"), "{text}");
+}
+
+fn s127_default_repl_forms(forms: &str) -> (String, String) {
+    let mut imports = String::new();
+    let mut definitions = Vec::new();
+    for line in forms.lines() {
+        if line.starts_with("(import ") {
+            imports.push_str(line);
+            imports.push('\n');
+        } else {
+            definitions.push(line);
+        }
+    }
+    (imports, format!("(begin {})", definitions.join("\n")))
+}
+
+fn s127_default_outputs(
+    files: &[(&str, &str)],
+    forms: &str,
+    expression: &str,
+) -> Vec<(String, helpers::e2e::CrOutput)> {
+    ["run", "link", "repl"]
+        .into_iter()
+        .map(|mode| {
+            let mut cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+            for (path, content) in files {
+                cr = cr.file(path, content);
+            }
+            let out = if mode == "repl" {
+                let (imports, turn) = s127_default_repl_forms(forms);
+                cr.stdin(&format!("{imports}{turn}\n{expression}\n/quit\n"))
+                    .output()
+            } else {
+                let cr = cr.user(&format!(
+                    "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+                ));
+                if mode == "run" {
+                    cr.run("user.cl")
+                } else {
+                    cr.link_then_run("user.cl")
+                }
+                .output()
+            };
+            eprintln!(
+                "{mode}: status={:?}\n{}{}",
+                out.status.code(),
+                out.stdout,
+                out.stderr
+            );
+            (mode.to_string(), out)
+        })
+        .collect()
+}
+
+fn s127_default_accepts(files: &[(&str, &str)], forms: &str, expression: &str, expected: i32) {
+    let mut failures = Vec::new();
+    for (mode, out) in s127_default_outputs(files, forms, expression) {
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.status.code() != Some(if mode == "repl" { 0 } else { expected })
+            || text.to_lowercase().contains("error:")
+            || (mode == "repl"
+                && !out
+                    .stdout
+                    .contains(&format!(":primitives/Int {expected}\n")))
+        {
+            failures.push(format!(
+                "{mode}: expected {expected}, status={:?}: {text}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn s127_default_refusal(mode: &str, out: &helpers::e2e::CrOutput, forms: &str, name: &str) {
+    let start = forms.find(name).unwrap();
+    let location = if mode == "repl" {
+        let (_, turn) = s127_default_repl_forms(forms);
+        let start = turn.find(name).unwrap();
+        format!("at {start}..{}:", start + name.len())
+    } else {
+        let before = &forms[..start];
+        format!(
+            "user.cl:{}:{}",
+            before.bytes().filter(|b| *b == b'\n').count() + 1,
+            before.rsplit('\n').next().unwrap().len() + 1
+        )
+    };
+    assert_eq!(
+        out.status.code(),
+        Some(if mode == "repl" { 0 } else { 1 }),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    if matches!(name, "helpers/pikc" | "shapes/Missing") {
+        let (module, member) = name.split_once('/').unwrap();
+        let text = format!("{}{}", out.stdout, out.stderr);
+        let errors: Vec<_> = text
+            .lines()
+            .filter(|line| line.to_lowercase().contains("error:"))
+            .collect();
+        assert!(
+            errors.len() == 1
+                && errors[0].contains(module)
+                && errors[0].contains(member)
+                && errors[0].contains(&location),
+            "{text}"
+        );
+    } else {
+        s127_assert_default_name_error(out, name, &location, 1);
+    }
+    if mode == "repl" {
+        assert!(
+            out.stdout.contains(":primitives/Int 10"),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+}
+
+const S127_PICK_FAMILY: &str = "(defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] 73))\n";
+
+fn s127_imported_default(import: &str, call: &str, overloaded: bool) {
+    let helper = if overloaded {
+        S127_PICK_FAMILY
+    } else {
+        "(defn pick [x] 41)\n"
+    };
+    let annotation = if overloaded { ":primitives/Int " } else { "" };
+    let forms = format!(
+        "{import}\n(deftrait T (value [self] {annotation}({call} self)))\n(impl T primitives/Int)"
+    );
+    s127_default_accepts(&[("helpers.cl", helper)], &forms, "(value 1)", 41);
+}
+
+// spec: spec/07-traits.md §7.1.5 — an imported overload family is defined, and the Int clause dispatches.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn default_body_calls_an_imported_overloaded_function_qualified_accepted() {
+    s127_imported_default("(import [helpers []])", "helpers/pick", true);
+}
+
+// spec: spec/07-traits.md §7.1.5 — a bare imported overload family is defined.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn default_body_calls_an_imported_overloaded_function_bare_accepted() {
+    s127_imported_default("(import [helpers [pick]])", "pick", true);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.3.4 — alias-qualified imported overload dispatch.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn default_body_calls_an_imported_overloaded_function_through_an_alias_accepted() {
+    s127_imported_default("(import [(helpers h) []])", "h/pick", true);
+}
+
+fn s127_later_module_default(overloaded: bool) {
+    let helper = if overloaded {
+        S127_PICK_FAMILY
+    } else {
+        "(defn pick [x] 41)\n"
+    };
+    s127_default_accepts(
+        &[
+            (
+                "th.cl",
+                if overloaded {
+                    "(deftrait T (value [self] :primitives/Int (helpers/pick self)))\n"
+                } else {
+                    "(deftrait T (value [self] (helpers/pick self)))\n"
+                },
+            ),
+            ("helpers.cl", helper),
+        ],
+        "(import [th [T value]])\n(impl T primitives/Int)",
+        "(value 1)",
+        41,
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — a default reaches an overload in a sibling not checked before its declaration.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn default_body_calls_an_overloaded_function_of_a_later_loaded_module_accepted() {
+    s127_later_module_default(true);
+}
+
+// spec: spec/07-traits.md §7.1.5 — a local overload family registers across the whole file or begin.
+#[test]
+fn default_body_calls_a_same_module_overloaded_function_accepted() {
+    let declaration = "(deftrait T (value [self] :primitives/Int (pick self)))";
+    for forms in [
+        format!("{S127_PICK_FAMILY}{declaration}\n(impl T primitives/Int)"),
+        format!("{declaration}\n{S127_PICK_FAMILY}(impl T primitives/Int)"),
+    ] {
+        s127_default_accepts(&[], &forms, "(value 1)", 41);
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/08-modules.md §8.3.4 — single-function alias control.
+#[test]
+fn default_body_calls_a_function_through_an_alias_accepted() {
+    s127_imported_default("(import [(helpers h) []])", "h/pick", false);
+}
+
+// spec: spec/07-traits.md §7.1.5 — single-function later-module control.
+#[test]
+fn default_body_calls_a_function_of_a_later_loaded_module_accepted() {
+    s127_later_module_default(false);
+}
+
+// spec: spec/07-traits.md §7.1.5 — an existing overload does not define a misspelled sibling.
+#[test]
+fn default_body_names_a_missing_member_beside_an_imported_family_refused_neg() {
+    let forms = "(import [helpers []])\n(deftrait T (value [self] (helpers/pikc self)))";
+    for (mode, out) in s127_default_outputs(&[("helpers.cl", S127_PICK_FAMILY)], forms, "10") {
+        s127_default_refusal(&mode, &out, forms, "helpers/pikc");
+    }
+}
+
+fn s127_missing_pattern(inheriting: bool, qualified: bool) {
+    let (prefix, name) = if qualified {
+        ("(import [shapes []])\n", "shapes/Missing")
+    } else {
+        ("", "Missing")
+    };
+    let forms = format!(
+        "{prefix}(deftrait T (value [self] (match self [({name} x) x _ 0]))){}",
+        if inheriting {
+            "\n(impl T primitives/Int)"
+        } else {
+            ""
+        }
+    );
+    for (mode, out) in s127_default_outputs(
+        &[(
+            "shapes.cl",
+            "(deftype Shape (Circle [:primitives/Int r]))\n",
+        )],
+        &forms,
+        "10",
+    ) {
+        s127_default_refusal(&mode, &out, &forms, name);
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5 — an undefined pattern constructor is refused without an impl.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/program/order.rs found=S127 owner=/dev
+#[test]
+fn default_body_pattern_names_an_undefined_constructor_refused_neg() {
+    s127_missing_pattern(false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5 — an inheriting impl must not move the error away from its declaration.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/program/order.rs found=S127 owner=/dev
+#[test]
+fn default_body_pattern_undefined_constructor_refused_once_with_an_inheriting_impl_neg() {
+    s127_missing_pattern(true, false);
+}
+
+const S127_SHAPE: &str =
+    "(deftype Shape (Circle [:primitives/Int r]) Empty (Other [:primitives/Int n]))";
+const S127_PATTERN_TRAIT: &str =
+    "(deftrait T (value [self] (match self [(Circle x) x Empty 17 _ 29])))";
+
+// spec: spec/07-traits.md §7.1.5 — payload, nullary and wildcard pattern arms remain usable.
+#[test]
+fn default_body_pattern_names_a_defined_constructor_accepted() {
+    for (expression, expected) in [
+        ("(value (Circle 41))", 41),
+        ("(value Empty)", 17),
+        ("(value (Other 99))", 29),
+    ] {
+        s127_default_accepts(
+            &[],
+            &format!("{S127_SHAPE}\n{S127_PATTERN_TRAIT}\n(impl T Shape)"),
+            expression,
+            expected,
+        );
+    }
+}
+
+// spec: spec/07-traits.md §7.1.5 — later constructor declarations belong to the same file or begin.
+#[test]
+fn default_body_pattern_constructor_defined_later_in_file_accepted() {
+    s127_default_accepts(
+        &[],
+        &format!("{S127_PATTERN_TRAIT}\n{S127_SHAPE}\n(impl T Shape)"),
+        "(value (Circle 41))",
+        41,
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — a later turn cannot define a constructor for a refused default.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/program/order.rs found=S127 owner=/dev
+#[test]
+fn default_body_pattern_constructor_defined_in_a_later_turn_refused_repl_neg() {
+    let declaration = "(deftrait T (value [self] (match self [(Missing x) x _ 0])))";
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{declaration}\n(deftype Shape (Missing [:primitives/Int x]))\n10\n/quit\n"
+        ))
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 10");
+    let start = declaration.find("Missing").unwrap();
+    s127_assert_default_name_error(&out, "Missing", &format!("at {start}..{}:", start + 7), 1);
+}
+
+// spec: spec/07-traits.md §7.1.5 — a qualified missing constructor is still an undefined reference.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/program/order.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn default_body_pattern_names_a_qualified_undefined_constructor_refused_neg() {
+    s127_missing_pattern(false, true);
+}
+
+// spec: spec/07-traits.md §7.1.5 — a qualified pattern may reach a later-loaded sibling module.
+#[test]
+fn default_body_pattern_names_a_qualified_constructor_of_a_later_loaded_module_accepted() {
+    s127_default_accepts(
+        &[
+            (
+                "th.cl",
+                "(deftrait T (value [self] (match self [(shapes/Circle r) r _ 0])))\n",
+            ),
+            (
+                "shapes.cl",
+                "(deftype Shape (Circle [:primitives/Int r]))\n",
+            ),
+        ],
+        "(import [th [T value]])\n(impl T shapes/Shape)",
+        "(value (shapes/Circle 41))",
+        41,
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — a pattern binder is local, not an undefined free function.
+#[test]
+fn default_body_pattern_binder_named_like_an_undefined_function_accepted() {
+    s127_default_accepts(
+        &[],
+        "(deftype Shape (Circle [:primitives/Int r]))\n(deftrait T (value [self] (match self [(Circle x) x])))\n(impl T Shape)",
+        "(value (Circle 41))",
+        41,
+    );
+}
+
+const S127_INFERRED_DEFAULT: &str =
+    "(deftrait T (value [self] (pick self)))\n(impl T primitives/Int)";
+
+// spec: spec/07-traits.md §7.1.5; spec/05-definitions.md §5.1.2 — an explicit impl method infers its overloaded callee's result.
+#[test]
+fn impl_method_result_from_an_overloaded_call_is_typed_repl() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{S127_PICK_FAMILY}(deftrait T (value [self] primitives/Int))\n\
+             (impl T primitives/Int (defn value [x] (pick x)))\n(value 1)\n/quit\n"
+        ))
+        .output();
+    eprintln!(
+        "explicit impl: {:?}\n{}{}",
+        out.status, out.stdout, out.stderr
+    );
+    out.assert_ok()
+        .assert_stderr_empty()
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stdout_contains(":primitives/Int 41\n");
+}
+
+fn s127_inferred_default_repl(family: &str, extra_impl: &str, turns: &str, expected: &[&str]) {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{family}{S127_INFERRED_DEFAULT}\n{extra_impl}\n{turns}\n/quit\n"
+        ))
+        .output();
+    eprintln!(
+        "REPL: status={:?}\n{}{}",
+        out.status.code(),
+        out.stdout,
+        out.stderr
+    );
+    out.assert_ok()
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stderr_empty()
+        .assert_stdout_contains_all(expected);
+}
+
+// spec: spec/07-traits.md §7.1.5 — the inherited template determines an unconstrained turn's result.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/support.rs found=S127 owner=/dev — provisional
+#[test]
+fn default_result_from_an_overloaded_call_is_typed_by_the_impl_repl() {
+    s127_inferred_default_repl(S127_PICK_FAMILY, "", "(value 1)", &[":primitives/Int 41\n"]);
+}
+
+// spec: spec/07-traits.md §7.1.5 — an unused binding still takes its type from the inherited template.
+#[test]
+fn default_result_from_an_overloaded_call_in_an_open_position_run() {
+    let mut failures = Vec::new();
+    for mode in ["run", "link"] {
+        let cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .user(&format!("{S127_PICK_FAMILY}{S127_INFERRED_DEFAULT}\n(defn main [] (let [v (value 1)] (primitives/pure 0)))\n"));
+        let out = if mode == "run" {
+            cr.run("user.cl")
+        } else {
+            cr.link_then_run("user.cl")
+        }
+        .output();
+        let text = format!("{}{}", out.stdout, out.stderr);
+        eprintln!("{mode}: status={:?}\n{text}", out.status.code());
+        if out.status.code() != Some(0) || text.to_lowercase().contains("error:") {
+            failures.push(format!(
+                "{mode}: expected exit 0, got {:?}\n{text}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn s127_function_result_batch(root: &str, body: &str, expected: i32) {
+    let mut failures = Vec::new();
+    for mode in ["run", "link"] {
+        let cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .user(&format!(
+                "{S127_PICK_FAMILY}{root}\n(defn main [] {body})\n"
+            ));
+        let out = if mode == "run" {
+            cr.run("user.cl")
+        } else {
+            cr.link_then_run("user.cl")
+        }
+        .output();
+        let text = format!("{}{}", out.stdout, out.stderr);
+        eprintln!("{mode}: status={:?}\n{text}", out.status.code());
+        if out.status.code() != Some(expected) || text.to_lowercase().contains("error:") {
+            failures.push(format!(
+                "{mode}: expected exit {expected}, got {:?}\n{text}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: spec/05-definitions.md §5.1.2; spec/03-types.md §3.5.2 — clause selection settles the result before a caller uses it.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program found=S127 owner=/dev
+#[test]
+fn function_result_from_an_overloaded_call_is_typed_before_its_use() {
+    s127_function_result_batch(
+        "(defn r [] (pick 1))",
+        "(let [v (r)] (primitives/pure 0))",
+        0,
+    );
+}
+
+// spec: spec/05-definitions.md §5.1.2; spec/03-types.md §3.5.2 — an explicit result annotation pins the overloaded call.
+#[test]
+fn function_result_from_an_overloaded_call_is_typed_with_a_result_annotation() {
+    s127_function_result_batch(
+        "(defn r [] :primitives/Int (pick 1))",
+        "(let [v (r)] (primitives/pure 0))",
+        0,
+    );
+}
+
+// spec: spec/05-definitions.md §5.1.2; spec/03-types.md §3.5.2 — the selected clause determines the enclosing IO result.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program found=S127 owner=/dev
+#[test]
+fn function_result_from_an_overloaded_call_is_typed_in_a_fixed_position() {
+    s127_function_result_batch("(defn r [] (pick 1))", "(primitives/pure (r))", 41);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.11.3 — an inherited result-only variable is instantiated independently at two types.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program found=S127 owner=/dev
+#[test]
+fn default_with_a_result_only_variable_is_used_at_two_types() {
+    s127_default_accepts(
+        &[],
+        "(deftype (Opt a) None (Some [:a v]))\n\
+         (deftrait T (nothing [self] None))\n\
+         (impl T primitives/Int)\n\
+         (defn int-use [] (let [v :(Opt primitives/Int) (nothing 1)] (match v [None 17 (Some n) (primitives/add-i64 n 100)])))\n\
+         (defn string-use [] (let [v :(Opt primitives/String) (nothing 1)] (match v [None 29 (Some s) (primitives/str-len s)])))",
+        "(primitives/add-i64 (int-use) (string-use))",
+        46,
+    );
+}
+
+fn s127_generic_impl_result_only_variable(body: &str) {
+    s127_default_accepts(
+        &[],
+        &format!(
+            "(deftype (Opt a) None (Some [:a v]))\n\
+             {S127_PICK_FAMILY}\
+             (deftrait T (values [self] {body}))\n\
+             (impl T (Opt a))\n\
+             (defn int-use [] (let [v :(primitives/Vec primitives/Int) (values (Some 1))] (primitives/vec-len (primitives/vec-push v 41))))"
+        ),
+        "(int-use)",
+        1,
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.11.3 — unrelated pending family selection must not prevent result-only instantiation for a generic impl.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program found=S127 owner=/dev
+#[test]
+fn generic_impl_default_with_pending_family_call_is_instantiated_for_its_caller() {
+    s127_generic_impl_result_only_variable("(let [unused (pick 1)] [])");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.11.3 — a generic impl's result-only variable is instantiated when no family selection is pending.
+#[test]
+fn generic_impl_default_with_nothing_pending_is_instantiated_for_its_caller() {
+    s127_generic_impl_result_only_variable("[]");
+}
+
+// spec: spec/07-traits.md §7.1.5 — an unused REPL let binding takes its type from the inherited template; S127 evidence delta §19.48.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/support.rs found=S127 owner=/dev — provisional; QA §19.48
+#[test]
+fn default_result_from_an_overloaded_call_inside_a_let_repl() {
+    s127_inferred_default_repl(
+        S127_PICK_FAMILY,
+        "",
+        "(let [v (value 1)] 0)",
+        &[":primitives/Int 0\n"],
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — a fixed result position accepts the inherited template.
+#[test]
+fn default_result_from_an_overloaded_call_in_a_fixed_position_repl() {
+    s127_inferred_default_repl(
+        S127_PICK_FAMILY,
+        "",
+        "(primitives/add-i64 0 (value 1))",
+        &[":primitives/Int 41\n"],
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — each impl instantiates the unannotated template with its own receiver.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/support.rs found=S127 owner=/dev — provisional
+#[test]
+fn default_result_from_an_overloaded_call_differs_by_impl_repl() {
+    s127_inferred_default_repl(
+        S127_PICK_FAMILY,
+        "(impl T primitives/Bool)",
+        "(value 1)\n(value true)",
+        &[":primitives/Int 41\n", ":primitives/Int 73\n"],
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — single-clause control for unconstrained result inference.
+#[test]
+fn default_result_from_a_single_function_is_typed_by_the_impl_repl() {
+    s127_inferred_default_repl(
+        "(defn pick [x] 41)\n",
+        "",
+        "(value 1)",
+        &[":primitives/Int 41\n"],
+    );
+}
+
+fn s127_deferred_default(generic: bool, independent: bool, later: bool, annotated: bool) {
+    let receiver = if generic { "(Opt a)" } else { "primitives/Int" };
+    let argument = if generic { "(Some 1)" } else { "1" };
+    let body = if independent {
+        "(let [unused (pick 1)] [])"
+    } else if annotated {
+        ":primitives/Int (pick 1)"
+    } else {
+        "(pick 1)"
+    };
+    let producer = format!(
+        "(deftype (Opt a) None (Some [:a v]))\n{S127_PICK_FAMILY}\
+         (deftrait T (value [self] {body}))\n(impl T {receiver})"
+    );
+    let expression = if independent {
+        format!(
+            "(let [v :(primitives/Vec primitives/Int) (value {argument})] (primitives/vec-len v))"
+        )
+    } else {
+        format!("(value {argument})")
+    };
+    let expected = if independent { 0 } else { 41 };
+    let mut failures = Vec::new();
+    for mode in ["run", "link", "repl"] {
+        let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+        let out = if mode == "repl" {
+            let turns = if later {
+                format!("(begin {producer})\n{expression}")
+            } else {
+                format!("(begin {producer}\n{expression})")
+            };
+            cr.stdin(&format!("{turns}\n/quit\n")).output()
+        } else {
+            let cr = if later {
+                cr.file("producer.cl", &producer).user(&format!(
+                    "(import [producer [value Some]])\n(defn main [] (primitives/pure {expression}))"
+                ))
+            } else {
+                cr.user(&format!(
+                    "{producer}\n(defn main [] (primitives/pure {expression}))"
+                ))
+            };
+            if mode == "run" {
+                cr.run("user.cl")
+            } else {
+                cr.link_then_run("user.cl")
+            }
+            .output()
+        };
+        let text = format!("{}{}", out.stdout, out.stderr);
+        eprintln!(
+            "{mode}: expected={expected}, status={:?}\n{text}",
+            out.status.code()
+        );
+        if out.status.code() != Some(if mode == "repl" { 0 } else { expected })
+            || text.to_lowercase().contains("error:")
+            || (mode == "repl"
+                && !out
+                    .stdout
+                    .contains(&format!(":primitives/Int {expected}\n")))
+        {
+            failures.push(format!(
+                "{mode}: expected {expected}, status={:?}\n{text}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+#[test]
+fn deferred_default_concrete_decided_same_cluster() {
+    s127_deferred_default(false, false, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+#[test]
+fn deferred_default_concrete_decided_later_cluster() {
+    s127_deferred_default(false, false, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+#[test]
+fn deferred_default_concrete_independent_same_cluster() {
+    s127_deferred_default(false, true, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+#[test]
+fn deferred_default_concrete_independent_later_cluster() {
+    s127_deferred_default(false, true, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S127 owner=/dev
+#[test]
+fn deferred_default_generic_decided_same_cluster() {
+    s127_deferred_default(true, false, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — S127 §19.57: the consumer is defined in the same REPL cluster as the generic impl.
+#[test]
+fn deferred_default_generic_decided_consumer_defined_in_the_begin_repl() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "(begin (deftype (Opt a) None (Some [:a v]))\n\
+             {S127_PICK_FAMILY}\
+             (deftrait T (value [self] (pick 1)))\n\
+             (impl T (Opt a))\n\
+             (defn use [] (value (Some 1))))\n\
+             (use)\n/quit\n"
+        ))
+        .output();
+    eprintln!(
+        "repl: status={:?}\n{}{}",
+        out.status.code(),
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        !out.stderr.to_lowercase().contains("error:"),
+        "{}",
+        out.stderr
+    );
+    out.assert_ok()
+        .assert_stdout_contains(":primitives/Int 41\n")
+        .assert_stdout_does_not_contain("error:");
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S127 owner=/dev
+#[test]
+fn deferred_default_generic_decided_later_cluster() {
+    s127_deferred_default(true, false, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+#[test]
+fn deferred_default_generic_independent_same_cluster() {
+    s127_deferred_default(true, true, false, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — the pending default is instantiated and evaluated by its consumer.
+#[test]
+fn deferred_default_generic_independent_later_cluster() {
+    s127_deferred_default(true, true, true, false);
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — an annotated default result pins the selected family clause.
+#[test]
+fn deferred_default_generic_decided_later_cluster_annotated_result_control() {
+    s127_deferred_default(true, false, true, true);
+}
+
+// spec: spec/03-types.md §3.5.2, §3.11.3 — explicit impl methods generalise before independent consumers.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program found=S127 owner=/dev
+#[test]
+fn impl_method_with_a_result_only_variable_is_used_at_two_types() {
+    s127_default_accepts(
+        &[],
+        "(deftype (Opt a) None (Some [:a v]))\n\
+         (deftrait T (nothing [self] (Opt a)))\n\
+         (impl T primitives/Int (defn nothing [self] None))\n\
+         (defn int-use [] (let [v :(Opt primitives/Int) (nothing 1)] (match v [None 17 (Some n) (primitives/add-i64 n 100)])))\n\
+         (defn string-use [] (let [v :(Opt primitives/String) (nothing 1)] (match v [None 29 (Some s) (primitives/str-len s)])))",
+        "(primitives/add-i64 (int-use) (string-use))",
+        46,
+    );
+}
+
+// spec: spec/03-types.md §3.5.2, §3.11.3 — later consumers independently instantiate a method's result-only variable.
+#[test]
+fn method_with_a_result_only_variable_is_used_at_two_types_in_later_turns_repl() {
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin("(begin (deftype (Opt a) None (Some [:a v])) (deftrait T (nothing [self] None)) (impl T primitives/Int))\n\
+                (defn int-use [] (let [v :(Opt primitives/Int) (nothing 1)] (match v [None 17 (Some n) (primitives/add-i64 n 100)])))\n\
+                (defn string-use [] (let [v :(Opt primitives/String) (nothing 1)] (match v [None 29 (Some s) (primitives/str-len s)])))\n\
+                (primitives/add-i64 (int-use) (string-use))\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stderr_empty()
+        .assert_stdout_does_not_contain("Error:")
+        .assert_stdout_contains(":primitives/Int 46\n");
+}
+
+fn generic_impl_type_dependent_family_refusal(written: bool) {
+    let method = "(defn value [self] (match self [None 0 (Some x) (pick x)]))";
+    let declaration = if written {
+        "(deftrait T (value [self] primitives/Int))"
+    } else {
+        "(deftrait T (value [self] (match self [None 0 (Some x) (pick x)])))"
+    };
+    let implementation = if written {
+        format!("(impl T (Opt a) {method})")
+    } else {
+        "(impl T (Opt a))".to_string()
+    };
+    let forms = format!(
+        "(deftype (Opt a) None (Some [:a v]))\n{S127_PICK_FAMILY}{declaration}\n{implementation}"
+    );
+    let mut failures = Vec::new();
+    for mode in ["run", "link", "repl"] {
+        let cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .file("subject.cl", &forms);
+        let out = if mode == "repl" {
+            cr.stdin("(import [subject [*]])\n17\n/quit\n")
+        } else {
+            let cr = cr.user("(import [subject [*]])\n(defn main [] (primitives/pure 0))\n");
+            if mode == "run" {
+                cr.run("user.cl")
+            } else {
+                cr.link("user.cl")
+            }
+        }
+        .output();
+        let text = format!("{}{}", out.stdout, out.stderr);
+        eprintln!("{mode}/written={written}: {text}");
+        let errors: Vec<_> = text
+            .lines()
+            .filter(|line| line.to_lowercase().contains("error:"))
+            .collect();
+        let location = if mode == "repl" {
+            let start = forms.find("(pick x)").unwrap();
+            format!("subject.cl: at {start}..{}:", start + "(pick x)".len())
+        } else if written {
+            "subject.cl:4:65:".to_string()
+        } else {
+            "subject.cl:3:56:".to_string()
+        };
+        let required = [
+            "pick",
+            "ambiguous",
+            "impl of trait `T`",
+            "method `value`",
+            "Opt",
+            &location,
+        ];
+        let missing: Vec<_> = required
+            .into_iter()
+            .filter(|word| !errors.first().is_some_and(|error| error.contains(word)))
+            .collect();
+        if errors.len() != 1
+            || !missing.is_empty()
+            || out.status.code() != Some(if mode == "repl" { 0 } else { 1 })
+            || (mode == "repl" && !out.stdout.contains(":primitives/Int 17"))
+        {
+            failures.push(format!("{mode}: missing={missing:?}: {text}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: spec/07-traits.md §7.1.5; spec/03-types.md §3.5.2 — an inherited generic body cannot defer type-dependent clause selection to a concrete instance.
+#[test]
+fn generic_impl_default_with_a_type_dependent_family_call_refused_neg() {
+    generic_impl_type_dependent_family_refusal(false);
+}
+
+// spec: spec/07-traits.md §7.3.3; spec/03-types.md §3.5.2 — a written generic method refuses the same unresolved family call at the impl.
+#[test]
+fn generic_impl_written_method_with_a_type_dependent_family_call_refused_neg() {
+    generic_impl_type_dependent_family_refusal(true);
 }

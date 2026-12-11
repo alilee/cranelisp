@@ -2365,6 +2365,54 @@ fn agent_yes_with_no_agent_is_accepted_no_op() {
 const SET_PREAMBLE_USER: &str = "tool: set-preamble user Solver core: constraint propagation over a grid.\n\
      done: recorded the module preamble for you\n";
 
+// spec: repl/spec/00-cli-invocation.md §0.1; repl/spec/15-session-persistence.md §15.4 — S127 §19.57, design/int/int.md §7.7: a skipped regeneration must not strand shutdown.
+// The lock refuses agent edits before the bracket; an inline module lets the
+// edit reach it, then makes regeneration decline without failing a module.
+#[cfg(feature = "agent")]
+#[test]
+fn quit_after_an_edit_that_skips_regeneration_exits() {
+    let source = "(defn seed [] 1)\n(mod nested (defn child [] 2))\n";
+    let cl = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user(source)
+        .file(
+            "agent_script.txt",
+            "tool: set-doc seed Edited live without regeneration.\ndone: edit-complete-marker\n",
+        )
+        .cli_flag("--agent")
+        .cli_flag("--yes")
+        .timeout(std::time::Duration::from_secs(10));
+    let script = cl.tmpdir_path().join("agent_script.txt");
+    let out = cl
+        .env("CRANELISP_AGENT_PROVIDER", "stub")
+        .env("CRANELISP_AGENT_STUB_SCRIPT", script.to_str().unwrap())
+        .stdin("/ask document seed\n/doc seed\n/quit\n")
+        .output();
+    eprintln!(
+        "repl: status={:?}\n{}{}",
+        out.status.code(),
+        out.stdout,
+        out.stderr
+    );
+    let out = out
+        .assert_ok()
+        .assert_stdout_contains("recorded seed's docstring");
+    let after_edit = out
+        .stdout
+        .split_once("edit-complete-marker")
+        .expect("the stub completed its edit")
+        .1;
+    assert!(
+        after_edit.contains("Edited live without regeneration."),
+        "/doc must read the live edit after the agent completed: {after_edit}"
+    );
+    assert_eq!(
+        out.read_tmp("user.cl"),
+        source,
+        "the inline-module guard must leave the source unchanged"
+    );
+}
+
 /// The stripped preamble prose the script records (no `;;`), and its canonical
 /// regenerated leading-comment-block form (`;; ` + prose, §8.16.2/§8.16.5).
 #[cfg(feature = "agent")]

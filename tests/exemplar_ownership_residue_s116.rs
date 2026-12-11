@@ -94,23 +94,7 @@ fn warm_residue_of(dir: &Path, entry: &str) -> (i64, String) {
 // residual is intake for `qa`, never a new threshold.
 // spec: spec/12-runtime.md §12.3.1 — unreachable heap ownership is released;
 // application-scale quantitative acceptance for the transitive-discharge class.
-// defect: class=rc-miscount locus=crates/cranelisp-backend/src/compiler/rc_emission.rs::protect_return_value found=S115 owner=/dev
-//   — the filing cited `fn_compiler.rs`, where this method was never defined;
-//   the token corrects that citation and does not move the seam.
-//   — FIXME 0917: an unbalanced `NULLARY_TAG_THRESHOLD`-guarded protect inc at
-//   the match-result return seam. A nullary `ConstrADT` arm classified non-Fresh
-//   in the result-provenance join, so ONE `None` arm — never taken at runtime —
-//   made the whole match result protect-eligible, and nothing balanced the inc:
-//   the returned tree stranded at rc=1 per iteration. That is the `eliminate`
-//   shape the backtracking solver runs per cell per pass, and it accounted for
-//   100% of the 12,431 (`tests/plan/s118-test-plan.md` §11.8.1; repro pair
-//   `tests/nullary_arm_beside_boxed_arm_0917.rs`).
-//   Two superseded attributions, kept so neither is re-tried: the 0810/0840 pair
-//   this cell was born under (S118 fixes for both left the residue in place),
-//   and the §11.3 lead pointing at 0903's two censused families via
-//   `grid/Grid.cells` — falsified by direct experiment (the exemplar never
-//   calls that accessor) and by the 0917 reduction. This cell is NOT 0903's
-//   acceptance witness; it passed once 0917's fix landed in S120 (`cbb3be9e`).
+// defect: class=rc-miscount locus=crates/cranelisp-platform/src/lib.rs::CLHeap::dec_rc found=S124 owner=/dev fixed=S127
 #[test]
 fn sudoku_warm_serial_solve_retains_nothing() {
     let td = exemplar_scratch();

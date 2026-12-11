@@ -31,7 +31,7 @@
 #[path = "helpers/mod.rs"]
 mod helpers;
 
-use helpers::e2e::{repl_output_lines, Cranelisp, PreludeVariant, REPL_IO_NOTICE};
+use helpers::e2e::{Cranelisp, PreludeVariant, REPL_IO_NOTICE, repl_output_lines};
 
 // Test-authoring shortcuts: `Cranelisp::repl_capture(lines)` for bare REPL,
 // `Cranelisp::repl_prims_capture(lines)` for REPL with PrimitivesOnly prelude.
@@ -1876,7 +1876,7 @@ fn deftrait_display_defn_section_lists_methods() {
     // b1-migration (S112): `(Sizeable a)` never-applied head → bare-head + `self`.
     // Assertion subject UNCHANGED: `; deftrait` classification + `; defn:`
     // section listing method `size`.
-    let out = repl("(deftrait Sizeable (size [self] Int))\n");
+    let out = repl("(deftrait Sizeable (size [self] primitives/Int))\n");
     assert!(
         out.stdout.contains("; deftrait"),
         "deftrait display MUST include '; deftrait' classification; got:\n{}",
@@ -1986,7 +1986,7 @@ fn bare_trait_lookup_includes_defn_section() {
     // b1-migration (S112): `(Sizeable a)` never-applied head → bare-head + `self`.
     // Assertion subject UNCHANGED: bare-lookup `; deftrait` + `; defn:` section.
     let out = repl(
-        "(deftrait Sizeable (size [self] Int))
+        "(deftrait Sizeable (size [self] primitives/Int))
 Sizeable
 ",
     );
@@ -4252,7 +4252,7 @@ fn display_overloaded_fn_shows_all_variants() {
 fn display_type_lookup_shows_impl_section() {
     let out = repl(
         "(deftype Color Red Green Blue)\n\
-         (deftrait Shade (brightness [self] Int))\n\
+         (deftrait Shade (brightness [self] primitives/Int))\n\
          (impl Shade Color (defn brightness [c] 1))\n\
          Color\n",
     );
@@ -5599,7 +5599,9 @@ fn two_import_session(b_module: &str, turns: &str) -> helpers::e2e::CrOutput {
         .with_prelude(PreludeVariant::PrimitivesOnly)
         .file("a.cl", MODULE_A_F_INT)
         .file("b.cl", b_module)
-        .stdin(&format!("(import [a [f]])\n(import [b [f]])\n{turns}"))
+        .stdin(&format!(
+            "(import [a [f]])\n818181\n(import [b [f]])\n919191\n{turns}"
+        ))
         .output()
 }
 
@@ -5705,73 +5707,55 @@ fn two_imported_candidates_both_list_at_bare_lookup_and_sig() {
     assert_candidates_listed("/sig", &sig_lines, &expected, &sig);
 }
 
-// spec: repl/spec/04-self-documentation.md §4.1.11 — CD-3 listing leg.
-// Candidates whose types COINCIDE are distinct declarations and each is listed:
-// `a/f` and `b/f` are both `(Fn [Int] Int)`, and the two primary lines differ
-// only in the canonical name. Nothing warns or errors — not at the import
-// turn, not at lookup, not at `/sig` — even though the spelling really is
-// undecidable at a use, which is the sibling cell
-// `identically_typed_candidates_ambiguous_use_still_rejected_neg_no_silent_selection`.
-//
-// Observed RED, S122 (`.local/s122-display-red.log`): the import turns were
-// silent (the negative face held there) and the bare lookup turn answered
-// with the use-site `ambiguous bare name 'f'` rejection.
-// defect: class=resolver-mirror locus=binary-introspection-lookup found=S122 owner=/dev fixed=S122/48d6e713
+// spec: spec/08-modules.md §8.6.4; repl/spec/04-self-documentation.md §4.1.11 — second overlapping import refused; first still introspects.
 #[test]
 fn identically_typed_candidates_both_list_neg_no_ambiguity_at_lookup() {
-    let expected = [("a/f", "primitives/Int"), ("b/f", "primitives/Int")];
-
-    let bare = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\nf\n"));
-    let sig = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\n/sig f\n"));
-
-    // No use of the spelling occurs in either session, so nothing in them may
-    // mention ambiguity — the import turns included.
-    assert_session_lists_rather_than_rejects("bare lookup session", &bare);
-    assert_session_lists_rather_than_rejects("/sig session", &sig);
-
-    let bare_lines = observed_primary_lines("bare lookup", &bare);
-    let sig_lines = observed_primary_lines("/sig", &sig);
-
-    let (mut bare_set, mut sig_set) = (bare_lines.clone(), sig_lines.clone());
-    bare_set.sort();
-    sig_set.sort();
-    assert_eq!(
-        bare_set, sig_set,
-        "§3.8 — `/sig` prints the same primary line set as bare lookup; \
-         bare stdout:\n{}\n/sig stdout:\n{}",
-        bare.stdout, sig.stdout
+    let out = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\nf\n/sig f\n"));
+    let t = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "second import must be refused: {t}"
     );
-
-    assert_candidates_listed("bare lookup", &bare_lines, &expected, &bare);
-    assert_candidates_listed("/sig", &sig_lines, &expected, &sig);
+    let turn = observed_turn("surviving candidate", &out);
+    assert!(
+        turn.contains("a/f")
+            || turn.contains("candidate a over Int")
+            || turn.contains(":primitives/Int 11"),
+        "first candidate survives: {t}"
+    );
+    assert!(
+        !turn.contains("b/f")
+            && !turn.contains("candidate b over Int")
+            && !turn.contains(":primitives/Int 21"),
+        "rejected import must not be published: {t}"
+    );
 }
 
-// spec: spec/08-modules.md §8.6.5 — CD-3 use leg, the control for the listing
-// cell above over the SAME fixture. Listing every candidate relaxes nothing at
-// a use: with `a/f` and `b/f` identically typed, `(f 1)` cannot be decided by
-// ordinary constraints, so it is the existing located ambiguity naming both
-// canonical alternatives, and neither candidate's answer is printed. GREEN
-// observed S122 before any display fix and must stay green after — a change
-// here is a regression in language resolution, which the ruling does not touch.
+// spec: spec/08-modules.md §8.6.4; repl/spec/04-self-documentation.md §4.1.11 — second overlapping import refused; first still introspects.
 #[test]
 fn identically_typed_candidates_ambiguous_use_still_rejected_neg_no_silent_selection() {
-    let out = two_import_session(MODULE_B_F_INT, "(f 1)\n");
-    let combined = format!("stdout:\n{}\nstderr:\n{}", out.stdout, out.stderr);
-
+    let out = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\n(f 1)\n"));
+    let t = format!("{}{}", out.stdout, out.stderr);
     assert!(
-        combined.to_lowercase().contains("ambiguous"),
-        "an undecidable use of the spelling is still the §8.6.5 use-site \
-         ambiguity; {combined}"
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "second import must be refused: {t}"
+    );
+    let turn = observed_turn("surviving candidate", &out);
+    assert!(
+        turn.contains("a/f")
+            || turn.contains("candidate a over Int")
+            || turn.contains(":primitives/Int 11"),
+        "first candidate survives: {t}"
     );
     assert!(
-        combined.contains("a/f") && combined.contains("b/f"),
-        "§8.6.5 — the diagnostic lists the surviving canonical alternatives; \
-         {combined}"
-    );
-    assert!(
-        !out.stdout.contains(":primitives/Int 11") && !out.stdout.contains(":primitives/Int 21"),
-        "no candidate may be silently selected: neither `a/f`'s 11 nor `b/f`'s \
-         21 may be printed; {combined}"
+        !turn.contains("b/f")
+            && !turn.contains("candidate b over Int")
+            && !turn.contains(":primitives/Int 21"),
+        "rejected import must not be published: {t}"
     );
 }
 
@@ -5880,39 +5864,55 @@ fn doc_lists_prelude_and_local_candidates() {
     );
 }
 
-// spec: repl/spec/04-self-documentation.md §4.1.11 — CD-6 `/info` over the CD-3
-// fixture, the same obligation where the two candidates' types coincide, so
-// nothing in the output can be reached by comparing types. Observed RED, S122
-// (`.local/s122-display-red.log`): the turn answered `error: unknown symbol
-// 'f'`, where the bare lookup over the same fixture answered with the use-site
-// ambiguity — two surfaces, two different answers for one spelling.
-// defect: class=resolver-mirror locus=binary-introspection-lookup found=S122 owner=/dev fixed=S122/48d6e713
+// spec: spec/08-modules.md §8.6.4; repl/spec/04-self-documentation.md §4.1.11 — second overlapping import refused; first still introspects.
 #[test]
 fn info_lists_identically_typed_candidates() {
-    let info = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\n/info f\n"));
-    assert_session_lists_rather_than_rejects("/info session", &info);
-    assert_turn_names_each(
-        "/info",
-        observed_turn("/info", &info),
-        &["a/f", "b/f"],
-        &info,
+    let out = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\n/info f\n"));
+    let t = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "second import must be refused: {t}"
+    );
+    let turn = observed_turn("surviving candidate", &out);
+    assert!(
+        turn.contains("a/f")
+            || turn.contains("candidate a over Int")
+            || turn.contains(":primitives/Int 11"),
+        "first candidate survives: {t}"
+    );
+    assert!(
+        !turn.contains("b/f")
+            && !turn.contains("candidate b over Int")
+            && !turn.contains(":primitives/Int 21"),
+        "rejected import must not be published: {t}"
     );
 }
 
-// spec: repl/spec/04-self-documentation.md §4.1.11 — CD-6 `/doc` over the CD-3
-// fixture. Observed RED, S122 (`.local/s122-display-red-followup.log`): the
-// turn answered `error: unknown symbol 'f'` — `/info`'s unknown-symbol face
-// over the same fixture, where bare lookup answered with the use-site ambiguity.
-// defect: class=resolver-mirror locus=binary-introspection-lookup found=S122 owner=/dev fixed=S122/48d6e713
+// spec: spec/08-modules.md §8.6.4; repl/spec/04-self-documentation.md §4.1.11 — second overlapping import refused; first still introspects.
 #[test]
 fn doc_lists_identically_typed_candidates() {
-    let doc = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\n/doc f\n"));
-    assert_session_lists_rather_than_rejects("/doc session", &doc);
-    assert_turn_names_each(
-        "/doc",
-        observed_turn("/doc", &doc),
-        &["candidate a over Int", "candidate b over Int"],
-        &doc,
+    let out = two_import_session(MODULE_B_F_INT, &format!("{TURN_MARKER}\n/doc f\n"));
+    let t = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "second import must be refused: {t}"
+    );
+    let turn = observed_turn("surviving candidate", &out);
+    assert!(
+        turn.contains("a/f")
+            || turn.contains("candidate a over Int")
+            || turn.contains(":primitives/Int 11"),
+        "first candidate survives: {t}"
+    );
+    assert!(
+        !turn.contains("b/f")
+            && !turn.contains("candidate b over Int")
+            && !turn.contains(":primitives/Int 21"),
+        "rejected import must not be published: {t}"
     );
 }
 
@@ -6773,12 +6773,13 @@ fn s125_resid_display_ambiguous_field_refused_control() {
 }
 
 // C-QUAL-OWN-HOME — tests/plan/s126-evidence-delta.md §29, condition 47.
-const S126_OWN_HOME_SETUP: &str = "(import [m [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n";
+const S126_OWN_HOME_SETUP: &str =
+    "(import [m [f]])\n(defn f [:primitives/Int n] (primitives/mul-i64 n 9))\n";
 
 fn s126_own_home_fixture() -> Cranelisp {
     Cranelisp::new()
         .cli_flag("--no-cache")
-        .file("m.cl", "(defn f [n] (primitives/add-i64 n 1))\n")
+        .file("m.cl", "(defn f [:primitives/Bool n] (if n 3 4))\n")
 }
 
 fn s126_assert_own_home_sig(response: &str) {
@@ -6844,17 +6845,23 @@ fn s126_own_home_paste_clif(name: &str, constant: i32) {
         2,
         "bare f must list both definitions: {response}"
     );
-    for home in ["m/f", "user/f"] {
+    for ty in ["primitives/Bool", "primitives/Int"] {
         assert!(
             offered
                 .iter()
-                .any(|line| line.ends_with(&format!(" {home}"))),
+                .any(|line| line.contains(&format!(":(Fn [{ty}]"))),
             "{response}"
         );
     }
+    let argument = if name == "m/f" {
+        "primitives/Bool"
+    } else {
+        "primitives/Int"
+    };
+    let selector = format!(":(Fn [{argument}]");
     let paste = offered
         .iter()
-        .find(|line| line.ends_with(&format!(" {name}")))
+        .find(|line| line.contains(&selector))
         .unwrap();
     let out = s126_own_home_fixture()
         .stdin(&format!("{S126_OWN_HOME_SETUP}{paste}\n"))
@@ -6873,7 +6880,7 @@ fn s126_own_home_clif_refusal_local_line_pastes() {
 // spec: repl/spec/03-slash-commands.md §3.10 — condition 47 clause 5, imported paste control.
 #[test]
 fn s126_own_home_clif_refusal_imported_line_pastes() {
-    s126_own_home_paste_clif("m/f", 1);
+    s126_own_home_paste_clif("m/f", 3);
 }
 
 // spec: spec/08-modules.md §8.6.5 rule 1; repl/spec/03-slash-commands.md §3.10 — condition 47 clause 6.

@@ -339,6 +339,7 @@ fn w4_mapped_entry(target: &str, mode: &str) -> CrOutput {
     let source = "(import [primitives [*]])\n(defn main [] (primitives/pure 37))\n\
                   (defn test-mapped [] (if true None (Some \"unreachable\")))\n";
     let builder = Cranelisp::new()
+        .file("core.cl", "(mod str)\n")
         .file("core/str.cl", source)
         // A literal-dot resolver reaches a semantic error instead of this module.
         .file(
@@ -418,6 +419,7 @@ fn w4_path_entry_repl_control() {
 
 fn assert_w4_empty_entry(target: &str) {
     let out = Cranelisp::new()
+        .file("core.cl", "(mod str)\n")
         .repl()
         .cli_flag(target)
         .stdin("(defn answer [] 41)\n(answer)\n")
@@ -442,4 +444,26 @@ fn dotted_empty_entry_persists_at_mapped_path() {
 #[test]
 fn w4_path_empty_entry_persists_control() {
     assert_w4_empty_entry("core/str");
+}
+
+// spec: spec/08-modules.md §8.1.1 — a dotted entry requires its parent's source.
+#[test]
+fn dotted_empty_entry_without_parent_refused_neg() {
+    let out = Cranelisp::new()
+        .repl()
+        .cli_flag("core.str")
+        .stdin("(defn answer [] 41)\n(answer)\n")
+        .output();
+    let diagnostic = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        diagnostic.contains("core")
+            && diagnostic.contains("has no source file")
+            && diagnostic.contains("§8.1.1"),
+        "missing declaring parent must be named: {diagnostic}"
+    );
+    assert!(
+        !out.tmp_exists("core/str.cl") && !out.tmp_exists("core.str.cl"),
+        "refused entry must not persist a definition: {diagnostic}"
+    );
+    out.assert_stdout_does_not_contain(":primitives/Int 41");
 }

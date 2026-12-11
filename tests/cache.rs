@@ -853,7 +853,10 @@ fn cache_restores_sibling_written_trait_impls_for_dispatch() {
             "(import [main.lib [Show]])\n"
         };
         project(&[
-            ("main/lib.cl", "(deftrait Show (show [self] Int))\n"),
+            (
+                "main/lib.cl",
+                "(deftrait Show (show [self] primitives/Int))\n",
+            ),
             (
                 "main/impls.cl",
                 &format!(

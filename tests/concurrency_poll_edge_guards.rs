@@ -20,7 +20,7 @@ fn read_pub_api(crate_name: &str) -> String {
 
 // spec: design/arch/platform-interface.md §6.8.0 — public edge and ABI compatibility.
 #[test]
-fn poll_capacity_rides_node_convention_and_abi_is_v11() {
+fn poll_capacity_rides_node_convention_and_abi_is_v12() {
     // (1) No NEW poll-shape public constructor on the default `cranelisp-platform`
     // edge. The S95 blocking `effect_on_resource_with_capacity` is allowed; a
     // `poll`-named capacity constructor on the default edge would be the leak this
@@ -40,9 +40,8 @@ fn poll_capacity_rides_node_convention_and_abi_is_v11() {
         );
     }
 
-    // (2) The current ABI stamp is 11 after the S122 `Effect` thunk-contract
-    // change (repeatable, borrowed `thunk_ptr`). The earlier poll-capacity work
-    // still contributed no ABI change of its own.
+    // (2) HF-1 adds the host free callback at ABI 12. Poll capacity
+    // still contributes no ABI change of its own.
     let lib_rs = std::fs::read_to_string(
         workspace_root()
             .join("crates")
@@ -52,9 +51,9 @@ fn poll_capacity_rides_node_convention_and_abi_is_v11() {
     )
     .expect("read cranelisp-platform/src/lib.rs");
     assert!(
-        lib_rs.contains("pub const ABI_VERSION: u32 = 11;"),
-        "the S122 `Effect` thunk-contract change stamps `ABI_VERSION = 11`. The \
-         `pub const ABI_VERSION: u32 = 11;` line was not found in \
+        lib_rs.contains("pub const ABI_VERSION: u32 = 12;"),
+        "the S127 HF-1 host free callback stamps `ABI_VERSION = 12`. The \
+         `pub const ABI_VERSION: u32 = 12;` line was not found in \
          cranelisp-platform/src/lib.rs."
     );
 
@@ -106,11 +105,8 @@ fn chunk_c_no_new_public_api_edge_or_abi_bump_neg() {
         );
     }
 
-    // (2) The combinator/cancellation work (Chunk C) added no public-api edge
-    // (asserted above). The ABI stamp is now `11` after the S122 `Effect`
-    // thunk-contract change — the combinators remain in-process
-    // node tags + derived `.cl` (they contributed no ABI change; the bump is the
-    // `Effect` `thunk_ptr` contract, not Chunk C).
+    // (2) HF-1 stamps ABI 12 for the host free callback. The combinators
+    // remain in-process node tags and derived `.cl`, with no ABI contribution.
     let lib_rs = std::fs::read_to_string(
         workspace_root()
             .join("crates")
@@ -120,8 +116,8 @@ fn chunk_c_no_new_public_api_edge_or_abi_bump_neg() {
     )
     .expect("read cranelisp-platform/src/lib.rs");
     assert!(
-        lib_rs.contains("pub const ABI_VERSION: u32 = 11;"),
-        "post-S122 the ABI stamp is `11` (the `Effect` thunk contract); the combinators \
+        lib_rs.contains("pub const ABI_VERSION: u32 = 12;"),
+        "post-S127 HF-1 the ABI stamp is `12` (the host free callback); the combinators \
          themselves are in-process node tags + derived `.cl` (no Chunk-C edge)."
     );
 }

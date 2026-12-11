@@ -229,10 +229,11 @@ fn multi_sig_bare_self_call_control_green() {
 fn s126_own_home_fixture() -> Cranelisp {
     Cranelisp::new()
         .cli_flag("--no-cache")
-        .file("m.cl", "(defn f [n] (primitives/add-i64 n 1))\n")
+        .file("m.cl", "(defn f [:primitives/Bool n] (if n 3 4))\n")
 }
 
-const S126_OWN_HOME_SETUP: &str = "(import [m [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n";
+const S126_OWN_HOME_SETUP: &str =
+    "(import [m [f]])\n(defn f [:primitives/Int n] (primitives/mul-i64 n 9))\n";
 
 // spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 clause 1.
 // defect: class=wrong-scope-lookup locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/dev fixed=S126/49dc7bbb
@@ -266,7 +267,7 @@ fn s126_own_home_qualified_run_selects_staged_local() {
 #[test]
 fn s126_own_home_neg_bare_call_stays_ambiguous() {
     let out = s126_own_home_fixture()
-        .stdin(&format!("{S126_OWN_HOME_SETUP}(f 2)\n"))
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(let [g f] 0)\n"))
         .output()
         .assert_ok();
     let diagnostic = format!("{}{}", out.stdout, out.stderr);
@@ -285,10 +286,10 @@ fn s126_own_home_neg_bare_call_stays_ambiguous() {
 fn s126_own_home_other_module_control() {
     Cranelisp::new()
         .cli_flag("--no-cache")
-        .file("k.cl", "(defn f [n] (primitives/add-i64 n 1))\n")
+        .file("k.cl", "(defn f [:primitives/Bool n] (if n 3 4))\n")
         .file(
             "j.cl",
-            "(import [k [f]])\n(defn f [n] (primitives/mul-i64 n 9))\n",
+            "(import [k [f]])\n(defn f [:primitives/Int n] (primitives/mul-i64 n 9))\n",
         )
         .stdin("(j/f 2)\n")
         .output()
@@ -301,7 +302,7 @@ fn s126_own_home_other_module_control() {
 #[test]
 fn s126_own_home_imported_definition_control() {
     s126_own_home_fixture()
-        .stdin(&format!("{S126_OWN_HOME_SETUP}(m/f 2)\n"))
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(m/f true)\n"))
         .output()
         .assert_ok()
         .assert_stdout_contains(":primitives/Int 3")
@@ -567,7 +568,7 @@ fn s126_import_only_neg_qualified_sig_is_undefined() {
 #[test]
 fn s126_import_only_defining_home_control() {
     s126_own_home_fixture()
-        .stdin("(import [m [f]])\n(m/f 2)\n")
+        .stdin("(import [m [f]])\n(m/f true)\n")
         .output()
         .assert_ok()
         .assert_stdout_contains(":primitives/Int 3")
@@ -579,7 +580,7 @@ fn s126_import_only_defining_home_control() {
 #[test]
 fn s126_import_only_bare_name_control() {
     s126_own_home_fixture()
-        .stdin("(import [m [f]])\n(f 2)\n")
+        .stdin("(import [m [f]])\n(f true)\n")
         .output()
         .assert_ok()
         .assert_stdout_contains(":primitives/Int 3")
@@ -592,7 +593,7 @@ fn s126_import_only_bare_name_control() {
 fn s126_import_only_exported_name_control() {
     s126_own_home_fixture()
         .file("exporter.cl", "(export [m [f]])\n")
-        .stdin("(exporter/f 2)\n")
+        .stdin("(exporter/f true)\n")
         .output()
         .assert_ok()
         .assert_stdout_contains(":primitives/Int 3")
@@ -650,7 +651,9 @@ fn s126_assert_definition_export_refused(out: &helpers::e2e::CrOutput) {
     assert!(
         lower.contains("error")
             && lower.contains('f')
-            && (lower.contains("export") || lower.contains("conflict") || lower.contains("already defined")),
+            && (lower.contains("export")
+                || lower.contains("conflict")
+                || lower.contains("already defined")),
         "a private definition of x/f beside an export of m/f must receive a compile-time definition/export diagnostic; status={}; got:\n{diagnostic}",
         out.status
     );
@@ -660,7 +663,7 @@ fn s126_assert_definition_export_refused(out: &helpers::e2e::CrOutput) {
 // defect: class=silent-accept locus=src/imports.rs::install_exports found=S126 owner=/dev
 #[test]
 fn s126_definition_export_private_conflict_run_refused() {
-    let out = s126_definition_export_fixture("(defn- f [] 11)\n")
+    let out = s126_definition_export_fixture("(defn- f [:primitives/Int x] 11)\n")
         .user("(defn main [] (primitives/pure (x/f)))\n")
         .run("user.cl")
         .output();
@@ -672,10 +675,17 @@ fn s126_definition_export_private_conflict_run_refused() {
 // defect: class=silent-accept locus=src/imports.rs::install_exports found=S126 owner=/dev
 #[test]
 fn s126_definition_export_private_conflict_repl_refused() {
-    let out = s126_definition_export_fixture("(defn- f [] 11)\n")
-        .stdin("(x/f)\n")
+    let out = s126_definition_export_fixture("(defn- f [:primitives/Int x] 11)\n")
+        .stdin("818181\n(x/f)\n919191\n")
         .output()
         .assert_ok();
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "{}",
+        out.stdout
+    );
     s126_assert_definition_export_refused(&out);
     out.assert_stdout_does_not_contain(":primitives/Int 23");
 }
@@ -701,4 +711,21 @@ fn s126_definition_export_without_definition_repl_control() {
         .assert_stdout_contains(":primitives/Int 23")
         .assert_stdout_does_not_contain("Error:")
         .assert_stderr_empty();
+}
+
+// spec: spec/08-modules.md §8.6.1, §8.6.5 rule 1 — condition 47 own-home never falls through to imported Bool candidate.
+#[test]
+fn s127_own_home_wrong_argument_refused_neg() {
+    let out = s126_own_home_fixture()
+        .stdin(&format!("{S126_OWN_HOME_SETUP}(user/f true)\n"))
+        .output();
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        text.to_lowercase().contains("error") && text.contains("Int") && text.contains("Bool"),
+        "{text}"
+    );
+    assert!(
+        !out.stdout.contains(":primitives/Int 3"),
+        "imported candidate must not answer: {text}"
+    );
 }

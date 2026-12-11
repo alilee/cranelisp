@@ -50,7 +50,8 @@
 // investigate (a real ordering bug), not to canonicalize.
 //
 // MECHANISM. `CRANELISP_CODEGEN_DUMP='*'` (the framed `; === CLIF module::symbol
-// ===` dump, stderr), cold-cache `--run --no-cache` (each symbol dumps exactly
+// ===` dump, stderr), cold-cache `--no-cache` (`--run`, or REPL for class 04;
+// each symbol dumps exactly
 // ONCE — the JIT pass; the nice-worker `.o` cache-write pass is structurally
 // eliminated, so a DUPLICATE FRAME is a hard error, never deduped), emission-
 // affecting env unset (kept in lockstep with the L-B1 smoke's env_remove pin
@@ -65,7 +66,8 @@ mod helpers;
 use helpers::e2e::Cranelisp;
 
 /// Capture the sorted, byte-verbatim CLIF frame set for a corpus entry via one
-/// cold-cache `--run --no-cache` under `CRANELISP_CODEGEN_DUMP='*'`.
+/// cold-cache `--no-cache` under `CRANELISP_CODEGEN_DUMP='*'` (REPL for class 04,
+/// `--run` for the remaining entries).
 ///
 /// Extraction mirrors `tests/ownership_fences.rs::clif_golden_single_module_smoke`
 /// and `tests/scripts/clif_golden.sh dump()` (review F6: keep the sites in
@@ -79,9 +81,12 @@ fn capture_frames(corpus_rel: &str, expected_exit: i32) -> String {
     )
     .unwrap_or_else(|e| panic!("W0.b corpus fixture {corpus_rel} unreadable: {e}"));
 
-    let out = Cranelisp::new()
-        .run("user.cl")
-        .user(&corpus)
+    let cr = if corpus_rel == "04_expr_disposition3.cl" {
+        Cranelisp::new().repl().stdin(&format!("{corpus}\n/quit\n"))
+    } else {
+        Cranelisp::new().run("user.cl").user(&corpus)
+    };
+    let out = cr
         .cli_flag("--no-cache")
         .env("CRANELISP_CODEGEN_DUMP", "*")
         // Emission-affecting pins (MANIFEST §Capture contract; kept in sync with

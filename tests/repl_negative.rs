@@ -1105,11 +1105,20 @@ fn s124_return_diagnostic_roles(mode: &str, leg: &str) {
     let (program, expected, actual) = match leg {
         "int_annotation" => ("(defn f [] :primitives/Int 3.5)", "Int", "Float"),
         "float_annotation" => ("(defn h [] :primitives/Float 3)", "Float", "Int"),
+        "if_condition" => ("(if 1 2 3)", "Bool", "Int"),
+        "value_annotation" => ("(let [x :primitives/Float 1] x)", "Float", "Int"),
         "argument_control" => ("(defn g [:primitives/Int x] x)\n(g 3.5)", "Int", "Float"),
         _ => unreachable!(),
     };
     let cr = Cranelisp::new();
     let out = if mode == "run" {
+        let program = match leg {
+            "if_condition" | "value_annotation" => format!("(defn probe [] {program})"),
+            "argument_control" => {
+                "(defn g [:primitives/Int x] x)\n(defn probe [] (g 3.5))".to_string()
+            }
+            _ => program.to_string(),
+        };
         cr.file(
             "app.cl",
             &format!("{program}\n(defn main [] (primitives/pure 0))"),
@@ -1173,4 +1182,32 @@ fn s124_1080_argument_control_repl() {
 #[test]
 fn s124_1080_argument_control_run() {
     s124_return_diagnostic_roles("run", "argument_control");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3 — ACT-1080 expected and inferred type roles
+// defect: class=diagnostic-role-swap locus=cranelisp-typecheck return-annotation unification found=S124 owner=/dev
+#[test]
+fn s127_1080_if_condition_repl() {
+    s124_return_diagnostic_roles("repl", "if_condition");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3 — ACT-1080 expected and inferred type roles
+// defect: class=diagnostic-role-swap locus=cranelisp-typecheck return-annotation unification found=S124 owner=/dev
+#[test]
+fn s127_1080_if_condition_run() {
+    s124_return_diagnostic_roles("run", "if_condition");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3 — ACT-1080 expected and inferred type roles
+// defect: class=diagnostic-role-swap locus=cranelisp-typecheck return-annotation unification found=S124 owner=/dev
+#[test]
+fn s127_1080_value_annotation_repl() {
+    s124_return_diagnostic_roles("repl", "value_annotation");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3 — ACT-1080 expected and inferred type roles
+// defect: class=diagnostic-role-swap locus=cranelisp-typecheck return-annotation unification found=S124 owner=/dev
+#[test]
+fn s127_1080_value_annotation_run() {
+    s124_return_diagnostic_roles("run", "value_annotation");
 }

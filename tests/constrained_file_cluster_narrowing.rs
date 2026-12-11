@@ -50,7 +50,7 @@ fn file_cluster_float_run(int_use: bool) {
 }
 
 // spec: spec/03-types.md §3.3.2; spec/05-definitions.md §5.13.1 — T-NARROW, a caller cannot narrow the file's constrained scheme.
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev — provisional: cluster generalisation
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev fixed=S127 — cluster generalisation
 #[test]
 fn s125_t_narrow_file_int_use_preserves_float_repl() {
     file_cluster_float_repl(true);
@@ -63,7 +63,7 @@ fn s125_t_narrow_file_without_int_use_float_repl_control() {
 }
 
 // spec: spec/03-types.md §3.3.2; spec/05-definitions.md §5.13.1 — T-NARROW also applies under --run.
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev — provisional: cluster generalisation
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev fixed=S127 — cluster generalisation
 #[test]
 fn s125_t_narrow_file_int_use_preserves_float_run() {
     file_cluster_float_run(true);
@@ -96,7 +96,7 @@ fn same_caller_two_types(imported: bool) -> Cranelisp {
 // Both calls must remain in main: one instantiation per calling definition
 // would repair the S125 cells while still rejecting this program (§30.4).
 // spec: spec/03-types.md §3.3.2; spec/05-definitions.md §5.13.1 — one file-loaded caller instantiates a constrained function at Int and Float.
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev — provisional: cluster generalisation
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev fixed=S127 — cluster generalisation
 #[test]
 fn s126_t_narrow_same_caller_int_and_float_repl() {
     same_caller_two_types(false)
@@ -117,7 +117,7 @@ fn s126_t_narrow_same_caller_int_and_float_repl_imported_control() {
 }
 
 // spec: spec/03-types.md §3.3.2; spec/05-definitions.md §5.13.1 — one batch caller instantiates a constrained function at Int and Float.
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev — provisional: cluster generalisation
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev fixed=S127 — cluster generalisation
 #[test]
 fn s126_t_narrow_same_caller_int_and_float_run() {
     same_caller_two_types(false)

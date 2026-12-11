@@ -189,12 +189,7 @@ fn explicit_specific_import_over_prelude_distinct_terminal_poisons() {
     assert_shadow_rejected(&out, 105);
 }
 
-// spec: spec/08-modules.md §8.6.5 — the distinct-terminal explicit-over-prelude
-//   overlap MUST poison the bare name (a collision diagnostic), NOT silently
-//   resolve to the explicit import's binding. Negative companion.
-//
-// Was an S102 re-anchor RED (NO ambiguity appeared — silent win, 105); GREEN on
-// HEAD since the reshape poisons distinct-terminal overlaps.
+// spec: spec/08-modules.md §8.6.4 — overlapping imports are refused at registration.
 // defect: class=prelude-scope-miss locus=crates/cranelisp-typecheck/src/checker.rs::reject_def_over_binding found=S102 owner=/dev
 #[test]
 fn explicit_import_over_prelude_neg_emits_ambiguity() {
@@ -209,9 +204,11 @@ fn explicit_import_over_prelude_neg_emits_ambiguity() {
         .output();
     let lower = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
     assert!(
-        lower.contains("ambiguous") || lower.contains("conflict"),
-        "distinct-terminal explicit-over-prelude MUST poison the bare name;\n\
-         stdout:\n{}\nstderr:\n{}",
+        out.status.code() == Some(1)
+            && ["overlap", "gulp", "libc/gulp", "prelude/gulp"]
+                .iter()
+                .all(|part| lower.contains(part)),
+        "overlap refusal must name the spelling and both declarations;\nstdout:\n{}\nstderr:\n{}",
         out.stdout,
         out.stderr
     );
@@ -704,20 +701,7 @@ fn super_import_wrapper_over_specific_prelude_compiles_clean() {
         .assert_exit(8);
 }
 
-// spec: spec/08-modules.md §8.6.5 + §8.3.8 — WHEN the prelude legitimately
-//   provides `bit-and` (here via a glob `(export [primitives [*]])`, which
-//   re-exports every raw primitive INCLUDING `bit-and`), a submodule that ALSO
-//   `(import [super [bit-and]])`s its parent's DISTINCT wrapper has two distinct
-//   terminals for the bare name — `prelude`→`primitives/bit-and` vs
-//   `super`→`bits/bit-and` — and the name MUST be poisoned. The implicit prelude
-//   glob is a PEER of the explicit super-import; there is no precedence tier.
-//
-// GREEN negative anchor. This is the deterministic twin of the guard above and
-// the SEAM the num.bits defect abuses: it reproduces the EXACT real error
-// signature, but here the prelude LEGITIMATELY provides `bit-and`, so the poison
-// is spec-CORRECT. The defect is that the real (SPECIFIC-export) prelude fires
-// this same poison SPURIOUSLY (see the twin's FIXME) — the difference between
-// the two legs is exactly the phantom prelude binding.
+// spec: spec/08-modules.md §8.6.4 — a super import overlaps the prelude's primitive.
 #[test]
 fn super_import_wrapper_collides_when_prelude_globs_primitive_neg() {
     let out = Cranelisp::new()
@@ -740,11 +724,13 @@ fn super_import_wrapper_collides_when_prelude_globs_primitive_neg() {
         .output();
     let lower = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
     assert!(
-        lower.contains("ambiguous"),
-        "prelude-glob-provided `bit-and` + super-imported distinct wrapper MUST \
-         poison the bare name (§8.6.5 distinct terminals);\nstdout:\n{}\nstderr:\n{}",
+        out.status.code() == Some(1)
+            && ["overlap", "bit-and", "bits/bit-and", "primitives/bit-and"]
+                .iter()
+                .all(|part| lower.contains(part)),
+        "overlap refusal must name the spelling and both declarations;\nstdout:\n{}\nstderr:\n{}",
         out.stdout,
-        out.stderr,
+        out.stderr
     );
     assert_ne!(
         out.status.code(),

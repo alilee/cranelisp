@@ -997,6 +997,15 @@ fn s126_private_subtree_project(parent: &str, child: &str, main: &str) -> Cranel
 }
 
 fn s126_private_subtree_check(project: impl Fn() -> Cranelisp, rejection: Option<(&str, &str)>) {
+    if let Err(report) = s126_private_subtree_result(project, rejection) {
+        panic!("{report}");
+    }
+}
+
+fn s126_private_subtree_result(
+    project: impl Fn() -> Cranelisp,
+    rejection: Option<(&str, &str)>,
+) -> Result<(), String> {
     let mut verdicts = Vec::new();
     for mode in ["run", "link", "repl"] {
         let out = match mode {
@@ -1041,12 +1050,15 @@ fn s126_private_subtree_check(project: impl Fn() -> Cranelisp, rejection: Option
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(verdicts.iter().all(|(_, ok, _)| *ok), "{report}");
+    if verdicts.iter().all(|(_, ok, _)| *ok) {
+        Ok(())
+    } else {
+        Err(report)
+    }
 }
 
 // spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE D1: qualified private constructor in a child
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs::resolve_constructor_entry found=S126 owner=/dev
-// Attribution to typecheck is provisional (S126 evidence delta §35.2).
+// defect: class=wrong-reject locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/arch
 #[test]
 fn s126_private_subtree_qualified_constructor() {
     s126_private_subtree_check(
@@ -1096,10 +1108,9 @@ fn s126_private_subtree_constructor_controls() {
     }
 }
 
-// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE D2: a child cannot export an ancestor's private name
-// defect: class=silent-accept locus=src/imports.rs::collect_name found=S126 owner=/dev
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE: a child may export an ancestor's private name
 #[test]
-fn s126_private_subtree_export_not_importable_neg() {
+fn s127_private_subtree_export_importable() {
     s126_private_subtree_check(
         || {
             s126_private_subtree_project(
@@ -1108,7 +1119,7 @@ fn s126_private_subtree_export_not_importable_neg() {
                 "(import [p.c [hid]]) (defn main [] (primitives/pure (hid)))",
             )
         },
-        Some(("hid", "not public")),
+        None,
     );
 }
 
@@ -1121,12 +1132,6 @@ fn s126_private_subtree_export_controls() {
             "(export [p [hid]])",
             "(import [p.c [hid]]) (defn main [] (primitives/pure (hid)))",
             None,
-        ),
-        (
-            "(defn- hid [] 42) (mod c)",
-            "(export [p [hid]])",
-            "(defn main [] (primitives/pure (p.c/hid)))",
-            Some(("hid", "`hid` is private to module `p`")),
         ),
         (
             "(defn- hid [] 42) (mod c)",
@@ -1148,8 +1153,230 @@ fn s126_private_subtree_export_controls() {
     }
 }
 
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE: an exported private name is reachable qualified
+// defect: class=wrong-reject locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S127 owner=/arch
+#[test]
+fn s127_private_subtree_export_qualified() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(defn- hid [] 42) (mod c)",
+                "(export [p [hid]])",
+                "(defn main [] (primitives/pure (p.c/hid)))",
+            )
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE: public twin of the qualified export
+#[test]
+fn s127_private_subtree_export_qualified_public_control() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(defn hid [] 42) (mod c)",
+                "(export [p [hid]])",
+                "(defn main [] (primitives/pure (p.c/hid)))",
+            )
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE: a private trait's short method name in a child
+// defect: class=wrong-reject locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S127 owner=/arch
+#[test]
+fn s127_private_subtree_qualified_trait_method() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(import [primitives [Int]]) (deftrait- Tr (tm [self] Int)) (impl Tr Int (defn tm [x] 42)) (mod c)",
+                "(defn run [] (p/tm 1))",
+                "(defn main [] (primitives/pure (p.c/run)))",
+            )
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.7.3 — C-PRIVATE-SUBTREE: stored method key and public trait controls
+#[test]
+fn s127_private_subtree_qualified_trait_method_controls() {
+    for (visibility, method) in [("deftrait-", "p/Tr.tm"), ("deftrait", "p/tm")] {
+        s126_private_subtree_check(
+            || {
+                s126_private_subtree_project(
+                    &format!(
+                        "(import [primitives [Int]]) ({visibility} Tr (tm [self] Int)) (impl Tr Int (defn tm [x] 42)) (mod c)"
+                    ),
+                    &format!("(defn run [] ({method} 1))"),
+                    "(defn main [] (primitives/pure (p.c/run)))",
+                )
+            },
+            None,
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.2.3; §8.7.3 — C-PRIVATE-SUBTREE: an alias-only import cannot bypass mod-
+// defect: class=silent-accept locus=src/process_form/dependency.rs::check_private_submodule_import found=S127 owner=/dev fixed=S127
+// The fix deleted the historical locus.
+#[test]
+fn s127_private_submodule_alias_access_not_allowed_neg() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(mod- internal) (defn anchor [] 0)",
+                "",
+                "(import [p [anchor]]) (import [(p.internal pi) []]) (defn main [] (primitives/pure (pi/leaf)))",
+            )
+            .file("p/internal.cl", "(defn leaf [] 42)")
+        },
+        Some(("internal", "private")),
+    );
+}
+
+// spec: spec/08-modules.md §8.2.3; §8.7.3 — C-PRIVATE-SUBTREE: public alias and private named-import controls
+#[test]
+fn s127_private_submodule_alias_access_controls() {
+    for (declaration, names, rejection) in [
+        ("mod", "", None),
+        ("mod-", "leaf", Some(("internal", "8.2.3"))),
+    ] {
+        s126_private_subtree_check(
+            || {
+                s126_private_subtree_project(
+                    &format!("({declaration} internal) (defn anchor [] 0)"),
+                    "",
+                    &format!("(import [p [anchor]]) (import [(p.internal pi) [{names}]]) (defn main [] (primitives/pure (pi/leaf)))"),
+                )
+                .file("p/internal.cl", "(defn leaf [] 42)")
+            },
+            rejection,
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.5.2; §8.5.3 — C-DOTTED-REEXPORT: constructor values and patterns through the exporter
+// defect: class=wrong-reject locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/arch
+#[test]
+fn s127_dotted_reexport_constructor_value_and_pattern() {
+    // The home-constructed leg reaches the pattern even while the value fails.
+    let results: Vec<_> = ["x/T.MkT", "p/T.MkT"]
+        .into_iter()
+        .map(|constructor| {
+            s126_private_subtree_result(
+                || {
+                    s126_private_subtree_project(
+                        "(import [primitives [Int]]) (deftype T (MkT [:Int v]))",
+                        "",
+                        &format!("(defn main [] (primitives/pure (match ({constructor} 4) [(x/T.MkT v) (primitives/add-i64 v 38)])))"),
+                    )
+                    .file("x.cl", "(export [p [T]])")
+                },
+                None,
+            )
+        })
+        .collect();
+    assert!(
+        results.iter().all(Result::is_ok),
+        "{}",
+        results
+            .into_iter()
+            .filter_map(Result::err)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+}
+
+// spec: spec/08-modules.md §8.5.2; §8.5.3 — C-DOTTED-REEXPORT: constructor's home qualifier and imported parent controls
+#[test]
+fn s127_dotted_reexport_constructor_controls() {
+    for (import, qualifier) in [("", "p/T.MkT"), ("(import [x [T]])", "T.MkT")] {
+        s126_private_subtree_check(
+            || {
+                s126_private_subtree_project(
+                    "(import [primitives [Int]]) (deftype T (MkT [:Int v]))",
+                    "",
+                    &format!("{import} (defn main [] (primitives/pure (match ({qualifier} 4) [({qualifier} v) (primitives/add-i64 v 38)])))"),
+                )
+                .file("x.cl", "(export [p [T]])")
+            },
+            None,
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.5.2; §8.5.3 — C-DOTTED-REEXPORT: trait method through the exporter
+// defect: class=wrong-reject locus=crates/cranelisp-types/src/resolve.rs::resolve_qualified_candidates found=S126 owner=/arch
+#[test]
+fn s127_dotted_reexport_trait_method() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(import [primitives [Int]]) (deftrait Tr (tm [self] Int)) (impl Tr Int (defn tm [x] 42))",
+                "",
+                "(defn main [] (primitives/pure (x/Tr.tm 1)))",
+            )
+            .file("x.cl", "(export [p [Tr]])")
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.5.2; §8.5.3 — C-DOTTED-REEXPORT: trait method's home qualifier control
+#[test]
+fn s127_dotted_reexport_trait_method_control() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(import [primitives [Int]]) (deftrait Tr (tm [self] Int)) (impl Tr Int (defn tm [x] 42))",
+                "",
+                "(defn main [] (primitives/pure (p/Tr.tm 1)))",
+            )
+            .file("x.cl", "(export [p [Tr]])")
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.5.2; §8.5.3 — C-DOTTED-REEXPORT: own-module qualification inside the exporter
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S127 owner=/dev
+#[test]
+fn s127_dotted_reexport_inside_qualified_constructor() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(import [primitives [Int]]) (deftype T (MkT [:Int v]))",
+                "",
+                "(defn main [] (primitives/pure (x/run)))",
+            )
+            .file("x.cl", "(export [p [T]]) (defn run [] (match (x/T.MkT 4) [(T.MkT v) (primitives/add-i64 v 38)]))")
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.5.2; §8.5.3 — C-DOTTED-REEXPORT: bare dotted constructor inside the exporter
+#[test]
+fn s127_dotted_reexport_inside_bare_constructor_control() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(import [primitives [Int]]) (deftype T (MkT [:Int v]))",
+                "",
+                "(defn main [] (primitives/pure (x/run)))",
+            )
+            .file("x.cl", "(export [p [T]]) (defn run [] (match (T.MkT 4) [(T.MkT v) (primitives/add-i64 v 38)]))")
+        },
+        None,
+    );
+}
+
 // spec: spec/08-modules.md §8.2.3; §8.7.3 — C-PRIVATE-SUBTREE D3: outside qualified access through mod-
-// defect: class=silent-accept locus=src/process_form/dependency.rs::check_private_submodule_import found=S126 owner=/dev
+// defect: class=silent-accept locus=src/process_form/dependency.rs::check_private_submodule_import found=S126 owner=/dev fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s126_private_submodule_qualified_access_not_allowed_neg() {
     s126_private_subtree_check(
@@ -1417,14 +1644,13 @@ fn q_returning(n: i32) -> String {
 
 // spec: spec/08-modules.md §8.11.2 item 1; §8.11.2.1; §8.6.5 — `q/…` reaches the
 // current module's submodule only when that module declares `(mod q)`; an
-// undeclared `a.q` that another module loaded is not a submodule of `a`, so
+// undeclared `a/q.cl` on disk is not a submodule of `a`, so
 // `q/…` in `a` names the root `q` in value and pattern position alike
 // defect: class=resolver-mirror locus=crates/cranelisp-typecheck/src/checker.rs::qualified_candidate_modules found=S122 owner=/dev fixed=S122/236aa44d
 // The locus was deleted by the fix (design/typecheck/typecheck.md §3.6).
 #[test]
 fn qualified_name_to_undeclared_registered_child_resolves_to_root_module() {
-    // `b` loads both `a.q` (11) and the root `q` (99) before `a` is checked,
-    // because `a` imports from `b`.
+    // Only the declared-child controls may load `a.q` (§8.1.1).
     let q = q_returning;
     let program = |a_decl: &str, subject: &str| {
         run_project(&[
@@ -1440,9 +1666,14 @@ fn qualified_name_to_undeclared_registered_child_resolves_to_root_module() {
             ),
             (
                 "b.cl",
-                "(import [a.q [anchor-11]])\n\
-                 (import [q [anchor-99]])\n\
-                 (defn anchor [] 0)\n",
+                &format!(
+                    "{}(import [q [anchor-99]])\n(defn anchor [] 0)\n",
+                    if a_decl.is_empty() {
+                        ""
+                    } else {
+                        "(import [a.q [anchor-11]])\n"
+                    }
+                ),
             ),
             ("a/q.cl", &q(11)),
             ("q.cl", &q(99)),
@@ -2000,7 +2231,7 @@ fn null_import_module_resolves_all_names_via_explicit_imports() {
     // `lib/data.cl` defines a Box ADT. `lib/leaf.cl` null-imports the prelude
     // and EXPLICITLY imports `Box`/`unbox` plus the bare primitives it uses —
     // so every referenced name resolves. `main.cl` drives the leaf.
-    let out = Cranelisp::new()
+    let out = Cranelisp::new().file("lib.cl", "(mod data)\n(mod leaf)\n")
         .file(
             "lib/data.cl",
             "(deftype (Box a) (Boxed [:a v]))\n\
@@ -2041,6 +2272,7 @@ fn null_import_module_neg_unimported_name_is_undefined() {
     // `lib.data`. Under null-import there is no prelude fallback, so the
     // constructor reference MUST fail to resolve.
     let out = Cranelisp::new()
+        .file("lib.cl", "(mod data)\n(mod leaf)\n")
         .file(
             "lib/data.cl",
             "(deftype (Box a) (Boxed [:a v]))\n\
@@ -2522,11 +2754,12 @@ fn annotation_binds_top_level_following_form() {
 
 // spec: spec/02-grammar.md §2.3.8 — the inner form's inferred type MUST unify
 // with the annotation. `:Float 42` annotates the Int literal `42` with `Float`,
-// so unification fails with a type mismatch (Int vs Float).
+// so the expected Float conflicts with the inferred Int.
+// spec: repl/spec/05-error-presentation.md §5.3 — expected annotation, actual inferred type.
 #[test]
 fn annotation_type_mismatch_is_unify_error() {
     let out = repl_with_prim_types(":Float 42\n");
-    out.assert_stdout_contains("type mismatch: expected primitives/Int, got primitives/Float");
+    out.assert_stdout_contains("type mismatch: expected primitives/Float, got primitives/Int");
 }
 
 // spec: spec/02-grammar.md §2.3.8 — the annotation type MUST resolve. `:Foo 42`
@@ -2557,15 +2790,16 @@ fn annotation_in_paren_is_application_of_annotated_element() {
 // spec: spec/02-grammar.md §2.3.8 — the annotation's unification check is
 // performed during typechecking, BEFORE any application semantics of the
 // enclosing form. For `(:Float 42)` the inner `:Float 42` annotation fails to
-// unify (Int vs Float) and that error is reported FIRST — the not-a-function
+// unify (expected Float, inferred Int) and that error is reported FIRST — the not-a-function
 // error of `annotation_in_paren_is_application_of_annotated_element` is NOT
 // reached.
+// spec: repl/spec/05-error-presentation.md §5.3 — expected annotation, actual inferred type.
 #[test]
 fn annotation_in_paren_unify_precedes_not_a_function() {
     let out = repl_with_prim_types("(:Float 42)\n");
     // The unify mismatch (Int vs Float) is reported …
     let out =
-        out.assert_stdout_contains("type mismatch: expected primitives/Int, got primitives/Float");
+        out.assert_stdout_contains("type mismatch: expected primitives/Float, got primitives/Int");
     // … and the not-a-function `(Fn …)` mismatch is NOT the reported error.
     out.assert_stdout_does_not_contain("got (Fn");
 }
@@ -3103,76 +3337,48 @@ fn bare_relative_submodule_reexport_resolves() {
 // Reduced stdlib-free: local module `util`, fn `measure`.
 // =============================================================================
 
-// spec: spec/08-modules.md §8.6.4–§8.6.5 — an earlier successful call does
-// not make the later local candidate shadow or replace the import.
+// spec: spec/08-modules.md §8.6.4 — condition 51; local definition refused before a use.
 #[test]
 fn import_used_then_shadowed_by_defn_is_rejected_error() {
-    let out = Cranelisp::new()
-        .repl()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .file(
-            "util.cl",
-            "(import [primitives [*]])\n\
-             (defn measure \"module count\" [v] (vec-len v))\n",
-        )
-        .stdin(
-            "(import [util [measure]])\n\
-             (measure [1 2 3])\n\
-             (defn measure \"user shadow\" [v] :Int 99)\n\
-             (measure [1 2 3])\n",
-        )
-        .output()
-        .assert_ok();
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    // The first call has one candidate. After the local definition registers,
-    // the same spelling has two compatible candidates and the later use is
-    // ambiguous; prior use does not alter registration or selection.
+    let out = Cranelisp::new().with_prelude(PreludeVariant::PrimitivesOnly)
+        .file("util.cl", "(defn measure [v] (primitives/vec-len v))\n")
+        .stdin("(import [util [measure]])\n(measure [1 2 3])\n818181\n(defn measure [v] :Int 99)\n919191\n(measure [1 2 3])\n").output();
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(
+        out.stdout.matches(":primitives/Int 3").count(),
+        2,
+        "earlier import remains callable: {}",
+        combined(&out)
+    );
+    assert!(!out.stdout.contains(":primitives/Int 99"));
+}
+
+// spec: spec/08-modules.md §8.6.4 — condition 51; local definition refused before a use.
+#[test]
+fn import_shadowed_by_defn_before_first_call_is_rejected_error() {
+    let out = Cranelisp::new().with_prelude(PreludeVariant::PrimitivesOnly)
+        .file("util.cl", "(defn measure [v] (primitives/vec-len v))\n")
+        .stdin("(import [util [measure]])\n818181\n(defn measure [v] :Int 99)\n919191\n(measure [1 2 3])\n").output();
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "{}",
+        combined(&out)
+    );
     assert_eq!(
         out.stdout.matches(":primitives/Int 3").count(),
         1,
-        "the pre-definition call must resolve through the sole imported \
-         candidate; stdout:\n{}",
-        out.stdout
+        "earlier import remains callable: {}",
+        combined(&out)
     );
-    assert!(
-        combined.contains("ambiguous bare name 'measure'")
-            && combined.contains("user/measure")
-            && combined.contains("util/measure"),
-        "the post-definition use must report both surviving canonical \
-         candidates under §8.6.5; got:\n{combined}"
-    );
-    assert!(!combined.contains(":primitives/Int 99"));
-}
-
-// spec: spec/08-modules.md §8.6.4–§8.6.5 — without an earlier call, the same
-// two declarations register and the first bare use is ambiguous.
-#[test]
-fn import_shadowed_by_defn_before_first_call_is_rejected_error() {
-    let out = Cranelisp::new()
-        .repl()
-        .with_prelude(PreludeVariant::PrimitivesOnly)
-        .file(
-            "util.cl",
-            "(import [primitives [*]])\n\
-             (defn measure \"module count\" [v] (vec-len v))\n",
-        )
-        .stdin(
-            "(import [util [measure]])\n\
-             (defn measure \"user shadow\" [v] :Int 99)\n\
-             (measure [1 2 3])\n",
-        )
-        .output()
-        .assert_ok();
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    assert!(
-        combined.contains("ambiguous bare name 'measure'")
-            && combined.contains("user/measure")
-            && combined.contains("util/measure"),
-        "registration succeeds, then the first unresolved use must report both \
-         canonical candidates under §8.6.4–§8.6.5; got:\n{combined}"
-    );
-    assert!(!combined.contains(":primitives/Int 99"));
-    assert!(!combined.contains(":primitives/Int 3"));
+    assert!(!out.stdout.contains(":primitives/Int 99"));
 }
 
 // =============================================================================
@@ -3336,24 +3542,25 @@ fn fq_type_annotation_triggers_autoload() {
 
 // --- AL-2 — absolute path resolution + phantom-child negative ----------------
 
-// spec: spec/08-modules.md §8.5.4 edge 2 — auto-load resolves the qualified
-// `module_path` as an ABSOLUTE module path, same resolution as `import`, with a
-// file-backed module and no preceding import/mod declaration.
+// spec: spec/08-modules.md §8.1.1, §8.5.4 — condition 52, undeclared absolute child is refused.
 #[test]
 fn fq_ref_autoloads_absolute_module_path() {
-    Cranelisp::new()
-        .file(
-            "util/helper.cl",
-            "(import [primitives [Int]])\n(defn val [] :Int 13)\n",
-        )
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("util/helper.cl", "(defn val [] 13)\n")
         .file(
             "main.cl",
-            "(import [primitives [pure]])\n\
-             (defn main [] (primitives/pure (util.helper/val)))\n",
+            "(defn main [] (primitives/pure (util.helper/val)))\n",
         )
         .run("main.cl")
-        .output()
-        .assert_exit(13);
+        .output();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ancestor source is required: {}{}",
+        out.stdout,
+        out.stderr
+    );
 }
 
 // spec: spec/08-modules.md §8.5.4 edge 2 (NEG) — auto-load MUST NOT invent a
@@ -4161,10 +4368,10 @@ fn imported_trait_dotted_method_resolves_via_import_and_prelude_reexport() {
 // P-1; before the fix the prelude impl ran, exiting 104).
 #[test]
 fn dotted_member_under_ambiguous_trait_parent_is_rejected_neg() {
-    let prelude = "(export [primitives [*]])\n(deftrait T (m [x] self))\n\
-                   (impl T Int (defn m [x] (add-i64 x 100)))\n";
+    let prelude = "(export [primitives [*]])\n(deftrait T (m [x] primitives/Bool))\n\
+                   (impl T Int (defn m [x] (primitives/eq-i64 x 4)))\n";
     let tm = "(import [prelude []])\n(import [primitives [*]])\n\
-              (deftrait T (m [x] self))\n\
+              (deftrait T (m [x] primitives/Int))\n\
               (impl T Int (defn m [x] (add-i64 x 1)))\n";
     let run = |main: &str| {
         Cranelisp::new()
@@ -4174,7 +4381,7 @@ fn dotted_member_under_ambiguous_trait_parent_is_rejected_neg() {
             .run("main.cl")
             .output()
     };
-    let prelude_only = run("(defn main [] (primitives/pure (T.m 4)))\n");
+    let prelude_only = run("(defn main [] (primitives/pure (if (T.m 4) 104 0)))\n");
     assert_eq!(
         prelude_only.status.code(),
         Some(104),
@@ -4188,7 +4395,7 @@ fn dotted_member_under_ambiguous_trait_parent_is_rejected_neg() {
         "control: the qualified member `tm/T.m` MUST dispatch to `tm`'s impl; {}",
         combined(&qualified)
     );
-    let subject = run("(import [tm [T]])\n(defn main [] (primitives/pure (T.m 4)))\n");
+    let subject = run("(import [tm [T]])\n(defn main [] (primitives/pure (if (T.m 4) 104 0)))\n");
     let text = combined(&subject);
     let code = subject.status.code();
     assert!(
@@ -4911,10 +5118,10 @@ fn export_dependency_without_cycle_control() {
 
 fn impl_head_diagnostic(head: &str) -> helpers::e2e::CrOutput {
     Cranelisp::new()
-        .prelude("(export [primitives [*]]) (deftrait T (m [x] self))")
+        .prelude("(export [primitives [*]]) (deftrait T (m [x] Bool))")
         .file(
             "tm.cl",
-            "(import [prelude []]) (import [primitives [*]]) (deftrait T (m [x] self))",
+            "(import [prelude []]) (import [primitives [*]]) (deftrait T (m [x] primitives/Int))",
         )
         .file(
             "main.cl",
@@ -6262,6 +6469,11 @@ fn s124_selected_candidate_value(mode: &str, leg: CandidateSelectionLeg) {
     let out = fixture.output();
     let diagnostics = format!("{}{}", out.stdout, out.stderr);
     assert!(
+        !diagnostics.to_lowercase().contains("error")
+            && !diagnostics.to_lowercase().contains("warning"),
+        "no diagnostic: {diagnostics}"
+    );
+    assert!(
         !diagnostics.contains("undefined function")
             && !diagnostics.contains("reached codegen without a mono"),
         "selected candidate must have a concrete callable instance: {diagnostics}"
@@ -6278,42 +6490,42 @@ fn s124_selected_candidate_value(mode: &str, leg: CandidateSelectionLeg) {
 }
 
 // spec: spec/08-modules.md §8.6.5 — ACT-1075 — select an imported polymorphic callable from two candidates
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1075_polymorphic_call_run() {
     s124_selected_candidate_value("run", CandidateSelectionLeg::PolymorphicCall);
 }
 
 // spec: spec/08-modules.md §8.6.5 — ACT-1075 — select an imported polymorphic callable from two candidates
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1075_polymorphic_call_link() {
     s124_selected_candidate_value("link", CandidateSelectionLeg::PolymorphicCall);
 }
 
 // spec: spec/08-modules.md §8.6.5 — ACT-1075 — select an imported polymorphic callable from two candidates
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1075_polymorphic_call_repl() {
     s124_selected_candidate_value("repl", CandidateSelectionLeg::PolymorphicCall);
 }
 
 // spec: spec/08-modules.md §8.6.5 — ACT-1075 — select an imported polymorphic value by the expected function type
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1075_polymorphic_value_run() {
     s124_selected_candidate_value("run", CandidateSelectionLeg::PolymorphicValue);
 }
 
 // spec: spec/08-modules.md §8.6.5 — ACT-1075 — select an imported polymorphic value by the expected function type
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1075_polymorphic_value_link() {
     s124_selected_candidate_value("link", CandidateSelectionLeg::PolymorphicValue);
 }
 
 // spec: spec/08-modules.md §8.6.5 — ACT-1075 — select an imported polymorphic value by the expected function type
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1075_polymorphic_value_repl() {
     s124_selected_candidate_value("repl", CandidateSelectionLeg::PolymorphicValue);
@@ -6990,7 +7202,8 @@ fn s124_child_project() -> Cranelisp {
 }
 
 // spec: spec/08-modules.md §8.2.5 — T-MOD-CHILD fresh run
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_declared_child_run_not_replaced_by_project_file() {
     s124_child_project()
@@ -7003,7 +7216,8 @@ fn s124_declared_child_run_not_replaced_by_project_file() {
 }
 
 // spec: spec/08-modules.md §8.2.5 — T-MOD-CHILD linked execution
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_declared_child_link_not_replaced_by_project_file() {
     s124_child_project()
@@ -7015,7 +7229,8 @@ fn s124_declared_child_link_not_replaced_by_project_file() {
 }
 
 // spec: spec/08-modules.md §8.2.5 — T-MOD-CHILD cached launch
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_declared_child_cached_not_replaced_by_new_project_file() {
     let warm = s124_child_project()
@@ -7038,7 +7253,8 @@ fn s124_declared_child_cached_not_replaced_by_new_project_file() {
 }
 
 // spec: spec/08-modules.md §8.2.5 — T-MOD-CHILD earlier library directory
-// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096)
+// defect: class=wrong-scope-lookup locus=src/process_form/dependency.rs::enrol_declared_submodule found=S124 owner=/dev (ACT-1096) fixed=S127
+// The fix deleted the historical locus.
 #[test]
 fn s124_declared_child_not_replaced_by_earlier_library_file() {
     let project = s124_child_project();
@@ -7252,4 +7468,706 @@ fn s125_1081_import_cycle_restart_stays_refused() {
         combined(&next)
     );
     next.assert_stdout_does_not_contain(":primitives/Int 11");
+}
+
+fn s127_mount_route(route: &str, mode: &str) {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("cs.cl", "(defn split [] 42)\n(defn other [] 7)\n")
+        .file("a.cl", "(export [(cs str) [other]])\n")
+        .file("bridge.cl", "(export [a.str [split]])\n");
+    let (imports, expression) = match route {
+        "import_cold" => ("(import [a.str [split]])", "(split)"),
+        "import_warm" => ("(import [a [other]])\n(import [a.str [split]])", "(split)"),
+        "export" => ("(import [bridge [split]])", "(split)"),
+        "qualified_control" => ("", "(a.str/split)"),
+        _ => unreachable!(),
+    };
+    let out = if mode == "run" {
+        cr.file(
+            "main.cl",
+            &format!("{imports}\n(defn main [] (primitives/pure {expression}))\n"),
+        )
+        .run("main.cl")
+        .output()
+    } else {
+        cr.stdin(&format!("{imports}\n{expression}\n/quit\n"))
+            .output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        !text.to_lowercase().contains("error"),
+        "{route}/{mode}: {text}"
+    );
+    if mode == "run" {
+        out.assert_exit(42);
+    } else {
+        out.assert_ok().assert_stdout_contains(":primitives/Int 42");
+    }
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT import_cold
+// defect: class=wrong-reject locus=src/process_form/dependency.rs::handle_import found=S127 owner=/dev — provisional
+#[test]
+fn s127_mount_import_cold_run() {
+    s127_mount_route("import_cold", "run");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT import_cold
+// defect: class=wrong-reject locus=src/process_form/dependency.rs::handle_import found=S127 owner=/dev — provisional
+#[test]
+fn s127_mount_import_cold_repl() {
+    s127_mount_route("import_cold", "repl");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT import_warm
+// defect: class=wrong-reject locus=src/process_form/dependency.rs::handle_import found=S127 owner=/dev — provisional
+#[test]
+fn s127_mount_import_warm_run() {
+    s127_mount_route("import_warm", "run");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT import_warm
+// defect: class=wrong-reject locus=src/process_form/dependency.rs::handle_import found=S127 owner=/dev — provisional
+#[test]
+fn s127_mount_import_warm_repl() {
+    s127_mount_route("import_warm", "repl");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT export
+// defect: class=wrong-reject locus=src/process_form/dependency.rs::handle_import found=S127 owner=/dev — provisional
+#[test]
+fn s127_mount_export_run() {
+    s127_mount_route("export", "run");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT export
+// defect: class=wrong-reject locus=src/process_form/dependency.rs::handle_import found=S127 owner=/dev — provisional
+#[test]
+fn s127_mount_export_repl() {
+    s127_mount_route("export", "repl");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT qualified_control
+#[test]
+fn s127_mount_qualified_control_run() {
+    s127_mount_route("qualified_control", "run");
+}
+
+// spec: spec/08-modules.md §8.4.4 — C-MOUNT-IMPORT qualified_control
+#[test]
+fn s127_mount_qualified_control_repl() {
+    s127_mount_route("qualified_control", "repl");
+}
+
+fn s127_child_reference_no_wait(mode: &str) {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file(
+            "P.cl",
+            "(mod c)\n(import [z [answer]])\n(defn value [] (answer))\n",
+        )
+        .file("P/c.cl", "(defn f [] 42)\n")
+        .file("z.cl", "(defn answer [] (P.c/f))\n");
+    let out = if mode == "run" {
+        cr.file("main.cl", "(defn main [] (primitives/pure (P/value)))\n")
+            .run("main.cl")
+            .output()
+    } else {
+        cr.stdin("(P/value)\n/quit\n").output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        !text.to_lowercase().contains("circular") && !text.to_lowercase().contains("error"),
+        "SM-1 child reference is not a dependency cycle: {text}"
+    );
+    if mode == "run" {
+        out.assert_exit(42);
+    } else {
+        out.assert_ok().assert_stdout_contains(":primitives/Int 42");
+    }
+}
+
+// spec: spec/08-modules.md §8.10.1 — SM-1 no-wait safety fence, parent's import references its child
+#[test]
+fn s127_child_reference_no_wait_run() {
+    s127_child_reference_no_wait("run");
+}
+
+// spec: spec/08-modules.md §8.10.1 — SM-1 no-wait safety fence, parent's import references its child
+#[test]
+fn s127_child_reference_no_wait_repl() {
+    s127_child_reference_no_wait("repl");
+}
+
+// spec: spec/08-modules.md §8.1.1, §8.5.4 — declared absolute child autoloads without a preceding import.
+#[test]
+fn fq_ref_autoloads_declared_absolute_module_path_control() {
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("util.cl", "(mod helper)\n")
+        .file("util/helper.cl", "(defn val [] 13)\n")
+        .file(
+            "main.cl",
+            "(defn main [] (primitives/pure (util.helper/val)))\n",
+        )
+        .run("main.cl")
+        .output()
+        .assert_exit(13);
+}
+
+// spec: spec/08-modules.md §8.5.2, §8.5.3 — condition 50, re-export inside qualified pattern.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S127 owner=/dev
+#[test]
+fn s127_dotted_reexport_inside_qualified_pattern() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+        "(deftype T (MkT [:primitives/Int v]))", "", "(defn main [] (primitives/pure (x/run)))")
+        .file("x.cl", "(export [p [T]]) (defn run [] (match (T.MkT 4) [(x/T.MkT v) (primitives/add-i64 v 38)]))")
+        },
+        None,
+    );
+}
+
+// spec: spec/08-modules.md §8.5.2, §8.5.3 — condition 50, re-export inside qualified method.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified found=S127 owner=/dev
+#[test]
+fn s127_dotted_reexport_inside_qualified_trait_method() {
+    s126_private_subtree_check(
+        || {
+            s126_private_subtree_project(
+                "(deftrait Tr (tm [x] primitives/Int)) (impl Tr primitives/Int (defn tm [x] x))",
+                "",
+                "(defn main [] (primitives/pure (x/run)))",
+            )
+            .file(
+                "x.cl",
+                "(export [p [Tr]]) (defn run [] (primitives/add-i64 (x/Tr.tm 4) 38))",
+            )
+        },
+        None,
+    );
+}
+
+fn s127_import_beside_local(mode: &str, leg: usize) {
+    let imported = if leg == 3 {
+        "(defn f [:(primitives/Vec primitives/Int) x] (primitives/vec-len x))"
+    } else if leg == 4 {
+        "(defn f [x y] 41)"
+    } else {
+        "(defn f [:(primitives/Vec a) x] (primitives/vec-len x))"
+    };
+    let local = if leg == 1 { "g" } else { "f" };
+    let call = if leg == 2 {
+        "(m/f [1 2])"
+    } else if leg == 4 {
+        "(f true false)"
+    } else {
+        "(f [1 2])"
+    };
+    let forms =
+        format!("(import [m [f]])\n(defn {local} [:primitives/Int x] (primitives/add-i64 x 100))");
+    let c = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("m.cl", imported);
+    let out = match mode {
+        "repl" => c.stdin(&format!("{forms}\n{call}\n")).output(),
+        "run" => c
+            .file(
+                "main.cl",
+                &format!("{forms}\n(defn main [] (primitives/pure {call}))"),
+            )
+            .run("main.cl")
+            .output(),
+        "link" => c
+            .file(
+                "main.cl",
+                &format!("{forms}\n(defn main [] (primitives/pure {call}))"),
+            )
+            .link_then_run("main.cl")
+            .output(),
+        _ => unreachable!(),
+    };
+    let diagnostics = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+    assert!(
+        !diagnostics.contains("error") && !diagnostics.contains("warning"),
+        "no diagnostic: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    let expected = if leg == 4 { 41 } else { 2 };
+    if mode == "repl" {
+        out.assert_ok()
+            .assert_stdout_contains(&format!(":primitives/Int {expected}"))
+            .assert_stdout_does_not_contain("error");
+    } else {
+        out.assert_exit(expected);
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5 — 1075, imported polymorphic candidate beside local.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
+#[test]
+fn s127_polymorphic_import_beside_local_selects_import() {
+    s127_import_beside_local("run", 0);
+}
+
+// spec: spec/08-modules.md §8.6.5 — 1075, linked wrong-callee face.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
+#[test]
+fn s127_polymorphic_import_beside_local_selects_import_link() {
+    s127_import_beside_local("link", 0);
+}
+
+// spec: spec/08-modules.md §8.6.5 — 1075, REPL wrong-callee face.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
+#[test]
+fn s127_polymorphic_import_beside_local_selects_import_repl() {
+    s127_import_beside_local("repl", 0);
+}
+
+// spec: spec/08-modules.md §8.6.5 — 1075, each control removes one of the three factors.
+#[test]
+fn s127_polymorphic_import_beside_local_controls() {
+    for leg in [1, 2, 3] {
+        for mode in ["run", "link", "repl"] {
+            s127_import_beside_local(mode, leg);
+        }
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5 — 1075, arity selects the imported candidate.
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
+#[test]
+fn s127_polymorphic_import_beside_local_by_arity() {
+    s127_import_beside_local("run", 4);
+}
+
+fn check_cross_module_generic_overload(mode: &str, variant: &str) {
+    let recursive = "(defn loop ([x] x) ([n x] (if (primitives/eq-i64 n 0) (loop x) (loop (primitives/sub-i64 n 1) x))))";
+    let home = match variant {
+        "nonrecursive" => "(defn loop ([x] x) ([n x] (loop x)))".to_owned(),
+        "own_module" => format!("{recursive}\n(defn result [] (loop 1 73))"),
+        _ => recursive.to_owned(),
+    };
+    let (imports, call) = match variant {
+        "imported_bare" => ("(import [th [loop]])", "(loop 1 73)"),
+        "two_instantiations" => (
+            "",
+            "(let [n (th/loop 1 73) s (th/loop 1 \"overload-string\")] (if (primitives/str-eq s \"overload-string\") n 91))",
+        ),
+        "own_module" => ("", "(th/result)"),
+        _ => ("", "(th/loop 1 73)"),
+    };
+    let c = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("th.cl", &home);
+    let out = match mode {
+        "repl" => c.stdin(&format!("{imports}\n{call}\n")).output(),
+        "run" | "link" => {
+            let c = c.file(
+                "user.cl",
+                &format!("{imports}\n(defn main [] (primitives/pure {call}))\n"),
+            );
+            if mode == "run" {
+                c.run("user.cl").output()
+            } else {
+                c.link_then_run("user.cl").output()
+            }
+        }
+        _ => unreachable!(),
+    };
+    let diagnostics = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+    assert!(
+        !diagnostics.contains("error") && !diagnostics.contains("warning"),
+        "{variant} ({mode}) must compile without diagnostics: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    if mode == "repl" {
+        out.assert_ok()
+            .assert_stdout_contains(":primitives/Int 73\n");
+    } else {
+        out.assert_exit(73);
+    }
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — qualified recursive generic overload keeps its home instance.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module() {
+    check_cross_module_generic_overload("run", "qualified");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — qualified recursive generic overload keeps its home instance.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_link() {
+    check_cross_module_generic_overload("link", "qualified");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — qualified recursive generic overload keeps its home instance.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_repl() {
+    check_cross_module_generic_overload("repl", "qualified");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — bare imported recursive generic overload keeps its home instance.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_imported_bare() {
+    check_cross_module_generic_overload("run", "imported_bare");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — bare imported recursive generic overload keeps its home instance.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_imported_bare_link() {
+    check_cross_module_generic_overload("link", "imported_bare");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — bare imported recursive generic overload keeps its home instance.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_imported_bare_repl() {
+    check_cross_module_generic_overload("repl", "imported_bare");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — recursive generic overload preserves both String and Int results.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_two_instantiations() {
+    check_cross_module_generic_overload("run", "two_instantiations");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — recursive generic overload preserves both String and Int results.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_two_instantiations_link() {
+    check_cross_module_generic_overload("link", "two_instantiations");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — recursive generic overload preserves both String and Int results.
+#[test]
+fn qualified_call_to_recursive_generic_overload_in_another_module_two_instantiations_repl() {
+    check_cross_module_generic_overload("repl", "two_instantiations");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — nonrecursive cross-module overload control.
+#[test]
+fn qualified_call_to_nonrecursive_generic_overload_in_another_module() {
+    check_cross_module_generic_overload("run", "nonrecursive");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — nonrecursive cross-module overload control.
+#[test]
+fn qualified_call_to_nonrecursive_generic_overload_in_another_module_link() {
+    check_cross_module_generic_overload("link", "nonrecursive");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — nonrecursive cross-module overload control.
+#[test]
+fn qualified_call_to_nonrecursive_generic_overload_in_another_module_repl() {
+    check_cross_module_generic_overload("repl", "nonrecursive");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — recursive home-module overload control.
+#[test]
+fn recursive_generic_overload_called_in_its_own_module() {
+    check_cross_module_generic_overload("run", "own_module");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — recursive home-module overload control.
+#[test]
+fn recursive_generic_overload_called_in_its_own_module_link() {
+    check_cross_module_generic_overload("link", "own_module");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — recursive home-module overload control.
+#[test]
+fn recursive_generic_overload_called_in_its_own_module_repl() {
+    check_cross_module_generic_overload("repl", "own_module");
+}
+
+// spec: spec/08-modules.md §8.5.2, §8.5.3 — condition 50, own parent and bare re-export controls.
+#[test]
+fn s127_dotted_reexport_inside_qualified_controls() {
+    for body in [
+        "(export [p [T]]) (deftype U (MkU [:primitives/Int v])) (defn run [] (match (x/U.MkU 4) [(x/U.MkU v) (primitives/add-i64 v 38)]))",
+        "(export [p [Tr]]) (defn run [] (primitives/add-i64 (Tr.tm 4) 38))",
+    ] {
+        s126_private_subtree_check(
+            || {
+                s126_private_subtree_project(
+            "(deftype T (MkT [:primitives/Int v])) (deftrait Tr (tm [x] primitives/Int)) (impl Tr primitives/Int (defn tm [x] x))", "", "(defn main [] (primitives/pure (x/run)))")
+            .file("x.cl", body)
+            },
+            None,
+        );
+    }
+}
+
+fn s127_member_program(c: Cranelisp, expr: &str, mode: &str) -> helpers::e2e::CrOutput {
+    match mode {
+        "repl" => c.stdin(&format!("{expr}\n")).output(),
+        "run" => c
+            .file(
+                "main.cl",
+                &format!("(defn main [] (primitives/pure {expr}))\n"),
+            )
+            .run("main.cl")
+            .output(),
+        "link" => c
+            .file(
+                "main.cl",
+                &format!("(defn main [] (primitives/pure {expr}))\n"),
+            )
+            .link_then_run("main.cl")
+            .output(),
+        _ => unreachable!(),
+    }
+}
+
+fn s127_member_value(o: &helpers::e2e::CrOutput, mode: &str, expected: i32) {
+    let text = format!("{}{}", o.stdout, o.stderr);
+    assert!(
+        !text.to_lowercase().contains("error") && !text.to_lowercase().contains("warning"),
+        "no diagnostic: {text}"
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(if mode == "repl" { 0 } else { expected }),
+        "value status: {text}"
+    );
+    if mode == "repl" {
+        assert!(
+            o.stdout.contains(&format!(":primitives/Int {expected}")),
+            "value: {text}"
+        );
+    }
+}
+
+fn s127_member_refused(
+    o: &helpers::e2e::CrOutput,
+    mode: &str,
+    member: &str,
+    private_home: Option<&str>,
+    forbidden: i32,
+) {
+    let text = format!("{}{}", o.stdout, o.stderr);
+    let checks = [
+        (
+            o.status.code() == Some(if mode == "repl" { 0 } else { 1 }),
+            "refusal status",
+        ),
+        (
+            text.to_lowercase().contains("error") && text.contains(member),
+            "refusal names member",
+        ),
+        (
+            private_home.is_none_or(|home| text.contains("private") && text.contains(home)),
+            "private home named",
+        ),
+        (
+            !o.stdout.contains(&format!(":primitives/Int {forbidden}"))
+                && o.status.code() != Some(forbidden),
+            "private code did not yield value",
+        ),
+    ];
+    let failed: Vec<_> = checks
+        .iter()
+        .filter(|(ok, _)| !ok)
+        .map(|(_, label)| *label)
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "clauses failed: {}\n{text}",
+        failed.join("; ")
+    );
+}
+
+fn s127_private_accessor(mode: &str) {
+    let o = s127_member_program(
+        Cranelisp::new().with_prelude(PreludeVariant::None).file(
+            "m.cl",
+            "(deftype- P [:primitives/Int v])\n(defn give [] (P 5))\n",
+        ),
+        "(m/P.v (m/give))",
+        mode,
+    );
+    s127_member_refused(&o, mode, "P.v", Some("m"), 5);
+}
+
+// spec: spec/08-modules.md §8.7.3 — private canonical accessor is inaccessible outside its subtree.
+// defect: class=silent-accept locus=crates/cranelisp-typecheck/src/adt.rs::synthesise_one_accessor found=S127 owner=/dev
+#[test]
+fn private_product_accessor_not_reachable_from_outside_neg() {
+    s127_private_accessor("run");
+}
+
+// spec: spec/08-modules.md §8.7.3 — private canonical accessor, linked route.
+// defect: class=silent-accept locus=crates/cranelisp-typecheck/src/adt.rs::synthesise_one_accessor found=S127 owner=/dev
+#[test]
+fn private_product_accessor_not_reachable_from_outside_neg_link() {
+    s127_private_accessor("link");
+}
+
+// spec: spec/08-modules.md §8.7.3 — private canonical accessor, REPL route.
+// defect: class=silent-accept locus=crates/cranelisp-typecheck/src/adt.rs::synthesise_one_accessor found=S127 owner=/dev
+#[test]
+fn private_product_accessor_not_reachable_from_outside_neg_repl() {
+    s127_private_accessor("repl");
+}
+
+// spec: spec/08-modules.md §8.7.3 — public accessor and private accessor in a child remain accessible; private sum constructor is refused outside.
+#[test]
+fn private_product_accessor_access_controls() {
+    for mode in ["run", "link", "repl"] {
+        for child in [false, true] {
+            let source = if child {
+                "(mod c)\n(deftype- P [:primitives/Int v])\n(defn give [] (P 5))\n"
+            } else {
+                "(deftype P [:primitives/Int v])\n(defn give [] (P 5))\n"
+            };
+            let c = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .file("m.cl", source)
+                .file("m/c.cl", "(defn read [] (m/P.v (m/give)))\n");
+            let o = s127_member_program(
+                c,
+                if child {
+                    "(m.c/read)"
+                } else {
+                    "(m/P.v (m/give))"
+                },
+                mode,
+            );
+            s127_member_value(&o, mode, 5);
+        }
+        let o = s127_member_program(
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .file("m.cl", "(deftype- P (Mk [:primitives/Int v]))\n"),
+            "(match (m/P.Mk 5) [(m/P.Mk v) v])",
+            mode,
+        );
+        s127_member_refused(&o, mode, "P.Mk", Some("m"), 5);
+    }
+}
+
+// spec: spec/08-modules.md §8.7.3 — re-export makes a private type's qualified member public through the exporter.
+#[test]
+fn reexported_private_type_member_through_exporter() {
+    for mode in ["run", "link", "repl"] {
+        for keyword in ["deftype-", "deftype"] {
+            let o = s127_member_program(
+                Cranelisp::new()
+                    .with_prelude(PreludeVariant::None)
+                    .file(
+                        "k.cl",
+                        &format!("({keyword} P (Mk [:primitives/Int v]))\n(mod c)\n"),
+                    )
+                    .file("k/c.cl", "(export [k [P]])\n"),
+                "(match (k.c/P.Mk 7) [(k.c/P.Mk v) v])",
+                mode,
+            );
+            s127_member_value(&o, mode, 7);
+        }
+    }
+}
+
+// spec: spec/08-modules.md §8.7.3 — a private import exposes no member outside the importing module.
+#[test]
+fn private_import_is_not_an_exposure_neg() {
+    for mode in ["run", "link", "repl"] {
+        let o = s127_member_program(
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .file("k.cl", "(deftype- P (Mk [:primitives/Int v]))\n(mod c)\n")
+                .file("k/c.cl", "(import [k [P]])\n"),
+            "(match (k.c/P.Mk 7) [(k.c/P.Mk v) v])",
+            mode,
+        );
+        s127_member_refused(&o, mode, "P.Mk", None, 7);
+    }
+}
+
+// spec: spec/08-modules.md §8.7.3 — a public constructor's spelling does not expose a private type's members.
+#[test]
+fn public_value_spelled_like_private_type_exposes_no_member_neg() {
+    for mode in ["run", "link", "repl"] {
+        let o = s127_member_program(
+            Cranelisp::new().with_prelude(PreludeVariant::None).file(
+                "m.cl",
+                "(deftype- P (Mk [:primitives/Int v]))\n(deftype T (P [:primitives/Bool w]))\n",
+            ),
+            "(match (m/P.Mk 7) [(m/P.Mk v) v])",
+            mode,
+        );
+        s127_member_refused(&o, mode, "P.Mk", Some("m"), 7);
+    }
+}
+
+fn check_qualified_constrained_namesake(mode: &str, imported: bool) {
+    let c = Cranelisp::new().with_prelude(PreludeVariant::None)
+        .file("traits.cl", "(deftrait Pass (pass [x] self))\n(impl Pass primitives/Int (defn pass [x] x))\n")
+        .file("m.cl", "(import [traits [Pass pass]])\n(defn f [:primitives/Bool b :Pass x] (let [ignored (pass x)] 71))\n");
+    let call = if imported {
+        "(m/f true 1)"
+    } else {
+        "(test/f 0 1)"
+    };
+    let forms = "(import [traits [Pass pass] m [f]])\n(defn f [:primitives/Int a :Pass x] (let [ignored (pass x)] 41))";
+    let c = c.file(
+        "test.cl",
+        &format!("{forms}\n(defn result [] {call})\n(defn main [] (primitives/pure (result)))\n"),
+    );
+    let out = match mode {
+        "run" => c.run("test.cl").output(),
+        "link" => c.link_then_run("test.cl").output(),
+        "repl" => c.stdin("(test/result)\n").output(),
+        _ => unreachable!(),
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        !text.to_lowercase().contains("error") && !text.to_lowercase().contains("warning"),
+        "qualified constrained call must compile: {text}"
+    );
+    let expected = if imported { 71 } else { 41 };
+    if mode == "repl" {
+        out.assert_exit(0)
+            .assert_stdout_contains(&format!(":primitives/Int {expected}\n"));
+    } else {
+        out.assert_exit(expected);
+    }
+}
+
+// spec: spec/08-modules.md §8.6.5 — a qualified local constrained call keeps its specialisation beside an imported namesake.
+#[test]
+fn qualified_constrained_call_beside_imported_namesake() {
+    check_qualified_constrained_namesake("run", false);
+}
+
+// spec: spec/08-modules.md §8.6.5 — the qualified local constrained call links to its own body.
+#[test]
+fn qualified_constrained_call_beside_imported_namesake_link() {
+    check_qualified_constrained_namesake("link", false);
+}
+
+// spec: spec/08-modules.md §8.6.5 — the qualified local constrained call executes when loaded by the REPL.
+#[test]
+fn qualified_constrained_call_beside_imported_namesake_repl() {
+    check_qualified_constrained_namesake("repl", false);
+}
+
+// spec: spec/08-modules.md §8.6.5 — the qualified imported twin selects the other constrained body.
+#[test]
+fn qualified_constrained_call_imported_twin() {
+    check_qualified_constrained_namesake("run", true);
+}
+
+// spec: spec/08-modules.md §8.6.5 — the qualified imported twin links to the other constrained body.
+#[test]
+fn qualified_constrained_call_imported_twin_link() {
+    check_qualified_constrained_namesake("link", true);
+}
+
+// spec: spec/08-modules.md §8.6.5 — the qualified imported twin executes when loaded by the REPL.
+#[test]
+fn qualified_constrained_call_imported_twin_repl() {
+    check_qualified_constrained_namesake("repl", true);
 }

@@ -1,0 +1,9 @@
+;; layout-hash: a700d0b551faab21
+(schema
+  (probe/Boxed
+    (Boxed 0 ((child probe/Named))))
+  (probe/Named
+    (Named 0 ((label primitives/String) (n primitives/Int))))
+  (probe/Shade
+    (Red 0 ())
+    (Tint 1 ((v primitives/Int)))))

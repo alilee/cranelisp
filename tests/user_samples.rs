@@ -46,6 +46,7 @@ document_samples! {
     samples_bitwise => "guide/bitwise.md",
     samples_concurrency => "guide/concurrency.md",
     samples_constructors => "guide/constructors.md",
+    samples_expressions => "guide/expressions.md",
     samples_field_accessors => "guide/field-accessors.md",
     samples_functions => "guide/functions.md",
     samples_live_development => "guide/live-development.md",
@@ -198,4 +199,113 @@ fn sample_checker_detects_wrong_output_and_unclassified_fences_then_clears() {
     let restored = check(corpus.path());
     assert!(restored.status.success(), "{}", diagnostic(&restored));
     println!("RESTORED\n{}", diagnostic(&restored));
+}
+
+const ARGV_SOUND: &str = r#"<!-- sample: {"kind":"argv","group":"commands","args":["--run","a.b"],"exit":7,"files":{"a.cl":"(mod b)\n","a/b.cl":"(defn main [] (primitives/pure 7))\n"}} -->
+```text
+```
+<!-- sample: {"kind":"argv","group":"commands","args":["--run","entry with spaces.cl"],"exit":7,"files":{"entry with spaces.cl":"(platform stdio)\n(import [platform.stdio [print]])\n(defn main [] (primitives/bind (print \"argv exact\") (fn [_] (primitives/pure 7))))\n"}} -->
+```text
+argv exact
+```
+"#;
+
+// spec: AGENTS.md §Assurance — argument-list samples must detect wrong exits and output.
+#[test]
+fn sample_argv_detects_wrong_exit_and_output_then_clears() {
+    let corpus = tempfile::tempdir().unwrap();
+    let guide = corpus.path().join("guide.md");
+    for (label, contents, failure) in [
+        ("SOUND", ARGV_SOUND.to_owned(), None),
+        (
+            "PLANTED WRONG EXIT",
+            ARGV_SOUND.replacen("\"exit\":7", "\"exit\":0", 1),
+            Some("expected exit 0, actual exit 7"),
+        ),
+        (
+            "PLANTED WRONG OUTPUT LINE",
+            ARGV_SOUND.replace("\nargv exact\n", "\nargv wrong\n"),
+            Some("expected output mismatch"),
+        ),
+        ("RESTORED", ARGV_SOUND.to_owned(), None),
+    ] {
+        std::fs::write(&guide, contents).unwrap();
+        let output = check(&guide);
+        println!("{label}\n{}", diagnostic(&output));
+        if let Some(message) = failure {
+            assert!(!output.status.success(), "{}", diagnostic(&output));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(message),
+                "{}",
+                diagnostic(&output)
+            );
+        } else {
+            assert!(output.status.success(), "{}", diagnostic(&output));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Executed 1 fresh groups"));
+        }
+    }
+}
+
+// spec: AGENTS.md §Assurance — bounded search retries must detect incomplete and wrong results.
+#[test]
+fn sample_search_retries_only_partial_results_and_observes_the_bound() {
+    // read-only on project_root; the Python fixture owns its temporary process and files.
+    let checker = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts/user_samples.py");
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location('user_samples', sys.argv[1])
+harness = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(harness)
+harness.SEARCH_RETRY_INTERVAL = 0
+note = '; indexing 3 module(s)… (results may be incomplete)'
+singular = '; indexing 1 module… (results may be incomplete)'
+plural = '; indexing 2 modules… (results may be incomplete)'
+with tempfile.TemporaryDirectory(prefix='sample-search-control-') as temporary:
+    root = Path(temporary)
+    binary = root / 'repl'
+    log = root / 'calls'
+    for responses, expected, calls, error in [
+        (['ready'], 'ready', 1, None),
+        ([note, singular, plural, 'ready'], 'ready', 4, None),
+        ([note, 'wrong'], note, 1, None),
+        ([note], 'ready', 100, 'still indexing after 100 attempts'),
+        ([note, 'wrong'], 'ready', 2, 'expected output mismatch'),
+    ]:
+        log.write_text('')
+        binary.write_text('''#!/usr/bin/env python3
+import sys
+responses = RESPONSES
+print('0+0ms; user> ', end='', flush=True)
+for i, line in enumerate(sys.stdin):
+    assert line == '/search needle\\n', repr(line)
+    with open(LOG, 'a') as log:
+        log.write(line)
+    print(responses[min(i, len(responses)-1)])
+    print('0+0ms; user> ', end='', flush=True)
+'''.replace('RESPONSES', repr(responses)).replace('LOG', repr(str(log))))
+        binary.chmod(0o700)
+        block = (root / 'guide.md', 'guide:1', {'kind': 'repl'},
+                 ['> /search needle', expected])
+        try:
+            harness.execute([block], binary)
+        except harness.SampleError as failure:
+            assert error and error in str(failure), str(failure)
+        else:
+            assert error is None, f'expected {error}'
+        assert len(log.read_text().splitlines()) == calls, log.read_text()
+print('search controls passed: complete, retry, expected partial, bound, wrong final')
+"#,
+        )
+        .arg(checker)
+        .output()
+        .expect("python3 must run the search harness controls");
+    assert!(output.status.success(), "{}", diagnostic(&output));
+    println!("{}", diagnostic(&output));
 }

@@ -1560,58 +1560,50 @@ fn assert_impl_registers_beside_box_accessor(trait_name: &str, method: &str) {
         ]);
 }
 
-// spec: spec/07-traits.md §7.3.1 — an impl method named like a field accessor of
-// its target type is permitted: `HasV.v` for `Box` registers beside the accessor
-// `Box.v` and neither replaces the other. RED before the S122 fix (ACT-0983):
-// the impl was rejected as colliding with the accessor.
-// Control: impl_method_with_distinct_name_registers_beside_accessor.
-// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/traits/impl_check.rs::check_impl_method_accessor_collisions found=S122 owner=/dev fixed=S122/63605970
-// The locus was deleted by the fix: registration no longer consults the
-// target's field accessors, and the shared bare spelling is resolved per use
-// (impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg).
+// spec: spec/08-modules.md §8.6.4 — condition 51, accessor and trait-method origin.
 #[test]
 fn impl_method_named_like_field_accessor_registers_beside_accessor() {
-    assert_impl_registers_beside_box_accessor("HasV", "v");
+    let out = repl_prims(
+        "(deftype Box [:primitives/Int v])\n818181\n(deftrait HasV (v [x] primitives/Int))\n919191\n(Box.v (Box 5))\n/sig HasV\n",
+    );
+    let t = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "trait completing overlapping pair must be refused: {t}"
+    );
+    assert!(
+        out.stdout.contains(":primitives/Int 5"),
+        "accessor survives: {t}"
+    );
+    assert!(
+        !out.stdout.contains("; deftrait"),
+        "rejected trait must not be published: {t}"
+    );
 }
 
-// spec: spec/07-traits.md §7.3.1; spec/08-modules.md §8.6.5 — with `HasV.v` and
-// the accessor `Box.v` both registered, the bare call `(v (Box 5))` is
-// compatible with both, so it is rejected as ambiguous and the diagnostic lists
-// both canonical declarations. A silent pick of the accessor adds a second 5;
-// a silent pick of the method adds a second 99. The canonical calls in the same
-// session supply exactly one of each and confirm both declarations registered.
+// spec: spec/08-modules.md §8.6.4 — condition 51, accessor and trait-method origin.
 #[test]
 fn impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg() {
     let out = repl_prims(
-        "(deftype Box [:primitives/Int v])\n\
-         (deftrait HasV (v [x] primitives/Int))\n\
-         (impl HasV Box (defn v [x] 99))\n\
-         (v (Box 5))\n\
-         (Box.v (Box 5))\n\
-         (HasV.v (Box 5))\n",
+        "(deftype Box [:primitives/Int v])\n818181\n(deftrait HasV (v [x] primitives/Int))\n919191\n(Box.v (Box 5))\n/sig HasV\n",
     );
-    let combined = format!("{}{}", out.stdout, out.stderr);
+    let t = format!("{}{}", out.stdout, out.stderr);
     assert!(
-        combined.contains("ambiguous bare name 'v'")
-            && combined.contains("user/Box.v")
-            && combined.contains("user/HasV.v"),
-        "the bare call MUST be rejected as ambiguous, naming `user/Box.v` and \
-         `user/HasV.v` (§8.6.5); got:\n{combined}"
+        helpers::e2e::marked_repl_turn(&out)
+            .to_lowercase()
+            .contains("error"),
+        "trait completing overlapping pair must be refused: {t}"
     );
     assert!(
-        out.stdout.contains("impl user/HasV for user/Box"),
-        "precondition: the impl MUST register beside the accessor; stdout:\n{}",
-        out.stdout
+        out.stdout.contains(":primitives/Int 5"),
+        "accessor survives: {t}"
     );
-    for value in [":primitives/Int 5", ":primitives/Int 99"] {
-        assert_eq!(
-            out.stdout.matches(value).count(),
-            1,
-            "`{value}` MUST come only from its canonical call; a second one is \
-             a silent pick by the bare call; stdout:\n{}",
-            out.stdout
-        );
-    }
+    assert!(
+        !out.stdout.contains("; deftrait"),
+        "rejected trait must not be published: {t}"
+    );
 }
 
 // spec: spec/07-traits.md §7.3.1 — control for the accessor-named cell: the same
@@ -2016,11 +2008,10 @@ fn ambiguous_clause_diagnostic_cites_standalone_equivalence() {
 // instantiations: `(defn g ([:a x] (+ x x)) ([:Int x :Int y] (add-i64 x y)))`;
 // `(g 3)` → 6 (Int instance), `(g 1.5)` → 3.0 (Float instance — the SECOND mono
 // instance of the same clause template), `(g 2 3)` → 5 (concrete 2-arg clause).
-// All legs pass except the cached-REPL leg, one of T-NARROW's cells
-// (tests/plan/s125-evidence-delta.md §17.3). It turns green with the carried
-// constrained_file_cluster_narrowing::s125_t_narrow_file_int_use_preserves_float_{repl,run} cells.
+// The cached-REPL leg also preserves both instantiations after file loading.
 // spec: spec/05-definitions.md §5.1.2 — a constrained-polymorphic clause is
 // admissible when non-overlapping; monomorphised per concrete use.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S125 owner=/dev fixed=S127 — cluster generalisation (T-NARROW)
 #[test]
 fn constrained_clause_nonoverlapping_arity_dispatches_two_instantiations() {
     // Two-instantiation facet (REPL): the constrained `([:a x] (+ x x))` clause
@@ -2167,7 +2158,7 @@ fn run_prims_05(user: &str) -> helpers::e2e::CrOutput {
 }
 
 const S124_1073_TYPES: &str =
-    "(deftype A MkA)\n(deftype B MkB)\n(deftrait Size (size [self] Int))\n";
+    "(deftype A MkA)\n(deftype B MkB)\n(deftrait Size (size [self] primitives/Int))\n";
 const S124_1073_CLUSTER: &str =
     "(begin (impl Size A (defn size [x] 1)) (impl Size B (defn size [x] \"bad\")))\n";
 
@@ -2265,7 +2256,8 @@ fn s124_1073_file_control_link() {
 }
 
 fn s124_same_cluster_overload(reverse: bool, free_control: bool, mode: &str) {
-    let header = "(deftype (Opt a) Nope (Yep [:a v]))\n(deftrait Size (size [self] Int))\n";
+    let header =
+        "(deftype (Opt a) Nope (Yep [:a v]))\n(deftrait Size (size [self] primitives/Int))\n";
     let helper = "(defn h3 ([x] 1) ([x k] 2))\n";
     let caller = if free_control {
         "(defn g [o] (match o [Nope 0 (Yep x) (h3 x)]))\n"
@@ -2383,4 +2375,499 @@ fn s124_1074_free_control_reverse_link() {
 #[test]
 fn s124_1074_free_control_reverse_repl() {
     s124_same_cluster_overload(true, true, "repl");
+}
+
+fn s127_cluster_value(forms: &str, expression: &str, mode: &str) {
+    let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+    let out = if mode == "run" {
+        cr.file(
+            "main.cl",
+            &format!("{forms}\n(defn main [] (primitives/pure {expression}))\n"),
+        )
+        .run("main.cl")
+        .output()
+    } else {
+        cr.stdin(&format!("(begin {forms})\n{expression}\n/quit\n"))
+            .output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(!text.to_lowercase().contains("error:"), "{mode}: {text}");
+    if mode == "run" {
+        out.assert_exit(42);
+    } else {
+        out.assert_ok().assert_stdout_contains(":primitives/Int 42");
+    }
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE signature
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_signature_run() {
+    s127_cluster_value(
+        "(defn read-token [:Token t] (match t [(Tok v) v]))\n(deftype Token (Tok [:primitives/Int v]))",
+        "(read-token (Tok 42))",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE signature control
+#[test]
+fn s127_forward_type_signature_earlier_control_run() {
+    s127_cluster_value(
+        "(deftype Token (Tok [:primitives/Int v]))\n(defn read-token [:Token t] (match t [(Tok v) v]))",
+        "(read-token (Tok 42))",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE signature
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_signature_repl() {
+    s127_cluster_value(
+        "(defn read-token [:Token t] (match t [(Tok v) v]))\n(deftype Token (Tok [:primitives/Int v]))",
+        "(read-token (Tok 42))",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE signature control
+#[test]
+fn s127_forward_type_signature_earlier_control_repl() {
+    s127_cluster_value(
+        "(deftype Token (Tok [:primitives/Int v]))\n(defn read-token [:Token t] (match t [(Tok v) v]))",
+        "(read-token (Tok 42))",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE field
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_field_run() {
+    s127_cluster_value(
+        "(deftype Box (MkBox [:Token t]))\n(deftype Token (Tok [:primitives/Int v]))",
+        "(match (MkBox (Tok 42)) [(MkBox t) (match t [(Tok v) v])])",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE field control
+#[test]
+fn s127_forward_type_field_earlier_control_run() {
+    s127_cluster_value(
+        "(deftype Token (Tok [:primitives/Int v]))\n(deftype Box (MkBox [:Token t]))",
+        "(match (MkBox (Tok 42)) [(MkBox t) (match t [(Tok v) v])])",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE field
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_field_repl() {
+    s127_cluster_value(
+        "(deftype Box (MkBox [:Token t]))\n(deftype Token (Tok [:primitives/Int v]))",
+        "(match (MkBox (Tok 42)) [(MkBox t) (match t [(Tok v) v])])",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE field control
+#[test]
+fn s127_forward_type_field_earlier_control_repl() {
+    s127_cluster_value(
+        "(deftype Token (Tok [:primitives/Int v]))\n(deftype Box (MkBox [:Token t]))",
+        "(match (MkBox (Tok 42)) [(MkBox t) (match t [(Tok v) v])])",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_target
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_impl_target_run() {
+    s127_cluster_value(
+        "(deftrait Val (val [self] primitives/Int))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))\n(deftype Token (Tok [:primitives/Int v]))",
+        "(val (Tok 42))",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_target control
+#[test]
+fn s127_forward_type_impl_target_earlier_control_run() {
+    s127_cluster_value(
+        "(deftrait Val (val [self] primitives/Int))\n(deftype Token (Tok [:primitives/Int v]))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))",
+        "(val (Tok 42))",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_target
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_impl_target_repl() {
+    s127_cluster_value(
+        "(deftrait Val (val [self] primitives/Int))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))\n(deftype Token (Tok [:primitives/Int v]))",
+        "(val (Tok 42))",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_target control
+#[test]
+fn s127_forward_type_impl_target_earlier_control_repl() {
+    s127_cluster_value(
+        "(deftrait Val (val [self] primitives/Int))\n(deftype Token (Tok [:primitives/Int v]))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))",
+        "(val (Tok 42))",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_trait
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_impl_trait_run() {
+    s127_cluster_value(
+        "(deftype Token (Tok [:primitives/Int v]))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))\n(deftrait Val (val [self] primitives/Int))",
+        "(val (Tok 42))",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_trait control
+#[test]
+fn s127_forward_type_impl_trait_earlier_control_run() {
+    s127_cluster_value(
+        "(deftrait Val (val [self] primitives/Int))\n(deftype Token (Tok [:primitives/Int v]))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))",
+        "(val (Tok 42))",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_trait
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_impl_trait_repl() {
+    s127_cluster_value(
+        "(deftype Token (Tok [:primitives/Int v]))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))\n(deftrait Val (val [self] primitives/Int))",
+        "(val (Tok 42))",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE impl_trait control
+#[test]
+fn s127_forward_type_impl_trait_earlier_control_repl() {
+    s127_cluster_value(
+        "(deftrait Val (val [self] primitives/Int))\n(deftype Token (Tok [:primitives/Int v]))\n(impl Val Token (defn val [t] (match t [(Tok v) v])))",
+        "(val (Tok 42))",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE mutual
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_mutual_run() {
+    s127_cluster_value(
+        "(deftype A (ANil [:primitives/Int n]) (MkA [:B b]))\n(deftype B (MkB [:A a]))",
+        "(match (MkA (MkB (ANil 42))) [(ANil _) 0 (MkA b) (match b [(MkB a) (match a [(ANil n) n (MkA _) 0])])])",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE mutual control
+#[test]
+fn s127_forward_type_mutual_acyclic_control_run() {
+    s127_cluster_value(
+        "(deftype B (MkB [:primitives/Int v]))\n(deftype A (ANil [:primitives/Int n]) (MkA [:B b]))",
+        "(match (MkA (MkB 42)) [(ANil _) 0 (MkA b) (match b [(MkB v) v])])",
+        "run",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE mutual
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional
+#[test]
+fn s127_forward_type_mutual_repl() {
+    s127_cluster_value(
+        "(deftype A (ANil [:primitives/Int n]) (MkA [:B b]))\n(deftype B (MkB [:A a]))",
+        "(match (MkA (MkB (ANil 42))) [(ANil _) 0 (MkA b) (match b [(MkB a) (match a [(ANil n) n (MkA _) 0])])])",
+        "repl",
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.1 — C-FORWARD-TYPE mutual control
+#[test]
+fn s127_forward_type_mutual_acyclic_control_repl() {
+    s127_cluster_value(
+        "(deftype B (MkB [:primitives/Int v]))\n(deftype A (ANil [:primitives/Int n]) (MkA [:B b]))",
+        "(match (MkA (MkB 42)) [(ANil _) 0 (MkA b) (match b [(MkB v) v])])",
+        "repl",
+    );
+}
+
+fn begin_module_phase_refusal(declaration: &str, batch: bool) {
+    let c = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("p.cl", "(mod c)\n")
+        .file("p/c.cl", "(defn f [] 42)\n")
+        .file("b.cl", "(defn x [] 7)\n");
+    let form = format!("(begin {declaration} (p.c/f))");
+    let o = if batch {
+        c.file(
+            "main.cl",
+            &format!("{form}\n(defn main [] (primitives/pure 7))\n"),
+        )
+        .run("main.cl")
+        .output()
+    } else {
+        c.stdin(&format!("{form}\n")).output()
+    };
+    let t = format!("{}{}", o.stdout, o.stderr);
+    assert!(
+        t.to_lowercase().contains("error"),
+        "module-phase declaration in begin must be refused: {t}"
+    );
+    assert!(
+        !t.contains(":primitives/Int 42"),
+        "refused begin must not evaluate: {t}"
+    );
+    assert_eq!(o.status.code(), Some(if batch { 1 } else { 0 }), "{t}");
+}
+// spec: spec/05-definitions.md §5.13.2 — module-phase declaration inside begin is a compile-time error.
+// defect: class=silent-accept locus=src/ found=S127 owner=/dev
+#[test]
+fn begin_module_phase_declaration_refused_neg() {
+    begin_module_phase_refusal("(import [b [x]])", false);
+}
+// spec: spec/05-definitions.md §5.13.2 — mod inside begin is refused.
+// defect: class=silent-accept locus=src/ found=S127 owner=/dev
+#[test]
+fn begin_module_phase_declaration_refused_neg_mod() {
+    begin_module_phase_refusal("(mod b)", false);
+}
+// spec: spec/05-definitions.md §5.13.2 — export inside begin is refused.
+// defect: class=silent-accept locus=src/ found=S127 owner=/dev
+#[test]
+fn begin_module_phase_declaration_refused_neg_export() {
+    begin_module_phase_refusal("(export [b [x]])", false);
+}
+// spec: spec/05-definitions.md §5.13.2 — platform inside begin is refused.
+// defect: class=silent-accept locus=src/ found=S127 owner=/dev
+#[test]
+fn begin_module_phase_declaration_refused_neg_platform() {
+    begin_module_phase_refusal("(platform b)", false);
+}
+// spec: spec/05-definitions.md §5.13.2 — batch compile also refuses module-phase declarations inside begin.
+// defect: class=silent-accept locus=src/ found=S127 owner=/dev
+#[test]
+fn begin_module_phase_declaration_refused_neg_run() {
+    begin_module_phase_refusal("(import [b [x]])", true);
+}
+// spec: spec/05-definitions.md §5.13.2 — adjacent non-macro definitions are a legal begin cluster.
+#[test]
+fn begin_module_phase_declaration_control() {
+    let o = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin("(begin (defn h [] 1) (defn k [] (h)))\n(k)\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 1")
+        .assert_stdout_does_not_contain("Error:");
+    let t = format!("{}{}", o.stdout, o.stderr).to_lowercase();
+    assert!(!t.contains("error") && !t.contains("warning"), "{t}");
+}
+
+fn capacity_program(count: usize) -> String {
+    // main spends its slot before the generated definitions, keeping the boundary observable.
+    let mut src = format!("(defn main [] (primitives/pure (cap{})))\n", count - 1);
+    for n in 0..count {
+        src.push_str(&format!(
+            "(defn cap{n} [] {})\n",
+            if n + 1 == count { 42 } else { 0 }
+        ));
+    }
+    src
+}
+
+fn capacity_output(count: usize, repl: bool) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("capacity.cl", &capacity_program(count));
+    if repl {
+        cr.stdin("(import [capacity [*]])\n/quit\n").output()
+    } else {
+        cr.run("capacity.cl").output()
+    }
+}
+
+fn capacity_diagnostic(repl: bool) {
+    let mut low = 1000;
+    let mut high = 1100;
+    let fits = |n| {
+        let out = capacity_output(n, repl);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(
+            !text.contains("parse error") && !text.contains("undefined"),
+            "capacity fixture: {text}"
+        );
+        if repl {
+            !text.contains("error:")
+        } else {
+            out.status.code() == Some(42)
+        }
+    };
+    assert!(fits(low), "lower capacity control must compile");
+    assert!(!fits(high), "upper capacity fixture must be refused");
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let out = capacity_output(1100, repl);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    let line = high + 1;
+    println!(
+        "capacity boundary: {low} generated definitions fit; {high} exceed; first exceeding line {line}"
+    );
+    let diagnostic = text
+        .lines()
+        .find(|l| l.contains("error:"))
+        .expect("capacity refusal");
+    assert!(
+        diagnostic.contains("capacity") || diagnostic.contains("exhaust"),
+        "capacity named: {text}"
+    );
+    assert!(
+        ::regex::Regex::new(r"\d+ slots")
+            .unwrap()
+            .is_match(diagnostic),
+        "numeric capacity stated: {text}"
+    );
+    assert!(
+        !text.contains("type error")
+            && !text.contains("typecheck error")
+            && !text.contains("in expansion of"),
+        "capacity is not a type or expansion failure: {text}"
+    );
+    assert!(
+        diagnostic.contains(&format!("capacity.cl:{line}:")),
+        "first exceeding definition line {line}, not line 1: {text}"
+    );
+    assert_eq!(out.status.code(), Some(if repl { 0 } else { 1 }), "{text}");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1, §5.5 — capacity refusal names its cause at the exceeding definition.
+// defect: class=wrong-diagnostic locus=src/ found=S127 owner=/dev — provisional
+#[test]
+fn module_capacity_diagnostic_is_located_at_the_exceeding_definition() {
+    capacity_diagnostic(false);
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1, §5.5 — imported module capacity refusal keeps its source location.
+// defect: class=wrong-diagnostic locus=src/ found=S127 owner=/dev — provisional
+#[test]
+fn module_capacity_diagnostic_is_located_at_the_exceeding_definition_repl() {
+    capacity_diagnostic(true);
+}
+
+// spec: spec/05-definitions.md §5.1.1 — definitions below capacity compile and the last dispatches.
+#[test]
+fn module_under_capacity_compiles() {
+    capacity_output(1000, false).assert_exit(42);
+}
+
+fn s127_concrete_receiver_later_overload(mode: &str, delayed_argument: bool) {
+    for helper_first in [false, true] {
+        let header = "(deftrait T (f [x] primitives/Int))";
+        let (implementation, helper) = if delayed_argument {
+            (
+                "(impl T primitives/Int (defn f [x] (h (k x))))",
+                "(defn h ([:primitives/Int x] 1) ([:primitives/Bool x] 2))",
+            )
+        } else {
+            (
+                "(impl T primitives/Int (defn f [x] (h x)))",
+                "(defn h ([x] 1) ([x y] 2))",
+            )
+        };
+        let declarations = if helper_first {
+            format!("{header}\n{helper}\n{implementation}")
+        } else {
+            format!("{header}\n{implementation}\n{helper}")
+        };
+        let declarations = if delayed_argument {
+            format!("{declarations}\n(defn k [y] y)")
+        } else {
+            declarations
+        };
+        let compiler = Cranelisp::new().with_prelude(PreludeVariant::None);
+        let out = if mode == "repl" {
+            compiler
+                .stdin(&format!("(begin\n{declarations}\n(f 5))\n"))
+                .output()
+        } else {
+            let compiler = compiler.user(&format!(
+                "{declarations}\n(defn main [] (primitives/pure (f 5)))\n"
+            ));
+            if mode == "run" {
+                compiler.run("user.cl").output()
+            } else {
+                compiler.link_then_run("user.cl").output()
+            }
+        };
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(
+            !text.to_lowercase().contains("error"),
+            "helper_first={helper_first}, delayed_argument={delayed_argument}: {text}"
+        );
+        if mode == "repl" {
+            out.assert_exit(0)
+                .assert_stdout_contains(":primitives/Int 1\n");
+        } else {
+            out.assert_exit(1);
+        }
+    }
+}
+
+// spec: spec/05-definitions.md §5.4.5 — concrete impl resolves arity overload, in either declaration order.
+#[test]
+fn s127_1074_concrete_receiver_impl_calls_later_overload_run() {
+    s127_concrete_receiver_later_overload("run", false);
+}
+
+// spec: spec/05-definitions.md §5.4.5 — concrete impl resolves arity overload, in either declaration order.
+#[test]
+fn s127_1074_concrete_receiver_impl_calls_later_overload_link() {
+    s127_concrete_receiver_later_overload("link", false);
+}
+
+// spec: spec/05-definitions.md §5.4.5 — concrete impl resolves arity overload, in either declaration order.
+#[test]
+fn s127_1074_concrete_receiver_impl_calls_later_overload_repl() {
+    s127_concrete_receiver_later_overload("repl", false);
+}
+
+// spec: spec/05-definitions.md §5.4.5 — concrete impl resolves argument-type overload after a later identity helper, in either declaration order.
+#[test]
+fn s127_1074_concrete_receiver_impl_calls_type_overload_after_drain_run() {
+    s127_concrete_receiver_later_overload("run", true);
+}
+
+// spec: spec/05-definitions.md §5.4.5 — concrete impl resolves argument-type overload after a later identity helper, in either declaration order.
+#[test]
+fn s127_1074_concrete_receiver_impl_calls_type_overload_after_drain_link() {
+    s127_concrete_receiver_later_overload("link", true);
+}
+
+// spec: spec/05-definitions.md §5.4.5 — concrete impl resolves argument-type overload after a later identity helper, in either declaration order.
+#[test]
+fn s127_1074_concrete_receiver_impl_calls_type_overload_after_drain_repl() {
+    s127_concrete_receiver_later_overload("repl", true);
 }

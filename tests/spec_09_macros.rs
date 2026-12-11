@@ -349,26 +349,19 @@ fn macro_expanded_begin_deftype_then_impl_registers_in_source_order() {
     );
 }
 
-// spec: spec/09-macros.md §9.6 + spec/08-modules.md §8.2 — expansion does
-// not grant a later definition forward visibility to an earlier impl.
+// spec: spec/05-definitions.md §5.13.1; spec/09-macros.md §9.6 — expanded cluster forward visibility
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register.rs::register_cluster found=S127 owner=/dev — provisional (ACT-0985 item 2)
 #[test]
-fn macro_expanded_begin_impl_neg_before_deftype_is_rejected() {
-    let out = repl_prims(
+fn macro_expanded_begin_impl_before_deftype_dispatches() {
+    repl_prims(
         "(deftrait Show (show [self] Int))\n\
          (defmacro reverse-shown [name ctor]\n\
            `(begin (impl Show ~name (defn show [_] 41))\n\
                    (deftype ~name ~ctor)))\n\
-         (reverse-shown Token MkToken)\n",
-    );
-    let combined = format!("{}{}", out.stdout, out.stderr);
-    assert!(
-        combined.to_lowercase().contains("error") && combined.contains("Token"),
-        "an impl preceding its type in expanded source order MUST be rejected; got:\n{combined}"
-    );
-    assert!(
-        !out.stdout.contains(":primitives/Int 41"),
-        "the rejected reversed sequence MUST NOT dispatch; got:\n{combined}"
-    );
+         (reverse-shown Token MkToken)\n\
+         (show MkToken)\n",
+    )
+    .assert_stdout_contains(":primitives/Int 41");
 }
 
 // spec: spec/09-macros.md §9.6 — macro-expanded and directly written
@@ -2846,4 +2839,48 @@ fn s125_arg_scope_caller_import_control_run() {
 #[test]
 fn s125_arg_scope_template_dependency_control_run() {
     assert_arg_scope_three(arg_scope_case("(inc 2)", false, true), true);
+}
+
+fn s127_macro_diagnostic(source: &str, line: usize, expansion: bool) {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("a.cl", source)
+        .run("a.cl")
+        .output();
+    let t = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(
+        t.contains(&format!("a.cl:{line}:")),
+        "written form location: {t}"
+    );
+    if expansion {
+        assert!(t.contains("in expansion of"), "expansion frame: {t}");
+    }
+}
+
+// spec: spec/09-macros.md §9.3 — generated clause error is located at its macro call.
+// defect: class=unanchored-expansion-diagnostic locus=src/process_form/macro_clause.rs found=S127 owner=/dev
+#[test]
+fn s127_generated_defmacro_clause_error_names_the_call() {
+    s127_macro_diagnostic(
+        "(defmacro bad [] `(defmacro k [] (let [x] x)))\n\n(bad)\n(defn main [] (primitives/pure 0))\n",
+        3,
+        true,
+    );
+}
+
+// spec: spec/09-macros.md §9.3 — directly written malformed clause has its source location.
+#[test]
+fn s127_generated_defmacro_direct_clause_control() {
+    s127_macro_diagnostic("(defmacro k [] (let [x] x))\n", 1, false);
+}
+
+// spec: spec/09-macros.md §9.3 — ordinary expanded form is re-anchored.
+#[test]
+fn s127_generated_defmacro_ordinary_expansion_control() {
+    s127_macro_diagnostic(
+        "(defmacro bad [] `(let [x] x))\n\n(bad)\n(defn main [] (primitives/pure 0))\n",
+        3,
+        true,
+    );
 }

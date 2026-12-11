@@ -2494,11 +2494,74 @@ fn s124_trait_scalar_refused(declaration: &str, unknown_type: bool) {
     );
 }
 
-// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — T-TRAIT-SCALAR return position
-// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/resolve.rs::resolve_named found=S124 owner=/dev (ACT-1097)
+fn s127_scalar_default_refused(declaration: &str) {
+    let source = format!("{declaration}\n(defn main [] (primitives/pure 0))\n");
+    let start = declaration.find("Int").unwrap();
+    let mut failures = Vec::new();
+    for mode in ["run", "link", "repl"] {
+        let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+        let out = match mode {
+            "run" => cr.user(&source).run("user.cl").output(),
+            "link" => cr.user(&source).link_then_run("user.cl").output(),
+            "repl" => {
+                let turn = if declaration.contains('\n') {
+                    format!("(begin {declaration})")
+                } else {
+                    declaration.to_string()
+                };
+                cr.stdin(&format!("{turn}\n10\n/quit\n")).output()
+            }
+            _ => unreachable!(),
+        };
+        let text = format!("{}{}", out.stdout, out.stderr);
+        let located = if mode == "repl" {
+            let offset = if declaration.contains('\n') { 7 } else { 0 };
+            text.contains(&format!("at {}..{}:", start + offset, start + offset + 3))
+        } else {
+            text.contains(&format!("user.cl:1:{}", start + 1))
+        };
+        let valid = out.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+            && text
+                .lines()
+                .filter(|line| line.to_lowercase().contains("error:"))
+                .count()
+                == 1
+            && text.contains("undefined name")
+            && text.contains("Int")
+            && !text.contains("unknown type")
+            && !text.contains("impl of trait")
+            && located
+            && (mode != "repl" || out.stdout.contains(":primitives/Int 10"));
+        if !valid {
+            failures.push(format!("{mode}: expected one declaration error for Int and continuation; status={:?}: {text}", out.status.code()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// spec: spec/07-traits.md §7.1, §7.1.5 — S127-Q6, undefined trailing name is refused at declaration.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
 #[test]
-fn s124_trait_scalar_neg_unimported_return() {
-    s124_trait_scalar_refused("(deftrait T (f [self] Int))", false);
+fn s124_trait_scalar_unimported_return_refused_at_declaration_neg() {
+    s127_scalar_default_refused("(deftrait T (f [self] Int))");
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, an inheriting impl adds no second error.
+// defect: class=wrong-diagnostic locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
+#[test]
+fn s124_trait_scalar_unimported_return_inheriting_impl_refused_neg() {
+    s127_scalar_default_refused(
+        "(deftrait T (g [self] self) (f [self] Int))\n(impl T primitives/Bool (defn g [x] x))",
+    );
+}
+
+// spec: spec/07-traits.md §7.1.5 — S127-Q6, overriding cannot rescue an undefined name.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits found=S127 fixed=S127 owner=/dev
+#[test]
+fn s124_trait_scalar_unimported_return_overriding_impl_still_refused_neg() {
+    s127_scalar_default_refused(
+        "(deftrait T (f [self] Int))\n(impl T primitives/Bool (defn f [x] 7))",
+    );
 }
 
 // spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — T-TRAIT-SCALAR parameter position
@@ -2560,4 +2623,784 @@ fn s126_pair_requires_import_control() {
         .assert_stdout_contains(
             ":(primitives/Pair primitives/Int primitives/String) (Pair 1 \"z\")",
         );
+}
+
+fn s127_trait_scalar_collision(type_name: &str, result_type: &str, mode: &str) {
+    let forms = format!(
+        "(deftype {type_name} (MkF [:primitives/Int v]))\n(deftrait Tr (mk [self] {result_type}))\n(impl Tr primitives/Int (defn mk [x] (MkF x)))"
+    );
+    let expression = "(match (mk 42) [(MkF v) v])";
+    let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+    let out = if mode == "run" {
+        cr.file(
+            "main.cl",
+            &format!("{forms}\n(defn main [] (primitives/pure {expression}))\n"),
+        )
+        .run("main.cl")
+        .output()
+    } else {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(!text.to_lowercase().contains("error"), "{text}");
+    if mode == "run" {
+        out.assert_exit(42);
+    } else {
+        out.assert_ok().assert_stdout_contains(":primitives/Int 42");
+    }
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — ACT-1097 declared scalar-name collision
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/resolve.rs::resolve_named found=S124 owner=/dev (ACT-1097)
+#[test]
+fn s127_trait_scalar_collision_run() {
+    s127_trait_scalar_collision("Float", "Float", "run");
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — ACT-1097 declared scalar-name collision
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/resolve.rs::resolve_named found=S124 owner=/dev (ACT-1097)
+#[test]
+fn s127_trait_scalar_collision_repl() {
+    s127_trait_scalar_collision("Float", "Float", "repl");
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — ACT-1097 declared scalar-name renamed_control
+#[test]
+fn s127_trait_scalar_renamed_control_run() {
+    s127_trait_scalar_collision("Flt", "Flt", "run");
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — ACT-1097 declared scalar-name renamed_control
+#[test]
+fn s127_trait_scalar_renamed_control_repl() {
+    s127_trait_scalar_collision("Flt", "Flt", "repl");
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — ACT-1097 declared scalar-name qualified_control
+#[test]
+fn s127_trait_scalar_qualified_control_run() {
+    s127_trait_scalar_collision("Float", "main/Float", "run");
+}
+
+// spec: spec/03-types.md §3.1; spec/08-modules.md §8.9.1 — ACT-1097 declared scalar-name qualified_control
+#[test]
+fn s127_trait_scalar_qualified_control_repl() {
+    s127_trait_scalar_collision("Float", "user/Float", "repl");
+}
+
+fn s127_dependency_order(forms: &str, repl: bool) -> helpers::e2e::CrOutput {
+    let c = Cranelisp::new().with_prelude(PreludeVariant::None);
+    let expr = "(if (b) (primitives/add-i64 (a) 2) 0)";
+    if repl {
+        c.stdin(&format!("(begin {forms}\n{expr})\n")).output()
+    } else {
+        c.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expr}))\n"
+        ))
+        .run("user.cl")
+        .output()
+    }
+}
+fn s127_dependency_value(out: helpers::e2e::CrOutput, repl: bool) {
+    if repl {
+        out.assert_ok()
+            .assert_stdout_contains(":primitives/Int 42")
+            .assert_stdout_does_not_contain("error:");
+    } else {
+        out.assert_exit(42);
+    }
+}
+
+fn check_helper_after_users_generalised(repl: bool) {
+    for repl in [repl] {
+        s127_dependency_value(
+            s127_dependency_order(
+                "(defn a [] (id 40))\n(defn b [] (id true))\n(defn id [x] x)",
+                repl,
+            ),
+            repl,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54 helper generalisation before callers.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev
+#[test]
+fn helper_after_users_generalised() {
+    check_helper_after_users_generalised(false);
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54 helper generalisation before callers.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev
+#[test]
+fn helper_after_users_generalised_repl() {
+    check_helper_after_users_generalised(true);
+}
+
+fn check_helper_after_users_constrained(repl: bool) {
+    let forms = "(deftrait Pass (pass [x] self))\n(impl Pass primitives/Int (defn pass [x] x))\n(impl Pass primitives/Bool (defn pass [x] x))\n(defn a [] (id 40))\n(defn b [] (id true))\n(defn id [:Pass x] (pass x))";
+    for repl in [repl] {
+        s127_dependency_value(s127_dependency_order(forms, repl), repl);
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54 helper generalisation before callers.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev
+#[test]
+fn helper_after_users_constrained() {
+    check_helper_after_users_constrained(false);
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54 helper generalisation before callers.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev
+#[test]
+fn helper_after_users_constrained_repl() {
+    check_helper_after_users_constrained(true);
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54, textual-order control.
+#[test]
+fn helper_before_users_control() {
+    for repl in [false, true] {
+        s127_dependency_value(
+            s127_dependency_order(
+                "(defn id [x] x)\n(defn a [] (id 40))\n(defn b [] (id true))",
+                repl,
+            ),
+            repl,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54, recursive group generalises for outside callers.
+#[test]
+fn recursive_group_generalised_outside() {
+    let forms = "(defn f [x n] (if (primitives/eq-i64 n 0) x (g x (primitives/sub-i64 n 1))))\n(defn g [x n] (if (primitives/eq-i64 n 0) x (f x (primitives/sub-i64 n 1))))\n(defn a [] (f 40 2))\n(defn b [] (g true 2))";
+    for repl in [false, true] {
+        s127_dependency_value(s127_dependency_order(forms, repl), repl);
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — condition 54, recursion remains monomorphic within the group.
+#[test]
+fn recursive_group_monomorphic_inside_neg() {
+    let forms = "(defn f [x] (if (g true) (g 1) 0))\n(defn g [x] (f x))";
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user(&format!("{forms}\n(defn main [] (primitives/pure 0))\n"))
+        .run("user.cl")
+        .output();
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("expected") && text.contains("Bool") && text.contains("Int"),
+        "{text}"
+    );
+}
+
+fn s127_review_group(forms: &str, expression: &str, repl: bool) -> helpers::e2e::CrOutput {
+    let c = Cranelisp::new().with_prelude(PreludeVariant::None);
+    if repl {
+        c.stdin(&format!("(begin\n{forms}\n{expression})\n"))
+            .output()
+    } else {
+        c.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ))
+        .run("user.cl")
+        .output()
+    }
+}
+
+fn s127_review_group_value(forms: &str, expression: &str, expected: i32, repl: bool) {
+    let out = s127_review_group(forms, expression, repl);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(!text.to_lowercase().contains("error"), "{text}");
+    if repl {
+        out.assert_exit(0)
+            .assert_stdout_contains(&format!(":primitives/Int {expected}\n"));
+    } else {
+        out.assert_exit(expected);
+    }
+}
+
+fn check_recursive_group_member_not_generalised(repl: bool) {
+    let g = "(defn g [x] (if (f true) (f 1) true))";
+    let forms = format!("(defn f [x] (if true true (g x)))\n{g}");
+    let out = s127_review_group(&forms, "0", repl);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.status.code(), Some(if repl { 0 } else { 1 }), "{text}");
+    assert!(
+        text.contains("type mismatch")
+            && text.contains("primitives/Bool")
+            && text.contains("primitives/Int"),
+        "Bool/Int mismatch: {text}"
+    );
+    if repl {
+        let input = format!("(begin\n{forms}\n0)");
+        let g_start = input.find(g).unwrap();
+        let located = regex::Regex::new(r"at (\d+)\.\.(\d+)")
+            .unwrap()
+            .captures_iter(&text)
+            .any(|c| {
+                let start: usize = c[1].parse().unwrap();
+                let end: usize = c[2].parse().unwrap();
+                g_start <= start && start < end && end <= g_start + g.len()
+            });
+        assert!(located, "mismatch must be located in g: {text}");
+    } else {
+        assert!(
+            text.contains("user.cl:2:"),
+            "mismatch must be located in g: {text}"
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2, §3.10 — recursive members share monotypes until the whole group is checked.
+#[test]
+fn recursive_group_member_not_generalised_within_group_neg() {
+    check_recursive_group_member_not_generalised(false);
+}
+
+// spec: spec/03-types.md §3.5.2, §3.10 — recursive members share monotypes in a REPL cluster.
+#[test]
+fn recursive_group_member_not_generalised_within_group_neg_repl() {
+    check_recursive_group_member_not_generalised(true);
+}
+
+// spec: spec/03-types.md §3.5.2, §3.10 — an acyclic f is generalised before g uses it at two types.
+#[test]
+fn recursive_group_member_acyclic_control() {
+    for repl in [false, true] {
+        s127_review_group_value(
+            "(defn f [x] true)\n(defn g [x] (if (f true) (f 1) true))",
+            "(if (g 0) 42 0)",
+            42,
+            repl,
+        );
+    }
+}
+
+fn check_parameter_named_like_definition(repl: bool) {
+    let caller = "(defn use [] (if (id true) (id 1) 0))";
+    let id = "(defn id [use] use)";
+    for forms in [format!("{caller}\n{id}"), format!("{id}\n{caller}")] {
+        s127_review_group_value(&forms, "(use)", 1, repl);
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.6 — a parameter shadows the definition and creates no recursion edge, in either order.
+#[test]
+fn parameter_named_like_a_definition_adds_no_dependency() {
+    check_parameter_named_like_definition(false);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.6 — a parameter shadows the definition in a REPL cluster, in either order.
+#[test]
+fn parameter_named_like_a_definition_adds_no_dependency_repl() {
+    check_parameter_named_like_definition(true);
+}
+
+// spec: spec/03-types.md §3.5.2, §3.10; spec/08-modules.md §8.6 — a real call back to use makes id monomorphic.
+#[test]
+fn parameter_named_like_a_definition_real_cycle_neg() {
+    for repl in [false, true] {
+        let out = s127_review_group(
+            "(defn use [] (if (id true) (id 1) 0))\n(defn id [x] (if (primitives/eq-i64 (use) 0) x x))",
+            "0",
+            repl,
+        );
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert_eq!(out.status.code(), Some(if repl { 0 } else { 1 }), "{text}");
+        assert!(
+            text.contains("type mismatch")
+                && text.contains("primitives/Bool")
+                && text.contains("primitives/Int"),
+            "real cycle rejects two instantiations: {text}"
+        );
+    }
+}
+
+fn check_impl_generic_helper(repl: bool, helper_first: bool, two_impls: bool) {
+    let helper = "(defn id [x] x)";
+    let users = if two_impls {
+        "(impl T primitives/Int (defn f [x] (id x)))\n(impl T primitives/Bool (defn f [x] (if (id x) 1 2)))"
+    } else {
+        "(impl T primitives/Int (defn f [x] (id x)))\n(defn g [] (id 1.5))"
+    };
+    let forms = if helper_first {
+        format!("(deftrait T (f [x] primitives/Int))\n{helper}\n{users}")
+    } else {
+        format!("(deftrait T (f [x] primitives/Int))\n{users}\n{helper}")
+    };
+    let expression = if two_impls {
+        "(if (primitives/eq-i64 (f true) 1) (if (primitives/eq-i64 (f false) 2) (f 41) 0) 0)"
+    } else {
+        "(if (primitives/eq-f64 (g) 1.5) (f 41) 0)"
+    };
+    s127_review_group_value(&forms, expression, 41, repl);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, helper schemes generalise before impl and definition users.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn impl_body_and_definition_use_generic_helper_at_two_types() {
+    check_impl_generic_helper(false, false, false);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, helper schemes generalise before impl and definition users.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn impl_body_and_definition_use_generic_helper_at_two_types_repl() {
+    check_impl_generic_helper(true, false, false);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, helper schemes generalise before impl and definition users.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn impl_body_and_definition_use_generic_helper_at_two_types_helper_first() {
+    check_impl_generic_helper(false, true, false);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, helper schemes generalise before impl and definition users.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn impl_body_and_definition_use_generic_helper_at_two_types_helper_first_repl() {
+    check_impl_generic_helper(true, true, false);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, helper schemes generalise before impl and definition users.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn two_impl_bodies_use_generic_helper_at_two_types() {
+    check_impl_generic_helper(false, false, true);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, helper schemes generalise before impl and definition users.
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/body.rs found=S127 owner=/dev fixed=S127
+#[test]
+fn two_impl_bodies_use_generic_helper_at_two_types_repl() {
+    check_impl_generic_helper(true, false, true);
+}
+
+// spec: spec/03-types.md §3.5.2 — §19.29, a helper generalised in an earlier REPL turn stays polymorphic.
+#[test]
+fn impl_body_uses_generic_helper_from_an_earlier_cluster() {
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin("(defn id [x] x)\n(begin (deftrait T (f [x] primitives/Int)) (impl T primitives/Int (defn f [x] (id x))) (defn g [] (id 1.5)) (if (primitives/eq-f64 (g) 1.5) (f 41) 0))\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 41\n")
+        .assert_stdout_does_not_contain("error:");
+}
+
+fn check_declared_bound_group(repl: bool, recursive: bool, valid: bool, uses_trait: bool) {
+    let p_body = match (recursive, uses_trait) {
+        (true, true) => "(if (primitives/eq-i64 n 0) (ts x) (q n))",
+        (true, false) => "(if (primitives/eq-i64 n 0) 0 (q n))",
+        (false, _) => "0",
+    };
+    let argument = if valid { "7" } else { "true" };
+    let q = format!("(defn q [n] (p {argument} (primitives/sub-i64 n 1)))");
+    let forms = format!(
+        "(deftrait Ts (ts [x] primitives/Int))\n(impl Ts primitives/Int (defn ts [x] x))\n(defn p [:Ts x n] {p_body})\n{q}"
+    );
+    if valid {
+        s127_review_group_value(&forms, "(p 1 3)", 0, repl);
+        return;
+    }
+    let out = s127_review_group(&forms, "(q 2)", repl);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.status.code(), Some(if repl { 0 } else { 1 }), "{text}");
+    assert!(
+        text.to_lowercase().contains("error:") && names(&text, "Ts") && names(&text, "Bool"),
+        "must reject the missing Ts implementation for Bool: {text}"
+    );
+    assert!(
+        !text.contains("codegen error"),
+        "bound must be checked before codegen: {text}"
+    );
+    if recursive && !uses_trait {
+        assert!(
+            text.contains("declared bound of parameter `x` of `p`"),
+            "must reject the declared bound itself: {text}"
+        );
+    }
+    if repl {
+        let input = format!("(begin\n{forms}\n(q 2))");
+        let start = if recursive {
+            input.find("(defn p").unwrap()
+        } else {
+            input.find(&q).unwrap()
+        };
+        let end = input.find(&q).unwrap() + q.len();
+        let located = regex::Regex::new(r"at (\d+)\.\.(\d+)")
+            .unwrap()
+            .captures_iter(&text)
+            .any(|c| {
+                let a: usize = c[1].parse().unwrap();
+                let b: usize = c[2].parse().unwrap();
+                start <= a && a < b && b <= end
+            });
+        assert!(
+            located,
+            "bound diagnostic must be located in the checked group: {text}"
+        );
+    } else {
+        assert!(
+            (text.contains("user.cl:4:") || (recursive && text.contains("user.cl:3:"))),
+            "bound diagnostic must be located in the checked group: {text}"
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.9.2 — §19.29, declared trait bounds restrict arguments across binding groups.
+#[test]
+fn declared_bound_pinned_through_recursive_group_without_impl_neg() {
+    check_declared_bound_group(false, true, false, false);
+}
+
+// spec: spec/03-types.md §3.9.2 — §19.29, declared trait bounds restrict arguments across binding groups.
+#[test]
+fn declared_bound_pinned_through_recursive_group_without_impl_neg_repl() {
+    check_declared_bound_group(true, true, false, false);
+}
+
+// spec: spec/03-types.md §3.9.2 — §19.29, declared trait bounds restrict arguments across binding groups.
+#[test]
+fn declared_bound_pinned_through_recursive_group_with_impl() {
+    check_declared_bound_group(false, true, true, false);
+}
+
+// spec: spec/03-types.md §3.9.2 — §19.29, declared trait bounds restrict arguments across binding groups.
+#[test]
+fn declared_bound_pinned_through_recursive_group_with_impl_repl() {
+    check_declared_bound_group(true, true, true, false);
+}
+
+// spec: spec/03-types.md §3.9.2 — §19.29, declared trait bounds restrict arguments across binding groups.
+#[test]
+fn declared_bound_same_argument_outside_the_group_neg() {
+    check_declared_bound_group(false, false, false, false);
+}
+
+// spec: spec/03-types.md §3.9.2 — §19.29, declared trait bounds restrict arguments across binding groups.
+#[test]
+fn declared_bound_same_argument_outside_the_group_neg_repl() {
+    check_declared_bound_group(true, false, false, false);
+}
+
+// The trait call rejects Bool even without the declared-bound check; this is a dispatch control.
+// spec: spec/03-types.md §3.9.2; spec/07-traits.md §7.3 — a trait call requires an implementation.
+#[test]
+fn declared_bound_body_uses_the_trait_refused_either_way_neg() {
+    for repl in [false, true] {
+        check_declared_bound_group(repl, true, false, true);
+    }
+}
+
+fn check_imported_method_order(import: &str, method: &str, impl_first: bool, repl: bool) {
+    // With no written result type, the caller must wait for the impl to settle it.
+    let caller = format!("(defn c [] ({method} 0))");
+    let implementation = "(impl defs/Defaults primitives/Int (defn value [x] 17))";
+    let forms = if impl_first {
+        format!("{implementation}\n{caller}")
+    } else {
+        format!("{caller}\n{implementation}")
+    };
+    let c = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("defs.cl", "(deftrait Defaults (value [self] 29))\n")
+        .file("middle.cl", "(export [defs [(Defaults.value v)]])\n");
+    let out = if repl {
+        c.stdin(&format!("{import}\n(begin\n{forms}\n(c))\n"))
+            .output()
+    } else {
+        c.user(&format!(
+            "{import}\n{forms}\n(defn main [] (primitives/pure (c)))\n"
+        ))
+        .run("user.cl")
+        .output()
+    };
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(!text.to_lowercase().contains("error"), "{text}");
+    if repl {
+        out.assert_exit(0)
+            .assert_stdout_contains(":primitives/Int 17\n");
+    } else {
+        out.assert_exit(17);
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3.5 — §19.32, renamed method retains the impl dependency.
+#[test]
+fn renamed_method_import_caller_before_impl() {
+    check_imported_method_order("(import [defs [(Defaults.value v)]])", "v", false, false);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3.5 — §19.32, renamed method retains the impl dependency in one cluster.
+#[test]
+fn renamed_method_import_caller_before_impl_repl() {
+    check_imported_method_order("(import [defs [(Defaults.value v)]])", "v", false, true);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.4.5 — §19.32, renamed re-export retains the impl dependency.
+#[test]
+fn renamed_method_reexport_caller_before_impl() {
+    check_imported_method_order("(import [middle [v]])", "v", false, false);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.4.5 — §19.32, renamed re-export retains the impl dependency in one cluster.
+#[test]
+fn renamed_method_reexport_caller_before_impl_repl() {
+    check_imported_method_order("(import [middle [v]])", "v", false, true);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3 — §19.32, unrenamed import control.
+#[test]
+fn unrenamed_method_import_caller_before_impl() {
+    check_imported_method_order("(import [defs [Defaults.value]])", "value", false, false);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3 — §19.32, unrenamed import control in one cluster.
+#[test]
+fn unrenamed_method_import_caller_before_impl_repl() {
+    check_imported_method_order("(import [defs [Defaults.value]])", "value", false, true);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3.5 — §19.32, impl-first control.
+#[test]
+fn renamed_method_import_impl_before_caller() {
+    check_imported_method_order("(import [defs [(Defaults.value v)]])", "v", true, false);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3.5 — §19.32, impl-first control in one cluster.
+#[test]
+fn renamed_method_import_impl_before_caller_repl() {
+    check_imported_method_order("(import [defs [(Defaults.value v)]])", "v", true, true);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3.4 — §19.32, module alias preserves the method name.
+#[test]
+fn trait_alias_method_import_caller_before_impl() {
+    check_imported_method_order(
+        "(import [(defs d) [Defaults.value]])",
+        "value",
+        false,
+        false,
+    );
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.3.4 — §19.32, module alias control in one cluster.
+#[test]
+fn trait_alias_method_import_caller_before_impl_repl() {
+    check_imported_method_order("(import [(defs d) [Defaults.value]])", "value", false, true);
+}
+
+fn check_macro_emitted_impl_pair(repl: bool) {
+    let forms = "(deftrait T (f [x] primitives/Int))\n\
+        (defmacro implementations []\n\
+          `(begin\n\
+             (impl T primitives/Int (defn f [x] (id x)))\n\
+             (impl T primitives/Bool (defn f [x] (if (id x) 23 31)))))\n\
+        (implementations)\n\
+        (defn id [x] x)";
+    let expression =
+        "(if (primitives/eq-i64 (f true) 23) (if (primitives/eq-i64 (f false) 31) (f 17) 0) 0)";
+    s127_review_group_value(forms, expression, 17, repl);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/09-macros.md §9.6 — §19.32, each emitted impl depends on the later generic helper at its own type.
+#[test]
+fn macro_emitted_impl_pair_keeps_each_impls_own_dependencies() {
+    check_macro_emitted_impl_pair(false);
+}
+
+// spec: spec/03-types.md §3.5.2; spec/09-macros.md §9.6 — §19.32, emitted impl dependencies in one cluster.
+#[test]
+fn macro_emitted_impl_pair_keeps_each_impls_own_dependencies_repl() {
+    check_macro_emitted_impl_pair(true);
+}
+
+fn check_dotted_method_order(
+    import: &str,
+    method: &str,
+    implementation: &str,
+    impl_first: bool,
+    expected: i32,
+) {
+    let caller = format!("(defn main [] (primitives/pure ({method} 0)))");
+    let forms = if impl_first {
+        format!("{implementation}\n{caller}")
+    } else {
+        format!("{caller}\n{implementation}")
+    };
+    for mode in ["run", "link", "repl"] {
+        let c = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .file("defs.cl", "(deftrait Defaults (value [self] 17))\n");
+        let out = match mode {
+            "repl" => c
+                .stdin(&format!("{import}\n(begin\n{forms}\n(main))\n"))
+                .output(),
+            "run" => c
+                .user(&format!("{import}\n{forms}"))
+                .run("user.cl")
+                .output(),
+            "link" => c
+                .user(&format!("{import}\n{forms}"))
+                .link_then_run("user.cl")
+                .output(),
+            _ => unreachable!(),
+        };
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(
+            !text.to_lowercase().contains("error"),
+            "{mode}, impl_first={impl_first}: {text}"
+        );
+        if mode == "repl" {
+            out.assert_exit(0)
+                .assert_stdout_contains(&format!(":primitives/Int {expected}\n"));
+        } else {
+            out.assert_exit(expected);
+        }
+    }
+}
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.4.2a; spec/08-modules.md §8.3 — §19.33, method spelling preserves impl ordering and dispatch.
+#[test]
+fn dotted_method_call_before_impl() {
+    for impl_first in [false, true] {
+        check_dotted_method_order(
+            "(import [defs [Defaults]])",
+            "Defaults.value",
+            "(impl defs/Defaults primitives/Int)",
+            impl_first,
+            17,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.4.2a; spec/08-modules.md §8.3 — §19.33, method spelling preserves impl ordering and dispatch.
+#[test]
+fn dotted_method_call_through_renamed_parent_before_impl() {
+    for impl_first in [false, true] {
+        check_dotted_method_order(
+            "(import [defs [(Defaults D)]])",
+            "D.value",
+            "(impl defs/Defaults primitives/Int)",
+            impl_first,
+            17,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.4.2a; spec/08-modules.md §8.3 — §19.33, method spelling preserves impl ordering and dispatch.
+#[test]
+fn dotted_method_call_through_module_qualifier_before_impl() {
+    for impl_first in [false, true] {
+        check_dotted_method_order(
+            "",
+            "defs/Defaults.value",
+            "(impl defs/Defaults primitives/Int)",
+            impl_first,
+            17,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.4.2a; spec/08-modules.md §8.3 — §19.33, method spelling preserves impl ordering and dispatch.
+#[test]
+fn dotted_method_call_before_overriding_impl() {
+    for impl_first in [false, true] {
+        check_dotted_method_order(
+            "(import [defs [Defaults]])",
+            "Defaults.value",
+            "(impl defs/Defaults primitives/Int (defn value [self] 23))",
+            impl_first,
+            23,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.4.2a; spec/08-modules.md §8.3 — §19.33, method spelling preserves impl ordering and dispatch.
+#[test]
+fn dotted_method_call_after_impl() {
+    for impl_first in [true] {
+        check_dotted_method_order(
+            "(import [defs [Defaults]])",
+            "Defaults.value",
+            "(impl defs/Defaults primitives/Int)",
+            impl_first,
+            17,
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.4.2a; spec/08-modules.md §8.3 — §19.33, method spelling preserves impl ordering and dispatch.
+#[test]
+fn bare_method_call_before_impl() {
+    for impl_first in [false, true] {
+        check_dotted_method_order(
+            "(import [defs [Defaults.value]])",
+            "value",
+            "(impl defs/Defaults primitives/Int)",
+            impl_first,
+            17,
+        );
+    }
+}
+
+// spec: spec/07-traits.md §7.4.3; spec/08-modules.md §8.3 — §19.33, dotted access cannot invent an impl.
+#[test]
+fn dotted_method_call_with_no_impl_neg() {
+    let forms = "(import [defs [Defaults]])\n(defn main [] (primitives/pure (Defaults.value 0)))";
+    for mode in ["run", "link", "repl"] {
+        let c = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .file("defs.cl", "(deftrait Defaults (value [self] 17))\n");
+        let input = format!("(begin\n{}\n(main))\n", forms.lines().nth(1).unwrap());
+        let out = match mode {
+            "repl" => c
+                .stdin(&format!("(import [defs [Defaults]])\n{input}"))
+                .output(),
+            "run" => c.user(forms).run("user.cl").output(),
+            "link" => c.user(forms).link("user.cl").output(),
+            _ => unreachable!(),
+        };
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(if mode == "repl" { 0 } else { 1 }),
+            "{mode}: {text}"
+        );
+        assert!(
+            text.contains("no impl of trait defs/Defaults for type Int")
+                && text.to_lowercase().contains("error:"),
+            "{mode}: {text}"
+        );
+        assert!(
+            !text.contains("codegen error") && !text.contains(":primitives/Int 17\n"),
+            "{mode}: {text}"
+        );
+        if mode == "repl" {
+            let start = input.find("(Defaults.value 0)").unwrap();
+            let end = start + "(Defaults.value 0)".len();
+            let located = regex::Regex::new(r"at (\d+)\.\.(\d+)")
+                .unwrap()
+                .captures_iter(&text)
+                .any(|c| {
+                    let a: usize = c[1].parse().unwrap();
+                    let b: usize = c[2].parse().unwrap();
+                    start <= a && a < b && b <= end
+                });
+            assert!(located, "diagnostic must locate the call: {text}");
+        } else {
+            assert!(
+                text.contains("user.cl:2:"),
+                "diagnostic must locate the call: {text}"
+            );
+        }
+    }
 }

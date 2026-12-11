@@ -2535,7 +2535,7 @@ fn s124_1065_imported_then_run() {
 }
 
 // spec: spec/04-expressions.md §4.6
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1065_prelude_bind_run() {
     s124_value(
@@ -2642,7 +2642,7 @@ fn s124_1065_imported_then_link() {
 }
 
 // spec: spec/04-expressions.md §4.6
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1065_prelude_bind_link() {
     s124_value(
@@ -2749,7 +2749,7 @@ fn s124_1065_imported_then_repl() {
 }
 
 // spec: spec/04-expressions.md §4.6
-// defect: class=carrier-loss locus=crates/cranelisp-typecheck/src/program/mono_collect.rs::collect_mono_call_sites found=S124 owner=/dev
+// defect: class=spelling-keyed-decision locus=crates/cranelisp-typecheck/src/program/support.rs found=S124 fixed=S127 owner=/dev
 #[test]
 fn s124_1065_prelude_bind_repl() {
     s124_value(
@@ -4477,28 +4477,28 @@ fn s124_print_balance(body: &str, linked: bool) {
 }
 
 // spec: spec/12-runtime.md §12.3.1; platforms/stdio/spec.md — T-PRINT-BALANCE literal run
-// defect: class=rc-miscount locus=platform-call-owned-argument-release found=S124 owner=/dev (ACT-1018; unattributed among platform, backend and runtime)
+// defect: class=rc-miscount locus=crates/cranelisp-platform/src/lib.rs::CLHeap::dec_rc found=S124 owner=/dev (ACT-1018; frees bypass host accounting)
 #[test]
 fn s124_print_balance_literal_run() {
     s124_print_balance(r#"(print "a")"#, false);
 }
 
 // spec: spec/12-runtime.md §12.3.1; platforms/stdio/spec.md — T-PRINT-BALANCE literal link
-// defect: class=rc-miscount locus=platform-call-owned-argument-release found=S124 owner=/dev (ACT-1018; unattributed among platform, backend and runtime)
+// defect: class=rc-miscount locus=crates/cranelisp-platform/src/lib.rs::CLHeap::dec_rc found=S124 owner=/dev (ACT-1018; frees bypass host accounting)
 #[test]
 fn s124_print_balance_literal_link() {
     s124_print_balance(r#"(print "a")"#, true);
 }
 
 // spec: spec/12-runtime.md §12.3.1; platforms/stdio/spec.md — T-PRINT-BALANCE concat run
-// defect: class=rc-miscount locus=platform-call-owned-argument-release found=S124 owner=/dev (ACT-1018; unattributed among platform, backend and runtime)
+// defect: class=rc-miscount locus=crates/cranelisp-platform/src/lib.rs::CLHeap::dec_rc found=S124 owner=/dev (ACT-1018; frees bypass host accounting)
 #[test]
 fn s124_print_balance_concat_run() {
     s124_print_balance(r#"(print (str-concat "a" "b"))"#, false);
 }
 
 // spec: spec/12-runtime.md §12.3.1; platforms/stdio/spec.md — T-PRINT-BALANCE concat link
-// defect: class=rc-miscount locus=platform-call-owned-argument-release found=S124 owner=/dev (ACT-1018; unattributed among platform, backend and runtime)
+// defect: class=rc-miscount locus=crates/cranelisp-platform/src/lib.rs::CLHeap::dec_rc found=S124 owner=/dev (ACT-1018; frees bypass host accounting)
 #[test]
 fn s124_print_balance_concat_link() {
     s124_print_balance(r#"(print (str-concat "a" "b"))"#, true);

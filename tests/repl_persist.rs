@@ -2515,7 +2515,8 @@ fn assert_rejected_redefinition_not_written(rejected: &str) {
 // error. Controls: rejected_change_does_not_write_an_incoherent_backing_file
 // (no later regeneration) and persist_function_replacement_persists_through_restart
 // (an accepted replacement).
-// defect: class=partial-record-update locus=src/process_form.rs::process_regular_form_with_origin found=S122 owner=/dev — the pass-2 record writer runs before typecheck and the commit gate, and a rejection does not restore the record
+// defect: class=partial-record-update locus=src/process_form.rs found=S122 owner=/dev — the pass-2 record writer ran before typecheck and the commit gate, and a rejection did not restore the record
+// Historical locus `process_regular_form_with_origin` has been removed; the file names the retained defect surface.
 #[test]
 fn persist_typecheck_rejected_redefinition_not_written_by_later_regeneration() {
     assert_rejected_redefinition_not_written("(defn f [:Int x] (nope x))");
@@ -2524,7 +2525,8 @@ fn persist_typecheck_rejected_redefinition_not_written_by_later_regeneration() {
 // spec: repl/spec/18-redefinition.md §18.8 — as the typecheck cell, with the
 // redefinition refused at the commit gate because it changes `f`'s type under
 // the dependent `k`. RED when authored (S122, SL-3), as that cell.
-// defect: class=partial-record-update locus=src/process_form.rs::process_regular_form_with_origin found=S122 owner=/dev — the pass-2 record writer runs before typecheck and the commit gate, and a rejection does not restore the record
+// defect: class=partial-record-update locus=src/process_form.rs found=S122 owner=/dev — the pass-2 record writer ran before typecheck and the commit gate, and a rejection did not restore the record
+// Historical locus `process_regular_form_with_origin` has been removed; the file names the retained defect surface.
 #[test]
 fn persist_commit_gate_rejected_redefinition_not_written_by_later_regeneration() {
     assert_rejected_redefinition_not_written("(defn f [:String s] (str-len s))");
@@ -2587,7 +2589,8 @@ fn assert_mod_turn_persisted_to_lib(session: e2e::CrOutput) {
 // `no recorded source for `x-def`` and leaves lib.cl without `later`. The lead's
 // entry-module face did not reproduce, including through stdlib `def`. Control:
 // persist_mod_turn_on_fresh_macro_expanded_module_control.
-// defect: class=enumeration-miss locus=src/save.rs::authored_keys found=S122 owner=/dev — rehydration keys no top-level macro call, so definitions a cached module's macro call produced have no record
+// defect: class=enumeration-miss locus=src/save.rs found=S122 owner=/dev — rehydration keyed no top-level macro call, so definitions a cached module's macro call produced had no record
+// Historical locus `authored_keys` has been removed; the file names the retained defect surface.
 #[test]
 fn persist_mod_turn_on_cache_restored_macro_expanded_module() {
     let first = Cranelisp::new()
@@ -2830,7 +2833,8 @@ fn assert_reloaded_declaration_persists(
 // transposed from a field-type edit that §14.8 now refuses. That field-type
 // form was RED before the fix (S122, PR-3): the reload succeeded, but defining
 // `h` wrote the old `T` over the edit. This docstring form was not observed RED.
-// defect: class=partial-record-update locus=src/process_form.rs::process_regular_form_with_origin found=S122 owner=/dev fixed=S122/63605970 — the record writer recorded only functions, so a successful reload left the prior generation's declaration record to be regenerated
+// defect: class=partial-record-update locus=src/process_form.rs found=S122 owner=/dev fixed=S122/63605970 — the record writer recorded only functions, so a successful reload left the prior generation's declaration record to be regenerated
+// Historical locus `process_regular_form_with_origin` has been removed; the file names the retained defect surface.
 #[test]
 fn persist_reloaded_docstring_edit_of_repl_entered_type_survives_regeneration() {
     assert_reloaded_declaration_persists(
@@ -2852,7 +2856,8 @@ fn persist_reloaded_docstring_edit_of_repl_entered_type_survives_regeneration() 
 // limit). RB-2(b), file-loaded route. Transposed as the REPL-entered cell: the
 // field-type form was RED before the fix (S122, PR-3); this docstring form was
 // not observed RED.
-// defect: class=partial-record-update locus=src/process_form.rs::process_regular_form_with_origin found=S122 owner=/dev fixed=S122/63605970 — the record writer recorded only functions, so a successful reload left the prior generation's declaration record to be regenerated
+// defect: class=partial-record-update locus=src/process_form.rs found=S122 owner=/dev fixed=S122/63605970 — the record writer recorded only functions, so a successful reload left the prior generation's declaration record to be regenerated
+// Historical locus `process_regular_form_with_origin` has been removed; the file names the retained defect surface.
 #[test]
 fn persist_reloaded_docstring_edit_of_file_loaded_type_survives_regeneration() {
     assert_reloaded_declaration_persists(

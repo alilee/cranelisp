@@ -13,6 +13,7 @@ members = [
     "platforms/test-capture",
     "platforms/shapes",
     "platforms/shapes-badabi",
+    "platforms/adt-probe",
     "platforms/boom",
     "platforms/async-demo",
     "platforms/pool-demo",
