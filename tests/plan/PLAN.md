@@ -309,7 +309,13 @@ the fine-grained forward/back trace; this plan does not duplicate every name.
 
 ## Active allocation and unresolved evidence
 
-[S127 evidence](s127-evidence-delta.md) owns the current sprint's opening
+[S128 evidence](s128-evidence-delta.md) owns the current sprint's allocation
+for the platform boundary: conditions 56 to 58 (the ADT view, release by
+type, the version stamp read first), the economy of the retained platform
+checks, the module evidence of each host surface, the reshaped stdlib
+compile gate, and the intake of a layout-hash refusal that faults when a
+cached module is loaded.
+[S127 evidence](s127-evidence-delta.md) owns S127's opening
 reading, the carry by module and grade, the attribution of the import and
 qualified-reference rules and of ACT-1123, the ACT-1125 census and its
 count for the rule as ruled, the Phase 3 defect intake, the reassessment

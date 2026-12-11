@@ -4659,9 +4659,9 @@ by node teardown under both dispositions, ABI 11. One owner, one discharge.
   generated `public-api.txt` lines, which the executing baseline guard then pins
   against removal. No compile-fail test and no two-lane e2e cell: scheduling
   decides whether both lanes force, as for IOR-3.
-- The two `ABI_VERSION` literal pins in `tests/concurrency_poll_edge_guards.rs`
+- The two `ABI_VERSION` literal pins in `tests/concurrency_poll_edge_guards.rs` <!-- doc-check: literal reason="Test retired at S128; this record is dated" -->
   and the adjacent-pair message in
-  `tests/platform_errors.rs::platform_abi_version_mismatch_e2e` read 11
+  `tests/platform_errors.rs::platform_abi_version_mismatch_e2e` read 11 <!-- doc-check: literal reason="Test retired at S128; this record is dated" -->
   (maintenance check).
 - **Trampoline-driven discharge gets no further cell** (intrinsics review
   advisory). `feed_continuation` releases a fresh `current` through one
@@ -4871,7 +4871,7 @@ more.
   The `// defect:` tags on IOR-1, IOR-2, IOR-4 and both IOR-5 cells carry
   `fixed=S122/57253cf2`, and no "Attribution provisional" line remains. A RED
   on any of those cells is a regression and returns to `qa`. The ABI guard is
-  `tests/concurrency_poll_edge_guards.rs::poll_capacity_rides_node_convention_and_abi_is_v12`.
+  `tests/concurrency_poll_edge_guards.rs::poll_capacity_rides_node_convention_and_abi_is_v12`. <!-- doc-check: literal reason="Test retired at S128; this record is dated" -->
   The stamp and rename pass changed no assertion and is itself uncommitted.
 - **IOR-6 trace, confirmed.** The cell cites `spec/12-runtime.md` §12.3.1 for
   the release and `spec/10-io.md` §10.8 for the unforced effect performing
@@ -7046,7 +7046,7 @@ evidence bears on them. Each stays open; none is an accepted residual.
   the boundary, which is memory-unsafe.
 - Nothing catches that today. The baseline emits fields alphabetically, and
   only `PlatformFn` has an offset pin
-  (`crates/cranelisp-platform/src/tests.rs::platform_fn_repr_c_field_order_v8`).
+  (`crates/cranelisp-platform/src/tests.rs::platform_fn_repr_c_field_order_v8`). <!-- doc-check: literal reason="Test name at S122; it carries the ABI version and is renamed at each bump" -->
   Platform §7's claim that the layout pins make a field-order change
   conspicuous is false for these two types.
 - **Allocation P-1 (`dev`(platform), module, safety fence).**
@@ -7557,7 +7557,7 @@ user's choice.
 ### User disposition of PM-1 — 2026-09-27
 
 The user deferred the host–DLL version-alignment protocol to a future sprint
-and prioritised RR-1 now. [ACT-0993](../../sprints/actions/ACT-0993-platform-dll-version-alignment-protocol.md)
+and prioritised RR-1 now. [ACT-0993](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/actions/ACT-0993-platform-dll-version-alignment-protocol.md)
 carries the requirement, risk and completion evidence. This supersedes the
 earlier pending future-versus-now question; it does not establish safe loading
 of incompatible DLL layouts.

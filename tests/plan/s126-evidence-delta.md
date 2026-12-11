@@ -177,7 +177,7 @@ exits 1 with 512 findings.
 - **507 are `ignored-path`,** the class S125 carried (514 then).
 - **Five are new and close without a repair to the gate:** `sprints/archive/sprint-126.md`
   and `standing-documents.toml` cite this document and
-  `sprints/s126-architecture-review.md` before either existed. `arch`'s
+  [`sprints/s126-architecture-review.md`](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s126-architecture-review.md) before either existed. `arch`'s
   packet is now in the tree, and this document resolves the other three.
 - **Seven stale-exception notices** name the declaration's exceptions for an
   absent active sprint plan. They are notices, not findings; the plan
@@ -2422,7 +2422,7 @@ in 0.059 s. One pass decides nothing. The intake stays open and provisional:
 | `dev`(backend) | §15.5 |
 | `dev`(intrinsics) | §13.5's reading, still owed |
 | `design`(int) | `design/int/observability.md` line 252 cites the cell `panic_exit_flushes_pre_panic_trace_events_to_file` in a `panic_streams` test file that was removed with the panic cells, so the paragraph's *measured* grade has no executing check |
-| `sprint` | (1) Wave 1 is adequate; its tests and source are uncommitted. (2) The checker's other four findings are in `sprints/actions/ACT-1111-…` and `sprints/s125-architecture-review.md`. (3) ACT-1110 is deleted; `design/intrinsics/trace-runtime.md` line 15 still links it, for `design`(intrinsics). (4) Next: Wave 2, `dev`(intrinsics); `test` takes condition 26 beside it |
+| `sprint` | (1) Wave 1 is adequate; its tests and source are uncommitted. (2) The checker's other four findings are in `sprints/actions/ACT-1111-…` and [`sprints/s125-architecture-review.md`](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s125-architecture-review.md). (3) ACT-1110 is deleted; `design/intrinsics/trace-runtime.md` line 15 still links it, for `design`(intrinsics). (4) Next: Wave 2, `dev`(intrinsics); `test` takes condition 26 beside it |
 
 ## 16. The Wave 2 close (2026-12-01)
 
@@ -2690,7 +2690,7 @@ Edited in place by `qa`:
 - The document checker reports no finding in `spec/`, `repl/` or
   `tests/plan/`. Repository-wide it reads 515, of which 511 are
   `ignored-path`. The other four are `sprint`'s: three stale source symbols
-  in `sprints/actions/ACT-1111-…` and `sprints/s125-architecture-review.md`,
+  in `sprints/actions/ACT-1111-…` and [`sprints/s125-architecture-review.md`](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s125-architecture-review.md),
   and `sprints/ROADMAP.md` line 59, which links the deleted ACT-1113.
 
 For `arch`: the three `run_mode_reused_poll_leaf_*` cells (two subjects and
@@ -4331,7 +4331,7 @@ their child cells run the real terminator.
 
 **Document findings outside `tests/plan/`, for their owners:** the
 `sprints/archive/sprint-126.md` link to the deleted DQ-2 directory (`sprint`);
-`sprints/s126-architecture-review.md`'s `raise.rs` path and
+[`sprints/s126-architecture-review.md`](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s126-architecture-review.md)'s `raise.rs` path and
 `operator_primitive_name` symbol (`sprint`, already queued); `src/AGENTS.md`
 line 122's anchor to the renamed io-integration section (`dev`(`src/`),
 already queued by `design`(int)).

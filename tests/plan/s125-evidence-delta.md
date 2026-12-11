@@ -89,7 +89,7 @@ from the checkpoint, in scratch directories outside the repository.
   (T-1065-f of the S124 delta) and count there.
 - **The document gate: 518 findings.** 515 are ignored-path findings, with
   the user. Three are in `sprint`'s working packet
-  `sprints/s125-architecture-review.md`. None is in a file `qa` owns.
+  [`sprints/s125-architecture-review.md`](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s125-architecture-review.md). None is in a file `qa` owns.
 - **ACT-1060's check.** After this run no `ctx.txt` exists anywhere in the
   checkout, ignored files included: the fix at `8667a868` holds.
 - **Limits.** One run. Attribution is the S124 register's, re-opened only for
@@ -105,8 +105,8 @@ filings are recoverable as `git show 4c844f62:<path>`.
 | Filing | Opened and observed | Disposition |
 |---|---|---|
 | ACT-0962 coverage assurance | `tests/plan/spec_coverage_reconcile.py`: `--gaps` is parsed and never read, as filed | **Kept.** The user carries it without a date. FIXMEs 0761, 0785, 0811 and 0857, whose tails it held, are disposed of in §2.2 without it |
-| ACT-0978 platform test trace claims | `tests/platform_errors.rs` lines 1–2, 24, 63–64, 146 defer to removed FIXME 0289; the deferred `shapes` DLL exists and `tests/spec_platforms_adt.rs` drives it. `tests/concurrency_poll_edge_guards.rs` cites platform-interface §6.8.0 for a `(token, capacity)` node convention that section no longer states; its assertions (no poll-capacity default-edge constructor; ABI 11 at `crates/cranelisp-platform/src/lib.rs:306`) hold. `tests/exemplar_web.rs` lines 6–8 attribute a one-request-then-exit guard to §3a, which states none | **Closed, deleted.** Three stale prose traces, repaired by `test` (T-0978) |
-| ACT-0979 platform function types | Spec §10.10.1 rules containment through type arguments and ADT fields (user, 2026-11-15). `src/platform.rs::register_platform_in_tc` checks the IO return (`require_io_return`) and nothing else | **Converted to a failing test** (T-0979), `src/`-attributed, in the focus band (W9). Delete when the cells land |
+| ACT-0978 platform test trace claims | `tests/platform_errors.rs` lines 1–2, 24, 63–64, 146 defer to removed FIXME 0289; the deferred `shapes` DLL exists and `tests/spec_platforms_adt.rs` drives it. `tests/concurrency_poll_edge_guards.rs` cites platform-interface §6.8.0 for a `(token, capacity)` node convention that section no longer states; its assertions (no poll-capacity default-edge constructor; ABI 11 at `crates/cranelisp-platform/src/lib.rs:306`) hold. `tests/exemplar_web.rs` lines 6–8 attribute a one-request-then-exit guard to §3a, which states none | **Closed, deleted.** Three stale prose traces, repaired by `test` (T-0978) | <!-- doc-check: literal reason="Test retired at S128; this record is dated" -->
+| ACT-0979 platform function types | Spec §10.10.1 rules containment through type arguments and ADT fields (user, 2026-11-15). `src/platform.rs::register_platform_in_tc` checks the IO return (`require_io_return`) and nothing else | **Converted to a failing test** (T-0979), `src/`-attributed, in the focus band (W9). Delete when the cells land | <!-- doc-check: literal reason="Function as it stood at S125; removed at S128; this record is dated" -->
 | ACT-0982 agent module routing | `agent` is a default feature (`Cargo.toml` line 125). The default run executed all 143 `cranelisp agent::` module tests | **Closed, deleted.** The misleading test name at `src/agent/mod.rs:717` is `dev`(`src/`)'s |
 | ACT-0985 forward references and HKT dispatch | §5.13.1's guard and T-Q7-d pass. `traits/impl_check.rs:297` rejects by the written spelling. Probe: a user unary type `Float` with a `Fun` implementation is refused, bare and qualified (`Float is not a type constructor`); the same file with `Flt` exits 42. Its four questions are answered: S125-Q2 and Q3 ruled, items 2 and 4 by existing text (appendix D) | **Back to `qa`, deferred to S126** (typecheck): the Q2 and Q3 requirements, the repair of `macro_expanded_begin_impl_neg_before_deftype_is_rejected`, and a reproduction for the rigidity lead. The spelling lead is a defect (T-0985) |
 | ACT-0987 primitive identity, impl-method rigidity | The bare-name table is `traits/dispatch.rs::primitive_for_trait_method`, carried by ACT-1103's six cells. The rigidity question is unruled | **Closed, deleted.** Its question moved into ACT-0985 |
@@ -335,7 +335,7 @@ stdlib-conformance leg.
 
 **Attributions for the RED cells.**
 
-- **T-0979:** `src/platform.rs::register_platform_in_tc`, read in source; it
+- **T-0979:** `src/platform.rs::register_platform_in_tc`, read in source; it <!-- doc-check: literal reason="Function as it stood at S125; removed at S128; this record is dated" -->
   checks only the IO return. Focus band. *Refuted if* a function-typed
   parameter is refused there today.
 - **Q5-1, Q5-2:** `src/` (binary clean §4.4): the binary records no origin

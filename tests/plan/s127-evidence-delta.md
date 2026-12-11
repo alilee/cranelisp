@@ -96,7 +96,7 @@ by two functions with different rules, and access to a private submodule by
 a gate on one arm of the import handler. D1 comes from the first split and
 D3 from the second. They share a shape and no code: no single edit closes
 both.** `arch` reached the same reading independently
-([architecture review §1](../../sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module));
+([architecture review §1](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module));
 its row AC-1 is the convergence.
 
 | | Qualified reference | `import`, `export` |
@@ -6884,7 +6884,7 @@ owner.
 Read 2026-12-10, from source and from the wave 6 acceptance log. `qa` ran
 nothing.
 
-**1. Audit leads R1 and R2** ([platform audit](../../audits/cranelisp-platform-s127.md),
+**1. Audit leads R1 and R2** ([platform audit](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/audits/cranelisp-platform-s127.md),
 "Findings and proposed routing").
 
 Both are suspected defects whose mechanism is read from source and not
