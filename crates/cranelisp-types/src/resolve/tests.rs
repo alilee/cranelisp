@@ -354,7 +354,7 @@ fn qualified_short_exposure_resolves_exact_terminal_without_leaking_or_exposing_
     ));
     assert!(matches!(
         scope.resolve("dep/HiddenNil", Span::SYNTHETIC),
-        Err(ResolveError::TypeNotFound { .. })
+        Err(ResolveError::PrivateInaccessible { .. })
     ));
 }
 
@@ -916,4 +916,409 @@ fn own_module_qualifier_prefers_home_over_an_export() {
             fq("cur", "f")
         );
     });
+}
+
+// --- The access rule (design/arch/interfaces.md, row AC-1) ----------------
+
+fn declare_submodule(table: &mut SymbolTable, name: &str, visibility: Visibility) {
+    table.submodules.push(crate::ModDecl {
+        name: crate::ModuleName::from(name),
+        visibility,
+        inline_body: None,
+        span: Span::SYNTHETIC,
+    });
+}
+
+fn tables_of(modules: Vec<SymbolTable>) -> SymbolTables<(), ()> {
+    let tables = SymbolTables::new();
+    for module in modules {
+        tables.insert(module.path.clone(), module);
+    }
+    tables
+}
+
+fn exposed(
+    tables: &SymbolTables<(), ()>,
+    module: &str,
+    name: &str,
+    accessor: &str,
+) -> Result<Vec<FQSymbol>, ResolveError> {
+    exposed_terminals(
+        tables,
+        &ModuleFullPath::from(module),
+        &Symbol::from(name),
+        &ModuleFullPath::from(accessor),
+        Span::SYNTHETIC,
+    )
+}
+
+/// `p` holds a private type's constructor and a private trait's method, each
+/// exposed under its short member name, a private `hid`, and an import of
+/// `z/g`; its child `p.c` exports `hid`.
+fn private_subtree_fixture() -> SymbolTables<(), ()> {
+    let mut p = table(
+        "p",
+        vec![
+            ("Box.Bx", declared(Visibility::Private)),
+            ("Tr.tm", declared(Visibility::Private)),
+            ("hid", declared(Visibility::Private)),
+        ],
+    );
+    declare_submodule(&mut p, "c", Visibility::Public);
+    expose(&mut p, "Bx", "p", "Box.Bx", Visibility::Private);
+    expose(&mut p, "tm", "p", "Tr.tm", Visibility::Private);
+    expose(&mut p, "g", "z", "g", Visibility::Private);
+    let mut child = table("p.c", vec![]);
+    expose(&mut child, "hid", "p", "hid", Visibility::Public);
+    tables_of(vec![
+        p,
+        child,
+        table("z", vec![("g", declared(Visibility::Public))]),
+        table("q", vec![]),
+    ])
+}
+
+// spec: spec/08-modules.md §8.7.3 — a private definition, under its short
+//   member name too, is exposed to the defining module's subtree and refused
+//   as private outside it (S127 evidence delta §3.1, D1; rule 3).
+#[test]
+fn private_short_member_name_is_exposed_to_the_subtree_only() {
+    let tables = private_subtree_fixture();
+    assert_eq!(
+        exposed(&tables, "p", "Bx", "p.c").unwrap(),
+        vec![fq("p", "Box.Bx")]
+    );
+    assert_eq!(
+        exposed(&tables, "p", "tm", "p.c").unwrap(),
+        vec![fq("p", "Tr.tm")]
+    );
+    assert_eq!(
+        exposed(&tables, "p", "Box.Bx", "p.c").unwrap(),
+        vec![fq("p", "Box.Bx")]
+    );
+    for name in ["Bx", "tm", "Box.Bx", "hid"] {
+        assert!(
+            matches!(
+                exposed(&tables, "p", name, "q"),
+                Err(ResolveError::PrivateInaccessible { ref defining_module, .. })
+                    if *defining_module == "p"
+            ),
+            "{name} from outside the subtree"
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.7.3, re-export rule — a public export of an
+//   ancestor's private name is exposed to every accessor, the terminal's own
+//   visibility and home not consulted again (S127 evidence delta §4; rule 2).
+#[test]
+fn public_export_of_a_private_name_is_exposed_to_every_accessor() {
+    let tables = private_subtree_fixture();
+    assert_eq!(
+        exposed(&tables, "p.c", "hid", "q").unwrap(),
+        vec![fq("p", "hid")]
+    );
+    assert_eq!(
+        exposed(&tables, "p.c", "hid", "p").unwrap(),
+        vec![fq("p", "hid")]
+    );
+}
+
+// spec: spec/08-modules.md §8.7.3, "An import is local" — an import held by
+//   a module is exposed to no accessor, its own child included (rule 4).
+#[test]
+fn an_import_is_exposed_to_no_accessor() {
+    let tables = private_subtree_fixture();
+    for accessor in ["p.c", "q"] {
+        assert!(
+            matches!(
+                exposed(&tables, "p", "g", accessor),
+                Err(ResolveError::TypeNotFound { .. })
+            ),
+            "from {accessor}"
+        );
+    }
+}
+
+/// `p` defines a public type `T` with constructor `T.MkT` and a public trait
+/// `Tr` with method `Tr.tm`; `x` exports both parents and imports `p/Hidden`.
+fn dotted_reexport_fixture() -> SymbolTables<(), ()> {
+    let p = table(
+        "p",
+        vec![
+            ("T", declared(Visibility::Public)),
+            ("T.MkT", declared(Visibility::Public)),
+            ("Tr", declared(Visibility::Public)),
+            ("Tr.tm", declared(Visibility::Public)),
+            ("Hidden", declared(Visibility::Public)),
+            ("Hidden.Mk", declared(Visibility::Public)),
+        ],
+    );
+    let mut x = table("x", vec![]);
+    expose(&mut x, "T", "p", "T", Visibility::Public);
+    expose(&mut x, "Tr", "p", "Tr", Visibility::Public);
+    expose(&mut x, "Hidden", "p", "Hidden", Visibility::Private);
+    tables_of(vec![p, x, table("main", vec![])])
+}
+
+// spec: spec/08-modules.md §8.5.2, §8.5.3 — a dotted member is answered
+//   through the parent the qualifier exposes, for a constructor and a trait
+//   method; an imported parent and an absent member answer nothing
+//   (S127 evidence delta §5, ACT-1123's outside face; rule 5).
+#[test]
+fn dotted_member_is_answered_through_the_exposed_parent() {
+    let tables = dotted_reexport_fixture();
+    assert_eq!(
+        exposed(&tables, "x", "T.MkT", "main").unwrap(),
+        vec![fq("p", "T.MkT")]
+    );
+    assert_eq!(
+        exposed(&tables, "x", "Tr.tm", "main").unwrap(),
+        vec![fq("p", "Tr.tm")]
+    );
+    for name in ["T.Nope", "Hidden.Mk"] {
+        assert!(
+            matches!(
+                exposed(&tables, "x", name, "main"),
+                Err(ResolveError::TypeNotFound { .. })
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// `p` declares `(mod- internal)` and `(mod- a)`; `p.a` declares `(mod b)`.
+/// With `ancestors_loaded` false only the leaf modules have tables.
+fn private_submodule_fixture(ancestors_loaded: bool) -> SymbolTables<(), ()> {
+    let mut p = table("p", vec![]);
+    declare_submodule(&mut p, "internal", Visibility::Private);
+    declare_submodule(&mut p, "a", Visibility::Private);
+    declare_submodule(&mut p, "x", Visibility::Public);
+    let mut a = table("p.a", vec![]);
+    declare_submodule(&mut a, "b", Visibility::Public);
+    let mut modules = vec![
+        table("p.internal", vec![("leaf", declared(Visibility::Public))]),
+        table("p.a.b", vec![("leaf", declared(Visibility::Public))]),
+    ];
+    if ancestors_loaded {
+        modules.extend([p, a]);
+    }
+    tables_of(modules)
+}
+
+fn reachable(
+    tables: &SymbolTables<(), ()>,
+    module: &str,
+    accessor: &str,
+) -> Result<(), ResolveError> {
+    check_module_reachable(
+        tables,
+        &ModuleFullPath::from(module),
+        &ModuleFullPath::from(accessor),
+        Span::SYNTHETIC,
+    )
+}
+
+// spec: spec/08-modules.md §8.2.3 — a private submodule, and every module
+//   beneath it, is reachable only from the declaring module's subtree; every
+//   ancestor level is read, not only the immediate parent (S127 evidence
+//   delta §12, condition 49, wrong implementation 9; rule 1).
+#[test]
+fn private_submodule_is_refused_outside_the_declaring_subtree() {
+    let tables = private_submodule_fixture(true);
+    for (module, refused_at) in [("p.internal", "p.internal"), ("p.a.b", "p.a")] {
+        let Err(ResolveError::PrivateSubmodule {
+            module: private,
+            declared_in,
+            from_module,
+            ..
+        }) = reachable(&tables, module, "main")
+        else {
+            panic!("{module} must be refused from main");
+        };
+        assert_eq!(private, ModuleFullPath::from(refused_at));
+        assert_eq!(declared_in, ModuleFullPath::from("p"));
+        assert_eq!(from_module, ModuleFullPath::from("main"));
+        assert!(matches!(
+            exposed(&tables, module, "leaf", "main"),
+            Err(ResolveError::PrivateSubmodule { .. })
+        ));
+        for accessor in ["p", "p.x", "p.internal"] {
+            reachable(&tables, module, accessor).unwrap();
+        }
+        assert_eq!(
+            exposed(&tables, module, "leaf", "p.x").unwrap(),
+            vec![fq(module, "leaf")]
+        );
+    }
+    reachable(&tables, "p.x", "main").unwrap();
+}
+
+// spec: spec/08-modules.md §8.2.3 — the refusal does not wait for the
+//   submodule's own table, and an ancestor level with no table constrains
+//   nothing (row SM-1, item 5).
+#[test]
+fn private_submodule_reach_reads_only_loaded_ancestor_levels() {
+    let loaded = private_submodule_fixture(true);
+    assert!(matches!(
+        exposed(&loaded, "p.unloaded", "leaf", "main"),
+        Err(ResolveError::QualifiedModuleUnknown { .. })
+    ));
+    let mut p = table("p", vec![]);
+    declare_submodule(&mut p, "cold", Visibility::Private);
+    let tables = tables_of(vec![p]);
+    assert!(matches!(
+        exposed(&tables, "p.cold", "leaf", "main"),
+        Err(ResolveError::PrivateSubmodule { .. })
+    ));
+
+    let unloaded = private_submodule_fixture(false);
+    reachable(&unloaded, "p.internal", "main").unwrap();
+    reachable(&unloaded, "p.a.b", "main").unwrap();
+}
+
+fn scope_in<'a>(
+    tables: &'a SymbolTables<(), ()>,
+    aliases: &'a ModuleAliases,
+    view: &'a View<'a, (), ()>,
+    current: &'a ModuleFullPath,
+) -> ResolutionScope<'a, (), ()> {
+    ResolutionScope::new(tables, aliases, view, current, None)
+}
+
+// spec: spec/08-modules.md §8.7.3, §8.5.3, §8.2.3 — a qualified reference to
+//   another module answers by the access rule: D1, the re-export's qualified
+//   face, a dotted member through an exporter, and a private submodule
+//   reached by its written path or through an alias.
+#[test]
+fn foreign_qualified_reference_answers_by_the_access_rule() {
+    let tables = private_subtree_fixture();
+    let aliases = ModuleAliases::new();
+    let child_path = ModuleFullPath::from("p.c");
+    let child = table("p.c", vec![]);
+    let child_view = View::single(&child);
+    let from_child = scope_in(&tables, &aliases, &child_view, &child_path);
+    assert_eq!(
+        from_child
+            .resolve("p/Bx", Span::SYNTHETIC)
+            .unwrap()
+            .canonical,
+        fq("p", "Box.Bx")
+    );
+    assert_eq!(
+        from_child
+            .resolve("p/tm", Span::SYNTHETIC)
+            .unwrap()
+            .canonical,
+        fq("p", "Tr.tm")
+    );
+    assert!(from_child.resolve("p/g", Span::SYNTHETIC).is_err());
+
+    let outside_path = ModuleFullPath::from("q");
+    let outside = table("q", vec![]);
+    let outside_view = View::single(&outside);
+    let from_outside = scope_in(&tables, &aliases, &outside_view, &outside_path);
+    let reexported = from_outside.resolve("p.c/hid", Span::SYNTHETIC).unwrap();
+    assert_eq!(
+        (reexported.canonical, reexported.lookup_module),
+        (fq("p", "hid"), Some(child_path.clone()))
+    );
+    assert!(matches!(
+        from_outside.resolve("p/Bx", Span::SYNTHETIC),
+        Err(ResolveError::PrivateInaccessible { .. })
+    ));
+
+    let tables = dotted_reexport_fixture();
+    let main_path = ModuleFullPath::from("main");
+    let main = table("main", vec![]);
+    let main_view = View::single(&main);
+    let from_main = scope_in(&tables, &aliases, &main_view, &main_path);
+    let member = from_main.resolve("x/T.MkT", Span::SYNTHETIC).unwrap();
+    assert_eq!(
+        (member.canonical, member.lookup_module),
+        (fq("p", "T.MkT"), Some(ModuleFullPath::from("x")))
+    );
+    assert_eq!(
+        from_main
+            .resolve("x/Tr.tm", Span::SYNTHETIC)
+            .unwrap()
+            .canonical,
+        fq("p", "Tr.tm")
+    );
+
+    let tables = private_submodule_fixture(true);
+    aliases.insert(
+        module_alias_key(&main_path, "pi"),
+        alias_entry("p.internal", Visibility::Private),
+    );
+    let from_main = scope_in(&tables, &aliases, &main_view, &main_path);
+    for spelling in ["p.internal/leaf", "pi/leaf", "p.a.b/leaf"] {
+        assert!(
+            matches!(
+                from_main.resolve(spelling, Span::SYNTHETIC),
+                Err(ResolveError::PrivateSubmodule { .. })
+            ),
+            "{spelling}"
+        );
+    }
+    assert!(matches!(
+        from_main.resolve_macro_head("pi/leaf", Span::SYNTHETIC),
+        Err(ResolveError::PrivateSubmodule { .. })
+    ));
+}
+
+// spec: spec/08-modules.md §8.5.2, §8.6.5 rule 1 — inside the exporter, the
+//   own-module qualifier answers a dotted member through the parent its
+//   staged view gives, in the arm's order; an imported parent gives nothing
+//   (row AC-1, the own-module arm's rule 5; ACT-1123's inside face).
+#[test]
+fn own_module_qualifier_answers_a_dotted_member_through_its_parent() {
+    let tables = dotted_reexport_fixture();
+    let aliases = ModuleAliases::new();
+    let x_path = ModuleFullPath::from("x");
+    let live = tables.get(&x_path).unwrap().clone();
+    let staging = table("x", vec![]);
+    let view = View::union(&staging, &live);
+    let scope = scope_in(&tables, &aliases, &view, &x_path);
+    assert_eq!(
+        scope.resolve("x/T.MkT", Span::SYNTHETIC).unwrap().canonical,
+        fq("p", "T.MkT")
+    );
+    assert_eq!(
+        scope.resolve("x/Tr.tm", Span::SYNTHETIC).unwrap().canonical,
+        fq("p", "Tr.tm")
+    );
+    assert!(matches!(
+        scope.resolve("x/Hidden.Mk", Span::SYNTHETIC),
+        Err(ResolveError::TypeNotFound { .. })
+    ));
+
+    let staged_local = table(
+        "x",
+        vec![
+            ("T", declared(Visibility::Private)),
+            ("T.MkT", declared(Visibility::Private)),
+        ],
+    );
+    let view = View::union(&staged_local, &live);
+    let scope = scope_in(&tables, &aliases, &view, &x_path);
+    assert_eq!(
+        scope.resolve("x/T.MkT", Span::SYNTHETIC).unwrap().canonical,
+        fq("x", "T.MkT")
+    );
+
+    let mut staged_alias = table(
+        "x",
+        vec![
+            ("U", declared(Visibility::Private)),
+            ("U.Mk", declared(Visibility::Private)),
+        ],
+    );
+    expose(&mut staged_alias, "V", "x", "U", Visibility::Private);
+    let view = View::union(&staged_alias, &live);
+    let scope = scope_in(&tables, &aliases, &view, &x_path);
+    assert_eq!(
+        scope.resolve("x/V.Mk", Span::SYNTHETIC).unwrap().canonical,
+        fq("x", "U.Mk")
+    );
 }

@@ -4656,7 +4656,8 @@ fn staged_impl_shell_refuses_payload_identical_intervening_write() {
     let staged = table.stage_trait_impl_shell(&record).unwrap();
     let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
     let identical = table.get(key.as_ref()).unwrap().clone();
-    table.install_binding(key.clone(), identical).unwrap();
+    table.replace_binding(key.clone(), identical);
+    table.note_symbol_mutation(&key);
 
     assert!(table.rollback_trait_impl_shell(staged).is_err());
     assert!(binding_matches_written_trait_impl(
@@ -4719,6 +4720,336 @@ fn transaction_tokens_refuse_wrong_table_identity() {
     assert!(other_trait_home.rollback_trait_impl_shell(staged).is_err());
     assert_eq!(trait_home.all_symbols().count(), 1);
     trait_home.stage_trait_impl_shell(&record).unwrap().commit();
+}
+
+fn written_impl_for(type_name: &str) -> WrittenTraitImpl {
+    let mut record = written_impl("writer", "display");
+    record.impl_type = FQTypeName::new(ModuleFullPath::from("types"), TypeName::from(type_name));
+    record
+}
+
+// The trait home still refuses a second staging of the key while a token for
+// it is outstanding: the shell is staged, not committed.
+fn shell_is_uncommitted(trait_home: &mut SymbolTable, record: &WrittenTraitImpl) -> bool {
+    trait_home.stage_trait_impl_shell(record).is_err()
+}
+
+#[test]
+fn held_impl_shells_stay_uncommitted_and_take_returns_them_in_staging_order() {
+    let mut trait_home = SymbolTable::new(ModuleFullPath::from("traits"));
+    let mut staging = SymbolTable::new(ModuleFullPath::from("writer"));
+    let first = written_impl_for("First");
+    let second = written_impl_for("Second");
+    let first_key = crate::trait_impl_key(&first.impl_type, &first.trait_name);
+    let second_key = crate::trait_impl_key(&second.impl_type, &second.trait_name);
+
+    staging.hold_staged_impl_shell(trait_home.stage_trait_impl_shell(&first).unwrap());
+    staging.hold_staged_impl_shell(trait_home.stage_trait_impl_shell(&second).unwrap());
+
+    assert!(shell_is_uncommitted(&mut trait_home, &first));
+    assert!(shell_is_uncommitted(&mut trait_home, &second));
+
+    let taken = staging.take_staged_impl_shells();
+    let keys: Vec<_> = taken.iter().map(|shell| shell.key.clone()).collect();
+    assert_eq!(keys, vec![first_key, second_key]);
+    assert!(staging.take_staged_impl_shells().is_empty());
+
+    for shell in taken {
+        shell.commit();
+    }
+    assert!(!shell_is_uncommitted(&mut trait_home, &first));
+}
+
+#[test]
+fn cloned_table_holds_no_impl_shells_and_original_keeps_them() {
+    let mut trait_home = SymbolTable::new(ModuleFullPath::from("traits"));
+    let mut staging = SymbolTable::new(ModuleFullPath::from("writer"));
+    let record = written_impl_for("Thing");
+    staging.hold_staged_impl_shell(trait_home.stage_trait_impl_shell(&record).unwrap());
+
+    let mut copy = staging.clone();
+    assert!(copy.take_staged_impl_shells().is_empty());
+    assert!(shell_is_uncommitted(&mut trait_home, &record));
+
+    let kept = staging.take_staged_impl_shells();
+    assert_eq!(kept.len(), 1);
+    for shell in kept {
+        shell.commit();
+    }
+}
+
+#[test]
+fn taken_impl_shell_names_its_trait_home_and_still_rolls_back_there() {
+    let mut trait_home = SymbolTable::new(ModuleFullPath::from("traits"));
+    let mut staging = SymbolTable::new(ModuleFullPath::from("writer"));
+    let record = written_impl_for("Thing");
+    let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
+    staging.hold_staged_impl_shell(trait_home.stage_trait_impl_shell(&record).unwrap());
+
+    let mut taken = staging.take_staged_impl_shells();
+    assert_eq!(taken.len(), 1);
+    let shell = taken.pop().unwrap();
+    assert_eq!(shell.trait_home(), &ModuleFullPath::from("traits"));
+    assert_ne!(shell.trait_home(), &staging.path);
+    assert!(trait_home.get(key.as_ref()).is_some());
+
+    trait_home.rollback_trait_impl_shell(shell).unwrap();
+    assert!(trait_home.get(key.as_ref()).is_none());
+    assert!(!shell_is_uncommitted(&mut trait_home, &record));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "dropped holding uncommitted impl-shell tokens")]
+fn dropping_a_table_that_holds_impl_shells_fails_in_debug() {
+    let mut trait_home = SymbolTable::new(ModuleFullPath::from("traits"));
+    let mut staging = SymbolTable::new(ModuleFullPath::from("writer"));
+    staging.hold_staged_impl_shell(
+        trait_home
+            .stage_trait_impl_shell(&written_impl_for("Thing"))
+            .unwrap(),
+    );
+    drop(staging);
+}
+
+#[test]
+fn dropping_an_emptied_clone_or_fresh_table_is_silent() {
+    let mut trait_home = SymbolTable::new(ModuleFullPath::from("traits"));
+    let mut staging = SymbolTable::new(ModuleFullPath::from("writer"));
+    staging.hold_staged_impl_shell(
+        trait_home
+            .stage_trait_impl_shell(&written_impl_for("Thing"))
+            .unwrap(),
+    );
+    drop(staging.clone());
+    for shell in staging.take_staged_impl_shells() {
+        trait_home.rollback_trait_impl_shell(shell).unwrap();
+    }
+    drop(staging);
+    drop(SymbolTable::<(), ()>::new(ModuleFullPath::from("fresh")));
+}
+
+fn module_error_message<T>(result: Result<T, crate::CranelispError>) -> String {
+    match result.err() {
+        Some(crate::CranelispError::ModuleError { message, .. }) => message,
+        Some(other) => panic!("expected a module error, got {other:?}"),
+        None => panic!("expected a refusal"),
+    }
+}
+
+fn reserved(table: &SymbolTable, key: &Symbol) -> bool {
+    table
+        .transactions
+        .0
+        .lock()
+        .unwrap()
+        .staged_shells
+        .contains(key)
+}
+
+const COHERENCE_REFUSAL: &str = "conflicting implementations of `traits/Display` for `types/Thing` \
+     in modules `alpha` and `beta`";
+
+// spec: spec §7.3 — impl coherence and declaring module
+#[test]
+fn stage_refuses_a_pair_held_by_another_module_and_changes_nothing() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let alpha = written_impl("alpha", "display");
+    let key = crate::trait_impl_key(&alpha.impl_type, &alpha.trait_name);
+    table.stage_trait_impl_shell(&alpha).unwrap().commit();
+    let revision = table.symbol_revision(&key);
+
+    let message = module_error_message(table.stage_trait_impl_shell(&written_impl("beta", "show")));
+    assert!(message.starts_with(COHERENCE_REFUSAL), "{message}");
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &alpha
+    ));
+    assert_eq!(table.symbol_revision(&key), revision);
+    assert!(!reserved(&table, &key));
+
+    // A prior shell still staged keeps its reservation, and its token still
+    // rolls back: the refusal precedes the reservation check.
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let held = table.stage_trait_impl_shell(&alpha).unwrap();
+    let message = module_error_message(table.stage_trait_impl_shell(&written_impl("beta", "show")));
+    assert!(message.starts_with(COHERENCE_REFUSAL), "{message}");
+    assert!(reserved(&table, &key));
+    table.rollback_trait_impl_shell(held).unwrap();
+    assert!(table.get(key.as_ref()).is_none());
+}
+
+// spec: spec §7.3, §5.4.5 — the declaring module re-entering replaces its implementation
+#[test]
+fn stage_lets_the_declaring_module_replace_its_own_pair() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let first = written_impl("alpha", "display");
+    let key = crate::trait_impl_key(&first.impl_type, &first.trait_name);
+    table.stage_trait_impl_shell(&first).unwrap().commit();
+    let replacement = written_impl("alpha", "show");
+    table.stage_trait_impl_shell(&replacement).unwrap().commit();
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &replacement
+    ));
+}
+
+// spec: spec §7.3 — impl coherence and declaring module
+#[test]
+fn restore_refuses_another_module_and_keeps_the_stale_error_for_its_own() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let alpha = written_impl("alpha", "display");
+    let key = crate::trait_impl_key(&alpha.impl_type, &alpha.trait_name);
+    assert_eq!(
+        enrol_written_trait_impl(&mut table, &alpha).unwrap(),
+        EnrolOutcome::Enrolled
+    );
+
+    let message = module_error_message(enrol_written_trait_impl(
+        &mut table,
+        &written_impl("beta", "show"),
+    ));
+    assert!(message.starts_with(COHERENCE_REFUSAL), "{message}");
+    assert!(!message.contains("recompile"), "{message}");
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &alpha
+    ));
+
+    let message = module_error_message(enrol_written_trait_impl(
+        &mut table,
+        &written_impl("alpha", "show"),
+    ));
+    assert!(
+        message.contains("divergent trait-impl enrolment"),
+        "{message}"
+    );
+    assert!(message.contains("recompile the writer module"), "{message}");
+    assert!(
+        !message.contains("conflicting implementations"),
+        "{message}"
+    );
+    assert_eq!(
+        enrol_written_trait_impl(&mut table, &alpha).unwrap(),
+        EnrolOutcome::AlreadyEnrolled
+    );
+}
+
+// spec: spec §7.3 — the refusal names both modules whichever enrolled first
+#[test]
+fn coherence_refusal_is_the_same_text_in_either_order_and_route() {
+    let alpha = written_impl("alpha", "display");
+    let beta = written_impl("beta", "show");
+    let refusal = |first: &WrittenTraitImpl, second: &WrittenTraitImpl, restore: bool| {
+        let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+        enrol_written_trait_impl(&mut table, first).unwrap();
+        if restore {
+            module_error_message(enrol_written_trait_impl(&mut table, second))
+        } else {
+            module_error_message(table.stage_trait_impl_shell(second))
+        }
+    };
+    let texts = [
+        refusal(&alpha, &beta, false),
+        refusal(&beta, &alpha, false),
+        refusal(&alpha, &beta, true),
+        refusal(&beta, &alpha, true),
+    ];
+    assert!(texts[0].starts_with(COHERENCE_REFUSAL), "{}", texts[0]);
+    assert!(texts.iter().all(|text| text == &texts[0]), "{texts:#?}");
+}
+
+fn trait_home_holding(record: &WrittenTraitImpl) -> SymbolTable {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    enrol_written_trait_impl(&mut table, record).unwrap();
+    table
+}
+
+fn holds_shell(table: &SymbolTable, record: &WrittenTraitImpl) -> bool {
+    let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
+    table
+        .get(key.as_ref())
+        .is_some_and(|binding| binding_matches_written_trait_impl(binding, record))
+}
+
+// spec: spec §7.3 — a shell is written only through its funnels
+#[test]
+fn install_binding_refuses_an_impl_shell() {
+    let alpha = written_impl("alpha", "display");
+    let key = crate::trait_impl_key(&alpha.impl_type, &alpha.trait_name);
+    let mut live = trait_home_holding(&alpha);
+    let revision = live.symbol_revision(&key);
+
+    let beta = written_impl("beta", "show");
+    assert!(matches!(
+        live.install_binding(key.clone(), written_trait_impl_binding(&beta)),
+        Err(LifecycleError::WrongState { .. })
+    ));
+    assert!(holds_shell(&live, &alpha));
+    assert_eq!(live.symbol_revision(&key), revision);
+
+    // The refusal is of the shell, not of the module: the declaring module's
+    // own record is refused too, and an ordinary binding is still admitted.
+    let mut empty = SymbolTable::new(ModuleFullPath::from("traits"));
+    assert!(
+        empty
+            .install_binding(key.clone(), written_trait_impl_binding(&alpha))
+            .is_err()
+    );
+    assert!(empty.get(key.as_ref()).is_none());
+    empty
+        .install_binding(Symbol::from("x"), non_callable_binding())
+        .unwrap();
+}
+
+// spec: spec §7.3 — impl coherence holds at publication
+#[test]
+fn publication_refuses_a_staged_shell_from_another_module() {
+    let alpha = written_impl("alpha", "display");
+    let mut live = trait_home_holding(&alpha);
+    let staging = trait_home_holding(&written_impl("beta", "show"));
+
+    assert!(matches!(
+        live.publish_staged(staging, &[]),
+        Err(LifecycleError::WrongState { .. })
+    ));
+    assert!(holds_shell(&live, &alpha));
+}
+
+// spec: spec §7.3, §5.4.5 — the declaring module's staged shell publishes
+#[test]
+fn publication_replaces_a_shell_from_the_declaring_module() {
+    let mut live = trait_home_holding(&written_impl("alpha", "display"));
+    let replacement = written_impl("alpha", "show");
+    live.publish_staged(trait_home_holding(&replacement), &[])
+        .unwrap();
+    assert!(holds_shell(&live, &replacement));
+}
+
+// A shell is restored only by re-enrolment from its writer's record, so the
+// persisted table carries none: neither another module's nor its own.
+#[test]
+fn persisted_table_omits_every_impl_shell_and_keeps_other_bindings() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let foreign = written_impl_for("Foreign");
+    let mut own = written_impl("traits", "display");
+    own.impl_type = FQTypeName::new(ModuleFullPath::from("traits"), TypeName::from("Own"));
+    enrol_written_trait_impl(&mut table, &foreign).unwrap();
+    enrol_written_trait_impl(&mut table, &own).unwrap();
+    table
+        .install_binding(Symbol::from("x"), non_callable_binding())
+        .unwrap();
+
+    let json = serde_json::to_string(&table).unwrap();
+    assert!(!json.contains("ImplShell"), "{json}");
+    let restored: SymbolTable = serde_json::from_str(&json).unwrap();
+    for record in [&foreign, &own] {
+        let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
+        assert!(restored.get(key.as_ref()).is_none());
+    }
+    assert!(restored.get("x").is_some());
+    // The live table is unchanged by persisting it.
+    assert!(holds_shell(&table, &foreign) && holds_shell(&table, &own));
 }
 
 #[test]

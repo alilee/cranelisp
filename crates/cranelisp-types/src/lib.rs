@@ -371,8 +371,8 @@ pub use pipeline::{
     CodegenBehaviour, CompileContext, GOT_TABLE_SIZE, ModuleStrategy, NULLARY_TAG_THRESHOLD,
 };
 pub use resolve::{
-    ResolutionScope, ResolveError, Resolved, bare_member_name, member_key, module_alias_key,
-    substitute_module_alias, trait_impl_key,
+    ResolutionScope, ResolveError, Resolved, bare_member_name, check_module_reachable,
+    exposed_terminals, member_key, module_alias_key, substitute_module_alias, trait_impl_key,
 };
 pub use view::View;
 

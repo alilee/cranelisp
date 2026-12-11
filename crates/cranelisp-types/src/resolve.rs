@@ -199,6 +199,7 @@ impl<'a, C: CodeStore, L: LinkerStore> ResolutionScope<'a, C, L> {
             | Err(ResolveError::TypeNotFound { .. })
             | Err(ResolveError::ConstructorNotFound { .. }) => Ok(None),
             Err(e @ ResolveError::PrivateInaccessible { .. })
+            | Err(e @ ResolveError::PrivateSubmodule { .. })
             | Err(e @ ResolveError::QualifiedModuleUnknown { .. })
             | Err(e @ ResolveError::Ambiguous { .. }) => Err(e),
         }
@@ -283,6 +284,19 @@ pub enum ResolveError {
         visibility_found: Visibility,
         span: Span,
     },
+    /// The module named lies beneath a submodule an ancestor declares with
+    /// `mod-`, and `from_module` is outside that ancestor's subtree
+    /// (spec §8.2.3).
+    PrivateSubmodule {
+        /// The submodule declared `mod-`: the named module or an ancestor of it.
+        module: ModuleFullPath,
+        /// The module whose `mod-` declaration closes `module`.
+        declared_in: ModuleFullPath,
+        /// The accessing module.
+        from_module: ModuleFullPath,
+        /// The reference the refusal is attributed to.
+        span: Span,
+    },
 }
 
 impl std::fmt::Display for ResolveError {
@@ -302,7 +316,8 @@ impl ResolveError {
             | ResolveError::TypeNotFound { span, .. }
             | ResolveError::ConstructorNotFound { span, .. }
             | ResolveError::QualifiedModuleUnknown { span, .. }
-            | ResolveError::PrivateInaccessible { span, .. } => *span,
+            | ResolveError::PrivateInaccessible { span, .. }
+            | ResolveError::PrivateSubmodule { span, .. } => *span,
         }
     }
 
@@ -351,6 +366,14 @@ impl ResolveError {
                     "`{name}` is private to module `{defining_module}`; not accessible from `{from_module}`"
                 )
             }
+            ResolveError::PrivateSubmodule {
+                module,
+                declared_in,
+                from_module,
+                ..
+            } => format!(
+                "module `{module}` is a private submodule of `{declared_in}` (declared with `mod-`); not accessible from `{from_module}`"
+            ),
         }
     }
 }
@@ -405,15 +428,14 @@ pub struct Resolved<C: CodeStore = ()> {
 ///
 /// 1. If `name` contains a `/` it is a **qualified** reference `mod/sym`:
 ///    apply the scoped keyed module-alias walk to `mod` (via `module_aliases`),
-///    then resolve `sym` through the alias-resolved module's candidate set.
-///    Only public exposures participate across a module boundary, and the
-///    returned identity is the candidate's canonical terminal. A missing target
-///    module yields [`ResolveError::QualifiedModuleUnknown`] (the orchestrator
-///    promotes this to a load-and-retry gap). A qualifier that names the
-///    current module names only what that module defines or exports (§8.6.5
-///    rule 1): the candidates whose terminal home is that module, else its
-///    public exposures, else not found. An import alone does not define the
-///    qualified name, and the current module never yields a load gap.
+///    then answer `sym` from the alias-resolved module by the access rule,
+///    [`exposed_terminals`]; the returned identity is each exposed terminal.
+///    A missing target module yields [`ResolveError::QualifiedModuleUnknown`]
+///    (the orchestrator promotes this to a load-and-retry gap). A qualifier
+///    that names the current module names only what that module defines or
+///    exports (§8.6.5 rule 1), a dotted member through such a parent included.
+///    An import alone does not define the qualified name, and the current
+///    module never yields a load gap.
 /// 2. Otherwise it is an **unqualified short name**: union every candidate in
 ///    `first_hop` with every public candidate exposed by the implicit prelude.
 ///    Candidates naming the same canonical terminal are deduplicated.
@@ -519,7 +541,7 @@ where
             continue;
         }
         if let Some(candidate) =
-            resolve_candidate(symbol_tables, view, exposure_module, candidate, None)
+            resolve_candidate(symbol_tables, view, exposure_module, candidate.source, None)
         {
             resolved.push(candidate);
         }
@@ -535,39 +557,45 @@ fn resolve_candidate<C, L>(
     symbol_tables: &SymbolTables<C, L>,
     view: &View<'_, C, L>,
     exposure_module: &ModuleFullPath,
-    candidate: NameCandidate,
+    canonical: FQSymbol,
     lookup_module: Option<&ModuleFullPath>,
 ) -> Option<Resolved<C>>
 where
     C: CodeStore,
     L: LinkerStore,
 {
-    let entry = if candidate.source.module == *exposure_module {
-        view.lookup(&candidate.source.symbol).cloned()
+    let entry = if canonical.module == *exposure_module {
+        view.lookup(&canonical.symbol).cloned()
     } else {
         symbol_tables
-            .get(&candidate.source.module)
-            .and_then(|table| table.get(candidate.source.symbol.as_ref()).cloned())
+            .get(&canonical.module)
+            .and_then(|table| table.get(canonical.symbol.as_ref()).cloned())
     }?;
     Some(Resolved {
         entry,
-        canonical: candidate.source,
+        canonical,
         lookup_module: lookup_module.cloned(),
     })
 }
 
 /// Resolve `module_part/symbol_part` after module-alias substitution.
 ///
+/// Another module answers by the access rule, [`exposed_terminals`], asked
+/// from `current_module`.
+///
 /// Own-module rule (§8.6.5 rule 1, §8.6.1): when the qualifier names
-/// `current_module`, the staged-plus-live candidate set is read once and
-/// answered in order:
+/// `current_module`, the staged-plus-live candidate set is read and answered
+/// in order:
 ///
 /// 1. the candidates whose terminal home is `current_module`, selected by home
 ///    rather than by storage key so an exposure such as `Some` → `Option.Some`
 ///    still resolves;
 /// 2. otherwise the [`Visibility::Public`] exposures (exports), whose terminals
 ///    live elsewhere;
-/// 3. otherwise a not-found miss, never [`ResolveError::QualifiedModuleUnknown`].
+/// 3. otherwise, for a dotted `P.member`, the member `h/Q.member` of each
+///    parent `h/Q` that steps 1 and 2 give for `P`, where `h` holds it
+///    (§8.5.2), read through the staged view for the current module;
+/// 4. otherwise a not-found miss, never [`ResolveError::QualifiedModuleUnknown`].
 ///
 /// A private exposure (an import) never answers the qualified spelling; the
 /// bare name still reaches it.
@@ -586,443 +614,256 @@ where
 {
     let module = substitute_module_alias(module_aliases, current_module, module_part);
     if module == *current_module {
-        let (own_home, exposures): (Vec<_>, Vec<_>) = first_hop
-            .name_candidates(&Symbol::from(symbol_part))
-            .into_iter()
-            .partition(|candidate| candidate.source.module == *current_module);
-        let resolve_all = |candidates: Vec<NameCandidate>| -> Vec<Resolved<C>> {
-            candidates
+        let own_answer = |name: &Symbol| -> Vec<Resolved<C>> {
+            let (own_home, exposures): (Vec<_>, Vec<_>) = first_hop
+                .name_candidates(name)
                 .into_iter()
-                .filter_map(|candidate| {
-                    resolve_candidate(symbol_tables, first_hop, current_module, candidate, None)
-                })
-                .collect()
+                .partition(|candidate| candidate.source.module == *current_module);
+            let resolve_all = |candidates: Vec<NameCandidate>| -> Vec<Resolved<C>> {
+                candidates
+                    .into_iter()
+                    .filter_map(|candidate| {
+                        resolve_candidate(
+                            symbol_tables,
+                            first_hop,
+                            current_module,
+                            candidate.source,
+                            None,
+                        )
+                    })
+                    .collect()
+            };
+            let own_home = resolve_all(own_home);
+            if !own_home.is_empty() {
+                return own_home;
+            }
+            resolve_all(
+                exposures
+                    .into_iter()
+                    .filter(|candidate| candidate.visibility == Visibility::Public)
+                    .collect(),
+            )
         };
-        let own_home = resolve_all(own_home);
-        if !own_home.is_empty() {
-            return Ok(own_home);
+        let direct = own_answer(&Symbol::from(symbol_part));
+        if !direct.is_empty() {
+            return Ok(direct);
         }
-        let exports = resolve_all(
-            exposures
-                .into_iter()
-                .filter(|candidate| candidate.visibility == Visibility::Public)
-                .collect(),
-        );
-        return if exports.is_empty() {
+        let members: Vec<Resolved<C>> = split_member(symbol_part)
+            .map(|(parent, member)| {
+                own_answer(&parent)
+                    .into_iter()
+                    .filter_map(|parent| {
+                        let canonical = FQSymbol {
+                            symbol: member_key(&parent.canonical.symbol, member),
+                            module: parent.canonical.module,
+                        };
+                        resolve_candidate(symbol_tables, first_hop, current_module, canonical, None)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return if members.is_empty() {
             Err(not_found(symbol_part, current_module, span))
         } else {
-            Ok(exports)
+            Ok(members)
         };
     }
 
-    let table = symbol_tables
-        .get(&module)
-        .ok_or_else(|| ResolveError::QualifiedModuleUnknown {
-            module: module.clone(),
-            name: Symbol::from(symbol_part),
+    let resolved: Vec<Resolved<C>> = exposed_terminals(
+        symbol_tables,
+        &module,
+        &Symbol::from(symbol_part),
+        current_module,
+        span,
+    )?
+    .into_iter()
+    .filter_map(|canonical| {
+        resolve_candidate(
+            symbol_tables,
+            first_hop,
+            current_module,
+            canonical,
+            Some(&module),
+        )
+    })
+    .collect();
+    if resolved.is_empty() {
+        Err(not_found(symbol_part, &module, span))
+    } else {
+        Ok(resolved)
+    }
+}
+
+/// The access rule (spec §8.2.3, §8.7.3): the terminals `module` exposes
+/// under `name` to `accessor`, for a qualified reference, an `import` or an
+/// `export` alike.
+///
+/// - The reach of `module` is checked first, by [`check_module_reachable`].
+/// - A public exposure of `name` in `module` (a public definition or an
+///   export) is exposed to every accessor; the terminal's own visibility and
+///   home are not consulted again, so a re-exported private name is reached
+///   through its exporter.
+/// - A private definition of `module`, including a short member spelling of
+///   one, is exposed to an accessor in `module`'s subtree.
+/// - An import held by `module` is exposed to no accessor.
+/// - When those expose nothing under a dotted `P.member`, the answer is the
+///   member `h/Q.member` of each terminal `h/Q` they expose for `P`, where `h`
+///   holds it (spec §8.5.2, §8.5.3).
+///
+/// `Ok` is never empty; terminals are deduplicated. The refusals:
+///
+/// - [`ResolveError::PrivateSubmodule`] from the reach check;
+/// - [`ResolveError::QualifiedModuleUnknown`] when `module` has no table;
+/// - [`ResolveError::PrivateInaccessible`] when `module` defines `name`
+///   privately and `accessor` is outside its subtree;
+/// - otherwise the not-found class. An import alone does not define `name`.
+///
+/// `module` is the path after module-alias substitution
+/// ([`substitute_module_alias`]). The caller holds no guard on any table
+/// across the call: it reads `module`'s table, the tables of `module`'s
+/// ancestors outside `accessor`'s line, and the tables of the parents' homes
+/// for a dotted member. `span` only attributes a refusal.
+pub fn exposed_terminals<C: CodeStore, L: LinkerStore>(
+    symbol_tables: &SymbolTables<C, L>,
+    module: &ModuleFullPath,
+    name: &Symbol,
+    accessor: &ModuleFullPath,
+    span: Span,
+) -> Result<Vec<FQSymbol>, ResolveError> {
+    check_module_reachable(symbol_tables, module, accessor, span)?;
+    let candidates_of = |spelling: &Symbol| {
+        symbol_tables
+            .get(module)
+            .map(|table| table.name_candidates(spelling))
+    };
+    let candidates = candidates_of(name).ok_or_else(|| ResolveError::QualifiedModuleUnknown {
+        module: module.clone(),
+        name: name.clone(),
+        span,
+    })?;
+    let direct = DirectExposure::of(module, accessor, candidates);
+    if !direct.terminals.is_empty() {
+        return Ok(direct.terminals);
+    }
+    if let Some((parent, member)) = split_member(name) {
+        let parents =
+            DirectExposure::of(module, accessor, candidates_of(&parent).unwrap_or_default());
+        let mut members = Vec::new();
+        for parent in parents.terminals {
+            let key = member_key(&parent.symbol, member);
+            let held = symbol_tables
+                .get(&parent.module)
+                .is_some_and(|table| table.get(key.as_ref()).is_some());
+            let terminal = FQSymbol {
+                module: parent.module,
+                symbol: key,
+            };
+            if held && !members.contains(&terminal) {
+                members.push(terminal);
+            }
+        }
+        if !members.is_empty() {
+            return Ok(members);
+        }
+    }
+    if direct.private_refused {
+        Err(ResolveError::PrivateInaccessible {
+            name: name.clone(),
+            defining_module: module.clone(),
+            from_module: accessor.clone(),
+            visibility_found: Visibility::Private,
             span,
-        })?;
-    let view = View::single(&table);
-    let candidates = view.name_candidates(&Symbol::from(symbol_part));
-    let mut resolved = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        if candidate.visibility != Visibility::Public {
+        })
+    } else {
+        Err(not_found(name, module, span))
+    }
+}
+
+/// Whether `accessor` may reach `module` at all (spec §8.2.3): refused when an
+/// ancestor of `module` whose subtree does not hold `accessor` declares the
+/// next segment of `module`'s path with `mod-`. An ancestor whose subtree
+/// holds `accessor` is not read; an ancestor with no table, or no declaration
+/// of that segment, constrains nothing. `module` itself need not be loaded.
+///
+/// [`exposed_terminals`] applies this itself; a glob, which has no spelling to
+/// ask about, calls it directly. The caller obligations are
+/// [`exposed_terminals`]'.
+pub fn check_module_reachable<C: CodeStore, L: LinkerStore>(
+    symbol_tables: &SymbolTables<C, L>,
+    module: &ModuleFullPath,
+    accessor: &ModuleFullPath,
+    span: Span,
+) -> Result<(), ResolveError> {
+    let path: &str = module.as_ref();
+    for (end, _) in path.match_indices('.') {
+        let ancestor = ModuleFullPath::from(&path[..end]);
+        if accessor.is_in_subtree_of(&ancestor) {
             continue;
         }
-        if let Some(candidate) =
-            resolve_candidate(symbol_tables, &view, &module, candidate, Some(&module))
-        {
-            visibility_check(
-                &candidate.entry,
-                &candidate.canonical.module,
-                current_module,
-                symbol_part,
+        let segment = path[end + 1..].split('.').next().unwrap_or_default();
+        let declared_private = symbol_tables.get(&ancestor).is_some_and(|table| {
+            table
+                .submodules
+                .iter()
+                .any(|decl| decl.name == segment && decl.visibility == Visibility::Private)
+        });
+        if declared_private {
+            return Err(ResolveError::PrivateSubmodule {
+                module: module_alias_key(&ancestor, segment),
+                declared_in: ancestor,
+                from_module: accessor.clone(),
                 span,
-            )?;
-            resolved.push(candidate);
+            });
         }
     }
-    if !resolved.is_empty() {
-        return Ok(resolved);
-    }
-
-    // Preserve the established direct-lookup diagnostic: a private canonical
-    // binding is reported as private, while a private candidate-only exposure
-    // remains absent to an external caller.
-    if let Some(entry) = table.get(symbol_part).cloned() {
-        visibility_check(&entry, &module, current_module, symbol_part, span)?;
-        return Ok(vec![Resolved {
-            entry,
-            canonical: FQSymbol {
-                module: module.clone(),
-                symbol: Symbol::from(symbol_part),
-            },
-            lookup_module: Some(module),
-        }]);
-    } else {
-        return Err(not_found(symbol_part, &module, span));
-    }
+    Ok(())
 }
 
-#[cfg(any())]
-fn resolve_one<C, L>(
-    symbol_tables: &SymbolTables<C, L>,
-    module_aliases: &ModuleAliases,
-    first_hop: &View<'_, C, L>,
-    current_module: &ModuleFullPath,
-    name: &str,
-    span: Span,
-) -> Result<Resolved<C>, ResolveError>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    if let Some((module_part, symbol_part)) = split_qualified(name) {
-        return resolve_qualified(
-            symbol_tables,
-            module_aliases,
-            first_hop,
-            current_module,
-            &module_part,
-            &symbol_part,
-            span,
-        );
-    }
-
-    // Unqualified short-name: resolve through the caller-chosen view.
-    resolve_current_via_view(symbol_tables, first_hop, current_module, name, span)
+/// What one module's own exposures of a spelling give an accessor, before the
+/// dotted-member rule.
+struct DirectExposure {
+    /// Terminals exposed to the accessor, deduplicated, in candidate order.
+    terminals: Vec<FQSymbol>,
+    /// A private definition of the module was withheld from an accessor
+    /// outside its subtree.
+    private_refused: bool,
 }
 
-/// Current-module view resolution: first hop through the caller-chosen VIEW
-/// (staging ∪ live), chain-follow with the AN-5 same-module staging arm
-/// ([`chain_follow_committed`]), visibility filter. The ONE body behind BOTH
-/// spellings of a current-module reference (Principle 7):
-///
-/// - the bare short name ([`resolve_one`]'s unqualified leg), and
-/// - the current-module-qualified `cur/sym` ([`resolve_qualified`]'s own-module
-///   arm — S113 0655, user ruling (a)): per TB-25 resolved identity, `cur/sym`
-///   written inside `cur` is another SPELLING of the local name, so it must see
-///   exactly what the bare spelling sees (staging, the in-flight cluster), and
-///   a member absent from the view is the bare **not-found** class — never
-///   [`ResolveError::QualifiedModuleUnknown`], which the orchestrator promotes
-///   to a load-and-retry gap (a current-module gap is the 0655 false
-///   self-dependency mint: "circular dependency detected: m -> m").
-#[cfg(any())]
-fn resolve_current_via_view<C, L>(
-    symbol_tables: &SymbolTables<C, L>,
-    first_hop: &View<'_, C, L>,
-    current_module: &ModuleFullPath,
-    name: &str,
-    span: Span,
-) -> Result<Resolved<C>, ResolveError>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    // First hop is the caller-chosen view; subsequent hops read committed
-    // tables (dependencies are always committed), with the AN-5 same-module
-    // staging arm inside the chain-follow.
-    let sym = Symbol::from(name);
-    let head = first_hop
-        .lookup(&sym)
-        .cloned()
-        .ok_or_else(|| not_found(name, current_module, span))?;
-
-    let (entry, home, storage_key) = chain_follow_committed(
-        symbol_tables,
-        first_hop,
-        current_module,
-        head,
-        current_module.clone(),
-        sym,
-    )
-    .ok_or_else(|| not_found(name, current_module, span))?;
-
-    visibility_check(&entry, &home, current_module, name, span)?;
-
-    Ok(Resolved {
-        fq: FQSymbol {
-            module: home.clone(),
-            symbol: canonical_symbol(name),
-        },
-        entry,
-        home,
-        storage_key,
-    })
-}
-
-/// The shared reference-lookup body with the prelude fallback intrinsic to the
-/// `prelude: Option` scope datum — the single realisation behind
-/// [`ResolutionScope::resolve`] (the sole public reference-resolution entry
-/// point since the CS2 removal of the free fallback shim,
-/// `prelude-import-convergence.md` §6). (1) resolve in the current-module first hop; (2) on a not-found miss
-/// of an unqualified name with `prelude = Some`, retry rooted at the prelude;
-/// (3) **public-only I-1 filter on the prelude HEAD binding** — spec §8.8.1
-/// provides the prelude's *public names*, so the visibility that gates the
-/// retry is the binding in the prelude's own table, not the chain-followed
-/// terminal's (FIXME 0567: a private `(import …)` edge inside the prelude
-/// chaining to a public terminal elsewhere must NOT leak as a bare name) —
-/// plus the terminal-side public check as defence in depth. A filtered hit
-/// reads as the ORIGINAL current-module not-found.
-#[cfg(any())]
-fn resolve_with_prelude<C, L>(
-    symbol_tables: &SymbolTables<C, L>,
-    module_aliases: &ModuleAliases,
-    first_hop: &View<'_, C, L>,
-    current_module: &ModuleFullPath,
-    name: &str,
-    prelude: Option<&ModuleFullPath>,
-    span: Span,
-) -> Result<Resolved<C>, ResolveError>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    // Step 1: resolve in the caller-chosen current-module view.
-    let first = resolve_one(
-        symbol_tables,
-        module_aliases,
-        first_hop,
-        current_module,
-        name,
-        span,
-    );
-
-    // No fallback for this scope (suppressed prelude, the prelude itself, or a
-    // never-self-fallback collapse) ⇒ a bare first-hop resolve.
-    let prelude_path = match prelude {
-        Some(p) if p != current_module => p,
-        _ => return first,
-    };
-
-    // §8.6.4: the prelude fallback applies to BARE names only — a qualified
-    // reference names its module directly. This guard is load-bearing since
-    // the 0655 own-module view arm: a CURRENT-module-qualified miss now
-    // returns the bare not-found class (deliberately — it must never mint a
-    // load-and-retry gap), and without this guard that miss would consult the
-    // prelude (`user/ghost` resolving to the prelude's `ghost` would be a
-    // wrong-accept against the written spelling; MC-X3b).
-    if split_qualified(name).is_some() {
-        return first;
-    }
-
-    match first {
-        Ok(resolved) => Ok(resolved),
-        // Only an inner-scope MISS triggers the prelude retry. Hard failures
-        // (private, unknown qualified module) are returned as-is — they are
-        // not "the name is absent here", so the outer scope does not apply.
-        // (Qualified names never reach the retry — the guard above.)
-        Err(ResolveError::TraitNotFound { .. })
-        | Err(ResolveError::TypeNotFound { .. })
-        | Err(ResolveError::ConstructorNotFound { .. }) => {
-            // Step 2: retry rooted at the prelude module. The prelude's own
-            // committed table is the first hop for this retry.
-            let inner_miss = || not_found(name, current_module, span);
-            let prelude_view = match symbol_tables.get(prelude_path) {
-                Some(t) => t,
-                // Prelude not loaded → the inner miss stands.
-                None => return Err(inner_miss()),
-            };
-            // Step 2a (FIXME 0567): the §8.8.1 HEAD-visibility filter. The
-            // prelude provides its PUBLIC names — the binding that must be
-            // public is the prelude HEAD (the entry in the prelude's own
-            // table), not the chain-followed terminal. A private `(import …)`
-            // edge inside the prelude whose chain terminates at a public
-            // `Def` elsewhere must NOT leak as a bare name; it reads as the
-            // original current-module not-found. (Only unqualified names
-            // reach this retry — the qualified branch never returns the
-            // retried not-found class — so a bare `Symbol` probe of the
-            // prelude table is exact.) Head-side precedents: typecheck's
-            // `find_trait_method_decl` `public_only`, int's
-            // `prelude_implicit_names`, the §3.5.2 display-gate fix.
-            let prelude_first_hop = View::single(&prelude_view);
-            match prelude_first_hop.lookup(&Symbol::from(name)) {
-                Some(head) if head.is_public() => {}
-                _ => return Err(inner_miss()),
-            }
-            let retry = resolve_one(
-                symbol_tables,
-                module_aliases,
-                &prelude_first_hop,
-                prelude_path,
-                name,
-                span,
-            );
-            match retry {
-                // Step 3: public-only filter on the prelude TERMINAL as well
-                // (defence in depth beside `resolve_one`'s own visibility
-                // check — a public prelude head must not expose a private
-                // terminal either).
-                Ok(resolved) if resolved.entry.is_public() => Ok(resolved),
-                Ok(_) => Err(inner_miss()),
-                // A prelude-side miss reports the original current-module miss
-                // (the user wrote the name in `current_module`, not prelude).
-                Err(_) => Err(inner_miss()),
-            }
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// The provenance of a name binding, for the §8.6.4 / §8.4.0 name-collision
-/// rule ([`check_binding_addition`]). A binding of a bare name arises from one
-/// of four sources; the collision rule is a pure function of the (incoming,
-/// existing) provenance pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any())]
-pub enum BindingProvenance {
-    /// A module-local definition (`defn` / `def` / `deftype`).
-    Definition,
-    /// A name brought into scope by an explicit `(import …)` (spec §8.3 — a
-    /// private [`BindingBody::Alias`](crate::BindingBody::Alias) head).
-    Import,
-    /// A name brought into scope by an `(export …)` re-export (spec §8.4.0 — a
-    /// public [`BindingBody::Alias`](crate::BindingBody::Alias) head; it enters
-    /// the exporting module's own bare scope).
-    Export,
-    /// A name reachable only through the implicit-prelude OUTER SCOPE
-    /// (spec §8.8.1).
-    Prelude,
-}
-
-/// The §8.6.4 / §8.4.0 name-binding collision rule — the SINGLE shared
-/// predicate, called at BOTH binding events (definition-register on the
-/// typecheck side, import/export-install on the int side). Single-sources the
-/// symmetric rule AND its FQ-remedy diagnostic so the two events can never
-/// drift (the FIXME-0516 unification — before it, each event carried its own
-/// copy of the rule and the import-event silently skipped the local-def case,
-/// the #8 mode-divergence hole).
-///
-/// `name` is the contested bare name; `incoming` is the provenance of the
-/// binding being added; `existing` is the provenance of the binding already in
-/// scope for that name; `remedy` is the fully-qualified identity of the OTHER
-/// symbol (the one the user should reference qualified to resolve the clash).
-///
-/// **Symmetric rule** (spec §8.6.4, all modes, no exceptions):
-///
-/// - incoming `Definition` vs existing `Import`/`Export`/`Prelude` ⇒ **error**
-///   (a definition may not shadow a name brought into scope);
-/// - incoming `Import`/`Export` vs existing `Definition` ⇒ **error** (the
-///   symmetric companion — an import/export may not shadow a local definition;
-///   this is the arm the import-event was missing);
-/// - incoming `Definition` vs existing `Definition` ⇒ **ok** (the module's own
-///   prior definition of the same name — ordinary REPL redefinition);
-/// - any other pairing ⇒ **ok** (import-over-import dedup/ambiguity is the
-///   §8.6.5 distinct-terminal rule, handled at the install seam, not here).
-///
-/// Both binding events install imports/exports (Pass-0) before registering
-/// definitions (Pass-1), so def-over-import AND import-over-def both reduce to
-/// this one probe, identically in every mode (the mode-parity MUST).
-#[allow(clippy::result_large_err)]
-#[cfg(any())]
-pub fn check_binding_addition(
-    name: &Symbol,
-    incoming: BindingProvenance,
-    existing: BindingProvenance,
-    remedy: &FQSymbol,
-    span: Span,
-) -> Result<(), CranelispError> {
-    use BindingProvenance::{Definition, Export, Import, Prelude};
-    let collides = matches!(
-        (incoming, existing),
-        (Definition, Import | Export | Prelude) | (Import | Export, Definition)
-    );
-    if !collides {
-        // Def-over-def is ordinary redefinition; import-over-import is the
-        // §8.6.5 distinct-terminal rule (not this predicate's concern).
-        return Ok(());
-    }
-    let incoming_desc = match incoming {
-        Definition => "definition",
-        Import => "import",
-        Export => "export",
-        Prelude => "implicit-prelude binding",
-    };
-    let existing_desc = match existing {
-        Definition => "a local definition",
-        Import => "an explicit import",
-        Export => "an export",
-        Prelude => "the implicit prelude",
-    };
-    let message = format!(
-        "error: {incoming_desc} of '{name}' conflicts with '{name}' already in \
-         scope via {existing_desc} (spec/08-modules.md §8.6.4): a name may not be \
-         bound by both a definition and an import, export, or the implicit \
-         prelude. Rename or remove one binding (§8.3.5 / §8.8.3), or reference \
-         the other symbol fully-qualified as '{}/{}'",
-        remedy.module, remedy.symbol,
-    );
-    Err(CranelispError::TypeError {
-        message,
-        location: ErrorLocation::from_span(span),
-    })
-}
-
-/// Qualified `mod/sym` resolution (Principle 17 shape 2). Applies the §8.6.6
-/// referring-module-scoped keyed alias walk to `module_part`; a reference whose
-/// alias-resolved module is the CURRENT module delegates to
-/// [`resolve_current_via_view`] (S113 0655 — the qualified spelling of a local
-/// name resolves identically to the bare spelling, staging included); any
-/// other module resolves via the committed tables (dependencies are always
-/// committed), chain-following within the named module (a qualified name may
-/// land on a re-export that points further on).
-#[cfg(any())]
-fn resolve_qualified<C, L>(
-    symbol_tables: &SymbolTables<C, L>,
-    module_aliases: &ModuleAliases,
-    first_hop: &View<'_, C, L>,
-    current_module: &ModuleFullPath,
-    module_part: &ModuleFullPath,
-    symbol_part: &str,
-    span: Span,
-) -> Result<Resolved<C>, ResolveError>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    let resolved_module = substitute_module_alias(module_aliases, current_module, module_part);
-    // S113 0655 (user ruling (a); TB-25 resolved identity): a reference
-    // qualified with the CURRENT module — after §8.6.6 alias substitution —
-    // is another spelling of the local name. Resolve it through the caller's
-    // first-hop VIEW exactly like the bare spelling: the committed-only
-    // primitive below cannot see the caller's staging mid-cluster (the AN-5
-    // asymmetry this arm removes), and its `QualifiedModuleUnknown` for a
-    // mid-compile current module is what minted the 0655 false
-    // self-dependency gap.
-    if resolved_module == *current_module {
-        return resolve_current_via_view(
-            symbol_tables,
-            first_hop,
-            current_module,
-            symbol_part,
-            span,
-        );
-    }
-    // Chain-follow the symbol within the named module too (a qualified name
-    // may land on a re-export that points further on).
-    let (entry, home, storage_key) =
-        resolve_terminal_entry_home_and_key(symbol_tables, &resolved_module, symbol_part)
-            .ok_or_else(|| {
-                if symbol_tables.get(&resolved_module).is_none() {
-                    ResolveError::QualifiedModuleUnknown {
-                        module: resolved_module.clone(),
-                        name: Symbol::from(symbol_part),
-                        span,
-                    }
-                } else {
-                    not_found(symbol_part, &resolved_module, span)
+impl DirectExposure {
+    fn of(
+        module: &ModuleFullPath,
+        accessor: &ModuleFullPath,
+        candidates: Vec<NameCandidate>,
+    ) -> Self {
+        let mut exposure = DirectExposure {
+            terminals: Vec::new(),
+            private_refused: false,
+        };
+        for candidate in candidates {
+            let exposed = match candidate.visibility {
+                Visibility::Public => true,
+                Visibility::Private if candidate.source.module == *module => {
+                    let in_subtree = accessor.is_in_subtree_of(module);
+                    exposure.private_refused |= !in_subtree;
+                    in_subtree
                 }
-            })?;
-    visibility_check(&entry, &home, current_module, symbol_part, span)?;
-    Ok(Resolved {
-        fq: FQSymbol {
-            module: home.clone(),
-            symbol: canonical_symbol(symbol_part),
-        },
-        entry,
-        home,
-        storage_key,
-    })
+                Visibility::Private => false,
+            };
+            if exposed && !exposure.terminals.contains(&candidate.source) {
+                exposure.terminals.push(candidate.source);
+            }
+        }
+        exposure
+    }
+}
+
+/// Split a dotted `Parent.member` spelling at its first `.`, both parts
+/// non-empty, so a punctuation member such as `Num..` keeps its operator
+/// (Principle 16).
+fn split_member(name: &str) -> Option<(Symbol, &str)> {
+    name.split_once('.')
+        .filter(|(parent, member)| !parent.is_empty() && !member.is_empty())
+        .map(|(parent, member)| (Symbol::from(parent), member))
 }
 
 // --- Internal helpers ---
@@ -1038,94 +879,6 @@ fn split_qualified(name: &str) -> Option<(ModuleFullPath, String)> {
     name.split_once('/')
         .filter(|(m, s)| !m.is_empty() && !s.is_empty())
         .map(|(m, s)| (ModuleFullPath::from(m), s.to_string()))
-}
-
-/// Chain-follow `head` to its canonical home. The first hop already came from
-/// the caller's view; this walks the rest.
-///
-/// **Same-module alias hop through the caller's VIEW (S109, W1 commit 1;
-/// `design/arch/dotted-ctor-canonical-keys.md` §3.5/§6).** The S76 premise that
-/// "beyond the first hop the walk always lands in other, already-committed
-/// modules" is FALSE for a SAME-MODULE member alias: a bare constructor /
-/// field-accessor name is a [`BindingBody::Alias`] edge onto its canonical
-/// `Type.member` declaration in the SAME module, and within one typecheck
-/// cluster that canonical declaration lives in the caller's STAGING, not the
-/// committed live table. When the edge's
-/// `source.module == current_module`, take the hop through the
-/// caller's first-hop VIEW (staging∪live) rather than the live-only committed
-/// primitive — otherwise a same-cluster bare→canonical alias misses (the
-/// `undefined variable: v` field-accessor same-cluster `--run` defect, AN-5,
-/// and the S109 ctor alias). Cross-module hops stay on the committed primitive
-/// (dependencies are always committed).
-#[cfg(any())]
-fn chain_follow_committed<C, L>(
-    symbol_tables: &SymbolTables<C, L>,
-    first_hop: &View<'_, C, L>,
-    current_module: &ModuleFullPath,
-    head: Binding<C>,
-    home: ModuleFullPath,
-    key: Symbol,
-) -> Option<(Binding<C>, ModuleFullPath, Symbol)>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    chain_follow_committed_depth(symbol_tables, first_hop, current_module, head, home, key, 0)
-}
-
-/// [`chain_follow_committed`]'s recursive body with the same-module-arm depth
-/// counter. A degenerate same-module alias CYCLE (self-alias, or a→b→a — only
-/// constructible by a registration bug, but a stack overflow is the wrong
-/// failure for it) bottoms out at [`CHAIN_FOLLOW_DEPTH_LIMIT`] and reads as a
-/// not-found miss, mirroring the committed primitive's own depth cap
-/// (`resolve_terminal_entry_and_home`).
-#[cfg(any())]
-fn chain_follow_committed_depth<C, L>(
-    symbol_tables: &SymbolTables<C, L>,
-    first_hop: &View<'_, C, L>,
-    current_module: &ModuleFullPath,
-    head: Binding<C>,
-    home: ModuleFullPath,
-    key: Symbol,
-    depth: usize,
-) -> Option<(Binding<C>, ModuleFullPath, Symbol)>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    if depth > CHAIN_FOLLOW_DEPTH_LIMIT {
-        return None;
-    }
-    match &head.body {
-        BindingBody::Alias { source } if source.module == *current_module => {
-            // Same-module member alias — follow through the caller's view so a
-            // same-cluster staged canonical `Def` is visible. The alias and its
-            // canonical target are both in `current_module`, so `home` is unchanged;
-            // the followed edge's `source.symbol` becomes the candidate storage key.
-            let next_key = source.symbol.clone();
-            let next = first_hop.lookup(&next_key)?.clone();
-            chain_follow_committed_depth(
-                symbol_tables,
-                first_hop,
-                current_module,
-                next,
-                home,
-                next_key,
-                depth + 1,
-            )
-        }
-        BindingBody::Alias { source } => {
-            // Delegate the cross-module remainder to the existing committed
-            // chain-follow primitive — single source of truth for the walk
-            // (it carries its own depth cap and threads the storage key).
-            resolve_terminal_entry_home_and_key(
-                symbol_tables,
-                &source.module,
-                source.symbol.as_ref(),
-            )
-        }
-        _ => Some((head, home, key)),
-    }
 }
 
 /// Mint the owner-scoped key used for one module-alias segment.
@@ -1191,36 +944,6 @@ pub fn substitute_module_alias(
         }
     }
     resolved
-}
-
-/// Visibility filter (spec §8.7.3): a non-public canonical entry is accessible
-/// only from within the defining module's subtree.
-fn visibility_check<C: CodeStore>(
-    entry: &Binding<C>,
-    home: &ModuleFullPath,
-    from_module: &ModuleFullPath,
-    name: &str,
-    span: Span,
-) -> Result<(), ResolveError> {
-    if entry.is_public() || in_subtree(from_module, home) {
-        Ok(())
-    } else {
-        Err(ResolveError::PrivateInaccessible {
-            name: Symbol::from(name),
-            defining_module: home.clone(),
-            from_module: from_module.clone(),
-            visibility_found: Visibility::Private,
-            span,
-        })
-    }
-}
-
-/// A module is in its own subtree; a child (`foo.bar`) is in the subtree of
-/// its parent (`foo`).
-fn in_subtree(accessor: &ModuleFullPath, definer: &ModuleFullPath) -> bool {
-    let a: &str = accessor.as_ref();
-    let d: &str = definer.as_ref();
-    a == d || a.starts_with(&format!("{d}."))
 }
 
 /// Mint the canonical `Parent.member` symbol-table key for a type- or

@@ -121,6 +121,12 @@ Use the read-throughs; never re-pattern the lifecycle set:
   `stage_trait_impl_shell` with `RetainedCallables`, upserting the writer
   record only after every method settles; failure leaves the prior record
   untouched.
+- **A staging table holds impl-shell tokens until the binary takes them.**
+  `hold_staged_impl_shell` deposits a `StagedImplShell` and
+  `take_staged_impl_shells` hands every held token to whoever publishes or
+  discards the table. The holder clones to empty, is not serialised, and its
+  `Drop` asserts in debug builds that no token is left, except while
+  unwinding ([row SH-1](../../design/arch/interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1)).
 - **ADT construction is slotless until settlement.** `build_adt_entries`
   returns `AdtCallableSpec` recipes and `Binding<C>` values; callers submit
   each recipe to the table funnel.
@@ -170,9 +176,10 @@ Use the read-throughs; never re-pattern the lifecycle set:
   `bare_member_name` is its inverse projection, the one terminal-segment
   grammar for comparing storage keys with bare display names. Never hand-roll
   either.
-- `chain_follow_committed`'s same-module alias arm and the scoped module-alias
-  walk share `CHAIN_FOLLOW_DEPTH_LIMIT`: a degenerate alias cycle is a
-  not-found miss, never a stack overflow
+- The scoped module-alias walk (`substitute_module_alias`) stops at
+  `CHAIN_FOLLOW_DEPTH_LIMIT` traversed aliases and returns the path
+  unsubstituted: a degenerate alias cycle is a not-found miss, never a stack
+  overflow
   (`alias_walk_refuses_more_than_the_shared_depth_limit` in
   `crates/cranelisp-types/src/resolve/tests.rs`).
 - The generic miss from `not_found` in `crates/cranelisp-types/src/resolve.rs`

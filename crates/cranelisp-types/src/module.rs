@@ -226,6 +226,10 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// deserialise cleanly as `None`.
     #[serde(default)]
     pub module_preamble: Option<String>,
+    /// Persisted without impl-shell bindings: a shell's sole persistence
+    /// authority is its writer's [`WrittenTraitImpl`], from which restore
+    /// re-enrols it.
+    #[serde(serialize_with = "serialize_persisted_symbols")]
     symbols: HashMap<Symbol, SymbolEntry<C>>,
     /// Published slot indices that no live binding claims any longer.
     ///
@@ -403,6 +407,8 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     pub linker: Option<L>,
     #[serde(skip, default)]
     transactions: TableTransactions,
+    #[serde(skip, default)]
+    held_impl_shells: HeldImplShells<C>,
 }
 
 struct StagedPublicationPlan<C: CodeStore> {
@@ -428,6 +434,36 @@ enum PlannedAbiDecision {
 struct SymbolEntry<C: CodeStore = ()> {
     binding: Option<Binding<C>>,
     references: Vec<NameCandidate>,
+}
+
+/// The persisted view of one entry, with the same serde shape as
+/// [`SymbolEntry`].
+#[derive(Serialize)]
+#[serde(bound = "")]
+struct PersistedSymbolEntry<'a, C: CodeStore> {
+    binding: Option<&'a Binding<C>>,
+    references: &'a [NameCandidate],
+}
+
+/// Serialise `symbols` without any `Decl::ImplShell` binding (row IS-1). An
+/// entry left with neither binding nor references is omitted.
+fn serialize_persisted_symbols<C: CodeStore, S: serde::Serializer>(
+    symbols: &HashMap<Symbol, SymbolEntry<C>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(symbols.iter().filter_map(|(name, entry)| {
+        let binding = entry
+            .binding
+            .as_ref()
+            .filter(|binding| !matches!(binding.declaration, Decl::ImplShell(_)));
+        (binding.is_some() || !entry.references.is_empty()).then_some((
+            name,
+            PersistedSymbolEntry {
+                binding,
+                references: &entry.references,
+            },
+        ))
+    }))
 }
 
 impl<C: CodeStore> SymbolEntry<C> {
@@ -473,6 +509,48 @@ struct TableTransactions(Arc<Mutex<TransactionRegistry>>);
 impl Clone for TableTransactions {
     fn clone(&self) -> Self {
         Self::default()
+    }
+}
+
+/// Impl-shell tokens a staging table holds until the binary takes them.
+///
+/// A token cannot be copied, so a cloned table holds none and the original
+/// keeps every token.
+struct HeldImplShells<C: CodeStore>(Vec<StagedImplShell<C>>);
+
+impl<C: CodeStore> Default for HeldImplShells<C> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<C: CodeStore> Clone for HeldImplShells<C> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+// A staging table dropped with tokens leaves their shells live and
+// uncommitted: some `check_forms` caller did not take them. Skipped while
+// unwinding, so an unrelated panic is not masked by a second one.
+impl<C: CodeStore> Drop for HeldImplShells<C> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            debug_assert!(
+                self.0.is_empty(),
+                "symbol table dropped holding uncommitted impl-shell tokens {:?}; \
+                 take them with `take_staged_impl_shells` and commit or roll back each",
+                self
+            );
+        }
+    }
+}
+
+impl<C: CodeStore> std::fmt::Debug for HeldImplShells<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|shell| &shell.key))
+            .finish()
     }
 }
 
@@ -701,6 +779,7 @@ impl SymbolTable<(), ()> {
             schema_version: 0,
             linker: None,
             transactions: TableTransactions::default(),
+            held_impl_shells: HeldImplShells::default(),
         }
     }
 }
@@ -745,6 +824,7 @@ impl SymbolTable<(), ()> {
             schema_version: self.schema_version,
             linker: None,
             transactions: TableTransactions::default(),
+            held_impl_shells: HeldImplShells::default(),
         }
     }
 
@@ -1358,6 +1438,11 @@ pub struct StagedImplShell<C: CodeStore = ()> {
 impl<C: CodeStore> StagedImplShell<C> {
     /// Accept the staged shell and release its rollback reservation.
     pub fn commit(self) {}
+
+    /// The module whose table this token rolls back in: the trait's home.
+    pub fn trait_home(&self) -> &ModuleFullPath {
+        &self.candidate.trait_name.module
+    }
 }
 
 impl<C: CodeStore> Drop for StagedImplShell<C> {
@@ -1382,9 +1467,11 @@ impl<C: CodeStore> Drop for StagedImplShell<C> {
 /// Semantics: mint the storage key via [`crate::trait_impl_key`]; probe
 /// `table`; **absent** → insert the shell → [`EnrolOutcome::Enrolled`];
 /// **present and payload-identical** → no-op →
-/// [`EnrolOutcome::AlreadyEnrolled`]; **present and divergent** (different
-/// payload, or a non-`TraitImpl` occupant) → hard `ModuleError` naming both —
-/// deterministic conflict handling, never a silent pick.
+/// [`EnrolOutcome::AlreadyEnrolled`]; **present from another module** → the
+/// impl-coherence `ModuleError` (spec §7.3), a program error naming both
+/// modules in path order rather than a stale cache; **present and divergent
+/// from the same module** (different payload, or a non-`ImplShell` occupant)
+/// → a stale-metadata `ModuleError` naming both — never a silent pick.
 ///
 /// A malformed record (empty method list — the R6 well-formedness floor this
 /// crate can check without the sidecar context) is rejected before the probe;
@@ -1413,25 +1500,11 @@ where
     }
 
     let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
+    check_impl_coherence(table.get(key.as_ref()), &written_impl_shell(record))?;
     match table.get(key.as_ref()) {
         None => {
-            table
-                .install_binding(
-                    key,
-                    Binding::new(
-                        Decl::ImplShell(ImplShell {
-                            trait_name: record.trait_name.clone(),
-                            impl_type: record.impl_type.clone(),
-                            impl_module: record.impl_module.clone(),
-                            methods: record.methods.clone(),
-                        }),
-                        record.visibility,
-                    ),
-                )
-                .map_err(|error| CranelispError::ModuleError {
-                    message: error.to_string(),
-                    location: ErrorLocation::unknown(),
-                })?;
+            table.replace_binding(key.clone(), written_trait_impl_binding(record));
+            table.note_symbol_mutation(&key);
             Ok(EnrolOutcome::Enrolled)
         }
         Some(Binding {
@@ -1503,6 +1576,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             schema_version: 0,
             linker: None,
             transactions: TableTransactions::default(),
+            held_impl_shells: HeldImplShells::default(),
         }
     }
 
@@ -1702,7 +1776,8 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     }
 
     /// Install a non-callable binding. Callable state is created only through
-    /// the lifecycle funnels below.
+    /// the lifecycle funnels below, and an impl shell only through
+    /// [`Self::stage_trait_impl_shell`] or [`enrol_written_trait_impl`].
     pub fn install_binding(
         &mut self,
         name: Symbol,
@@ -1710,11 +1785,15 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     ) -> Result<Option<Binding<C>>, LifecycleError> {
         if matches!(
             binding.declaration,
-            Decl::Callable(_) | Decl::Overloaded(_) | Decl::Macro(_) | Decl::TraitMethod(_)
+            Decl::Callable(_)
+                | Decl::Overloaded(_)
+                | Decl::Macro(_)
+                | Decl::TraitMethod(_)
+                | Decl::ImplShell(_)
         ) {
             return Err(LifecycleError::WrongState {
                 symbol: name,
-                expected: "non-callable binding outside the dedicated trait-method funnel",
+                expected: "non-callable binding outside the dedicated trait-method and impl-shell funnels",
             });
         }
         if self.get(name.as_ref()).is_some_and(|existing| {
@@ -3385,6 +3464,11 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// Fresh-registration-only: provisionally install a trait-implementation
     /// shell while retaining its same-key predecessor for exact rollback.
     /// Cache restoration uses [`enrol_written_trait_impl`] instead.
+    ///
+    /// Only the module that declared the pair's shell may replace it (spec
+    /// §7.3): a prior shell from another `impl_module` is refused with a
+    /// `ModuleError` naming both modules in path order, before anything is
+    /// written or reserved at the key.
     #[allow(clippy::result_large_err)]
     pub fn stage_trait_impl_shell(
         &mut self,
@@ -3399,6 +3483,10 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         }
         let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
         let prior = self.symbols.get(&key).cloned();
+        check_impl_coherence(
+            prior.as_ref().and_then(|entry| entry.binding.as_ref()),
+            &written_impl_shell(record),
+        )?;
         if prior
             .as_ref()
             .and_then(|entry| entry.binding.as_ref())
@@ -3431,6 +3519,27 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             prior,
             revision,
         })
+    }
+
+    /// Hold `shell`, uncommitted, until [`Self::take_staged_impl_shells`]
+    /// returns it.
+    ///
+    /// The table may be any table, typically the staging table its cluster
+    /// checked into; the token still commits or rolls back against its
+    /// [`StagedImplShell::trait_home`]. Held tokens are not serialised, and a
+    /// clone of this table holds none.
+    pub fn hold_staged_impl_shell(&mut self, shell: StagedImplShell<C>) {
+        self.held_impl_shells.0.push(shell);
+    }
+
+    /// Return every held impl-shell token in the order held, leaving none.
+    ///
+    /// The caller commits each on publication, or rolls each back, latest
+    /// first, through [`Self::rollback_trait_impl_shell`] on its trait home's
+    /// table. A token dropped without either releases its reservation and
+    /// leaves its shell live.
+    pub fn take_staged_impl_shells(&mut self) -> Vec<StagedImplShell<C>> {
+        std::mem::take(&mut self.held_impl_shells.0)
     }
 
     /// Roll back a provisionally installed trait-implementation shell after
@@ -4515,6 +4624,14 @@ fn validate_publication_collision<C: CodeStore, L: LinkerStore>(
     let Some(prior) = prior else {
         return Ok(());
     };
+    if let Decl::ImplShell(candidate) = &staged.declaration
+        && check_impl_coherence(Some(prior), candidate).is_err()
+    {
+        return Err(LifecycleError::WrongState {
+            symbol: name.clone(),
+            expected: "an impl shell from the module that declared the pair",
+        });
+    }
     match (&prior.declaration, &staged.declaration) {
         (Decl::Callable(existing), Decl::Callable(replacement)) => {
             if existing.arm.life.claimed_slot().is_some()
@@ -4798,14 +4915,49 @@ fn validate_written_trait_impl(
     Ok(())
 }
 
+/// Impl coherence at the shell key (spec §7.3): only the module that declared
+/// a pair's implementation may replace it. Both shell writers ask this before
+/// writing or reserving anything at the key. The message names both modules in
+/// path order, so its text does not depend on which module enrolled first.
+#[allow(clippy::result_large_err)]
+fn check_impl_coherence<C: CodeStore>(
+    prior: Option<&Binding<C>>,
+    candidate: &ImplShell,
+) -> Result<(), crate::CranelispError> {
+    let Some(Binding {
+        declaration: Decl::ImplShell(held),
+        ..
+    }) = prior
+    else {
+        return Ok(());
+    };
+    if held.impl_module == candidate.impl_module {
+        return Ok(());
+    }
+    let (first, second) = if held.impl_module < candidate.impl_module {
+        (&held.impl_module, &candidate.impl_module)
+    } else {
+        (&candidate.impl_module, &held.impl_module)
+    };
+    Err(module_error(format!(
+        "conflicting implementations of `{}` for `{}` in modules `{first}` and `{second}`: \
+         an implementation may be replaced only in the module that declared it",
+        candidate.trait_name, candidate.impl_type
+    )))
+}
+
+fn written_impl_shell(record: &WrittenTraitImpl) -> ImplShell {
+    ImplShell {
+        trait_name: record.trait_name.clone(),
+        impl_type: record.impl_type.clone(),
+        impl_module: record.impl_module.clone(),
+        methods: record.methods.clone(),
+    }
+}
+
 fn written_trait_impl_binding<C: CodeStore>(record: &WrittenTraitImpl) -> Binding<C> {
     Binding::new(
-        Decl::ImplShell(ImplShell {
-            trait_name: record.trait_name.clone(),
-            impl_type: record.impl_type.clone(),
-            impl_module: record.impl_module.clone(),
-            methods: record.methods.clone(),
-        }),
+        Decl::ImplShell(written_impl_shell(record)),
         record.visibility,
     )
 }

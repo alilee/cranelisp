@@ -128,3 +128,19 @@ fn syntactic_ref_new_stores_fields() {
     let none = TypeRef::new(None, TypeName::from("T"));
     assert!(none.module.is_none());
 }
+
+// --- ModuleFullPath::is_in_subtree_of -------------------------------------
+
+// spec: spec/08-modules.md §8.7.3, §8.2.3 — a module's subtree is the module
+//   and its dotted descendants; a sibling sharing a textual prefix is outside.
+#[test]
+fn module_subtree_holds_itself_and_dotted_descendants_only() {
+    let p = ModuleFullPath::from("p");
+    assert!(ModuleFullPath::from("p").is_in_subtree_of(&p));
+    assert!(ModuleFullPath::from("p.c").is_in_subtree_of(&p));
+    assert!(ModuleFullPath::from("p.c.d").is_in_subtree_of(&p));
+    assert!(!ModuleFullPath::from("pq").is_in_subtree_of(&p));
+    assert!(!ModuleFullPath::from("q.p").is_in_subtree_of(&p));
+    assert!(!p.is_in_subtree_of(&ModuleFullPath::from("p.c")));
+    assert!(ModuleFullPath::from("anything.at.all").is_in_subtree_of(&ModuleFullPath::from("")));
+}

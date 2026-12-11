@@ -67,6 +67,19 @@ string_newtype!(ModuleFullPath);
 string_newtype!(TraitName);
 string_newtype!(TypeName);
 string_newtype!(ModuleName);
+
+impl ModuleFullPath {
+    /// Whether this path is `ancestor` itself or a dotted descendant of it
+    /// (spec §8.7.3: a module's subtree). An empty `ancestor` holds every path.
+    pub fn is_in_subtree_of(&self, ancestor: &ModuleFullPath) -> bool {
+        let ancestor: &str = ancestor.as_ref();
+        ancestor.is_empty()
+            || self
+                .0
+                .strip_prefix(ancestor)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }
+}
 string_newtype!(JitSymbol);
 string_newtype!(LinkerSymbol);
 
