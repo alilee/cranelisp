@@ -203,5 +203,3 @@ entry that calls the test.
 
 - The nested `(if a true b)` disjunctions wait for the planned `control`
   `and`/`or` (`stdlib/plan-stdlib.md`).
-- `smoke.cl` chains `bind` with a discarded result; it moves to the prelude's
-  `do` when defect 1018 (S127), carried on that entry, is fixed.

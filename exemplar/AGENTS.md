@@ -61,17 +61,11 @@ cargo run -- --run exemplar/main.cl       # serves HTTP until killed
 | Concurrent `/slow` requests overlap instead of serialising (`--run`) | `tests/exemplar_web.rs::exemplar_web_server_fans_out_concurrent_requests_overlap` |
 | `tests.cl` passes in the parallel and serial modes (`--run`) | `tests/exemplar.rs::s124_exemplar_tests_runner_lenient`, `::s124_exemplar_tests_runner_serial` |
 | Linked `user.cl` output matches `--run` byte for byte | `tests/exemplar_link_run_parity.rs` |
-| A warm serial `smoke.cl` run's host allocation count balances, with a zero-work control | `tests/exemplar_ownership_residue_s116.rs` |
+| A warm serial `smoke.cl` run releases everything it allocates, with a zero-work control | `tests/exemplar_ownership_residue_s116.rs` |
 
 State only what these tests show:
 
 - Linked fan-out has not been established.
-- The residue subject fails: the host counts 2 more allocations than frees.
-  The 2 blocks are freed, by the platform crate, but the host does not count
-  those frees. This is defect 1018 (grade B, `cranelisp-platform`, scheduled
-  for S127 in the [roadmap](../sprints/ROADMAP.md); attribution in
-  [evidence delta §2](../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
-  Its zero-work control passes.
 - The residue test covers `smoke.cl` only, not every exemplar entry.
 
 ## Known Issues

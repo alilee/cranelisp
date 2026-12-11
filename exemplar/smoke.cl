@@ -7,7 +7,7 @@
 
 (platform stdio)
 
-(import [primitives [str-concat bind]])
+(import [primitives [str-concat]])
 (import [grid [make-grid Success Unsolvable]])
 (import [solver [solve format-board format-board-str]])
 (import [platform.stdio [print]])
@@ -15,9 +15,8 @@
 ;; Solve a fixed puzzle and print the input board, then the solution.
 (defn main []
   (let [puzzle "003020600900305001001806400008102900700000008006708200002609500800203009005010300"]
-    (bind (print (str-concat "=== Sudoku Solver ===\n\nPuzzle:\n"
-                   (format-board-str puzzle)))
-      (fn [_]
+    (do (print (str-concat "=== Sudoku Solver ===\n\nPuzzle:\n"
+                 (format-board-str puzzle)))
         (match (make-grid puzzle)
           [None (print "\nError: invalid puzzle string")
            (Some g)
@@ -25,4 +24,4 @@
                [(Success solution)
                   (print (str-concat "\nSolution:\n" (format-board solution)))
                 Unsolvable
-                  (print "\nNo solution found")])])))))
+                  (print "\nNo solution found")])]))))
