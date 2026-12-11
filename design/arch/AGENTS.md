@@ -289,6 +289,11 @@ promise has its own check.
   - `CLAdt<T>`, `CLIO<CL>` and `CLOwned<T>` are `Send` when their parameter
     is `Send`, and `Sync` when it is `Sync`, for every parameter the type's
     own bound admits.
+  - `CLAdtView<T>` and `CLAdtBlock<T>` (row TB-1) take the same conditional
+    promise as `CLAdt<T>`: each is that wrapper's word with its marker. The
+    fence gains both in the change-set that adds the types. A view or a block
+    conveys no ownership, so capturing one keeps no block alive; an effect
+    closure captures the `CLOwned` and takes the view inside.
   - The promise is conditional because `CLAdtType` and `CLType` are public
     and unsealed, and the parametric types carry their parameter as a field
     or a `PhantomData`. An unconditional promise would be a new public bound

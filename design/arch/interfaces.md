@@ -365,11 +365,8 @@ rebuilt. Contract: [trait-implementation persistence](trait-impl-cache-carrier.m
   recognition substitutes the alias itself and drives the module without a gap value; a head
   whose module is present and lacks the member is not a macro and reaches typecheck as a
   value reference. The sum has no macro variant.
-- **The module a gap names, in source.** An absent module is named after alias substitution
-  (spec §8.6.6), because the resolver's error supplies it. A member absent from a present
-  module is named by the qualifier as written, so an alias-spelled reference names a module
-  that does not exist.
-- **Approved by `arch` 2026-11-19, not in source; scheduled for S127.** Every gap names the
+- **The module a gap names** (approved by `arch` 2026-11-19; in source since S127, defect
+  1082). Every gap names the
   module resolution probed: the written qualifier after one alias substitution from the
   referring module. A gap's module is then an identity like every other resolved-stage
   `FQSymbol` ([Principle 24](principles/24-resolve-once.md)), and the binary substitutes
@@ -643,8 +640,10 @@ state of `Realization::Body`, and heap classification is total over `ConcreteTyp
 
 ## Backend Entry Point
 
-- `compile_to_module` in `cranelisp-backend` is the sole compilation function
-  ([Principle 11](principles/11-single-pipeline-mode-parameters.md)). It takes the module, the
+- `compile_to_module` in `cranelisp-backend` is the sole function that compiles a
+  callable ([Principle 11](principles/11-single-pipeline-mode-parameters.md);
+  [bounded contexts §3](bounded-contexts.md#3-backend-cratescranelisp-backend) invariant 1
+  states the one other emission entry, for platform releases). It takes the module, the
   `CodegenTarget`s to compile, the session tables and a Cranelift module, and returns
   `CompilationArtifacts`. A `CodegenTarget` pairs one `CallableTarget` with the modules a
   trace form in its body covers
@@ -788,59 +787,34 @@ single-constructor value classifies as a heap value. The binary's display walk
 The public-API batch record ([discipline](AGENTS.md#public-api-discipline)). A row is a
 decided change that no phase checkpoint has reported yet, an escalated one with the
 decision it waits on, or a reported row awaiting the user's confirmation of the report.
-A reported row's contract is the source rustdoc and its baseline line. At the
-[S126 Phase 5 checkpoint](#s126-phase-5-checkpoint-2026-12-03) the baselines were
-regenerated and every S126 row was reported against them: B18, TR-1, TR-2, TR-3, SL-1,
-the String read edge, SP-1, SD-1, PR-1, RP-1, DQ-1 as amended, DQ-2, PN-1, TM-1 and WO-1,
-with the withdrawn row TG-1. Each leaves the record once the user confirms the report.
-The gap-module row is not built and stays, scheduled for S127. Row PF-1 was decided
-after that regeneration and amended at review. It was reported at the same checkpoint
-against the backend baseline regenerated from the amended build. Two built rows wait for
-the next checkpoint's report: the ADT layout edge, built in S126 Phase 5 Wave 3, and row
-PF-2, decided and built in S126 Phase 6b. The backend baseline was regenerated for PF-2
-on 2026-12-03; the diff is in [the row's section](#disassembly-by-artifact-row-pf-2). How each S126 row was
-decided is in its own section and in Git. The S123 and S124
-approval packets and architecture reviews were retired at the S124 close. They are in
-Git at commit `d4e930a7`, in the `sprints` directory. A design
-that needs a public change outside these rows stops and returns to `arch`.
-Rows AC-1, HF-1 and TE-1 and the scheduling of the gap-module row were decided in the
-[S127 architecture review](../../sprints/s127-architecture-review.md) (2026-12-05), which holds
-the delta, consumers and three answers of row TE-1 until it is reported.
-Rows AC-1, HF-1, SM-1, SH-1, OV-1, NL-1, IC-1 and IS-1 have their own sections. Rows SM-1, SH-1 and
-VS-1 were returned by `design` in S127 Phase 3. Rows OV-1 and NL-1 follow the user's
-rulings of 2026-12-05 and 2026-12-06. Row IV-1 is a change the user carried to a later
-sprint; it is recorded so that it can be scheduled, and is not approved.
+A reported row's contract is the source rustdoc and its baseline line, and it leaves the
+record once the user confirms the report. A design that needs a public change outside
+these rows stops and returns to `arch`.
 
-**Phase 5 checkpoint, 2026-12-10.** The baselines were regenerated once, with
-cargo-public-api 0.52.0, on `66561a42` plus the working tree, uncommitted. Every
-changed line traces to a row below, and no line is outside one:
-
-| Crate | Diff | Rows |
-|---|---|---|
-| types | +12 | AC-1 (+9), SH-1 (+3) |
-| frontend | +1, −2 | NL-1 |
-| typecheck | +1, −19 | OV-1 (+1), TE-1 (−19) |
-| platform | +1 | HF-1 |
-| backend, primitives, intrinsics, exe-bundle | +0 | — |
-
-Rows that change meaning only (the gap module, SM-1, VS-1, IC-1, IS-1) show no
-line, as recorded. `CACHE_SCHEMA_VERSION` reads 43; a baseline does not show its
-value. The guard's two cells pass on the regenerated files. The rows stay until
-the user has received this report.
+- **S128 and S127 rows: reported, and out of the record.** The
+  [S128](#s128-phase-5-checkpoint-2026-12-11) and
+  [S127](#s127-phase-5-checkpoint-2026-12-10) checkpoint reports went to the user, who
+  approved S128 Phase 5 → 6a on 2026-12-12. Each checkpoint section names its rows and
+  where each contract now lives.
+- **S126 rows: reported, awaiting confirmation.** At the
+  [S126 Phase 5 checkpoint](#s126-phase-5-checkpoint-2026-12-03) the baselines were
+  regenerated and every S126 row was reported against them: B18, TR-1, TR-2, TR-3, SL-1,
+  the String read edge, SP-1, SD-1, PR-1, RP-1, DQ-1 as amended, DQ-2, PN-1, TM-1 and
+  WO-1, with the withdrawn row TG-1. Row PF-1 was decided after that regeneration and
+  amended at review; it was reported at the same checkpoint against the backend
+  baseline regenerated from the amended build.
+- **Two built rows no checkpoint has reported:** the ADT layout edge, built in S126
+  Phase 5 Wave 3, and row PF-2, decided and built in S126 Phase 6b. The backend
+  baseline was regenerated for PF-2 on 2026-12-03; the diff is in
+  [the row's section](#disassembly-by-artifact-row-pf-2).
+- **Row IV-1 is carried by the user** to a later sprint. It is recorded so that it can
+  be scheduled, and is not approved.
+- **Retired packets.** The S123 and S124 approval packets and architecture reviews are
+  in Git at commit `d4e930a7`, in the `sprints` directory; the S127 architecture review
+  is at `7f59af95`.
 
 | Row | Change | Owning surface | Other surfaces that change | Baseline | Decided | Contract |
 |---|---|---|---|---|---|---|
-| Gap module | `ResolutionGap::SymbolTypechecked` names the module resolution probed: the written qualifier after one alias substitution. No item changes | types (meaning); typecheck (producer) | the binary stops reading the module as a written qualifier | +0 | `arch`, 2026-11-19; scheduled for S127 with defect 1082 (2026-12-05) | [resolution gaps](#resolution-gaps) |
-| AC-1 | **The access rule.** `exposed_terminals` answers what a module exposes under a spelling to an accessing module, and `check_module_reachable` whether the accessor may reach the module at all (spec §8.2.3, §8.7.3). `ModuleFullPath::is_in_subtree_of` replaces four copies of the subtree predicate. `ResolveError::PrivateSubmodule` is the refusal of a private submodule. One change of meaning: the resolver's own-module arm answers a dotted member through its parent. Types records no ancestor; the binary derives them for reload selection and the cache closure. Nothing public is removed | types | the binary's `src/imports.rs` reads the rule in place of its own and deletes `check_private_submodule_import`; `src/session_v4/index_worker.rs` and `src/process_form/dependency.rs` read the predicate; typecheck reaches the rule through `ResolutionScope` with no item change; `CACHE_SCHEMA_VERSION` +1 | types +9; every other baseline +0; no ABI effect | `arch`, 2026-12-05: approved in direction. **`arch`, 2026-12-07: exact delta approved**, on the user's rulings 2a to 2d (spec §8.1.1, §8.2.3, §8.7.3). Each of the three answers is yes; it reads row SM-1's item 5, which goes to the user. Not in source | [the access rule](#the-access-rule-row-ac-1) |
-| HF-1 | **The host free callback** (defect 1018). `HostCallbacks` gains a third field, `free: extern "C" fn(base: i64)`, wired by `cranelisp_intrinsics::host_callbacks` to the allocator's counted free; `CLHeap::dec_rc` calls it in place of `std::alloc::dealloc`. `ABI_VERSION` 11 → 12 in the same change-set | platform | intrinsics wires the field; every platform rebuilds and `platforms/shapes-badabi` is re-pointed; platform authors' source does not change | platform +1; every other baseline +0 | Drafted by `arch`, 2026-12-05; each of the three answers is yes. Escalated because the ABI stamp and the struct a platform author compiles against step. **Approved by the user, 2026-12-05.** Built by `dev`(platform), 2026-12-09, uncommitted: platform +1, intrinsics +0. `platforms/shapes-badabi` reads 11 in the working tree | [the host free callback](#the-host-free-callback-row-hf-1) |
-| TE-1 | Typecheck's table guards leave the public surface: `TypeCheckEnv::current_symbol_table` and `current_symbol_table_mut`, the two methods of the same names on `SymbolTableAccess`, and the types `SymbolTableRead` and `SymbolTableMut` become `pub(crate)`. `SymbolTableAccess` and its constructors stay | typecheck | none: no other crate names them | typecheck −19; every other baseline +0 | `arch`, 2026-12-05: approved (ACT-1098 R5). Each answer is yes and no bounded-contexts statement changes | [S127 review §4.3](../../sprints/s127-architecture-review.md#43-row-te-1--typechecks-table-guards-leave-the-public-surface) |
-| SM-1 | **Declarations before the child.** `SymbolTable::submodules` holds every `mod` and `mod-` declaration of the source read for its module from the moment another module can see the table. No source child's table exists before the table of each of its ancestors, and a source child whose parent has no source or does not declare it is refused, at load and after a save that removes the declaration (spec §8.1.1, REPL §14.2). A change of meaning; no item changes | types (meaning); the binary (the one writer) | row AC-1's rule 1 reads the field inside types; the load drive in `src/process_form/dependency.rs` loads and compiles ancestors first | +0; `CACHE_SCHEMA_VERSION` +1; no ABI effect | `arch`, 2026-12-05: approved as the contract `design`(int) designs the single load drive against. The two points that waited were ruled by the user, 2026-12-05 (2c, Q-B). **One answer is no and goes to the user:** a path prefix that is no module is a missing table, told from an unloaded module by the drive's order only; `arch` recommends acceptance. Not in source | [declarations before the child](#declarations-before-the-child-row-sm-1) |
-| SH-1 | **An impl shell is published with its cluster** (defect 1073). On `Ok`, `check_forms` leaves the cluster's uncommitted shell tokens held by the staging table it checked into. The binary takes them where it consumes or drops that table: it commits them with the publication and rolls them back on a discard. Three additions in `module`: `SymbolTable::hold_staged_impl_shell`, `SymbolTable::take_staged_impl_shells` and `StagedImplShell::trait_home` | types (the carrier and the token) | typecheck deposits and stops committing on `Ok`; the binary's six `check_forms` callers commit or roll back | types +3; typecheck +0 (a change of meaning of `check_forms`); no schema or ABI effect | `arch`, 2026-12-05: approved, exact delta stated, with `design`(int)'s reading of its commit and discard points. Built in S127 wave 4, uncommitted; `qa` judged it adequate on all three surfaces | [an impl shell is published with its cluster](#an-impl-shell-is-published-with-its-cluster-row-sh-1) |
-| VS-1 | **The built-in `Vec` declares its parameter** (defect 1104). The seed in `src/bootstrap.rs` declares `primitives/Vec` with one type parameter, as `primitives/IO` already does, and the arity carve-out in `crates/cranelisp-typecheck/src/resolve.rs` that matches the spelling `Vec` goes. A change of meaning of a seeded declaration; no item changes | the binary (the seed) | typecheck reads the declared arity and deletes its carve-out | +0; no schema or ABI effect expected | `arch`, 2026-12-05: approved. Each answer is yes: the declared arity is the one fact ([Principle 07](principles/07-single-source-of-truth.md)) and no module is privileged by name ([Principle 19](principles/19-no-module-privileged-by-name.md)). Returns to `arch` if the seed's arity reaches a cached record, the platform schema's layout hash or a REPL display the specification states | [typecheck traits, step 2](../typecheck/traits.md#registration-pipeline) |
-| OV-1 | **Overlap at registration** (spec §8.6.4). One predicate in typecheck compares the inferred schemes of two value declarations under one spelling. Typecheck asks it at the end of a cluster's inference; the binary's installer asks it before it writes a batch of import or export exposures. One public function, `check_exposure_overlap` | typecheck | the binary's `src/imports.rs` calls it; types is unchanged and `expose_candidate` gains no refusal; `CACHE_SCHEMA_VERSION` +1 | typecheck +1; every other baseline +0; no ABI effect | `arch`, 2026-12-07: approved in direction, then **the exact signature approved the same day** on `design`(typecheck)'s return, on the user's rulings of 2026-12-05 and 2026-12-06. Each of the three answers is yes. Not in source | [overlap at registration](#overlap-at-registration-row-ov-1) |
-| NL-1 | **The compilation nesting limit** (spec appendix C §C.7). `cranelisp_frontend::COMPILATION_NESTING_LIMIT`, 512, bounds a form's bracket nesting and the nesting of the tree built from it. The AST build is the gate; the reader, the quote lowering, the binary's expand loop and its macro-result conversion bound their own recursion with the same constant | frontend | the binary reads the constant in two walks | frontend +1 and −2 (`expand_quote_template` leaves the surface); every other baseline +0; `CACHE_SCHEMA_VERSION` +1; no ABI effect | `arch`, 2026-12-07: approved, on the user's ruling of 2026-12-05 ("use reasonable limits"). Each of the three answers is yes. One choice is with the user: whether the frontend's chunked lowering of long quoted lists is built now, without which a flat quoted list is refused past about 510 elements. Frontend built, uncommitted; the binary's walks not in source | [the compilation nesting limit](#the-compilation-nesting-limit-row-nl-1) |
-| IC-1 | **Impl coherence at the shell key** (spec §7.3, "Impl coherence and declaring module"; user ruling 3 (b), 2026-12-09). An impl shell for a pair already held by another module is refused, naming both modules in path order, at the one key every route writes, before anything is written or reserved. A change of meaning of `SymbolTable::stage_trait_impl_shell` and `enrol_written_trait_impl`; no item changes | types (meaning) | typecheck adds the impl form's location; the binary reports a restore's refusal as a program error | every baseline +0; `CACHE_SCHEMA_VERSION` rides the planned S127 step; no ABI effect | `arch`, 2026-12-09: approved. Bounded context and simple API: yes. Strongly typed: partly, and no worse than today. One question is with the user, and the build refuses in the meantime. The two funnels built by `dev`(types), 2026-12-09, uncommitted; the generic writers `review` found are not yet closed | [impl coherence at the shell key](#impl-coherence-at-the-shell-key-row-ic-1) |
-| IS-1 | **Impl shells are not snapshot content** (ACT-1127's class). A table's persisted form omits every `Decl::ImplShell` binding; the writer's `WrittenTraitImpl` record is the sole persistence authority and restore re-enrols each shell from it. A change of persisted meaning; no item changes | types (the serde shape) | the binary's home token is not needed for shell staging; restore is unchanged | every baseline +0; rides `CACHE_SCHEMA_VERSION` 42→43 in the same change-set, or steps again; no ABI effect | `arch`, 2026-12-10: approved, conditional on the warm-restore cells staying green, which held. Each of the three answers is yes. Built by `dev`(types), uncommitted and under review; grade structural | [impl shells are not snapshot content](#impl-shells-are-not-snapshot-content-row-is-1) |
 | IV-1 | **The impl-fixed trait variable** (spec appendix D S127-Q2). Not drafted. It changes the trait head's representation, the bound a scheme states and the record an impl publishes | types | frontend, typecheck and the binary; `CACHE_SCHEMA_VERSION` +1 | not stated | **Carried by the user, 2026-12-07:** S127 lands the specification and failing tests only. `arch` states the delta when a sprint schedules it and expects to escalate it | [the impl-fixed trait variable](#the-impl-fixed-trait-variable-row-iv-1-carried) |
 | ADT layout edge | Primitives reads the ADT size, tag offset and field offsets from `cranelisp_intrinsics::alloc::HeapAdt` in place of its own constants, in its one ADT node module (`crates/cranelisp-primitives/src/adt.rs`), which marshalling and `int.rs::option_int` use. A new consumer edge; no item changes | intrinsics (producer) | primitives | +0 | the user, 2026-11-17, as part of S124 packet row R10-9; the rest of that row is in source. **Built** in S126 Phase 5 Wave 3: `adt.rs` reads `HeapAdt::payload_size` and `HeapAdt::TAG_OFFSET`. Baseline +0: primitives and intrinsics unchanged at the Phase 5 and Phase 6b regenerations. Waits for the next checkpoint's report | [BC §4b invariant 2](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) |
 | B18 | **The typed intrinsics batch** (ACT-1111 parts 1 to 3, the Vec entries, most of part 4, and the unanchored borrows). Every emitted-call entry outside allocation and teardown states its parameters' meanings; the catalog states each one's register class; no public function returns a `'static` borrow of a runtime value | intrinsics | backend reads the catalog's classes and selects entries by static type; primitives and the binary take the typed Rust-path functions and delete their wrappers; `CACHE_SCHEMA_VERSION` +1 | intrinsics: 12 lines removed, 29 added, 20 changed; every other baseline +0 | Drafted by `arch`, 2026-11-29. **Approved by the user, 2026-11-29: "approve b18 as drafted"**, bounded-contexts changes included; separate entries kept over a single entry with an enum parameter. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics as expected, with rows TR-1, TR-2, TR-3, SL-1, PN-1 and SD-1 | [the typed intrinsics batch](#the-typed-intrinsics-batch-row-b18) |
@@ -861,6 +835,81 @@ the user has received this report.
 | WO-1 | Each module's `SymbolTable` carries the written origin of every definition read from its file, and persists it. A private field and two methods, `record_written_origin` and `written_origin`, added; the binary's session-wide origin map is retired | types | backend steps `CACHE_SCHEMA_VERSION`; the binary records origins into the table and its two batch gates read them there | types +2; every other baseline +0 | `arch`, 2026-12-02: approved on T-1036 (`tests/spec_09_macros.rs::s125_1036_cached_written_location`). Not escalated: each answer is yes and no bounded-contexts statement changes. In source, S126 Phase 5 Wave 5, on the schema step it shares with row TM-1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: types +2 | [each definition's written origin](#each-definitions-written-origin-row-wo-1) |
 | PF-1 | `CompilationArtifacts` returns each compiled target's CLIF, code size and JIT address in `functions`, keyed by the `CallableTarget` passed, and loses its joined `clif_ir` and summed `code_size`. `FunctionArtifacts` becomes public with private fields and three read accessors (amended 2026-12-03). `produce_disasm` takes the target's `&FunctionArtifacts` in place of a size, and refuses unless the target's live slot holds that artifact's address | backend | the binary records each target's own artifacts (`src/worker.rs`, the one writer of [binary design §6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)) and passes the record's artifacts to `produce_disasm` (`src/repl/commands.rs`); no schema or ABI change | backend −2, +6, 1 changed; every other baseline +0 | `arch`, 2026-12-03: approved on condition 45 ([evidence delta §27.10](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)). Not escalated: each answer is yes and no bounded-contexts statement changes. Built as first approved in S126 Phase 5. **Amended by `arch`, 2026-12-03, on `review`'s blocking finding**: public fields let safe code pair one compile's address with another's size. Amended shape built in S126 Phase 5. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: backend −2/+6/1 changed | [per-function compile artifacts](#per-function-compile-artifacts-row-pf-1) |
 | PF-2 | `produce_disasm` disassembles the body its artifact was compiled for. Its `fq` parameter is removed: each `FunctionArtifacts` holds its own `CallableTarget` in a private field, and the slot check reads that target's own GOT slot, so an overload arm is read through the arm's slot. No item is added | backend | the binary's `/disasm` stops refusing an overload arm before the call (`src/repl/commands.rs::handle_disasm`); no schema or ABI change | backend: 1 changed (the `produce_disasm` line); every other baseline +0 | `arch`, 2026-12-03: approved on REPL §3.10 ("Introspection selection", user, 2026-12-03). Not escalated: each answer is yes and no bounded-contexts statement changes. **Built** in S126 Phase 6b. Backend baseline regenerated 2026-12-03 with cargo-public-api 0.52.0: 1 changed, the `produce_disasm` line, as expected; every other baseline +0. Waits for the next checkpoint's report | [disassembly by artifact](#disassembly-by-artifact-row-pf-2) |
+
+### S128 Phase 5 checkpoint (2026-12-11)
+
+**Reported to the user, who approved S128 Phase 5 → 6a on 2026-12-12; the rows have
+left the record.** Each row's delta, consumers and three answers are in the
+[S128 architecture review](../../sprints/s128-architecture-review.md); its contract
+is source rustdoc, the [platform interface](platform-interface.md) and
+[bounded contexts](bounded-contexts.md).
+
+| Row | Change | Decided |
+|---|---|---|
+| TB-1, with TB-1a and TB-1b | The ADT wrapper's tag-or-block view. `construct` with no fields refuses a tag at or above the nullary threshold; a field read checks the block's constructor | the user, 2026-12-11, as one ABI change at version 13; the amendments by `arch` the same day ([review §10](../../sprints/s128-architecture-review.md#10-phase-3-rulings-the-platform-interior-2026-12-11)) |
+| HR-1, with HR-1a to HR-1d | Release of a value by its type. The field witness compares the whole schema key (HR-1a); intrinsics' `platform_host` module with `register_platform_release` and the linked start's `cranelisp_register_platform_release` (HR-1b); the backend's `compile_platform_releases` (HR-1c); the bundle's force-link line (HR-1d) | the user, 2026-12-11, with ABI 13; HR-1c escalated because it rewords [bounded contexts §3](bounded-contexts.md#3-backend-cratescranelisp-backend) invariant 1 to "one emission path for each kind of body", and approved by the user the same day; the others by `arch` ([review §11](../../sprints/s128-architecture-review.md#11-phase-3-rulings-the-host-side-of-row-hr-1-2026-12-11)) |
+| VA-1 | The platform's version stamp, read before any call | the user, 2026-12-11, with ABI 13 |
+| DS-1 | The `drop_state:` key of `declare_platform!` and the `drop_state` field of `PlatformFn` are removed | the user, 2026-12-11 ([sprint notes, Wave 3 rulings](../../sprints/archive/sprint-128.md#notes)) |
+| TT-1 | A compile-time assertion in `cranelisp-types` that `GOT_TABLE_SIZE` does not exceed `NULLARY_TAG_THRESHOLD`. It relates the two constants only and does not bound constructor tags; that property is open at [safety register row R25](safety-invariants.md#4-the-foundational-invariant-register) | `arch`, 2026-12-11, scheduled into S128 by the user the same day |
+| TP-1 | Intrinsics and the binary decide a tag or a block by one unsigned comparison, so `Owned::is_nullary_tag` and the public consuming entries change meaning on a negative word only, which no program holds. Primitives keeps no such test: its list walk ends at the `SNil` tag | `arch`, 2026-12-11 ([review §12](../../sprints/s128-architecture-review.md#12-phase-5-wave-0-rulings-2026-12-11)) |
+
+The baselines were regenerated once, with
+cargo-public-api 0.52.0 and the
+[canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close), on `7f59af95`
+plus the working tree, uncommitted. Every changed line traces to an S128 row, and no
+line is outside one:
+
+| Crate | Diff | Rows |
+|---|---|---|
+| platform | +17, −7 distinct (−9 raw) | TB-1 (+14, −5), HR-1 (+1), VA-1 (+2, −1), DS-1 (−1) |
+| intrinsics | +4, −1 | HR-1b (+3), VA-1 (+1, −1) |
+| backend | +1 | HR-1c |
+| exe-bundle | +1, 1 changed | HR-1d (+1), VA-1 (the `cranelisp_init_platform` line) |
+| types, frontend, typecheck, primitives | +0 | — |
+
+- **Raw count.** The platform file lists a trait method under the trait and under each
+  implementation, so row TB-1's removed `raw_ptr` is five raw lines and three distinct
+  ones.
+- **Rows with no line, as recorded:** HR-1a, TB-1a, TB-1b, TT-1 and TP-1.
+- **Renderings the baseline cannot show.** `HostCallbacks::release` and
+  `PlatformManifestEntry` are `extern "C"` in source, the second also `unsafe`; the
+  generator drops a function-pointer type's ABI and safety. `ABI_VERSION` reads 13; a
+  baseline does not show its value.
+- The guard's cells and `facade_pif_rows` pass on the regenerated files.
+
+### S127 Phase 5 checkpoint (2026-12-10)
+
+**Reported to the user; the rows left the record at the S128 close, 2026-12-12.** The
+baselines were regenerated once, with cargo-public-api 0.52.0, on `66561a42` plus the
+working tree, and committed at `dd0f3459`. Every changed line traces to a row, and no
+line is outside one:
+
+| Crate | Diff | Rows |
+|---|---|---|
+| types | +12 | AC-1 (+9), SH-1 (+3) |
+| frontend | +1, −2 | NL-1 |
+| typecheck | +1, −19 | OV-1 (+1), TE-1 (−19) |
+| platform | +1 | HF-1 |
+| backend, primitives, intrinsics, exe-bundle | +0 | — |
+
+Rows that change meaning only (the gap module, SM-1, VS-1, IC-1, IS-1) show no
+line, as recorded. `CACHE_SCHEMA_VERSION` reads 43; a baseline does not show its
+value. The guard's two cells pass on the regenerated files.
+
+Where each row's statement is kept:
+
+- Rows [AC-1](#the-access-rule-row-ac-1), [SM-1](#declarations-before-the-child-row-sm-1),
+  [SH-1](#an-impl-shell-is-published-with-its-cluster-row-sh-1),
+  [OV-1](#overlap-at-registration-row-ov-1),
+  [NL-1](#the-compilation-nesting-limit-row-nl-1),
+  [IC-1](#impl-coherence-at-the-shell-key-row-ic-1),
+  [IS-1](#impl-shells-are-not-snapshot-content-row-is-1) and
+  [HF-1](#the-host-free-callback-row-hf-1) have their own sections.
+- The gap module: [resolution gaps](#resolution-gaps).
+- Row TE-1, typecheck's table guards made `pub(crate)` (typecheck −19):
+  [S127 review §4.3](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s127-architecture-review.md#43-row-te-1--typechecks-table-guards-leave-the-public-surface).
+- Row VS-1, the built-in `Vec` declares its one type parameter:
+  [typecheck traits, step 2](../typecheck/traits.md#registration-pipeline).
 
 ### S126 Phase 5 checkpoint (2026-12-03)
 
@@ -973,7 +1022,8 @@ the record: the gap-module row, not scheduled, and row B18, carried.
 ### An impl shell is published with its cluster (row SH-1)
 
 **Approved by `arch`, 2026-12-05. Built across types, typecheck and the binary in
-S127 wave 4 (2026-12-09), uncommitted.** Returned by `design`(typecheck) with
+S127 wave 4 (2026-12-09); reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).** Returned by `design`(typecheck) with
 defect 1073. The binary's commit and discard points are
 [`design`(int)'s reading](../int/s117-conformance-recovery.md#24-where-int-commits-and-discards-a-staging-table-for-row-sh-1).
 
@@ -1085,8 +1135,8 @@ defect 1073. The binary's commit and discard points are
 ### Declarations before the child (row SM-1)
 
 **Approved by `arch`, 2026-12-05. Its two open points were ruled by the user on
-2026-12-05 (rulings 2c and Q-B) and are spec §8.1.1, §8.5.4 and REPL §14.5. Not in
-source.** It is the readiness condition [row AC-1](#the-access-rule-row-ac-1)'s rule 1
+2026-12-05 (rulings 2c and Q-B) and are spec §8.1.1, §8.5.4 and REPL §14.5. In
+source; reported at the [S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).** It is the readiness condition [row AC-1](#the-access-rule-row-ac-1)'s rule 1
 needs, stated before the access function so that the load-drive convergence can be
 built first. `design`(int)'s interior is
 [the module load drive](../int/s127-module-load-drive.md).
@@ -1205,12 +1255,13 @@ built first. `design`(int)'s interior is
 ### The access rule (row AC-1)
 
 **Approved by `arch`, 2026-12-07, on the user's rulings of 2026-12-05 (2a, 2b, 2c and
-2d; spec §8.1.1, §8.2.3, §8.7.3). Not in source.** One decision point answers what a
+2d; spec §8.1.1, §8.2.3, §8.7.3). In source (`1b272fdd`); reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).** One decision point answers what a
 module exposes to another, for a qualified reference, an `import` and an `export`
 ([Principle 24](principles/24-resolve-once.md),
 [Principle 07](principles/07-single-source-of-truth.md)). The two rules it replaces
 and their four divergences are read in
-[S127 review §1](../../sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module).
+[S127 review §1](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module).
 
 - **The rule.** For a module `m` after alias substitution, a spelling `n` and an
   accessing module `x`:
@@ -1420,7 +1471,8 @@ and their four divergences are read in
 
 **Approved by `arch`, 2026-12-07, on the user's rulings of 2026-12-05 and
 2026-12-06 (spec §8.6.4, §8.6.5, §8.8.3), with the exact signature
-`design`(typecheck) returned the same day. Not in source.** The comparison, its
+`design`(typecheck) returned the same day. In source (`ab1c8e41`); reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).** The comparison, its
 cluster-end asker and its diagnostics are
 [typecheck §5.3](../typecheck/typecheck.md#53-overlap-at-registration-row-ov-1).
 
@@ -1540,8 +1592,9 @@ cluster-end asker and its diagnostics are
 ### The compilation nesting limit (row NL-1)
 
 **Approved by `arch`, 2026-12-07, on the user's ruling of 2026-12-05 ("use
-reasonable limits"; spec appendix C §C.7). The frontend part is built, uncommitted,
-2026-12-08; the binary's two walks are not in source.**
+reasonable limits"; spec appendix C §C.7). In source, with the binary's two walks
+(`src/expander.rs`, `src/marshal.rs`); reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).**
 
 - **The value: 512.** It is set from the headroom measured for defect 1067
   ([binary concurrency §2.11](../int/concurrency-architecture.md#211-the-stack-a-compile-walk-runs-on-s127-defect-1067-not-in-source)):
@@ -1670,8 +1723,9 @@ reasonable limits"; spec appendix C §C.7). The frontend part is built, uncommit
 ### Impl coherence at the shell key (row IC-1)
 
 **Approved by `arch`, 2026-12-09, on the user's ruling 3 (b) of that day (spec
-§7.3, "Impl coherence and declaring module"). The types part is built,
-uncommitted and under review: the crate-private `check_impl_coherence`.**
+§7.3, "Impl coherence and declaring module"). In source: the crate-private
+`check_impl_coherence`. Reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).**
 
 - **What was opened before the build (2026-12-09).**
   - `crates/cranelisp-types/src/module.rs`: a pair has one discovery shell, at
@@ -1705,8 +1759,7 @@ uncommitted and under review: the crate-private `check_impl_coherence`.**
     stage.
   - A restored refusal is located at the writer module only, because the
     written record carries no span. Spec §7.3 requires no location.
-- **No other path writes a shell** (amended 2026-12-09 on `review`'s finding;
-  not in source). The first build left two generic writers that could replace
+- **No other path writes a shell** (amended 2026-12-09 on `review`'s finding). The first build left two generic writers that could replace
   a shell with another module's: `SymbolTable::install_binding`, and the
   collision rule of `publish_staged`. No production caller was found using
   either, and both predate the row.
@@ -1779,7 +1832,8 @@ uncommitted and under review: the crate-private `check_impl_coherence`.**
 ### Impl shells are not snapshot content (row IS-1)
 
 **Approved by `arch`, 2026-12-10, conditional on measurement (below). Built by
-`dev`(types) the same day, uncommitted and under review; the condition held.**
+`dev`(types) the same day; the condition held. Reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).**
 Returned by `design`(int) and `dev`(`src/`) with the opener token of
 [int §7.7](../int/int.md#77-one-generation-beside-an-entry-act-1083).
 
@@ -1888,8 +1942,9 @@ authorises a change.
 
 ### The host free callback (row HF-1)
 
-**Drafted by `arch` and approved by the user, 2026-12-05. Built 2026-12-09,
-uncommitted, and checked against source by `design`(platform).** It fixes
+**Drafted by `arch` and approved by the user, 2026-12-05. Built 2026-12-09 and
+checked against source by `design`(platform); reported at the
+[S127 Phase 5 checkpoint](#s127-phase-5-checkpoint-2026-12-10).** It fixes
 defect 1018: a free made inside the platform crate bypasses the host allocator's ledger
 ([S126 evidence plan §2](../../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
 The standing contract, with each side's obligations, is
@@ -1904,7 +1959,7 @@ this section is the change.
   - `crates/cranelisp-intrinsics/src/alloc.rs`: `dealloc` is the allocator's one free.
     It counts, removes the block from the debug live set and applies quarantine and
     scrub. `heap_dealloc` is its emitted-code entry and returns a zero word.
-  - `crates/cranelisp-intrinsics/src/lib.rs::host_callbacks` is the one production
+  - `crates/cranelisp-intrinsics/src/lib.rs::host_callbacks` is the one production <!-- doc-check: literal reason="Dated reading of 2026-12-05; the builder moved to platform_host at ABI 13" -->
     construction of the struct. Every other literal is a test's, in the platform crate.
 - **Delta.**
   - `HostCallbacks` gains a third and last field:
@@ -1919,7 +1974,7 @@ this section is the change.
     names it, unlike `null_alloc_with_tag`, which the baseline already holds.
   - `ABI_VERSION` 11 → 12 in the same change-set, with its rustdoc history entry
     ([Principle 14](principles/14-ffi-layout-discipline.md)).
-    `platforms/shapes-badabi` is re-pointed to 11.
+    `platforms/shapes-badabi` is re-pointed to 11. <!-- doc-check: literal reason="Row HF-1 as built in S127; the fixture was retired in S128" -->
   - The step has this one cause. Removing `PlatformFn.ptr`, which
     [platform design](../platform/platform.md) §8 defers to a later step, is not part
     of the row. It is a layout change with its own row and its own step when a
@@ -2520,7 +2575,7 @@ the S126 Phase 5 checkpoint (2026-12-03).**
   row and any other backend row landing in the same change-set.
 - **Register.** [Safety invariants](safety-invariants.md) row R23 holds the invariant, its
   grades and its detection proof.
-- **Bounded contexts.** [BC §3](bounded-contexts.md#3-backend--cratescranelisp-backend)
+- **Bounded contexts.** [BC §3](bounded-contexts.md#3-backend-cratescranelisp-backend)
   invariant 11 states the frame invariant: every emitted frame of 4 KiB or more probes
   its extent before use, in every mode.
   [BC §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) invariant 19 and

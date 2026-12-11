@@ -387,12 +387,16 @@ otherwise            ⇒ no write                          # degrades like a nul
 ```
 
 - The `Pure` arm is the **adoption stamp**: the DLL cannot name a glue address
-  (`HostCallbacks` carries allocator entries only) and writes `0`; the backend knows
+  (`HostCallbacks` carries the heap's entries and no glue address) and writes `0`; the backend knows
   `T` from the entry's `(Fn […] (IO T))` scheme and overwrites it with the
   canonical `drop<T>` (`DropGlueRegistry::request_if_owning`; `iconst 0` when
   the request declines; a residual `T` is a located refusal — R18). The store
-  lands before the node can be forced or transferred. `CLIO` does not implement
-  `CLType`, so a nested DLL `Pure` is unconstructable through the facade.
+  lands before the node can be forced or transferred. None of the platform
+  crate's typed constructors accepts an IO node as a payload, so the supplied
+  wrappers build no nested DLL `Pure`. That is a property of those wrappers,
+  true by reading the five `CLType` implementations, and not a seal: `CLType`
+  is public, and a word an author forges is the author's defect
+  ([platform interface §5.6](platform-interface.md#56-the-calling-convention-and-the-value-encodings)).
 - The crossing datum is absolute byte offset **32**, pinned independently at
   compile time in each owning crate: backend's
   `const _: () = assert!(PURE_GLUE_ABS_OFFSET == 32);` and platform's

@@ -232,9 +232,9 @@ the unioned `View` read surface is types-owned because it has several.
 ## 3. Backend — `crates/cranelisp-backend/`
 
 **Bounded context.** Concrete typed bodies become executable code. Backend emits
-Cranelift IR and produces in-memory code, object files and the cache pair. There
-is one compilation entry regardless of mode: the mode is a property of the
-Cranelift module the caller supplies. The crate has no cadence; compilations
+Cranelift IR and produces in-memory code, object files and the cache pair. No
+entry takes a mode: the mode is a property of the Cranelift module the caller
+supplies. The crate has no cadence; compilations
 with disjoint inputs may run concurrently.
 
 **In scope.**
@@ -246,7 +246,9 @@ with disjoint inputs may run concurrently.
   tables and display-descriptor baking ([tracing](tracing.md)).
 - Platform codegen: GOT-indirect dispatch against the DLL's exported table, the
   schema generator and layout hash, and the tag-guarded effect-name stamp
-  ([platform interface](platform-interface.md)).
+  ([platform interface](platform-interface.md)). Also the release unit: the canonical release of each owning entry of a platform's
+  schema, keyed by the schema's own key text
+  ([platform interface §6.2](platform-interface.md#62-backend-cranelisp-backend)).
 - Effect-concurrency node construction ([effect concurrency](effect-concurrency.md)).
 
 **Out of scope.** Inference and resolution (typecheck); scheduling and code
@@ -257,8 +259,9 @@ retention (binary); runtime helpers (intrinsics) and primitive bodies
 - **In:** the module path, symbol tables, targets to compile, Cranelift module
   to emit into, and CLIF-capture flag.
 - **Out:** the populated GOT slot for each compiled target, and returned
-  artefacts (IR text, code size, duration, per-type drop-glue addresses). On a
-  cache hit, the binary calls `cache::load_cached_object` with its linker and
+  artefacts (IR text, code size, duration, per-type drop-glue addresses). For
+  a platform, each schema key with its release artefact (S128; not in
+  source). On a cache hit, the binary calls `cache::load_cached_object` with its linker and
   cached module to obtain target addresses.
 - **The public surface is what a consumer outside the crate uses.** The
   `compiler` module, with its `CompileContext`, and `primitives_inline` are
@@ -281,8 +284,13 @@ retention (binary); runtime helpers (intrinsics) and primitive bodies
 
 **Invariants.**
 
-1. **One emission path.** `compile_to_module` is the sole IR emission entry;
-   JIT and object differ only in the supplied module. Mode is not a parameter.
+1. **One emission path for each kind of body.** `compile_to_module` is the
+   sole entry that emits a callable. `compile_platform_releases` emits only
+   canonical releases, from the same registry and through the same finishing
+   code (user ruling, 2026-12-11, row HR-1c). Neither takes a mode: JIT and
+   object differ only in the supplied module. A further entry returns to
+   `arch`, and is admitted only if it emits through an existing emitter and
+   takes no mode.
 2. **Uniform consuming calling convention.** The conservative call transfers
    ownership of heap arguments; the callee owns its heap parameters.
    Constructors, user functions, trait methods, primitives, host-promised
@@ -454,8 +462,12 @@ produces no handoff to any other cadence.
 - The fault guard at the platform-effect force site, and the process's trap
   handler with its install (invariant 14).
 - The IO-observer registration point; observer state is the binary's.
-- The published catalog `intrinsics_table()` and the single
-  `host_callbacks()` builder.
+- The published catalog `intrinsics_table()`.
+- The one door into a platform: the version stamp is
+  compared before the callbacks are built or the entry is called. The
+  platform release map, its registration and the `release` callback
+  ([platform interface §5.8](platform-interface.md#58-version-alignment-before-any-exchange),
+  [§6.6](platform-interface.md#66-host-callbacks-and-retired-surface)).
 
 **Out of scope.** Code generation; user-callable primitives; observability state
 and diagnostics composition (binary); platform DLL loading (binary).
@@ -621,7 +633,8 @@ and restore among them, take no counted heap argument.
     R13). The interior is `design/intrinsics/process-lifecycle.md` §1.
     - **The fault kinds are runtime-owned:** a platform dispatch fault
       (invariant 14), a Rust panic inside runtime code, the reactor's
-      `OneShot` backstop and a configuration fault. Stack exhaustion shares
+      `OneShot` backstop, a configuration fault, and a platform release for a
+      key the release map does not hold (invariant 20). Stack exhaustion shares
       the termination claim (invariant 14). Language code has no fault
       source: no primitive raises, and each reports failure in its result
       type (`spec/12-runtime.md` §12.7.2; `div-i64`, `vec-get` and `vec-set`
@@ -772,6 +785,20 @@ and restore among them, take no counted heap argument.
     this context cannot see, so a change that does either returns to `arch`
     first. Asserted, with a named falsifier
     ([safety invariants](safety-invariants.md) R23).
+20. **A platform's release is served from one map, by schema key** (S128,
+    row HR-1). An entry holds the release and what keeps its
+    code mapped as one value, and a release in flight holds that retention
+    for its own duration
+    ([Principle 22](principles/22-published-pointers-have-retention-owners.md)).
+    A Rust caller registers a release only with an owner; the owner-less case
+    exists only behind the C symbol the linked start calls, for code in the
+    executable's own text. The callback takes a block whose count the platform
+    took to zero, restores the count to one and enters the canonical release,
+    so each concrete type has one release body
+    ([Principle 07](principles/07-single-source-of-truth.md)). It holds no
+    lock while the release runs. The key is opaque text and is never parsed
+    (invariant 10). An unknown key ends the process (invariant 13). Interior:
+    [platform host](../intrinsics/platform-host.md).
 
 ---
 
@@ -791,9 +818,9 @@ concurrency descriptor vocabulary and `GOT_TABLE_SIZE` — under
 [Principle 15](principles/15-facade-types-live-with-behavior.md)'s
 external-audience exception.
 
-**The three exports.** A platform exports exactly its GOT (one slot per effect
-in manifest order), its manifest and its schema with a layout hash, each
-namespaced by platform name. The crate builds both a dynamic library for live
+**The three exports.** A platform exports its ABI stamp and exactly three
+things: its GOT (one slot per effect in manifest order), its manifest and its
+schema with a layout hash, each namespaced by platform name. The crate builds both a dynamic library for live
 sessions and a static library for linked executables: same exports, two
 binders. **The DLL builds the GOT (its facts); the host builds the symbol table
 (its invariants).** Platforms author no schema dialect and export no function
@@ -802,8 +829,8 @@ names; dispatch is slot-indexed. Canonical contract:
 [platform design](../platform/platform.md).
 
 **In scope.** `#[repr(C)]` contract types governed by `ABI_VERSION`; transparent
-wrappers over the one-word value representation; shared layout constants and IO
-tags; `declare_platform!`; host-side manifest conversion; the schema parser;
+wrappers over the one-word value representation, including the tag-or-block
+view of an ADT word; shared layout constants and IO tags; `declare_platform!`; host-side manifest conversion; the schema parser;
 poll-leaf authoring support.
 
 **Out of scope.** DLL lifecycle, the load path and the `/platform-schema`
@@ -812,10 +839,20 @@ hash (backend); type-signature parsing (frontend and typecheck, driven by the
 binary); ADT declaration — a platform's data types are ordinary modules
 referenced by qualified name.
 
-**Contracts stated here.**
-- **Heap values cross as allocation-base pointers.** Wrapper increments and
-  decrements match emitted-code atomicity. `CLOwned<T>` is the host-side
-  ownership wrapper; the consuming conversion follows the consuming convention.
+**Contracts stated here.** The ABI 13 statements below (the stamp, the view,
+release by type) were approved by the user on 2026-12-11.
+- **The calling convention, the value encodings and the callbacks are this
+  implementation's**, stated in
+  [platform interface §5.6–§5.8 and §6.6](platform-interface.md#56-the-calling-convention-and-the-value-encodings).
+  The language specification requires only the `IO` return, that no function
+  crosses, and the ownership responsibility (`spec/10-io.md` §10.10; user
+  ruling, 2026-12-11).
+- **A heap value crosses as its allocation base.** An ADT word is a tag below
+  the nullary threshold for a field-less variant and a block's base otherwise;
+  the wrapper's view carries the two cases, so a field read on a tag does not
+  compile. Wrapper increments and decrements match emitted-code atomicity, and
+  a tag counts nothing. `CLOwned<T>` is the ownership wrapper; the
+  consuming conversion follows the consuming convention.
 - **A platform function consumes its heap arguments.** The caller transfers
   its reference to every heap parameter and does not release it after the
   call; the function releases each parameter or moves that reference into its
@@ -829,8 +866,10 @@ referenced by qualified name.
   where the artefact is regenerated.
 - **`ABI_VERSION` is the single layout gate**
   ([Principle 14](principles/14-ffi-layout-discipline.md)). Any layout-affecting
-  change to a contract struct, or to a constant a DLL reads by offset, bumps it;
-  a transparent wrapper or method alone does not. The current value and the
+  change to a contract struct, to a constant a DLL reads by offset, or to a
+  constant a DLL compiles in that fixes a shared layout or a crossing word's
+  meaning (`GOT_TABLE_SIZE`, `NULLARY_TAG_THRESHOLD`) bumps it; a transparent
+  wrapper or method alone does not. The current value and the
   per-version history live in the `ABI_VERSION` rustdoc only.
 - **The effect call is a poll-based async C ABI.** The platform is a leaf that
   owns *what*; the host owns *when*. Each effect is independently blocking or
@@ -839,14 +878,20 @@ referenced by qualified name.
   trampoline-owned and cancellation never re-enters the poll function. Resource
   role is a compile-time fact. Resource handles are opaque to the trampoline and
   ordinary ADTs to the program.
-- **`HostCallbacks` is the host allocator's surface and nothing else:** two
-  allocation entries and a free of one block by its base. It is built by the
-  single `cranelisp_intrinsics::host_callbacks()` for every host mode.
-- **The host frees every heap block.** The platform crate decrements a count
-  itself and hands a block whose count it took to 0 back through the free
-  entry, so the allocator's ledger sees every release. The platform does not
-  assume it shares the host's allocator
-  ([platform interface §6.6](platform-interface.md#66-host-callbacks-and-retired-surface)).
+- **`HostCallbacks` is the host heap's surface and nothing else:** two
+  allocation entries, a free of one block by its base, and a release of one
+  value by its type. It is built in one place inside intrinsics and reaches a
+  platform only through the door that has compared the stamp (§4b).
+- **The platform counts; the host allocates, releases and frees.** The
+  platform crate decrements a count itself and hands a value whose count it
+  took to 0 back to the host once, so the allocator's ledger sees every
+  release. A string goes through the free entry. A value that can refer to
+  others goes through the release entry with its schema key, and the host's
+  generated release for that concrete type releases what it refers to and
+  frees it. The host registers that release before any compiled code can call
+  the platform (§6). The platform walks no value, deallocates no block and
+  does not assume it shares the host's allocator
+  ([platform interface §5.7](platform-interface.md#57-ownership-and-release-who-does-what)).
 
 **Invariants.**
 
@@ -855,13 +900,18 @@ referenced by qualified name.
    platform is a synthetic module whose callables carry a platform-effect origin
    with their scheduling class and poll shape. The binary retains the DLL handle
    for the session.
-2. **Stable C ABI.** Contract structs are `#[repr(C)]`; the loader refuses a
-   mismatched `ABI_VERSION`.
+2. **Stable C ABI, aligned before use.** Contract structs are `#[repr(C)]`. A
+   platform exports its ABI version as data in a form that never changes.
+   Each loader reads it first and refuses a platform whose stamp is absent or
+   different, before it calls the platform or passes it anything. The check
+   and the call are one intrinsics function, so no loader can order them
+   otherwise.
 3. **No closure crosses the boundary.** The boundary is poll-in, wake-out. There
    is no host-mediated closure call and `HostCallbacks` will not grow
-   reference-count entries: the free entry releases a block and counts
-   nothing. An uninvertible synchronous C dispatcher is handled
-   inside the platform in its own language.
+   reference-count entries: the free and release entries take a block whose
+   count the platform has already taken to zero, and neither raises or lowers
+   a count the platform holds. An uninvertible synchronous C dispatcher is
+   handled inside the platform in its own language.
 4. **One word representation per wrapper type**, agreed with intrinsics; strings
    are intrinsics-allocated.
 5. **Host callbacks are installed once per loaded platform**, when the host
@@ -873,14 +923,19 @@ referenced by qualified name.
    permits flow through the vtable, never on values.
 8. **No resolved type identifiers at this surface.** Signatures cross as text and
    are resolved by the binary's loader.
-9. **A fault in platform code ends the process with a report, never a raw
+9. **A fault in a blocking effect ends the process with a report, never a raw
    signal.** A Rust panic is caught DLL-side, because each dynamic library
    carries its own panic runtime, and crosses as a returned effect outcome; a
    hardware trap is caught by the host's signal half. Intrinsics reports
    either through the terminator (§4b invariant 14). The effect name travels
    with the effect node, stamped by backend only when the returned node is an
    effect node; an unstamped node degrades to an unknown name. No
-   `PlatformError` carries a dispatch fault.
+   `PlatformError` carries a dispatch fault. A defect in a poll function, a
+   panic or a trap, ends the process without attribution: the poll path
+   carries no fault value and runs outside the trap guard
+   ([poll-leaf authoring](../platform/poll-leaf-authoring.md)). The report is
+   implementation behaviour (`spec/12-runtime.md` §12.7.6), so no guard is
+   owed there.
 
 ---
 
@@ -1014,8 +1069,20 @@ and watcher state cannot cross-contaminate.
   `discover-tests` extern whose body reads live session state
   ([test discovery](test-discovery.md)).
 - **The platform load path** and the `/platform-schema` command
-  ([platform interface](platform-interface.md)).
-- **Exe-bundle:** force-linking the runtime crates and the startup stub.
+  ([platform interface](platform-interface.md)). Both loaders, the session's
+  and the linked start, enter a platform through intrinsics' one door, and a
+  refused platform leaves no table wrapping its GOT.
+- **A loaded platform's releases** (S128, row HR-1). The
+  binary owes each loaded platform's releases and registers them at one
+  settle, before any driver run, each with the code handle that keeps its
+  unit mapped; the linked start registers them before `main`. The settle is
+  part of the one readiness step every driver run requires, so a driver run
+  without it does not compile. A macro clause runs before the settle
+  ([platform interface §2.1](platform-interface.md#21-open-points);
+  [io integration §2.7](../int/io-integration.md#27-releases-owed-at-load-registered-before-execution)).
+- **Exe-bundle:** force-linking the runtime crates and the startup stub. It
+  holds no logic of the platform release path: it force-links intrinsics'
+  registration door.
 
 ### Out of scope
 

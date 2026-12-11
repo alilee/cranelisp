@@ -3,7 +3,7 @@ sequenceDiagram
 
     participant Tramp as Trampoline<br/>cranelisp-backend / intrinsics<br/>(the single serializing interpreter — an async fn over the IO tree)
     participant Leaf as Platform async leaf<br/>cranelisp_platform::PollFn (GOT slot)<br/>poll(state, *HostCtx, *Waker) -> Poll
-    participant Reactor as Host reactor<br/>cranelisp-intrinsics — single epoll/kqueue via mio (constructed lazily)<br/>impl cranelisp_platform::HostCtx vtable — hosted in intrinsics so it LINKS INTO --link output (int is absent at a linked program's runtime). int owns construction-for-REPL/--run + policy + feature-gating.
+    participant Reactor as Host reactor<br/>cranelisp-intrinsics — one epoll/kqueue via mio, constructed first by each top-level drive on the calling thread (platform-interface.md §6.8.0a)<br/>impl cranelisp_platform::HostCtx vtable — hosted in intrinsics so it LINKS INTO --link output (int is absent at a linked program's runtime). Always present in every mode — no feature split.
     participant Obs as Observability sink<br/>cranelisp_intrinsics::StrandEvent stream<br/>(silent until a consumer records — §11)
 
     Note over Tramp,Obs: invariant: the trampoline unwinds to itself at every effect (IO is reified as data — the continuation is a heap value, never a suspended native frame). All awaiting lives in Rust. A strand id (cranelisp_intrinsics::StrandId, the `turn` precedent) is threaded through every dispatch/suspend/resume.
@@ -27,4 +27,4 @@ sequenceDiagram
 
     Note over Tramp,Obs: CPU sparks (lenient-eval, apply-arg sparking) fork onto rayon, NOT the reactor (the two-pool split, §7) — StrandEvent::SparkCreated { strand } at fork, StrandEvent::SparkForced { strand } at join. Slices >= 3 add token acquire/release, supervisor action (500+log+drop), and cancellation (race loser / timeout) events into this same stream.
 
-    Note over Reactor: cancellation = the host ceases to poll + calls the effect's drop_state export — we never truly block, so nothing is stuck in a syscall (§12).
+    Note over Reactor: cancellation = the host ceases to poll and drops the effect's state closure through its glue — we never truly block, so nothing is stuck in a syscall (§12).

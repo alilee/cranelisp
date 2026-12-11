@@ -31,6 +31,9 @@ pub fn cranelisp_platform::poll_support::Reactor::wake_on_readable(&self, i32)
 pub fn cranelisp_platform::poll_support::Reactor::wake_on_timer(&self, u64)
 pub fn cranelisp_platform::poll_support::Reactor::wake_on_writable(&self, i32)
 pub macro cranelisp_platform::declare_platform!
+pub enum cranelisp_platform::CLAdtView<T: cranelisp_platform::CLAdtType>
+pub cranelisp_platform::CLAdtView::Block(cranelisp_platform::CLAdtBlock<T>)
+pub cranelisp_platform::CLAdtView::Tag(u32)
 pub enum cranelisp_platform::ExpectedFieldType
 pub cranelisp_platform::ExpectedFieldType::Adt(&'static str)
 pub cranelisp_platform::ExpectedFieldType::Bool
@@ -73,9 +76,8 @@ pub fn cranelisp_platform::SchemaParseError::fmt(&self, &mut core::fmt::Formatte
 impl<T: cranelisp_platform::CLAdtType> cranelisp_platform::CLAdt<T>
 pub fn cranelisp_platform::CLAdt<T>::construct(u32, &[i64]) -> cranelisp_platform::CLOwned<cranelisp_platform::CLAdt<T>>
 pub fn cranelisp_platform::CLAdt<T>::from_raw(i64) -> Self
-pub fn cranelisp_platform::CLAdt<T>::own_field<F: cranelisp_platform::CLHeap + cranelisp_platform::CLTypeWitness>(&self, &str) -> cranelisp_platform::CLOwned<F>
-pub fn cranelisp_platform::CLAdt<T>::read_field<F>(&self, &str) -> F where F: cranelisp_platform::CLType + cranelisp_platform::CLTypeWitness
 pub fn cranelisp_platform::CLAdt<T>::read_tag(&self) -> u32
+pub fn cranelisp_platform::CLAdt<T>::view(&self) -> cranelisp_platform::CLAdtView<T>
 impl<T: cranelisp_platform::CLAdtType> core::clone::Clone for cranelisp_platform::CLAdt<T>
 pub fn cranelisp_platform::CLAdt<T>::clone(&self) -> Self
 impl<T: cranelisp_platform::CLAdtType> core::fmt::Debug for cranelisp_platform::CLAdt<T>
@@ -86,13 +88,21 @@ pub fn cranelisp_platform::CLAdt<T>::dec_rc(&self)
 pub fn cranelisp_platform::CLAdt<T>::inc_rc(&self)
 pub fn cranelisp_platform::CLAdt<T>::into_owned_consuming(self) -> cranelisp_platform::CLOwned<Self>
 pub fn cranelisp_platform::CLAdt<T>::own(&self) -> cranelisp_platform::CLOwned<Self>
-pub fn cranelisp_platform::CLAdt<T>::raw_ptr(&self) -> i64
 impl<T: cranelisp_platform::CLAdtType> cranelisp_platform::CLType for cranelisp_platform::CLAdt<T>
 pub fn cranelisp_platform::CLAdt<T>::to_raw(self) -> i64
 impl<T: cranelisp_platform::CLAdtType> cranelisp_platform::CLTypeWitness for cranelisp_platform::CLAdt<T>
 pub fn cranelisp_platform::CLAdt<T>::check_witness(&str, &str, &cranelisp_platform::FieldType)
 pub fn cranelisp_platform::CLAdt<T>::expected_field_type() -> cranelisp_platform::ExpectedFieldType
 pub fn cranelisp_platform::CLAdt<T>::from_raw_i64(i64) -> Self
+pub struct cranelisp_platform::CLAdtBlock<T: cranelisp_platform::CLAdtType>
+impl<T: cranelisp_platform::CLAdtType> cranelisp_platform::CLAdtBlock<T>
+pub fn cranelisp_platform::CLAdtBlock<T>::own_field<F: cranelisp_platform::CLHeap + cranelisp_platform::CLTypeWitness>(&self, &str) -> cranelisp_platform::CLOwned<F>
+pub fn cranelisp_platform::CLAdtBlock<T>::read_field<F>(&self, &str) -> F where F: cranelisp_platform::CLType + cranelisp_platform::CLTypeWitness
+impl<T: cranelisp_platform::CLAdtType> core::clone::Clone for cranelisp_platform::CLAdtBlock<T>
+pub fn cranelisp_platform::CLAdtBlock<T>::clone(&self) -> Self
+impl<T: cranelisp_platform::CLAdtType> core::fmt::Debug for cranelisp_platform::CLAdtBlock<T>
+pub fn cranelisp_platform::CLAdtBlock<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<T: cranelisp_platform::CLAdtType> core::marker::Copy for cranelisp_platform::CLAdtBlock<T>
 #[repr(transparent)] pub struct cranelisp_platform::CLBool(_)
 impl core::convert::From<bool> for cranelisp_platform::CLBool
 pub fn cranelisp_platform::CLBool::from(bool) -> Self
@@ -158,6 +168,7 @@ pub fn cranelisp_platform::CLInt::expected_field_type() -> cranelisp_platform::E
 pub fn cranelisp_platform::CLInt::from_raw_i64(i64) -> Self
 pub struct cranelisp_platform::CLOwned<T: cranelisp_platform::CLHeap>
 impl<T: cranelisp_platform::CLHeap> cranelisp_platform::CLOwned<T>
+pub fn cranelisp_platform::CLOwned<T>::into_raw(self) -> T
 pub fn cranelisp_platform::CLOwned<T>::new(T) -> Self
 impl<T: cranelisp_platform::CLHeap> core::ops::deref::Deref for cranelisp_platform::CLOwned<T>
 pub type cranelisp_platform::CLOwned<T>::Target = T
@@ -180,7 +191,6 @@ pub fn cranelisp_platform::CLString::dec_rc(&self)
 pub fn cranelisp_platform::CLString::inc_rc(&self)
 pub fn cranelisp_platform::CLString::into_owned_consuming(self) -> cranelisp_platform::CLOwned<Self>
 pub fn cranelisp_platform::CLString::own(&self) -> cranelisp_platform::CLOwned<Self>
-pub fn cranelisp_platform::CLString::raw_ptr(&self) -> i64
 impl cranelisp_platform::CLType for cranelisp_platform::CLString
 pub fn cranelisp_platform::CLString::to_raw(self) -> i64
 impl cranelisp_platform::CLTypeWitness for cranelisp_platform::CLString
@@ -202,6 +212,7 @@ pub cranelisp_platform::Field::name: alloc::string::String
 pub cranelisp_platform::HostCallbacks::alloc: fn(i64) -> i64
 pub cranelisp_platform::HostCallbacks::alloc_with_tag: fn(u32, u32, *const i64) -> i64
 pub cranelisp_platform::HostCallbacks::free: fn(i64)
+pub cranelisp_platform::HostCallbacks::release: fn(i64, *const u8, usize)
 pub struct cranelisp_platform::HostContext
 impl cranelisp_platform::HostContext
 pub unsafe fn cranelisp_platform::HostContext::init(&self, *const cranelisp_platform::HostCallbacks)
@@ -230,7 +241,6 @@ pub cranelisp_platform::ParseLoc::offset: usize
 pub cranelisp_platform::PlatformFn::concurrency: cranelisp_types::scheduling::ConcurrencyDescriptor
 pub cranelisp_platform::PlatformFn::docstring: *const u8
 pub cranelisp_platform::PlatformFn::docstring_len: usize
-pub cranelisp_platform::PlatformFn::drop_state: core::option::Option<fn(*mut core::ffi::c_void)>
 pub cranelisp_platform::PlatformFn::name: *const u8
 pub cranelisp_platform::PlatformFn::name_len: usize
 pub cranelisp_platform::PlatformFn::param_count: u32
@@ -243,7 +253,6 @@ pub cranelisp_platform::PlatformFn::type_sig_len: usize
 impl core::marker::Send for cranelisp_platform::PlatformFn
 impl core::marker::Sync for cranelisp_platform::PlatformFn
 #[repr(C)] pub struct cranelisp_platform::PlatformManifest
-pub cranelisp_platform::PlatformManifest::abi_version: u32
 pub cranelisp_platform::PlatformManifest::function_count: usize
 pub cranelisp_platform::PlatformManifest::functions: *const cranelisp_platform::PlatformFn
 pub cranelisp_platform::PlatformManifest::name: *const u8
@@ -290,19 +299,16 @@ pub fn cranelisp_platform::CLHeap::dec_rc(&self)
 pub fn cranelisp_platform::CLHeap::inc_rc(&self)
 pub fn cranelisp_platform::CLHeap::into_owned_consuming(self) -> cranelisp_platform::CLOwned<Self>
 pub fn cranelisp_platform::CLHeap::own(&self) -> cranelisp_platform::CLOwned<Self>
-pub fn cranelisp_platform::CLHeap::raw_ptr(&self) -> i64
 impl cranelisp_platform::CLHeap for cranelisp_platform::CLString
 pub fn cranelisp_platform::CLString::dec_rc(&self)
 pub fn cranelisp_platform::CLString::inc_rc(&self)
 pub fn cranelisp_platform::CLString::into_owned_consuming(self) -> cranelisp_platform::CLOwned<Self>
 pub fn cranelisp_platform::CLString::own(&self) -> cranelisp_platform::CLOwned<Self>
-pub fn cranelisp_platform::CLString::raw_ptr(&self) -> i64
 impl<T: cranelisp_platform::CLAdtType> cranelisp_platform::CLHeap for cranelisp_platform::CLAdt<T>
 pub fn cranelisp_platform::CLAdt<T>::dec_rc(&self)
 pub fn cranelisp_platform::CLAdt<T>::inc_rc(&self)
 pub fn cranelisp_platform::CLAdt<T>::into_owned_consuming(self) -> cranelisp_platform::CLOwned<Self>
 pub fn cranelisp_platform::CLAdt<T>::own(&self) -> cranelisp_platform::CLOwned<Self>
-pub fn cranelisp_platform::CLAdt<T>::raw_ptr(&self) -> i64
 pub trait cranelisp_platform::CLType: core::marker::Copy
 pub fn cranelisp_platform::CLType::to_raw(self) -> i64
 impl cranelisp_platform::CLType for cranelisp_platform::CLBool
@@ -344,7 +350,9 @@ pub unsafe fn cranelisp_platform::drop_effect_thunk(i64)
 pub const fn cranelisp_platform::extract_layout_hash(&str) -> &str
 pub unsafe fn cranelisp_platform::manifest_to_descriptors(&cranelisp_platform::PlatformManifest) -> core::result::Result<(alloc::string::String, alloc::string::String, alloc::vec::Vec<cranelisp_platform::OwnedPlatformFnDescriptor>), cranelisp_types::error::PlatformError>
 pub c fn cranelisp_platform::null_alloc_with_tag(u32, u32, *const i64) -> i64
+pub fn cranelisp_platform::platform_abi_version_symbol(&str) -> alloc::string::String
 pub fn cranelisp_platform::platform_manifest_symbol(&str) -> alloc::string::String
 pub const fn cranelisp_platform::schema_declares_type(&str, &str) -> bool
 pub fn cranelisp_platform::set_global_schema(cranelisp_platform::Schema)
+pub type cranelisp_platform::PlatformManifestEntry = fn(*const cranelisp_platform::HostCallbacks) -> cranelisp_platform::PlatformManifest
 pub type cranelisp_platform::PollFn = fn(*mut core::ffi::c_void, *const cranelisp_platform::HostCtx, *const cranelisp_platform::Waker) -> cranelisp_types::scheduling::Poll

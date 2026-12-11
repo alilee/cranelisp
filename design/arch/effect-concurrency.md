@@ -1566,7 +1566,7 @@ pattern). We upgrade the *shape* of the C-ABI from a blocking `extern "C" fn` to
   + a **C-ABI waker** (the C-ABI projection of `std::task::Context`). The host's single
   reactor (epoll / io_uring / kqueue) owns the *when* and re-polls.
 - The platform carries **NO runtime, NO tokio** — just libc + the host callbacks.
-- **Cancellation** = the host stops polling + calls a `drop_state` export. This resolves
+- **Cancellation** = the host stops polling and tears down the effect's state closure through its glue. A platform has no teardown hook of its own (decision 4 below). This resolves
   the "cancel a blocking effect" problem cleanly: **we never truly block**, so nothing
   is ever stuck inside a syscall.
 
@@ -1637,9 +1637,10 @@ trampoline (host-side) resumes the continuation. Three grounds:
    workload both needs the native library's performance and requires its inner callback to
    be cranelisp.
 
-**Consequence.** The `HostCallbacks` table stays the host allocator's surface
+**Consequence.** The `HostCallbacks` table stays the host heap's surface
 (`platform-interface.md` §6.6); it is **not** widened with `invoke_closure` / `rc_inc` /
-`rc_dec`. No `CLClosure` / `CLFn` wrapper type is introduced. The "escape hatch, build on
+`rc_dec`. Its free and release entries take a block whose count the platform has
+already taken to zero, and count nothing for the platform. No `CLClosure` / `CLFn` wrapper type is introduced. The "escape hatch, build on
 demand" disposition once parked against this gap is **retired**: the reactor (for
 concurrency) plus Rust-side platform-interior callback wrapping (for synchronous
 C-reentrancy) cover every real case. (This ruling retires the former FIXME 0407.)
@@ -1698,15 +1699,14 @@ is recorded in `platform-interface.md` §6.8). The four decisions:
    carrier is /design backend+int's interior choice; the env layout is a v7
    host↔platform convention governed by `ABI_VERSION`). The S93 fixture's
    `ResultReader` fn-pointer collapses to this offset read.
-4. **drop_state / cancellation — RESERVED NOW (the one platform-DLL field this seam
-   adds).** Per the R1 reserve-now rule (the `global_budget` precedent), a
-   `drop_state: Option<unsafe extern "C" fn(*mut c_void)>` field is carried on the
-   manifest's `PlatformFn` entry. The *primary* drop path is the host-side closure
-   `drop_glue_ptr` (releases RC'd captured args); `drop_state` is the platform's
-   optional hook the host bakes into that glue for **leaf-private heap** a host
-   cannot know how to free — `None` when the inline env suffices (the S94 in-tree
-   demo's case). Decisions (1)/(2)/(3) stay host-internal (no ABI field); (4) is the
-   sole reserve, avoiding a future 7→8 bump.
+4. **Cancellation teardown is the host's; a platform has no hook.** The drop
+   that runs is the host-side closure `drop_glue_ptr`, which releases the
+   captured arguments. A leaf keeps its state in the inline env, which that
+   glue covers. The `drop_state` field once reserved on `PlatformFn` for
+   leaf-private heap was removed at ABI 13 (row DS-1, user ruling 2026-12-11):
+   no host ever called it, so a leaf that declared it leaked. A leaf that
+   needs private heap needs a new row and an ABI step. Decisions (1) to (4)
+   are host-internal and add no ABI field.
 
 ## 14. Build sequencing (the implied roadmap, lightly)
 
@@ -1955,9 +1955,9 @@ it) and intrinsics (which drives it). Rationale for each decision: §13 "S94 R1"
    location on `Poll::Ready`. That state is the force's own copy of the closure's
    env, so a force starts from the constructed state and the node's closure is
    never written ([bounded contexts](bounded-contexts.md) §4b invariant 15).
-4. **`drop_state` is the platform's optional teardown hook** for leaf-private heap
-   (`Option<unsafe extern "C" fn(*mut c_void)>` on the manifest entry). The primary
-   drop is the closure's `drop_glue_ptr`, run by `consume_io_tree`.
+4. **A platform has no teardown hook.** The drop that runs is the closure's
+   `drop_glue_ptr`, run by `consume_io_tree`; the reserved `drop_state` field
+   was removed at ABI 13 (row DS-1).
 
 **The poll discriminator.** The backend keys decision (1) on
 `DefKind::PlatformEffect.poll_shape: bool` (`#[serde(default)]` = `false` = blocking).

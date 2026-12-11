@@ -134,6 +134,10 @@ pub mod cranelisp_intrinsics::layout
 pub mod cranelisp_intrinsics::panic
 #[export_name = "cranelisp_run_program"] pub c fn cranelisp_intrinsics::panic::cranelisp_run_program(*const u8, bool) -> i64
 pub fn cranelisp_intrinsics::panic::install_trap_handlers()
+pub mod cranelisp_intrinsics::platform_host
+#[export_name = "cranelisp_register_platform_release"] pub c fn cranelisp_intrinsics::platform_host::cranelisp_register_platform_release(*const u8, usize, fn(i64))
+pub unsafe fn cranelisp_intrinsics::platform_host::load_platform_manifest(u32, cranelisp_platform::PlatformManifestEntry) -> core::option::Option<cranelisp_platform::PlatformManifest>
+pub unsafe fn cranelisp_intrinsics::platform_host::register_platform_release(&str, fn(i64), alloc::sync::Arc<(dyn core::marker::Send + core::marker::Sync)>)
 pub mod cranelisp_intrinsics::rc
 pub fn cranelisp_intrinsics::rc::consume_shallow(cranelisp_intrinsics::handle::Owned)
 pub fn cranelisp_intrinsics::rc::is_rc_trace_enabled() -> bool
@@ -230,7 +234,6 @@ pub fn cranelisp_intrinsics::alloc_with_rc(usize) -> *mut u8
 pub fn cranelisp_intrinsics::bytes_current() -> usize
 pub fn cranelisp_intrinsics::dealloc_count() -> usize
 #[no_mangle] pub c fn cranelisp_intrinsics::heap_alloc_payload(i64) -> i64
-pub fn cranelisp_intrinsics::host_callbacks() -> cranelisp_platform::HostCallbacks
 pub fn cranelisp_intrinsics::intrinsics_table() -> &'static [cranelisp_intrinsics::catalog::IntrinsicEntry]
 pub fn cranelisp_intrinsics::register_io_observer(core::option::Option<cranelisp_intrinsics::io_observer::IoObserver>)
 pub fn cranelisp_intrinsics::run_io_trampoline(i64) -> i64

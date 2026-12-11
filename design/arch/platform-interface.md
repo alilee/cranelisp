@@ -1,11 +1,15 @@
 # Platform interface — how a platform DLL exposes itself to the host
 
-**Status.** Current cross-context contract, owned by `arch`; delivered in source.
-The user ratified the three-exports model and the generated schema on
-2026-06-07, and later ruled per-platform export namespacing (S86), the single
-ABI with a single trampoline (S96), the `ctx` vtable handle model (S97) and the
-closed poll-in / wake-out boundary (S98). Open points are in §2.1. Earlier
-proposals and the delivery record are in Git.
+**Status.** Current cross-context contract, owned by `arch`. The user ratified
+the three-exports model and the generated schema on 2026-06-07, and later ruled
+per-platform export namespacing (S86), the single ABI with a single trampoline
+(S96), the `ctx` vtable handle model (S97) and the closed poll-in / wake-out
+boundary (S98). On 2026-12-11 the user approved the ABI 13 contract (the
+version stamp, the tag-or-block view and release by type) and ruled that this
+document, not the language specification, states the calling convention, the
+value encodings and the callbacks (§5.6, §5.7, §6.6). The document and
+source state ABI 13. Open points are in §2.1. Earlier proposals and the delivery record
+are in Git.
 
 **Neighbouring authorities.** This document states the boundary; it does not
 restate its neighbours.
@@ -22,8 +26,12 @@ restate its neighbours.
   author guide.
 - [Effect concurrency](effect-concurrency.md) owns the concurrency architecture
   that §6.8 projects onto this boundary.
-- Required behaviour is in `spec/08-modules.md` (platform modules, search order)
-  and `spec/10-io.md` (platform declarations, ABI contract).
+- Required language behaviour is in `spec/08-modules.md` (platform modules,
+  search order) and `spec/10-io.md` §10.9–§10.10 (platform declarations, the
+  `IO` return, no function crossing, ownership). The specification does not aim
+  at platform compatibility between implementations (user ruling, 2026-12-11),
+  so everything else about the boundary is this implementation's and is stated
+  here.
 
 **Section numbers are cited from source, tests and designs.** Keep them stable;
 retire a number only with the incoming citations repaired in the same change.
@@ -32,9 +40,11 @@ retire a number only with the incoming citations repaired in the same change.
 
 ## 1. Overview
 
-A platform is an out-of-tree Rust crate that supplies native effect functions to
-cranelisp programs. **It exports exactly three things**, each namespaced by the
-platform name (§5.5.5):
+A platform is a Rust crate, outside the compiler's own crates, that supplies
+native effect functions to cranelisp programs. **It exports its ABI stamp and
+exactly three things**, each namespaced by the platform name (§5.5.5). The stamp is the `ABI_VERSION` the
+platform was built with, as data; a loader reads it before it calls the
+platform or passes it anything (§5.8). The three things:
 
 1. **Its GOT** — a function-pointer table, one slot per effect, in manifest
    order. Compiled code calls a platform effect indirectly through its slot
@@ -63,13 +73,20 @@ an rlib:
 - `--link` statically force-links the rlib, so the same exports resolve as
   ordinary linker symbols. A linked executable contains no `dlopen`.
 
+The two artifacts do not travel equally. The cdylib is self-contained and
+meets the host only through the C layouts `ABI_VERSION` governs, so a cdylib
+from any build loads when its stamp matches. The rlib is not self-contained:
+it links only against the executable bundle of the Cargo build that produced
+it (§2.1).
+
 The platform's own code has no mode fork. Which platforms load is decided by the
 program's `(platform name)` declaration.
 
-**Consumers.** A linked executable uses the GOT, calls each manifest entry point
-once at startup (§7.3) and checks the layout hash there; it builds no symbol
-table. A stale rlib therefore builds and refuses at run — the accepted trade
-against reading symbols out of archives at build time (§5.5.4). A live session
+**Consumers.** A linked executable reads each stamp, uses the GOT, enters each
+manifest entry point once at startup (§7.3), checks the layout hash there and
+registers the platform's releases (§5.7); it builds no symbol table. A stale
+rlib therefore builds and refuses at run — the accepted trade against reading
+symbols out of archives at build time (§5.5.4). A live session
 uses all three exports.
 
 **New capability rides an exported symbol, never manifest-struct growth.** A
@@ -83,16 +100,6 @@ is the generated type-layout artifact.
 
 ### 2.1 Open points
 
-- **The layout-hash symbol is a Rust `&'static str`, not a C-ABI layout.** The
-  host (`src/platform.rs::load_platform_dll`) and the startup check
-  (`crates/cranelisp-intrinsics/src/layout.rs::cranelisp_check_layout_hash`)
-  both read it as a Rust fat reference. It is the one boundary datum outside
-  [Principle 14](principles/14-ffi-layout-discipline.md)'s `#[repr(C)]`
-  discipline. Grade: asserted. Falsifier: a platform built by a toolchain whose
-  `&str` representation differs from the host's, which the `ABI_VERSION` gate
-  does not detect. No change is approved; re-representing it changes what a
-  platform author compiles against, so the
-  [gate](AGENTS.md#public-api-discipline) escalates it to the user.
 - **Platform-name collision with the module-path escape image.** The
   `platform.<name>` GOT symbol keeps a verbatim join rather than the escaped
   mint, so a platform name beginning `d`, `h`, `u` or `_` can collide with a
@@ -103,65 +110,64 @@ is the generated type-layout artifact.
   consume sides; only the manifest name has a shared helper (§5.5.5). Adding
   sibling helpers is an optional consolidation and a public-API change under the
   [gate](AGENTS.md#public-api-discipline). It is not owed.
-- **Two limits of the ADT wrapper, with a proposed contract. Not approved, not
-  built** (`arch`, 2026-12-11, revised the same day on the user's challenge;
-  both go to the user, because each changes what a platform author compiles
-  against). `qa` measured both on the `adt-probe` fixture
-  ([S127 evidence delta §19.67](../../tests/plan/s127-evidence-delta.md#1967-audit-leads-r1-and-r2-reproduced-attribution));
-  five failing cells in `tests/s127_platform_adt_boundary.rs` carry them. No
-  shipped platform reaches either.
-  - **A variant with no fields crashes the wrapper.** The language passes it
-    as a bare tag (spec §12.1.4). Nothing is lost in transit: the word says
-    which it is, by `cranelisp_types::NULLARY_TAG_THRESHOLD`, as emitted code
-    reads it. The loss is in the wrapper's type. `CLAdt<T>` has one case, "a
-    block's base", and implements `CLHeap` on that footing, so `read_tag`, the
-    count operations and the field readers dereference a tag, and `construct`
-    with no fields allocates a block where the program expects a tag.
-    - *Proposed: the wrapper's type carries both cases.* A `CLAdt` is a tag
-      or a block, and its public surface says so: a view with two variants,
-      where only the block variant offers the field readers. A field read on
-      a tag then does not compile, and `read_tag` and ownership work on
-      either. `construct` with no fields returns the tag. This is the shape
-      the typed intrinsics took (`crates/cranelisp-intrinsics/src/catalog.rs`,
-      `vec_runtime.rs`'s scalar and counted entries, and the handles of
-      `handle.rs`; [row B18](interfaces.md#the-typed-intrinsics-batch-row-b18)).
-    - *Delta, in gate terms, when scheduled:* platform additions (the view
-      and its block type, one method on `CLAdt`), the two field readers move
-      from `CLAdt` to the block type, and `construct` changes meaning. Each
-      platform that reads a field changes source: `shapes`, `shapes-badabi`,
-      `adt-probe` and the exemplar's web platform today. `arch` states the
-      exact lines then.
-    - *Withdrawn: a threshold test inside the existing methods.* It stops the
-      crash but leaves a field read on a tag as a runtime refusal.
-    - *Declined: the host converts at the crossing.* It would give a value a
-      second representation, and it cannot reach a field-less variant held in
-      a field of the value that crosses.
-  - **A released parent leaks what it refers to.** The platform's decrement
-    hands one block to `free` (§6.6, *One block*). A last-owned value holding
-    a string or another value leaks those.
-    - *Proposed: a typed release entry in the host.* The platform keeps its
-      decrement. When it takes a value's count to zero it calls the host with
-      the block and its type, and the host runs that type's generated release:
-      it releases what the block refers to and frees it. The host owns the one
-      releaser and the type knowledge; the platform supplies which type, which
-      its marker already names. `free` stays for strings.
-    - *It counts nothing for the block it is given,* so
-      [bounded contexts §5](bounded-contexts.md#5-platform-cratescranelisp-platform)
-      invariant 3 keeps its reason: no reference-count entry and no closure
-      call. Its sentence that `HostCallbacks` is the allocator's surface and
-      nothing else changes, which is the user's to approve. Generated release
-      code runs no program closure and does not re-enter the platform.
-    - *Delta, in gate terms, when scheduled:* one field on `HostCallbacks`,
-      so platform +1 and `ABI_VERSION` steps; the host builds a release for
-      each type a platform's schema names, at load and in a linked executable.
-    - *Open before a delta exists:* how a type is named when it has type
-      arguments, since a marker carries the bare key; whether the backend's
-      generated release can be entered after the count is already zero; and
-      the entry's behaviour before a host is installed.
-    - *Declined: the platform walks its schema.* A second releaser beside the
-      host's ([Principle 07](principles/07-single-source-of-truth.md)).
-    - *Declined: the author releases the fields.* Every platform would repeat
-      it by hand, and a missed field is a silent leak.
+- **A marker on a parameter or a result is the author's claim.** A field read
+  is witnessed against the schema by the whole key (§5.7). A parameter's or
+  result's word comes from the signature's type, and nothing compares the
+  marker with it. A marker that names the wrong type reads fields wrongly and
+  releases with the wrong key. For a macro-written marker the `adts:` check and
+  the layout hash bound this; a hand-written marker is unchecked. Grade:
+  asserted. Falsifier: an unknown-key ending, or a field-type refusal, on a
+  value whose signature type is in the schema.
+- **A product's author writes a tag arm that cannot be reached.** The view
+  (§5.6) has two cases for every ADT, and a type with no field-less variant
+  never takes the first. A marker that states this at compile time, checked
+  against the embedded schema, would remove the arm. It grows the compile-time
+  schema reader. Trigger: the rewritten platforms showing the arm as a
+  recurring cost.
+- **A macro clause runs before releases are registered.** A clause runs
+  compiled code during compilation, before the settle (§5.7). A clause that
+  passes a heap ADT to a platform function and drops the unforced `IO` reaches
+  a release for a key the map does not yet hold, and the process ends naming
+  the key. Nothing is freed wrongly. The user accepted the residual on
+  2026-12-11; a `qa` cell pins the ending. Remedy, with its trigger (a program
+  that needs such an expansion): a settle at clause invocation, in
+  [io integration §2.7](../int/io-integration.md#27-releases-owed-at-load-registered-before-execution).
+- **A platform loaded across a layout-hash mismatch has stale keys.** The REPL
+  warns and loads (§4). The host registers the keys of its own regenerated
+  schema, so a value whose key only the stale artifact holds ends the process
+  at its last release. It fails stopped, in the one mode whose purpose is to
+  regenerate the artifact.
+- **A rebuilt platform library does not invalidate a cached module**
+  ([ACT-1139](../../sprints/actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md)).
+  The layout-hash gate on the entry's `platform` form bounds it for layout.
+- **`--link` binds only a platform built with the compiler.** This is a
+  constraint of the delivered link step, not a requirement it fails: no
+  requirement states that a platform built apart from the compiler links.
+  `spec/10-io.md` §10.6.3 fixes what a program does in each mode it runs in,
+  and is read here as silent on which platform builds a link accepts.
+  - *What holds.* A platform's rlib refers to the platform crate and the Rust
+    standard library by mangled Rust symbols, and the executable bundle, a
+    static library, is what defines them. The two agree only when one Cargo
+    build with one compiler produced both, as it does for every workspace
+    member. An rlib from another workspace compiles its own instance of the
+    platform crate, and the link fails on undefined symbols.
+  - *Why it is tolerable.* The failure is at the build, with the linker's
+    report, and nothing runs. The cdylib is unaffected, so the REPL and
+    `--run` accept a platform built anywhere. Every platform today is a
+    workspace member, and there are no external users (§6.8.0).
+  - *What it leaves outside `ABI_VERSION`.* This one path joins platform and
+    host by the Rust ABI, which §3 keeps off the boundary everywhere else.
+    The stamp matches on such an archive; it is the link that refuses.
+  - Grade: measured for the in-workspace case by the `--link` cells over the
+    in-tree platforms; the refusal of an outside archive was observed once
+    ([S128 evidence delta §16.2](../../tests/plan/s128-evidence-delta.md#162-cell-19-the-fixture-not-the-product))
+    and has no cell.
+  - *Trigger to make it a requirement:* the compiler is distributed to
+    platform authors without its workspace (Phase H release), or a platform
+    kept outside the workspace needs `--link`. Whether a released compiler
+    must link such a platform is the user's to decide then. The remedy is a
+    platform archive that is self-contained and meets the bundle only through
+    the C ABI; it is undesigned.
 - **Lazy reactor construction** is a workload-triggered refinement, not an
   obligation (§6.8.0a).
 
@@ -205,9 +211,18 @@ host-built from the manifest.
 **Specification anchors.** `spec/08-modules.md` §8.9.3 makes a platform a
 synthetic `platform.<name>` module whose functions all return `IO`; §8.11.3
 orders the DLL search. `spec/10-io.md` §10.9 restricts the declaration to the
-entry module and §10.10 states the C calling convention. ADTs cross as heap base
-pointers under the consuming convention; this contract decides only *where an
-ADT's shape is declared* — an ordinary module, never the DLL (§5.4).
+entry module. §10.10 requires three things of the boundary: every platform
+function returns `IO`; no function value crosses; and a platform function
+receives ownership of its arguments and gives ownership of its result, with
+the implementation reclaiming a value the platform gives up and everything
+that value holds. How each is met is implementation-defined, and this
+document is where this implementation defines it: the calling convention and
+encodings (§5.6), the ownership responsibilities (§5.7) and the callbacks
+(§6.6). The specification describes the value representations and makes none
+of them a stable ABI (`spec/12-runtime.md` §12.1). This document's encodings
+are what make them a contract at this boundary, under `ABI_VERSION`.
+
+An ADT's shape is declared in an ordinary module, never the DLL (§5.4).
 
 ## 3a. Application: the web-server platform
 
@@ -244,8 +259,9 @@ The author guide is [Writing platforms](../../user/guide/writing-platforms.md).
 The boundary fixes the following.
 
 - **Effect functions** are `extern "C"` Rust functions over the `CL*` wrapper
-  family, defined outside the macro. ADT fields are read **by name**
-  (`r.read_field("w")`), never by hard-coded offset.
+  family, defined outside the macro. ADT fields are read **by name**, never by
+  hard-coded offset, and only from a block: `r.view()` answers a tag or a
+  block, and the block offers `read_field("w")` (§5.6).
 - **`declare_platform!`** is invoked once per DLL. It names the platform, lists
   the effects in slot order with fully-qualified signatures, a docstring,
   parameter names and a concurrency key (§6.8.0), and — for a platform that
@@ -280,7 +296,8 @@ The boundary fixes the following.
 - **Population.** The static starts null. The manifest entry point stores each
   function pointer into its slot, so **the GOT is valid only after the manifest
   entry point has run** — at load in a live session, and from the startup stub
-  in a linked executable (§7.3). A const-initialised array whose entries are
+  in a linked executable (§7.3), in both through the host's one door (§5.8).
+  A const-initialised array whose entries are
   linker relocations was the originally preferred form and is not built; it
   would change no symbol and no consumer, and is not owed.
 - **The host wraps; it never copies.** A live session builds the platform
@@ -293,12 +310,16 @@ The boundary fixes the following.
 ### 5.2 The manifest
 
 `PlatformManifest` and `PlatformFn` are `#[repr(C)]` layout contracts governed by
-`ABI_VERSION`; rustdoc owns their exact fields.
+`ABI_VERSION`; rustdoc owns their exact fields. The entry point's type is
+stated once, as `PlatformManifestEntry`.
 
-- The manifest carries the facts the host cannot derive: ABI version, platform
-  name and version, and per effect its cranelisp name, type-erased function
-  pointer, optional poll-state teardown hook, parameter count, signature text,
-  docstring, parameter names and concurrency descriptor (§6.8.0).
+- The manifest carries the facts the host cannot derive: platform name and
+  version, and per effect its cranelisp name, type-erased function pointer,
+  parameter count, signature
+  text, docstring, parameter names and concurrency descriptor (§6.8.0).
+- **No ABI version.** The version is established from the stamp before the
+  manifest exists (§5.8), so the manifest holds no second copy of it
+  ([Principle 7](principles/07-single-source-of-truth.md)).
 - **No exported function names.** Dispatch is slot-indexed, so an effect needs no
   linker-visible name; there is no per-function mangled name in the manifest.
 - **No schema field.** Neither the schema text nor the layout hash is a manifest
@@ -308,7 +329,7 @@ The boundary fixes the following.
 ### 5.3 The symbol table the host builds
 
 Per effect, the host inserts one definition into the `platform.<name>` module
-(`src/platform.rs::register_platform_in_tc`):
+(`src/platform.rs::stage_platform`):
 
 | Field | Source |
 |---|---|
@@ -323,8 +344,8 @@ Per effect, the host inserts one definition into the `platform.<name>` module
   fully qualified precisely so that resolution needs no injected scope.
 - Everything else — sequence numbering, mount order, the GOT wrapper — is a host
   invariant.
-- **The session retains the DLL handle for its lifetime** (`SharedState`'s
-  retained-DLL pool in `src/session_v4/lifecycle.rs`). No DLL unloads
+- **The session retains the DLL handle for its lifetime**
+  (`src/session_v4.rs::kept_dlls`). No DLL unloads
   mid-session, which keeps slot pointers valid.
 
 ### 5.4 ADTs are ordinary modules
@@ -417,8 +438,13 @@ mangle. The key is machine-written and machine-read; no person pastes it.
   because the generator emits canonical text.
 - **Where it is carried.** As the artifact's `;; layout-hash:` header and as the
   data symbol `__cranelisp_layout_hash_<name>`, extracted from the header at
-  platform compile time. An absent or headerless artifact yields an empty hash,
-  which is how a first build is tolerated. A platform without a `schema:` arm
+  platform compile time. The symbol is the hash's bytes followed by a NUL, a
+  C layout like every other boundary datum
+  ([Principle 14](principles/14-ffi-layout-discipline.md)). A reader meets it
+  only after the stamp has matched (§5.8), because a platform built before
+  ABI 13 exports a Rust string reference under the same name. An absent or
+  headerless artifact yields an empty hash, which is how a first build is
+  tolerated. A platform without a `schema:` arm
   exports no hash and is not gated.
 - **One generator, one hash routine, both in the compiler.** The host
   regenerates the schema from its live tables and hashes that
@@ -428,8 +454,8 @@ mangle. The key is machine-written and machine-read; no person pastes it.
   canonicaliser.
 - **The gates.**
   - *Session load* (`src/process_form/platform.rs::layout_hash_gate`): after the
-    type modules and signatures are registered, regenerate, hash and compare
-    with the DLL's symbol. The REPL warns and loads (§4); every other run mode
+    type modules are registered and the signatures checked, regenerate, hash
+    and compare with the DLL's symbol. The REPL warns and loads (§4); every other run mode
     refuses with `PlatformError::LayoutHashMismatch`, naming the platform, both
     hashes and the regenerate-and-rebuild guidance. `--link` loads the cdylib
     through this gate during compilation.
@@ -451,20 +477,206 @@ and consume agree ([Principle 7](principles/07-single-source-of-truth.md)).
 
 | Symbol | Kind | Purpose |
 |---|---|---|
+| `__cranelisp_abi_version_<name>` | data, one `u32` | The ABI stamp (§5.8). Its name pattern and representation are outside `ABI_VERSION` and never change. |
 | `__cranelisp_got_platform_<name>` | data | The GOT (§5.1). |
 | `cranelisp_platform_manifest_<name>` | `extern "C"` function | The manifest entry point (§5.2). |
 | `__cranelisp_layout_hash_<name>` | data | The layout hash (§5.5.4); present only with a `schema:` arm. |
 
 - **Why.** Several platforms force-link into one executable; an un-suffixed
   export is a duplicate definition at link.
-- **The manifest name has one source of truth:**
-  `crates/cranelisp-platform/src/lib.rs::platform_manifest_symbol`. The macro
-  cannot call a function inside an `export_name` attribute, so it concatenates
-  the same literal, and a unit test pins the two equal. Host consume sites call
-  the helper and never format the name inline.
+- **The manifest name and the stamp name each have one source of truth:**
+  `crates/cranelisp-platform/src/lib.rs::platform_manifest_symbol` and
+  `platform_abi_version_symbol` beside it. The macro cannot call a function
+  inside an `export_name` attribute, so it concatenates the same literal, and
+  a unit test pins each pair equal. Host consume sites call the helper and
+  never format the name inline.
 - **The host knows the name before it reads the manifest.** It comes from the
   `(platform name)` declaration, which is also the DLL lookup key.
 - The GOT and hash names are formatted inline on both sides (§2.1).
+
+#### 5.5.6 A schema key names one concrete type
+
+Only concrete types cross, so only concrete types have keys. A key is the
+generator's text for one concrete type, bare (`shapes/Rectangle`) or an
+applied structured expression (§5.5.3); a parametric type is never a key. One text
+serves three uses, compared as bytes:
+
+- the schema lookup behind a field read;
+- the field witness: a field read through a marker passes exactly when the
+  marker's `CLAdtType::TYPE_NAME` equals the field's declared type as the
+  schema parser renders it;
+- the release key (§5.7).
+
+The `adts:` list of `declare_platform!` writes markers for bare keys. A marker
+for an applied key is written by hand.
+
+### 5.6 The calling convention and the value encodings
+
+`spec/10-io.md` §10.10 leaves both to the implementation. This section is
+their one statement, and `ABI_VERSION` governs it: a change to what a crossing
+word denotes steps the version even when no offset moves.
+
+**The call.** A platform effect is called with the C calling convention of the
+host target. Every parameter is one 64-bit word, in declaration order, and the
+result is one 64-bit word. The declared type of each position fixes how its
+word is read; nothing in the word says its type. A blocking effect is such a
+function returning an `IO` node; a poll-shaped leaf has the `PollFn` shape of
+§6.8.
+
+**The encodings.** The platform crate supplies one transparent wrapper per
+row, and the wrapper is the supported way to read or build the word.
+
+| Language type | The word | Wrapper | Counted |
+|---|---|---|---|
+| `Int` | The value, 64-bit two's complement. | `CLInt` | no |
+| `Bool` | `0` for false, `1` for true. | `CLBool` | no |
+| `Float` | The IEEE 754 binary64 bit pattern. It is not a numeric conversion. | `CLFloat` | no |
+| `String` | The allocation base of a string block. | `CLString` | yes |
+| An ADT, field-less variant | The constructor's tag. | `CLAdt<T>`, viewed as `CLAdtView::Tag` | no |
+| An ADT, variant with fields | The allocation base of a tagged block whose fields are words encoded by this table. | `CLAdt<T>`, viewed as `CLAdtView::Block` | yes |
+| `IO a`, as a result | The allocation base of an IO node the platform built with a `CLIO` constructor. | `CLIO<CL>` | yes |
+
+- **Tags.** A type's constructors are tagged from zero in definition order.
+  Every allocation base is at or above
+  `cranelisp_types::NULLARY_TAG_THRESHOLD`. The comparison below is sound
+  only for a field-less variant whose tag is below it, and the host does not
+  yet guarantee that: a type with a parameter can place a field-less
+  constructor at position 1,024 or later, and its word then reads as a
+  block. [Safety register row R25](safety-invariants.md#4-the-foundational-invariant-register)
+  carries the defect and its open correction.
+- **A tag or a block is decided by the word alone:** read as unsigned, it is
+  below the threshold or it is not. Emitted code, the generated releases,
+  intrinsics, the binary and the wrapper's view all make that one comparison
+  against that one constant
+  ([Principle 7](principles/07-single-source-of-truth.md)). The constant is
+  compiled into a platform, so changing it steps `ABI_VERSION`.
+- **The wrapper's type carries the two ADT cases.** `CLAdt<T>` holds the word.
+  `view()` is where the comparison is made, and it answers `Tag(u32)` or
+  `Block(CLAdtBlock<T>)`. The field readers exist only on the block, so a
+  field read on a tag has no receiver and does not compile
+  ([Principle 20](principles/20-model-invariants-by-representation.md)).
+  `read_tag`, the count operations and `construct` work on either case:
+  `construct` with no fields returns the tag and calls no host entry, and it
+  refuses a tag at or above the threshold.
+- **A heap word is always an allocation base**, the address of the block's
+  header, never a payload address. The header holds the block's size and its
+  reference count. Block layouts are stated in rustdoc: the tagged block at
+  `HostCallbacks::alloc_with_tag`, the string beside `CLString`, and the IO
+  nodes a platform builds beside `CLIO`. Which IO nodes are governed is
+  [platform design §4.3](../platform/platform.md#43-version-discipline)'s
+  rule: a node layout is governed when a platform constructs or reads it.
+- **A type with no row has no wrapper.** `Vec` and any other type cross as
+  their one-word representation, and the crate offers no reading of that
+  word.
+- **No function type appears** in a platform signature or in any type it
+  reaches (`spec/10-io.md` §10.10), so no closure has an encoding here.
+- **The wrappers do not make a forged word safe.** None of the crate's typed
+  constructors accepts an IO node as a value, and `CLType` is public and
+  unsealed. Those are properties of the supplied wrappers. A word an author
+  forges, through `from_raw` or a raw field, is the author's defect.
+
+**Declined, and not to return:**
+
+- *A threshold test inside one-case wrapper methods.* It stops the crash on a
+  tag and leaves a field read on a tag as a runtime refusal. A helper that
+  returns the block or panics is the same refusal.
+- *The host converts at the crossing.* It gives a value a second
+  representation, and it cannot reach a field-less variant held in a field of
+  the value that crosses.
+
+### 5.7 Ownership and release: who does what
+
+`spec/10-io.md` §10.10 states the responsibility: a platform function receives
+ownership of its arguments and gives ownership of its result, and when the
+platform gives up a value the implementation reclaims it and everything it
+holds. This section assigns the work. The split is chosen so that the common
+operation is local and each fact has one owner: **the platform counts, and the
+host allocates, releases and frees.**
+
+| Party | Responsibility |
+|---|---|
+| The caller (emitted code) | Transfers one reference to every counted argument and does not release it after the call. Owns the one reference the result arrives with. |
+| The platform | Owns each counted argument. Keeps it, moves it into its result (for example into an `Effect` thunk's captures), or gives it up. Counts for itself: the wrapper increments and decrements the block's count directly, with the atomicity emitted code uses, and no count operation crosses the boundary. Gives up a value by dropping its `CLOwned`. When that decrement takes the count from 1 to 0, hands the value to the host exactly once and does not touch it again. Builds every heap value through the host's allocation entries. Never deallocates a block, and never walks a value to release what it holds. |
+| The host | Allocates every block. Frees every block, through the allocator's one counted free. Holds the one releaser for each concrete type, the release the backend generates for that type, and no other. Registers a platform's releases before any compiled code that can call the platform runs. |
+
+**What "hands the value to the host" means, by encoding.**
+
+| The value | The last reference goes to | Why |
+|---|---|---|
+| A `String` | `free(base)` | A string refers to nothing, so its one block is the whole value. |
+| An ADT block | `release(base, key)`, with the schema key of its concrete type (§5.5.6) | A block can hold strings and other values. The host's generated release for that type releases each and frees the block. |
+| An ADT tag, or an uncounted scalar | nowhere | There is nothing to reclaim. |
+
+A wrapper's drop does this; an author writes no release code and no key.
+
+**Why this split.**
+
+- *Correct.* A value has one way out of the heap in every mode, and one body
+  of code per concrete type decides what it holds
+  ([Principle 7](principles/07-single-source-of-truth.md)). The allocator's
+  ledger sees every block, so the diagnostic modes hold for platform-freed
+  values. A platform need not share the host's allocator.
+- *Simple.* The platform crate holds no type knowledge beyond field names. It
+  does not learn which fields are counted, and it carries no releaser.
+- *Performant.* Counting is a local atomic operation. The boundary is crossed
+  once in a value's life, at its last reference, with one key lookup.
+
+**Declined, and not to return:**
+
+- *The host performs every decrement.* Each would cross the boundary with a
+  key lookup, and the entry would be a reference-count entry
+  ([effect concurrency](effect-concurrency.md) §12.1).
+- *The platform walks its schema to release fields,* or *the host walks schema
+  data.* Either is a second releaser beside the generated one.
+- *The author releases the fields.* Every platform would repeat it by hand,
+  and a missed field is a silent leak.
+- *`release` falls back to `free` for a key it cannot serve.* That frees one
+  block and leaks the rest silently.
+
+**Registration.** The host holds a platform's releases in one map, by key
+text, and registers them before any compiled code that can call the platform
+runs: a live session at one settle before each driver run, a linked executable
+before `main` (§6.4, §7.3). The contract is the order, not a moment. Grade:
+structural for the driver paths, because the one readiness step every driver
+run requires performs the settle; the residual is the macro clause of §2.1.
+
+**Field reads are witnessed.** `read_field` and `own_field` refuse, with a
+panic naming the type and the field, a read whose marker key differs from the
+field's declared type (§5.5.6), and a read that names one constructor against
+a block of another.
+
+### 5.8 Version alignment before any exchange
+
+A platform and a host exchange C layouts that `ABI_VERSION` governs, so they
+establish that they agree before either uses one.
+
+1. `declare_platform!` exports `__cranelisp_abi_version_<name>`: one `u32`, in
+   native byte order, holding the `ABI_VERSION` the platform was built with.
+2. A loader reads that symbol first. The read is the whole bootstrap: nothing
+   is called and nothing is passed.
+3. A loader refuses a platform whose stamp is absent or differs from the
+   host's `ABI_VERSION`. The entry point is not called.
+4. Only then does the host build its callbacks and call the entry.
+
+- **One door.** Steps 3 and 4 are one function, intrinsics'
+  `platform_host::load_platform_manifest`. It takes the stamp's value and the
+  entry, and it is the only way either loader obtains a manifest; the
+  callbacks builder is private to it. The compiler's loader and the linked
+  start therefore cannot call the entry before the comparison, and cannot
+  differ ([Principle 18](principles/18-enforce-invariants-structurally.md),
+  [Principle 11](principles/11-single-pipeline-mode-parameters.md)). Grade:
+  structural by convergence for the order. The entry remains a function
+  pointer that unsafe code could call directly; no type prevents that.
+- **There is one ABI and no accepted range** (§6.8.0). A platform built at
+  ABI 12 or earlier exports no stamp and is refused for that reason, with
+  rebuild guidance.
+- **The stamp is outside `ABI_VERSION`.** A later change to how alignment is
+  established adds a symbol and keeps this one.
+- **A refused platform contributes nothing:** no callbacks reach it, no
+  manifest is read, and no table wraps its GOT.
+- **What the stamp does not cover.** Opening a dynamic library runs its
+  initialisers before any symbol is read. The stamp aligns layouts between
+  cooperating builds; it is not a defence against a hostile library.
 
 ---
 
@@ -492,11 +704,13 @@ and consume agree ([Principle 7](principles/07-single-source-of-truth.md)).
 
 ### 6.1 Platform crate (`cranelisp-platform`)
 
-`declare_platform!` emits the three exports (§5.5.5) and, inside the manifest
-entry point: initialises the host context from the supplied `HostCallbacks`,
-parses and installs the embedded schema when present, populates the GOT (§5.1)
-and returns the manifest. The schema parser and name-based `CLAdt::read_field`
-are this crate's; construction goes through the host allocator (§6.6). Interior:
+`declare_platform!` emits the stamp and the three exports (§5.5.5) and, inside
+the manifest entry point: initialises the host context from the supplied
+`HostCallbacks`, parses and installs the embedded schema when present,
+populates the GOT (§5.1) and returns the manifest. The schema parser, the view
+and the name-based field readers on `CLAdtBlock` are this crate's;
+construction goes through the host allocator, and the last reference goes back
+to the host (§5.7, §6.6). Interior:
 [platform design](../platform/platform.md).
 
 ### 6.2 Backend (`cranelisp-backend`)
@@ -507,8 +721,18 @@ platform effect emits **GOT-indirect dispatch** against
 and resolved by `dlsym` (JIT) or the linker (`--link`)
 (`crates/cranelisp-backend/src/compiler/apply.rs`). This is structurally the
 dispatch used for a user-module function. Backend also owns the schema generator
-(§6.0), the effect-name stamp ([bounded contexts](bounded-contexts.md) §5
+(§6.0), the release unit (below), the effect-name stamp ([bounded contexts](bounded-contexts.md) §5
 invariant 9) and poll-node construction (§6.8).
+
+**The release unit.** `compile_platform_releases` compiles, for one loaded
+platform, the canonical release of every owning entry of its regenerated
+schema, and returns each key's text with its release artefact. The set is the
+schema's, not the signatures': a platform can hold the last reference to a
+field it took with `own_field`. The keys come from the walk that generates the
+schema, and every body from the one drop-glue registry, so a release reached
+from a platform is the release emitted code calls for that type
+([bounded contexts](bounded-contexts.md) §3 invariant 1). The unit is never
+cached. Interior: [platform releases](../backend/platform-releases.md).
 
 ### 6.3 Why platform dispatch is GOT-indirect
 
@@ -535,14 +759,27 @@ The platform load path belongs to the binary
 (`src/process_form/platform.rs`, `src/platform.rs`); its interior is
 [integration design](../int/int.md). The boundary obligations, in order:
 
-1. Resolve the DLL by the specified search order; open it; call the namespaced
-   manifest entry point with the single host-callbacks value; refuse an
-   `ABI_VERSION` mismatch; lift the manifest into owned descriptors.
-2. Drive every type module a signature references as an ordinary dependency
+1. Resolve the DLL by the specified search order and open it.
+2. Read the stamp and enter the platform through the host's one door (§5.8).
+   An absent stamp is `PlatformError::LoadFailed` with rebuild guidance; a
+   different one is `PlatformError::AbiVersionMismatch`. Lift the manifest
+   into owned descriptors.
+3. Drive every type module a signature references as an ordinary dependency
    before any signature is checked (§5.4).
-3. Wrap the exported GOT in place and build the symbol table (§5.3).
-4. Apply the layout-hash gate (§5.5.4).
-5. Retain the DLL handle for the session.
+4. Build the symbol table (§5.3) aside from the session's tables.
+5. Apply the layout-hash gate to that table (§5.5.4).
+6. In one step: retain the DLL handle for the session, wrap the exported GOT
+   in place, publish the table and owe the platform's releases.
+7. Register the owed releases at one settle before the next driver run, each
+   with what keeps its code mapped (§5.7;
+   [Principle 22](principles/22-published-pointers-have-retention-owners.md)).
+
+**A refused platform leaves nothing behind.** After a refusal at any step, no
+table in the session wraps the platform's GOT and no release is registered for
+it. The library is closed on a refusal, so a table left wrapping its GOT
+would point at unmapped memory. The table is therefore published only in
+step 6, after every refusal point; the interior is
+[io integration §2.4](../int/io-integration.md#24-registration-checked-aside-published-with-the-library).
 
 A cache hit re-runs this same path for each persisted platform declaration; a
 load failure is a cache miss.
@@ -557,49 +794,67 @@ removed field.
 
 ### 6.6 Host callbacks and retired surface
 
-- **`HostCallbacks` is the host allocator's surface and nothing else:** `alloc`,
-  `alloc_with_tag` and `free`, built for every host mode by
-  `crates/cranelisp-intrinsics/src/lib.rs::host_callbacks`. `alloc_with_tag`
-  stays because constructing an ADT across the boundary needs the host
-  allocator; it is orthogonal to the schema. Any other capability rides exported
+- **`HostCallbacks` is the host heap's surface and nothing else:** two
+  allocation entries (`alloc`, `alloc_with_tag`), a free of one block by its
+  base (`free`), and a release of one value by its type (`release`). It is
+  built in one place, private to intrinsics' `platform_host`, and reaches a
+  platform only through the door of §5.8. Any other capability rides exported
   symbols, so the struct does not grow for one; layout changes bump
-  `ABI_VERSION` freely, with no reserved-slot hedging.
-- **`free` is the third field, at `ABI_VERSION` 12.** The user approved it on
-  2026-12-05 ([row HF-1](interfaces.md#the-host-free-callback-row-hf-1)) for
-  defect 1018, and it is built. Before a platform is initialised the field's
-  fallback panics.
-- **The host frees every block; the platform only counts.** A block of the
-  cranelisp heap is released by the allocator that made it, through that
-  allocator's one counted free. The platform crate decrements a reference
-  count itself, with the atomicity emitted code uses, and calls `free` when
-  its decrement takes the count from 1 to 0. No code in the platform crate or
-  in a platform deallocates a host block directly.
-  - **Caller's obligation.** The argument is the block's allocation base, the
-    pointer every `CL*` wrapper stores, not the payload pointer `alloc`
-    returns. The block came from this host and its header is intact. The
-    caller's decrement took its count to 0, the caller calls `free` once for
-    it and does not read or write the block afterwards.
-  - **Host's guarantee.** The block leaves the heap by the same path as a
-    free made by emitted code: it is counted, it leaves the debug live set,
-    and the quarantine and scrub modes apply to it. The call returns nothing
-    and does not re-enter the platform. It is safe from any thread on which a
-    wrapper is dropped.
-  - **One block.** `free` releases the block named and nothing the block
-    refers to. Row HF-1 does not change what a wrapper's drop does about a
-    block's referents.
-  - **Before a host is installed** the slot holds a fallback, as the
-    allocation entries' slots do. Its behaviour is the platform crate's
-    interior ([platform design](../platform/platform.md)). Once a host has
-    called the manifest entry point, every free goes to that host.
-  - **Why the decrement stays in the platform.** A callback performing the
-    whole decrement would move the count's ownership across the boundary and
-    is the reference-count entry [effect concurrency](effect-concurrency.md)
-    §12.1 retired. The defect needs only the free.
-  - **Grade: measured.** The balance cells of defect 1018 and a
-    `CRANELISP_ALLOC_PARITY` run read the host's ledger after a platform
-    function has dropped the last reference. They fail on a direct
-    deallocation and pass on a block the host itself frees
-    ([S126 evidence plan §2](../../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
+  `ABI_VERSION` freely, with no reserved-slot hedging. Rustdoc owns each
+  entry's signature.
+- **No entry calls a closure, and none raises or lowers a count the platform
+  holds.** `free` and `release` take a block whose count the platform has
+  already taken to zero. This is what keeps the boundary poll-in, wake-out
+  ([effect concurrency](effect-concurrency.md) §12.1).
+- **The allocation entries.** `alloc` serves the strings and IO nodes a
+  platform builds; `alloc_with_tag` builds a tagged ADT block from a tag and
+  its field words. The host is never asked for a block with no fields: a
+  field-less variant is its tag (§5.6). Every block starts with a count of
+  one, which the platform owns.
+- **`free(base)`: one block.**
+  - *Caller.* The argument is the block's allocation base. The block came
+    from this host and its header is intact. The caller's decrement took its
+    count from 1 to 0; the caller calls once for it and does not read or
+    write the block afterwards. The platform crate calls it for a string
+    only.
+  - *Host.* The block leaves the heap by the same path as a free made by
+    emitted code: it is counted, it leaves the debug live set, and the
+    quarantine and scrub modes apply to it. It frees the block named and
+    nothing the block refers to. It returns nothing, does not re-enter the
+    platform, and is safe from any thread on which a wrapper is dropped.
+- **`release(base, type_key, type_key_len)`: one value.**
+  - *Caller.* As `free`. The key is the schema key of the block's concrete
+    type (§5.5.6), which the wrapper takes from its marker.
+  - *Host.* Releases everything the block refers to and frees the block, by
+    the generated release for that concrete type, through the same counted
+    free. It is safe from any thread on which a wrapper is dropped. The host
+    holds no lock of its own while the release runs.
+  - *It can re-enter a platform, through one path.* A released value can hold
+    an `IO` whose effect node discharges a platform thunk, and that thunk's
+    captures can release in turn. That is why no lock is held. The host's own
+    teardown discharges platform thunks the same way.
+  - *An unknown key ends the process,* with a report naming the key
+    ([bounded contexts](bounded-contexts.md) §4b invariant 13). The host
+    never frees the one block and continues.
+  - *How the host enters its release is its interior:* it restores the count
+    of the block it was given to one and calls the canonical release, so no
+    second release body exists per type
+    ([platform host §4](../intrinsics/platform-host.md#4-the-release-callback-entered-at-zero)).
+    It counts nothing for the platform, which holds no count on a block it
+    has handed over.
+- **Before a host is installed** each slot holds a crate-private fallback
+  that ends the process. Once a host has entered the manifest entry point,
+  every call goes to that host. The fallbacks are the platform crate's
+  interior ([platform design](../platform/platform.md)).
+- **Grades.** *Measured* for `free`: the balance cells of defect 1018 and a
+  `CRANELISP_ALLOC_PARITY` run read the host's ledger after a platform
+  function has dropped the last reference
+  ([S126 evidence plan §2](../../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
+  *Measured* for `release`: the cells of condition 57 in the
+  [S128 evidence delta](../../tests/plan/s128-evidence-delta.md) observe that
+  a parent whose child is on the heap balances, and that an unknown key ends
+  the process. They were red at ABI 12, which is their detection proof, and
+  pass in the S128 acceptance runs (delta §17 and §20).
 - **Retired, and not to be reintroduced:** the schema declaration dialect with
   its DLL-side marker and lookup plumbing; the host schema-validation callback
   (superseded by the layout-hash gate); per-function exported names and
@@ -616,8 +871,8 @@ manifest content, the schema and the three-exports model are unchanged. Emit and
 consume flip together, so an export rename is one atomic change across the
 platform crate, the binary and every platform rebuild, with an `ABI_VERSION`
 bump. The binary's startup emission is naming-agnostic: it imports the names
-`src/exe.rs::collect_platform_manifest_names` derives from the platform names
-through the shared helper.
+`src/exe.rs::declare_platform_imports` derives from the platform names
+through the shared helpers.
 
 ### 6.8 The async-leaf ABI
 
@@ -645,13 +900,13 @@ and no backward-compatible second channel.
   derives both the scheduling class and the poll shape from the descriptor.
 - **Per-effect concurrency key.** The author writes either `scheduling:` — sugar
   that lowers to a blocking descriptor — or `descriptor:` for a poll-shaped
-  leaf, with an optional `drop_state:` teardown hook. This is a per-function
-  choice inside one macro, not two macros.
+  leaf. This is a per-function choice inside one macro, not two macros.
 - **The ABI types are core and ungated.** `ConcurrencyDescriptor`, `Poll`,
   `PollFn`, `HostCtx`, `Waker` and `WakerVTable` are present in every build; no
   cargo feature selects them.
-- The linked startup stub is unaffected in shape: it calls each namespaced
-  manifest entry point for its initialisation effect.
+- The linked startup stub is unaffected in shape: it enters each namespaced
+  manifest entry point, through the door of §5.8, for its initialisation
+  effect.
 
 #### 6.8.0a Single trampoline, always-present reactor
 
@@ -798,15 +1053,21 @@ map; those interiors are [IO trampoline design](../backend/io-trampoline.md) and
 ### 7.1 Shapes
 
 ```
+__cranelisp_abi_version_<name>     : u32, native byte order
+                                   ; the ABI_VERSION the platform was built with (§5.8)
+                                   ; read before anything else; never changes shape
+
 __cranelisp_got_platform_<name>    : [AtomicPtr<u8>; GOT_TABLE_SIZE]
                                    ; exported by the DLL; slot i = manifest.functions[i]
                                    ; populated by the manifest entry point (§5.1)
 
-cranelisp_platform_manifest_<name> : extern "C" fn(*const HostCallbacks) -> PlatformManifest
+cranelisp_platform_manifest_<name> : PlatformManifestEntry
+                                   ;   = unsafe extern "C" fn(*const HostCallbacks) -> PlatformManifest
+                                   ; entered only through load_platform_manifest (§5.8)
                                    ; initialises the host context, installs the schema,
                                    ; populates the GOT, returns the manifest
 
-__cranelisp_layout_hash_<name>     : the layout hash of the embedded schema (§5.5.4)
+__cranelisp_layout_hash_<name>     : the layout hash of the embedded schema, NUL-terminated (§5.5.4)
                                    ; present only with a schema: arm
 
 embedded schema artifact           : not a link symbol — /platform-schema text baked into
@@ -821,20 +1082,29 @@ embedded schema artifact           : not a link symbol — /platform-schema text
 ```
 (platform <name>) in the entry module
   → resolve the DLL by the specified search order; dlopen
-  → call cranelisp_platform_manifest_<name>(host_callbacks)
+  → dlsym the stamp __cranelisp_abi_version_<name>; absent → refuse (rebuild)
+  → load_platform_manifest(stamp, entry)                 ; §5.8
+        ; stamp ≠ ABI_VERSION → refuse; the entry is not called
+        ; otherwise build the callbacks and call the entry
         ; DLL side: init host context, install schema, populate GOT
-  → refuse an ABI_VERSION mismatch
   → manifest → owned descriptors
   → dlsym the GOT base and, if present, the layout hash
   → for each type module a signature references, not yet loaded:
         drive it as an ordinary dependency; block and retry from the top
-  → ensure module platform.<name>; wrap the GOT in place (no copy)
-  → for i, descriptor:
+  → build the table for platform.<name> aside from the session's tables:
+    for i, descriptor:
         scheme = check(parse(descriptor.type_sig))     ; FQ leaves; must return IO
         insert Def { scheme, PlatformEffect{class, poll_shape}, got_slot = i, metadata }
-  → layout-hash gate (§5.5.4): REPL warns and loads; otherwise refuse
-  → retain the DLL handle for the session
+  → layout-hash gate on that table (§5.5.4): REPL warns and loads; otherwise refuse
+  → in one step: retain the DLL handle for the session; wrap the GOT in place
+    (no copy); publish the table; owe the platform's releases
+  ; a refusal above publishes nothing, so no table wraps the GOT (§6.4)
   ; call sites dispatch GOT-indirect at got_slot
+
+before each driver run, once every load has settled:
+  → for each owed platform:
+        compile_platform_releases(platform.<name>, tables, a fresh JIT)   ; §6.2
+        register each key with its release and the unit's retention owner ; §5.7
 ```
 
 ### 7.2a The schema generate cycle (`/platform-schema`)
@@ -861,10 +1131,20 @@ compile: the session loads the platform's cdylib exactly as §7.2 (non-REPL gate
          Type modules compile like any source.
          Per platform that exports a hash: regenerate + hash from the compiled
          tables and bake the expected hash into the startup object.
-link:    ld resolves the GOT, manifest and hash symbols against the force-linked
-         platform rlib. No name-registered symbols, no symbol table.
-start:   for each platform, the stub calls its manifest entry point through
-         cranelisp_init_platform — installing the host callbacks and the schema and
-         populating the GOT — then compares each baked hash with the linked symbol
-         and aborts with rebuild guidance on mismatch; then runs main.
+         Per platform: compile_platform_releases into an object of its own,
+         never a cached module artefact, and bake each key's text.
+link:    ld resolves the stamp, GOT, manifest, hash and release symbols against
+         the force-linked platform rlib and the release objects. No
+         name-registered symbols, no symbol table. An archive with no stamp
+         fails here, on the undefined stamp symbol.
+start:   for each platform, the stub loads the archive's stamp and passes it,
+         the entry and the platform's name to cranelisp_init_platform, which
+         enters through load_platform_manifest (§5.8) — installing the host
+         callbacks and the schema and populating the GOT — or reports both
+         versions and aborts;
+         then compares each baked hash with the linked symbol and aborts with
+         rebuild guidance on mismatch;
+         then registers each key with its release through
+         cranelisp_register_platform_release;
+         then runs main.
 ```

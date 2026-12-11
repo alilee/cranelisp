@@ -14,8 +14,8 @@ A `#[non_exhaustive] #[repr(C)]` struct misleads maintainers: the source-level a
 **Consequence.**
 
 - `#[repr(C)]` and `#[repr(transparent)]` DTOs do NOT carry `#[non_exhaustive]`. The absence of `#[non_exhaustive]` IS the signal that this is a layout contract: any change is a breaking change requiring an explicit `ABI_VERSION` bump. For `#[repr(transparent)]` wrappers specifically, this also preserves direct-construction ergonomics for external consumers (DLL authors writing `CLInt(42)` at every fn boundary).
-- `ABI_VERSION` is checked by the loader (`platform::load_manifest` for platform DLLs; equivalent gates wherever a layout-versioned interface lands). Mismatch produces a clean refusal, not silent corruption.
+- `ABI_VERSION` is established before any governed layout is exchanged: a platform exports its version as data in a form outside the version's own governance, and one host function compares it before it builds the callbacks or calls the entry ([platform interface §5.8](../platform-interface.md#58-version-alignment-before-any-exchange)). A mismatch is a clean refusal, not silent corruption.
 - The Facade convention §3 carries the exemption inline so future contributors hit the rule at the point they would otherwise apply `#[non_exhaustive]` mechanically.
 - Per-facade `#[non_exhaustive] DTOs` sections enumerate exempt types with a one-line "governed by `ABI_VERSION`" note so the exemption is auditable from the facade spec, not just inferred from the absence of an annotation.
 
-*(Sprint origin: Sprint 64 — FIXME 0001 resolution.)*
+*(Sprint origin: Sprint 64 — FIXME 0001 resolution. Revised at the S128 close: the version is compared before any governed layout is exchanged, row VA-1.)*
