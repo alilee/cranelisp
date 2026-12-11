@@ -15,8 +15,7 @@
 //   - A **load failure** of a present-but-malformed DLL, and **manifest
 //     absence**, surface the requested platform name + a load/not-found
 //     message with the form span.
-// ABI-version and ADT layout-hash refusals are exercised by spec_platforms_adt.rs
-// using the shapes and shapes-badabi DLLs.
+// Stamp refusals are exercised here; ADT layout refusals in spec_platforms_adt.rs.
 //
 // Spec basis: `spec/12-runtime.md §12.8 Platform ABI` (platform fns loaded
 // via `(platform name)`; discovery via the §8.11.3 DLL search order) +
@@ -137,7 +136,7 @@ fn platform_manifest_not_found_carries_dll_path() {
 // (perturbed `ABI_VERSION + 1` → both values surface). The e2e ABI-drift
 // round-trip (build an ADT-typed / perturbed-ABI test-DLL, clean
 // round-trip and perturbed-ABI refusal) is covered by spec_platforms_adt.rs
-// and the shapes-badabi fixture below.
+// and the stamp refusal fixture below.
 #[test]
 fn platform_unknown_name_emits_structured_not_found() {
     let out = Cranelisp::new()
@@ -209,78 +208,6 @@ fn platform_fn_dispatches_across_dll_boundary() {
 // Platform load refusals and dispatch faults use the dedicated bad-ABI and
 // faulting DLL fixtures below.
 // =============================================================================
-
-// The `shapes.cl` module the perturbed-ABI program imports `Rectangle` from
-// (self-contained, no `platforms/` coupling — same fixture shape as
-// `tests/spec_platforms_adt.rs`).
-const SHAPES_MODULE: &str = "(deftype Rectangle [:primitives/Int w :primitives/Int h])\n";
-
-// spec: spec/12-runtime.md §12.8 Platform ABI
-// A platform DLL whose baked `abi_version` differs from the host ABI version
-// MUST be refused at load with a structured `PlatformError::AbiVersionMismatch
-// { expected, found }`, and BOTH values MUST appear in the stderr message so a
-// user can see what they have vs. what the runtime expects. The DLL
-// (`platforms/shapes-badabi/`) is hand-rolled with the immediately preceding
-// `abi_version` literal (= 11). Per the §5.5.5 DEF-5 invariant it exports the
-// per-platform-namespaced
-// manifest symbol `cranelisp_platform_manifest_shapes-badabi` (matching
-// `platform_manifest_symbol("shapes-badabi")`), so the host FINDS the manifest,
-// reads the stale ABI, and rejects on the mismatch — NOT a missing-symbol error.
-// Host expected = 12 (S127 host free callback); DLL found = 11.
-#[test]
-fn platform_abi_version_mismatch_e2e() {
-    let out = Cranelisp::new()
-        .with_prelude(PreludeVariant::None)
-        .use_workspace_platforms()
-        .file("shapes.cl", SHAPES_MODULE)
-        .file(
-            "user.cl",
-            "(platform shapes-badabi)\n\
-             (import [platform.shapes-badabi [area]])\n\
-             (import [shapes [Rectangle]])\n\
-             (defn main [] (area (Rectangle 3 4)))\n",
-        )
-        .run("user.cl")
-        .output();
-    // Refused at load — not a crash, clean non-zero exit.
-    assert!(
-        !out.status.success(),
-        "an ABI-version-mismatched platform DLL MUST be refused at load \
-         (non-zero exit, not a crash); status: {:?}\nstderr:\n{}",
-        out.status,
-        out.stderr
-    );
-    // The structured carrier surfaces the ABI-version-mismatch shape.
-    assert!(
-        out.stderr.contains("AbiVersionMismatch")
-            || (out.stderr.contains("ABI") && out.stderr.contains("version")),
-        "load refusal MUST surface the ABI-version-mismatch carrier; got stderr:\n{}",
-        out.stderr
-    );
-    // BOTH versions MUST surface so the user sees what they have (the DLL's
-    // stale `found` = 10) vs. what the runtime requires (`expected` = 11). The
-    // `PlatformError::AbiVersionMismatch` Display
-    // (`crates/cranelisp-types/src/error.rs:327`) renders
-    // `DLL <path> ABI version <found> does not match expected <expected>` — it
-    // names `expected` and prints both numbers, so assert the carrier names the
-    // host's expected version AND both numeric values appear (the literal token
-    // "found" is not in the message; the requirement is that both numbers are
-    // reported, which they are).
-    assert!(
-        out.stderr.contains("expected"),
-        "ABI-version-mismatch error MUST name the runtime's `expected` version; \
-         got stderr:\n{}",
-        out.stderr
-    );
-    assert!(
-        out.stderr
-            .contains("ABI version 11 does not match expected 12"),
-        "ABI-version-mismatch error MUST report the adjacent DLL/runtime pair \
-         exactly (`11` found, `12` expected), without passing on unrelated digits; \
-         got stderr:\n{}",
-        out.stderr
-    );
-}
 
 const BOOM_PROGRAM: &str =
     "(platform boom)\n(import [platform.boom [crash]])\n(defn main [] (crash))\n";
@@ -843,4 +770,190 @@ fn non_overlapping_platform_trap_reports_fault_control() {
         false,
         false,
     );
+}
+
+const ENTRY_SENTINEL: &str = "ABI_PROBE_ENTRY_ENTERED";
+const STAMP_SYMBOL: &str = "__cranelisp_abi_version_abi-probe";
+
+fn stamp_fixture(library: &str, archive: &str) -> Cranelisp {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user("(platform abi-probe)\n(defn main [] (primitives/pure 0))\n");
+    let artifacts = helpers::e2e::binary_path().parent().unwrap().to_path_buf();
+    let dest = cr.tmpdir_path().join("platforms");
+    std::fs::create_dir_all(&dest).unwrap();
+    for (variant, extension, name) in [
+        (
+            library,
+            std::env::consts::DLL_EXTENSION,
+            format!("abi-probe.{}", std::env::consts::DLL_EXTENSION),
+        ),
+        (archive, "rlib", "abi-probe.rlib".into()),
+    ] {
+        let source = artifacts.join(format!("libcranelisp_abi_{variant}.{extension}"));
+        std::fs::copy(&source, dest.join(name))
+            .unwrap_or_else(|e| panic!("refusal fixture {}: {e}", source.display()));
+    }
+    cr
+}
+
+enum StampRefusalDoor {
+    Compiler,
+    Repl,
+    LinkedStart,
+}
+
+fn require_stamp_refusal(out: &helpers::e2e::CrOutput, unstamped: bool, door: StampRefusalDoor) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let repl = matches!(door, StampRefusalDoor::Repl);
+    let linked_start = matches!(door, StampRefusalDoor::LinkedStart);
+    let diag = format!("{}{}", out.stdout, out.stderr);
+    println!("exit: {:?}\n{diag}", out.status);
+    assert!(
+        !diag.contains(ENTRY_SENTINEL),
+        "entry ran before refusal: {diag}"
+    );
+    if linked_start {
+        assert_eq!(out.status.signal(), Some(6), "linked-start refusal: {diag}");
+    } else if !repl {
+        assert!(
+            out.status.code().is_some() && !out.status.success(),
+            "clean refusal: status {:?}\n{}\n{}",
+            out.status,
+            out.stdout,
+            out.stderr
+        );
+        assert_ne!(out.status.code(), Some(97), "sentinel exit: {diag}");
+    }
+    let diagnostic = if repl { &diag } else { &out.stderr };
+    assert!(diagnostic.contains("abi-probe"), "platform absent: {diag}");
+    if unstamped {
+        assert!(
+            diagnostic.to_lowercase().contains("rebuild"),
+            "rebuild advice absent: {diag}"
+        );
+    } else {
+        assert!(
+            diagnostic.contains("999") && (linked_start || diagnostic.contains("expected")),
+            "versions absent: {diag}"
+        );
+        assert!(
+            diagnostic.contains(&cranelisp_platform::ABI_VERSION.to_string()),
+            "host version absent: {diag}"
+        );
+    }
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 10.
+#[test]
+fn newer_stamp_refused_before_entry_run() {
+    require_stamp_refusal(
+        &stamp_fixture("newer", "newer").run("user.cl").output(),
+        false,
+        StampRefusalDoor::Compiler,
+    );
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 11.
+#[test]
+fn unstamped_platform_refused_before_entry_run() {
+    require_stamp_refusal(
+        &stamp_fixture("unstamped", "unstamped")
+            .run("user.cl")
+            .output(),
+        true,
+        StampRefusalDoor::Compiler,
+    );
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 12.
+#[test]
+fn newer_stamp_refused_before_entry_repl() {
+    require_stamp_refusal(
+        &stamp_fixture("newer", "newer")
+            .user("(defn main [] (primitives/pure 0))\n")
+            .stdin("(platform abi-probe)\n/quit\n")
+            .expects_exit_without_reading_stdin()
+            .output(),
+        false,
+        StampRefusalDoor::Repl,
+    );
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 13.
+#[test]
+fn unstamped_platform_refused_before_entry_repl() {
+    require_stamp_refusal(
+        &stamp_fixture("unstamped", "unstamped")
+            .user("(defn main [] (primitives/pure 0))\n")
+            .stdin("(platform abi-probe)\n/quit\n")
+            .expects_exit_without_reading_stdin()
+            .output(),
+        true,
+        StampRefusalDoor::Repl,
+    );
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 18: the archive supplies the stamp.
+#[test]
+fn newer_stamp_archive_refused_at_linked_start() {
+    let out = stamp_fixture("compatible", "newer")
+        .link_then_run("user.cl")
+        .output();
+    assert!(
+        out.linked_stderr.is_some(),
+        "must link and execute: status {:?}\n{}\n{}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    require_stamp_refusal(&out, false, StampRefusalDoor::LinkedStart);
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 19, compatible archive control.
+#[test]
+fn compatible_archive_runs_at_linked_start() {
+    let out = stamp_fixture("compatible", "compatible")
+        .link_then_run("user.cl")
+        .output();
+    assert!(
+        out.linked_stderr.is_some(),
+        "must link and execute: status {:?}\n{}\n{}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    out.assert_exit(0);
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 20.
+#[test]
+fn unstamped_platform_refused_before_entry_link() {
+    let out = stamp_fixture("unstamped", "unstamped")
+        .link("user.cl")
+        .output();
+    require_stamp_refusal(&out, true, StampRefusalDoor::Compiler);
+    assert!(!out.tmp_exists("user"), "refusal must write no executable");
+}
+
+// spec: design/arch/platform-interface.md §5.8 — VA-1, cell 21.
+#[test]
+fn unstamped_archive_under_stamped_library_fails_the_link() {
+    let out = stamp_fixture("compatible", "unstamped")
+        .link("user.cl")
+        .output();
+    assert!(
+        out.status.code().is_some() && !out.status.success(),
+        "unstamped archive linked: status {:?}\n{}\n{}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(STAMP_SYMBOL),
+        "missing stamp symbol: {}",
+        out.stderr
+    );
+    assert!(!out.tmp_exists("user"), "must write no executable");
 }

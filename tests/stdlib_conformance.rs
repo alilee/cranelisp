@@ -12,7 +12,7 @@
 //      and every subtree declared private by its parent (`(mod- name)`, which
 //      covers ALL `.test` submodules per the S109 P5-S2 conversion). No
 //      hand-list anywhere — the walk + a light per-parent scan derives the set.
-//   2. Shape: ONE enumerating test fn, a per-module `--run` subprocess loop
+//   2. Shape: eight cells over one sorted enumeration, per-module `--run` children
 //      (each module compiles in its own subprocess + tmpdir), an AGGREGATED
 //      failure report naming every failing module + its first error line (so one
 //      run reports the full breakage set, not just the first).
@@ -123,8 +123,7 @@ const REFUSAL_WORDING: &str = "references `discover-tests`";
 // that fails to compile reports its compile error, not the refusal. The gate
 // enumerates the module set RECURSIVELY (skipping `prelude.cl` and every
 // `(mod- …)` private subtree) and reports EVERY failing module in one run.
-#[test]
-fn stdlib_all_public_modules_compile_and_run() {
+fn stdlib_public_modules_compile_and_run(cell: usize) {
     let stdlib = stdlib_dir();
     let mut files = Vec::new();
     collect_cl_files(&stdlib, &mut files);
@@ -153,9 +152,15 @@ fn stdlib_all_public_modules_compile_and_run() {
         stdlib.display()
     );
 
-    // Per-module subprocess loop: each module compiles in its own tmpdir; a
-    // trivial `main` returning 0 makes exit 0 the pass condition. Cache ON within
-    // the test's own tmpdir (transitive deps compile once per module).
+    let public_modules: Vec<_> = public_modules
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, module)| (position % 8 == cell).then_some(module))
+        .collect();
+    assert!(
+        !public_modules.is_empty(),
+        "stdlib compile cell {cell} has no module"
+    );
     let mut failures: Vec<(String, String)> = Vec::new();
     for m in &public_modules {
         // `main` must return `IO _` under the workspace prelude (batch main
@@ -170,6 +175,7 @@ fn stdlib_all_public_modules_compile_and_run() {
         let out = Cranelisp::new()
             .use_workspace_stdlib_for_stdlib_conformance_only()
             .file("main.cl", &probe)
+            .cli_flag("--no-cache")
             .run("main.cl")
             .timeout(Duration::from_secs(90))
             .output();
@@ -196,11 +202,13 @@ fn stdlib_all_public_modules_compile_and_run() {
         }
     }
 
-    let runner = stdlib_repl("(import [test-runner [*]])\n(tally-line (tally []))\n/quit\n");
-    runner
-        .assert_ok()
-        .assert_stdout_does_not_contain("error:")
-        .assert_stdout_contains(":primitives/String \"0 passed, 0 failed\"");
+    if cell == 0 {
+        let runner = stdlib_repl("(import [test-runner [*]])\n(tally-line (tally []))\n/quit\n");
+        runner
+            .assert_ok()
+            .assert_stdout_does_not_contain("error:")
+            .assert_stdout_contains(":primitives/String \"0 passed, 0 failed\"");
+    }
 
     if !failures.is_empty() {
         let report = failures
@@ -216,6 +224,54 @@ fn stdlib_all_public_modules_compile_and_run() {
             report
         );
     }
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 1/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_1() {
+    stdlib_public_modules_compile_and_run(0);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 2/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_2() {
+    stdlib_public_modules_compile_and_run(1);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 3/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_3() {
+    stdlib_public_modules_compile_and_run(2);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 4/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_4() {
+    stdlib_public_modules_compile_and_run(3);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 5/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_5() {
+    stdlib_public_modules_compile_and_run(4);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 6/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_6() {
+    stdlib_public_modules_compile_and_run(5);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 7/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_7() {
+    stdlib_public_modules_compile_and_run(6);
+}
+
+// spec: repl/spec/16-test-discovery.md §16.6 — public stdlib compilation and batch refusal, partition 8/8.
+#[test]
+fn stdlib_public_modules_compile_and_run_8() {
+    stdlib_public_modules_compile_and_run(7);
 }
 
 // =============================================================================

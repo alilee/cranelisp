@@ -666,27 +666,10 @@ fn platform_non_exhaustive_present_on_owned_descriptor_only() {
 // change moves byte offsets and requires a version bump. The protected set is
 // `PlatformFn`, `PlatformManifest` and `HostCallbacks`.
 //
-// The check reads the baseline: the `#[repr(C)]` attribute is present AND the
-// emitted field-name list matches a frozen expectation. cargo-public-api emits
-// field lines alphabetically, so this pins each type's field SET, not its
-// declaration order or byte offsets. The offsets are pinned by the platform
-// unit tests `platform_fn_repr_c_field_order_v8`,
-// `platform_manifest_repr_c_field_order_v11` and
-// `host_callbacks_repr_c_field_order_v11`.
+// This clause observes `#[repr(C)]`; the platform unit tests observe field offsets.
 #[test]
 fn platform_repr_c_field_order_frozen() {
     let api = read_pub_api("cranelisp-platform");
-    // Helper: collect a struct's field names in the order cargo-public-api
-    // emits them (alphabetical).
-    fn fields_in_order<'a>(api: &'a str, type_path: &str) -> Vec<&'a str> {
-        let field_prefix = format!("pub {type_path}::");
-        api.lines()
-            .filter_map(|l| {
-                l.strip_prefix(&field_prefix)
-                    .and_then(|rest| rest.split(':').next())
-            })
-            .collect()
-    }
     // Assert `#[repr(C)]` prefix on each protected type's declaration line.
     for ty in [
         "cranelisp_platform::PlatformFn",
@@ -702,58 +685,6 @@ fn platform_repr_c_field_order_frozen() {
             "FIXME 0227 (audit C4): `#[repr(C)]` dropped from {ty}. Line: `{decl}`"
         );
     }
-    // Frozen field-set tables, in the baseline's alphabetical emission order.
-    let platform_fn_fields = fields_in_order(&api, "cranelisp_platform::PlatformFn");
-    // Frozen field-set introduced at ABI_VERSION = 8 (Sprint 96, the SINGLE-ABI CUTOVER,
-    // platform-interface.md §6.8.0): the unified `PlatformFn` absorbs the former
-    // `ConcurrentPlatformFn` — `scheduling_class: u32` is REPLACED by
-    // `concurrency: ConcurrencyDescriptor`, and a `drop_state` poll-leaf teardown
-    // hook is added. cargo-public-api emits field lines alphabetically, so this
-    // set is the alphabetical projection (the byte-offset order is pinned
-    // separately by the platform unit test `platform_fn_repr_c_field_order_v8`).
-    assert_eq!(
-        platform_fn_fields,
-        vec![
-            "concurrency",
-            "docstring",
-            "docstring_len",
-            "drop_state",
-            "name",
-            "name_len",
-            "param_count",
-            "param_name_count",
-            "param_name_lens",
-            "param_names",
-            "ptr",
-            "type_sig",
-            "type_sig_len",
-        ],
-        "PlatformFn field SET drifted — a #[repr(C)] byte-offset change. \
-         ABI_VERSION bump + frozen-table update required (§6.8.0)."
-    );
-    let manifest_fields = fields_in_order(&api, "cranelisp_platform::PlatformManifest");
-    assert_eq!(
-        manifest_fields,
-        vec![
-            "abi_version",
-            "function_count",
-            "functions",
-            "name",
-            "name_len",
-            "version",
-            "version_len",
-        ],
-        "FIXME 0227 (audit C4): PlatformManifest field SET drifted — a \
-         #[repr(C)] byte-offset change. ABI_VERSION bump + table update required."
-    );
-    let host_cb_fields = fields_in_order(&api, "cranelisp_platform::HostCallbacks");
-    // HF-1 adds the host free callback at ABI 12.
-    assert_eq!(
-        host_cb_fields,
-        vec!["alloc", "alloc_with_tag", "free"],
-        "FIXME 0227 (audit C4): HostCallbacks field SET drifted — a #[repr(C)] \
-         byte-offset change. ABI_VERSION bump + frozen-table update required."
-    );
 }
 
 // spec: design/platform/platform.md §7 — DLL handles are session-global

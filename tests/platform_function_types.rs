@@ -13,7 +13,7 @@ fn signature(platform: &str, mode: &str) -> helpers::e2e::CrOutput {
 }
 
 // spec: spec/10-io.md §10.10.1
-// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev
+// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev fixed=S125/b08e33bc — historical locus, removed in S128; see src/platform.rs::install_platform_fn via stage_platform today.
 #[test]
 fn s125_0979_fnparam_neg_run() {
     let out = signature("fnparam", "run");
@@ -29,7 +29,7 @@ fn s125_0979_fnparam_neg_run() {
 }
 
 // spec: spec/10-io.md §10.10.1
-// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev
+// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev fixed=S125/b08e33bc — historical locus, removed in S128; see src/platform.rs::install_platform_fn via stage_platform today.
 #[test]
 fn s125_0979_fnparam_neg_repl() {
     let out = signature("fnparam", "repl");
@@ -45,7 +45,7 @@ fn s125_0979_fnparam_neg_repl() {
 }
 
 // spec: spec/10-io.md §10.10.1
-// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev
+// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev fixed=S125/b08e33bc — historical locus, removed in S128; see src/platform.rs::install_platform_fn via stage_platform today.
 #[test]
 fn s125_0979_fnresult_neg_run() {
     let out = signature("fnresult", "run");
@@ -61,7 +61,7 @@ fn s125_0979_fnresult_neg_run() {
 }
 
 // spec: spec/10-io.md §10.10.1
-// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev
+// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev fixed=S125/b08e33bc — historical locus, removed in S128; see src/platform.rs::install_platform_fn via stage_platform today.
 #[test]
 fn s125_0979_fnresult_neg_repl() {
     let out = signature("fnresult", "repl");
@@ -77,7 +77,7 @@ fn s125_0979_fnresult_neg_repl() {
 }
 
 // spec: spec/10-io.md §10.10.1
-// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev
+// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev fixed=S125/b08e33bc — historical locus, removed in S128; see src/platform.rs::install_platform_fn via stage_platform today.
 #[test]
 fn s125_0979_fnfield_neg_run() {
     let out = signature("fnfield", "run");
@@ -93,7 +93,7 @@ fn s125_0979_fnfield_neg_run() {
 }
 
 // spec: spec/10-io.md §10.10.1
-// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev
+// defect: class=silent-accept locus=src/platform.rs::register_platform_in_tc found=S125 owner=/dev fixed=S125/b08e33bc — historical locus, removed in S128; see src/platform.rs::install_platform_fn via stage_platform today.
 #[test]
 fn s125_0979_fnfield_neg_repl() {
     let out = signature("fnfield", "repl");

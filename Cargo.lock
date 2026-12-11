@@ -459,6 +459,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranelisp-abi-compatible"
+version = "0.1.0"
+dependencies = [
+ "cranelisp-platform",
+]
+
+[[package]]
+name = "cranelisp-abi-newer"
+version = "0.1.0"
+
+[[package]]
+name = "cranelisp-abi-unstamped"
+version = "0.1.0"
+
+[[package]]
 name = "cranelisp-adt-probe"
 version = "0.1.0"
 dependencies = [
@@ -567,13 +582,6 @@ dependencies = [
 
 [[package]]
 name = "cranelisp-shapes"
-version = "0.1.0"
-dependencies = [
- "cranelisp-platform",
-]
-
-[[package]]
-name = "cranelisp-shapes-badabi"
 version = "0.1.0"
 dependencies = [
  "cranelisp-platform",

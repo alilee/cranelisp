@@ -996,7 +996,7 @@ fn link_two_distinct_platforms_namespaced_manifest_coexist() {
 // (Decision 24) drives across the boundary. FIXME(/platform — DEF-6 platform-ABI
 // ADT-marshaling heap corruption accumulating over repeated host↔DLL ADT crossings).
 //
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.6 — Platform ABI Contract
 #[test]
 fn link_repeated_platform_adt_marshal_does_not_corrupt_heap() {
     // The `shapes` ADT module the `shapes` platform sig references by FQ identity

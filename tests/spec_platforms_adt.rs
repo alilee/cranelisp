@@ -33,9 +33,7 @@
 // `deftype` so the host-regenerated layout hash diverges from the hash the DLL
 // baked at build time.
 //
-// spec: spec/10-io.md §10.10 — Platform ABI Contract (the C-ABI contract between
-// a platform DLL and the runtime; ADT `i64` is a pointer to a heap value per
-// §10.10.1).
+// spec: design/arch/platform-interface.md §5.6 — ADT value encodings.
 // design basis: design/arch/platform-interface.md §7.2 (REPL/`--run` load
 // sequence — all three exports, layout-hash regenerate+compare) + §7.3 (`--link`
 // sequence — GOT only, startup-stub baked-hash comparison).
@@ -79,7 +77,7 @@ const SHAPES_PROGRAM_DRIFTED: &str = "(platform shapes)\n\
 // Item 1 — FQ-named-ADT round-trip (--run + --link)
 // =============================================================================
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.6 — platform boundary.
 // FAILING-FIRST (RED until fixture + R2). `--run` round-trip: construct
 // `(Rectangle 3 4)`, pass it across the host↔DLL boundary to `area`, assert the
 // value crossed correctly (exit 12) and that no platform-load/hash error
@@ -102,7 +100,7 @@ fn platform_adt_roundtrip_run() {
     );
 }
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.6 — platform boundary.
 // FAILING-FIRST (RED until fixture + R1). `--link` round-trip: the produced
 // standalone binary links against the platform GOT (no live load), and running
 // it exits 12. RED until R1 (`--link` platform wiring + startup-stub baked-hash
@@ -122,7 +120,7 @@ fn platform_adt_roundtrip_link() {
 // Item 2 — the dual hash-gate (REPL warns / --run refuses / --link refuses)
 // =============================================================================
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.5.4 — platform boundary.
 // FAILING-FIRST (RED until fixture + R2). `--run` MUST REFUSE on layout-hash
 // drift: the program's `deftype Rectangle` gained a field after the DLL baked
 // its hash, so the host-regenerated hash ≠ the DLL's baked hash. `--run` exits
@@ -170,7 +168,7 @@ fn platform_adt_hash_gate_run_refuses() {
     );
 }
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.5.4 — platform boundary.
 // FAILING-FIRST (RED until fixture + R2). REPL WARNS-AND-LOADS on layout-hash
 // drift (the regeneration bootstrap): the warning names the platform + both
 // hashes, but the session continues and the platform fn remains usable (the
@@ -213,7 +211,7 @@ fn platform_adt_hash_gate_repl_warns_and_loads() {
     );
 }
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.5.4 — platform boundary.
 // FAILING-FIRST (RED until fixture + R1). `--link` MUST REFUSE on layout-hash
 // drift: the produced binary's startup stub compares the baked hash against the
 // program's regenerated hash and aborts. Either `--link` fails to produce a
@@ -257,7 +255,7 @@ fn platform_adt_hash_gate_link_refuses() {
 // Item 3 — cache-restore round-trip
 // =============================================================================
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: design/arch/platform-interface.md §5.6 — platform boundary.
 // Run twice in the same tmpdir: the first run populates the module cache; the
 // second run restores from cache (platform types cache as ordinary `.cl`
 // modules — no `schema_literal` field) and STILL crosses the ADT correctly
@@ -270,13 +268,8 @@ fn platform_adt_hash_gate_link_refuses() {
 //   2. The warm second run STILL produces the correct result (exit 12),
 //      proving the cache-restored modules cross the ADT boundary identically.
 //
-// The original assertion keyed on `CRANELISP_MODULE_TRACE=1` emitting "cache
-// hit" to stderr. That env var is UNIMPLEMENTED — it is read by NO source code
-// (it appears only in docs + this test), so the trace can never be emitted and
-// the assertion could never pass even though the round-trip itself works. The
-// trace dependency is removed; we assert the functional outcome (exit 12 on the
-// cache-restored second run) plus the presence of the persisted cache artifacts
-// — both of which the codebase genuinely produces today.
+// CRANELISP_MODULE_TRACE=1 reports `module-trace: cache hit (.meta valid) for <module>`.
+// This cell checks persisted artifacts and the warm result; S128 cell 15 also reads that trace.
 #[test]
 fn platform_adt_roundtrip_cache_restore() {
     // First run: cold — populates the cache. Exit 12 proves the clean path.
@@ -334,7 +327,7 @@ fn platform_adt_roundtrip_cache_restore() {
 // R1 isolation guard — the simplest output-producing standalone --link binary
 // =============================================================================
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: spec/10-io.md §10.9; design/arch/platform-interface.md §7.3 — stdio dispatch.
 // FAILING-FIRST (RED until R1). The minimal R1 guard: a `(platform stdio)`
 // binary whose `main` prints "hello". This isolates "is `--link` platform
 // wiring alive at all" from the richer `shapes` ADT marshaling — if THIS fails
@@ -356,7 +349,7 @@ fn platform_stdio_print_link() {
         .assert_stdout_contains("hello");
 }
 
-// spec: spec/10-io.md §10.10 — Platform ABI Contract
+// spec: spec/10-io.md §10.9; design/arch/platform-interface.md §7.3 — stdio dispatch.
 // CONTROL (GREEN today). The `--run` companion to `platform_stdio_print_link`:
 // the same program under `--run` already works, so this passing while the
 // `_link` half fails pins the gap to R1 (`--link` platform wiring).
@@ -373,4 +366,49 @@ fn platform_stdio_print_run_control() {
         .run("user.cl")
         .output()
         .assert_stdout_contains("hello");
+}
+
+// spec: design/arch/platform-interface.md §6.4; §5.5.4 — S128 cell 22, refuse without publishing an unretained table.
+// defect: class=uaf locus=src/process_form/platform.rs::handle_platform found=S128 owner=/dev fixed=S128
+#[test]
+fn hash_gate_refusal_with_cached_module_is_reported() {
+    let first = Cranelisp::new().use_workspace_platforms()
+        .file("other.cl", "(defn seven [] 7)\n")
+        .file("shapes.cl", SHAPES_MODULE)
+        .user("(import [other [seven]])\n(platform shapes)\n(import [platform.shapes [area]])\n(import [shapes [Rectangle]])\n(defn main [] (area (Rectangle 3 (seven))))\n")
+        .run("user.cl").output().assert_exit(21);
+    assert!(
+        first.tmp_exists(".cranelisp-cache/other.o"),
+        "sibling must be cached"
+    );
+    let out = first
+        .run_again()
+        .use_workspace_platforms()
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .file("shapes.cl", SHAPES_MODULE_DRIFTED)
+        .run("user.cl")
+        .output();
+    println!(
+        "exit: {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status, out.stdout, out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("module-trace: cache hit (.meta valid) for other"),
+        "sibling must restore before refusal: {}",
+        out.stderr
+    );
+    assert!(
+        out.status.code().is_some(),
+        "refusal must not signal: status {:?}\n{}\n{}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    assert!(!out.status.success(), "drift must refuse");
+    assert!(
+        out.stderr.contains("shapes") && out.stderr.contains("hash"),
+        "located hash refusal: {}",
+        out.stderr
+    );
 }
