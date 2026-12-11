@@ -1,10 +1,12 @@
 > [REPL specification index](index.md)
 
-## 10. Terminal Styling [R4 S22]
+## 10. Terminal Styling
+<!-- coverage: [R4 S22] -->
 
 When connected to a colour-capable terminal, the REPL MUST apply ANSI styling to distinguish output categories. Styling makes the `:Type value` format scannable — the type prefix, the value, and the classification comment are visually distinct without requiring the user to parse punctuation.
 
-### 10.1 TTY Detection and Suppression [R4 S22]
+### 10.1 TTY Detection and Suppression
+<!-- coverage: [R4 S22] -->
 
 Colour MUST be enabled by default on capable terminals and suppressed otherwise. The detection logic, in priority order:
 
@@ -15,7 +17,8 @@ Colour MUST be enabled by default on capable terminals and suppressed otherwise.
 
 There is no `--color=force` flag. If a user needs colour in piped output (e.g., for `less -R`), they can use a tool like `unbuffer` or `script`. Keeping the implementation simple is more important than covering this edge case.
 
-### 10.2 SGR Escape Convention [R4 S22]
+### 10.2 SGR Escape Convention
+<!-- coverage: [R4 S22] -->
 
 All styling uses ANSI SGR (Select Graphic Rendition) sequences only — no cursor movement, no alternate screen, no 256-colour or truecolor. The palette is restricted to the base 8 colours (30-37) plus bright variants (90-97) and attributes bold (1) and dim (2). This ensures legibility across all terminal emulators, including the macOS default Terminal.app which has limited truecolor support.
 
@@ -23,7 +26,8 @@ Every styled span MUST be terminated by a reset (`\033[0m`) before any newline o
 
 Escape sequences MUST NOT appear inside the value portion of `:Type value` when that value is a String literal — the string content is user data and MUST be printed verbatim.
 
-### 10.3 Token/Element Styling Contract — The One Styling Authority [S124 — partial; was S108 (evidence delta §14.14, row 17)]
+### 10.3 Token/Element Styling Contract — The One Styling Authority
+<!-- coverage: [S124 — partial; was S108 (evidence delta §14.14, row 17)] -->
 
 This subsection is the **single normative authority** for the element → style-role mapping across **all token-styled REPL output**: result values (§1.2/§1.5), introspection lines (§4.1 — `/sig`, `/info`, bare-symbol lookup), pretty-printed code (§3.11 — `/sexp`, `/source`, and the agent ```lisp blocks §17.13.2 routes through the same printer), `/search` result rows (§17.19.2), and error/warning lines (§5). Every byte of token-styled output derives its style from **exactly one** role in the table below; a role is defined once here and applied once at render, so styling cannot drift between surfaces. The per-surface style descriptions that predate this table (§1.1/§1.5 value styling, §3.11 "colour on adds SGR spans", §4.1 introspection styling, and the §10.4 worked illustration) are **subordinate** to it and cross-reference it — **this table wins on any conflict.** There are no user-configurable themes; the defaults work on both light and dark backgrounds using the standard 16-colour ANSI palette. [S108]
 
@@ -65,7 +69,8 @@ Notes on specific choices:
 - **Bold for structural anchors only.** Bold (R1, R8/R10 keyword prefixes, R12) is reserved for the head of an apply form, error/warning keywords, and category headers. Using bold elsewhere dilutes its signal.
 - **No colour on user input.** The line editor controls input styling. The REPL MUST NOT emit escape sequences into the input buffer.
 
-### 10.4 Styled Universal Output Format — Worked Illustration [S124 — illustration; was R4 S22 (evidence delta §14.14, row 18)]
+### 10.4 Styled Universal Output Format — Worked Illustration
+<!-- coverage: [S124 — illustration; was R4 S22 (evidence delta §14.14, row 18)] -->
 
 This subsection **illustrates** the §10.3 contract applied to the universal output format (§1.1); **§10.3 is the authority** and wins on any conflict. Angle brackets show styled spans annotated with their §10.3 role; actual output uses SGR codes, not brackets.
 
@@ -101,11 +106,13 @@ This subsection **illustrates** the §10.3 contract applied to the universal out
 
 The reset between the R4 cyan type prefix and the value is the space character — no visible break, just a colour transition. The classification comment (everything from `; ` onward on the primary line) is a single R6 dim span. A string result value renders as one R3 green span; a constructor value (`Color.Red`) and a closure (`#closure`) are R15 default.
 
-### 10.5 Batch Mode Output [R4 S22]
+### 10.5 Batch Mode Output
+<!-- coverage: [R4 S22] -->
 
 Run mode (`--run`) follows [§0.2](00-cli-invocation.md): it executes `main` through the IO trampoline and uses its result to determine the exit status. It MUST NOT emit the REPL’s `:Type value` result display. Program output passes through its platform. Compiler diagnostics follow §10.1: styling is decided independently for stdout and stderr, and a non-TTY stream carries no ANSI sequences.
 
-### 10.6 Showcase Player Styling [R4 S22]
+### 10.6 Showcase Player Styling
+<!-- coverage: [R4 S22] -->
 
 The showcase player (`repl/showcase`) MAY apply the same colour palette during replay. Specifically:
 
@@ -115,7 +122,8 @@ The showcase player (`repl/showcase`) MAY apply the same colour palette during r
 - The `[paused]` indicator SHOULD use dim styling.
 - The showcase player MUST respect `NO_COLOR` and TTY detection using the same logic as the REPL (§10.1), minus the `--no-color` flag (the player has its own invocation interface).
 
-### 10.7 Implementation Notes [R4 S22]
+### 10.7 Implementation Notes
+<!-- coverage: [R4 S22] -->
 
 The styling layer SHOULD be implemented as a small module (e.g., `src/style.rs`) that provides a `Style` enum and a `styled(text, style) -> String` function. When colour is disabled, `styled` returns the text unchanged. All REPL output code calls `styled` — there are no raw `\033[` literals scattered through the codebase.
 
@@ -123,7 +131,8 @@ The TTY detection result SHOULD be computed once at startup and stored as a bool
 
 **Ring 4 Sprint 22**: Full terminal styling specification. Implementation targeted for a subsequent sprint.
 
-### 10.8 Interactive Line Editor and Input History [S106]
+### 10.8 Interactive Line Editor and Input History
+<!-- coverage: [S106] -->
 
 On an **interactive terminal**, the REPL MUST provide a line editor with **command history** and
 **basic in-line editing** — the universal shell/REPL convention. Before S106 the read loop used a

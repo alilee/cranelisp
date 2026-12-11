@@ -2,7 +2,8 @@
 
 > **This appendix is non-normative.** It documents the reference implementation's compiler-seeded types and primitive functions. Sections A.1–A.2 describe types that are language-level requirements (normatively specified in [Section 3](03-types.md) and [Section 8.9](08-modules.md#89-synthetic-modules)). Sections A.3–A.4 list primitive functions and special forms provided by the reference implementation.
 
-## A.1 Primitive Types [Tested]
+## A.1 Primitive Types
+<!-- coverage: [Tested] -->
 
 Registered in the `primitives` module. Available in all programs via `(import [primitives [*]])` or qualified reference.
 
@@ -13,7 +14,8 @@ Registered in the `primitives` module. Available in all programs via `(import [p
 | `String` | Immutable UTF-8 string | Sequence of Unicode scalar values (§3.1) | [Tested tests/spec_appendix_a_builtins::primitive_str_concat, tests/unicode_string_scalars::s126_str_len_2_run]
 | `Float` | IEEE 754 double-precision | 64-bit floating point | [Tested tests/spec_appendix_a_builtins::primitive_add_f64]
 
-## A.2 Built-in Compound Types [S124 — partial reference inventory; was Tested tests/spec_04_expressions::vec_literal_int, tests/spec_10_io::pure_int_unwraps_inline, tests/spec_09_macros::defmacro_identity_expands (evidence delta §14.14, row 91)]
+## A.2 Built-in Compound Types
+<!-- coverage: [S124 — partial reference inventory; was Tested tests/spec_04_expressions::vec_literal_int, tests/spec_10_io::pure_int_unwraps_inline, tests/spec_09_macros::defmacro_identity_expands (evidence delta §14.14, row 91)] -->
 
 Registered in the `primitives` and `macros` synthetic modules.
 
@@ -28,7 +30,8 @@ Registered in the `primitives` and `macros` synthetic modules.
 | `Sexp` | `macros` | Compiler-seeded ADT | S-expression value for macro system | [Tested tests/spec_09_macros::defmacro_identity_expands]
 | `(SList a)` | `macros` | Compiler-seeded ADT | Cons-list for S-expression manipulation | [Tested tests/spec_09_macros::defmacro_identity_expands]
 
-## A.3 Primitive Functions (Host-Implemented) [Tested tests/spec_04_expressions::literal_integer_positive, tests/spec_appendix_a_builtins::primitive_str_concat, tests/spec_appendix_a_builtins::primitive_int_to_string]
+## A.3 Primitive Functions (Host-Implemented)
+<!-- coverage: [Tested tests/spec_04_expressions::literal_integer_positive, tests/spec_appendix_a_builtins::primitive_str_concat, tests/spec_appendix_a_builtins::primitive_int_to_string] -->
 
 Primitive functions are implemented in the host language and registered in the `primitives` module. They are the low-level substrate; standard library functions and trait implementations are built on top of them. Bare names below abbreviate qualified `primitives/` references, or names explicitly imported from that module. Library wrappers (including the Clojure-named bit helpers and optional testing helpers) are reference-library descriptions, not additional primitive requirements.
 
@@ -169,7 +172,8 @@ These are ordinary `primitives`-module entries — **not** special forms. They a
 |---|---|---|
 | `discover-tests` | `(Fn [(Vec String)] (Vec (Pair String (Fn [] (Option String)))))` | Discover the eligible tests of the named modules. The argument is a `(Vec String)` of module paths; only the named modules are searched, an empty vector means the session's current module (not the module lexically containing the call), and scope does not extend through imports ([REPL §16.3](../repl/spec/16-test-discovery.md)). The result is the vector itself, not an `IO` action (non-`IO` result, notionally constant introspection; [REPL §16.3](../repl/spec/16-test-discovery.md)), containing one `(Pair name callable)` per eligible test — `name` the fully-qualified `"module/test-name"` as a `String`, `callable` a late-bound fn value of type `(Fn [] (Option String))` that performs a GOT-slot-indirect call to the test (so a redefined test runs its current body). Eligibility requires BOTH the `test-` name prefix AND the exact signature `(Fn [] (Option String))`; a mis-typed `test-*` is excluded silently by this primitive; only the compiler runners warn ([REPL §16.1](../repl/spec/16-test-discovery.md#161-test-function-convention); user ruling, 2026-11-15). **Host-promised extern** (`primitives`-module entry, body supplied by the live session). It is available only in the REPL, not under `--run`, `--link`, `--test` or inside a test child (user ruling, 2026-11-15); its availability by invocation mode, including the rejection of a `--run`, `--link` or `--test` program that references it, is specified by [REPL §16.6](../repl/spec/16-test-discovery.md#166-availability-by-invocation-mode-s122). Calls pass the vector: `(discover-tests [])` for the session's current module, `(discover-tests ["user.math"])` for a named module. The primitive has no no-argument or single-`String` form; the reference standard library's optional `discover-here` macro (`testing.runner`) converts omitted or individual module arguments into the vector ([REPL §16.3](../repl/spec/16-test-discovery.md)). | [Tested+Neg tests/spec_12_runtime::discover_tests_excludes_mistyped_test_neg, tests/spec_12_runtime::discover_tests_scope_is_current_module_named_modules_only_not_through_imports, tests/spec_12_runtime::discover_tests_neg_no_argument_and_string_forms_are_type_errors, tests/test_runner::batch_modes_neg_refuse_uncalled_discover_tests_reference_with_one_diagnostic, tests/test_runner::batch_modes_accept_import_only_of_discover_tests, tests/test_runner::run_neg_refuses_discover_tests_reference_restored_from_cache, tests/link::link_module_referencing_discover_tests_extern_fails_with_friendly_message — the direct-vector result, pair shape and callables, exact-signature exclusion, empty-vector and named-module scope without import traversal, the FQ name string, the absence of no-argument and single-`String` forms, and REPL-only availability: a compiled reference, including a cache-restored one, is refused under `--run`, `--link` and `--test`, and an import alone is not. The discovery-time warning is not realized for in-language calls, which exclude a mistyped test silently (design/int/test-runner.md §12; ACT-0986)]
 
-## A.4 Special Forms [Tested]
+## A.4 Special Forms
+<!-- coverage: [Tested] -->
 
 Special forms are keywords processed directly by the compiler. They are **root special forms** — always available with no import and no module path. They are not functions or macros, their names are reserved, and they cannot be shadowed or bound (see [Section 2.9](02-grammar.md#29-reserved-words)).
 

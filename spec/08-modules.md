@@ -1,8 +1,10 @@
-# 8. Modules [Tested]
+# 8. Modules
+<!-- coverage: [Tested] -->
 
 This section defines the module system of Cranelisp -- how source files map to modules, how names are imported and exported across module boundaries, and how name resolution operates in the presence of multiple modules.
 
-## 8.1 File-to-Module Mapping [S122 — no discriminating evidence traced here: crates/cranelisp-frontend/src/module_extract/tests.rs::test_module_path_preserved only shows extraction returns the module path it was given; the file-path to module-name derivation of §8.1.1 is untraced, and nested-child identity is evidenced under §8.2.5]
+## 8.1 File-to-Module Mapping
+<!-- coverage: [S122 — no discriminating evidence traced here: crates/cranelisp-frontend/src/module_extract/tests.rs::test_module_path_preserved only shows extraction returns the module path it was given; the file-path to module-name derivation of §8.1.1 is untraced, and nested-child identity is evidenced under §8.2.5] -->
 
 Each `.cl` source file defines exactly one module. The module's identity is derived from the file's path relative to the project root or library directory.
 
@@ -26,11 +28,18 @@ project/
   config.cl           ; module "config"
 ```
 
+A dotted source module MUST have its parent's source and a `mod` or `mod-`
+declaration naming it in that parent. This applies at every source-module
+level of the path: a child file alone does not establish an accessible module.
+Referencing the child MUST compile its parent; a failure in the parent MUST be
+reported even when the referencing program uses no parent member. [Tested+Neg tests/s127_module_rules::undeclared_child_not_accessible_neg, tests/s127_module_rules::undeclared_child_not_accessible_neg_qualified_run, tests/s127_module_rules::undeclared_child_not_accessible_neg_export_run, tests/s127_module_rules::child_without_parent_source_neg, tests/s127_module_rules::child_without_parent_source_neg_undeclared_middle, tests/s127_module_rules::parent_failure_reported_through_child, tests/s127_module_rules::parent_failure_reported_through_child_qualified_run, tests/s127_module_rules::undeclared_child_declared_control, tests/s127_module_rules::parent_failure_repaired_control — a child whose parent has no source, or does not declare it, is not accessible by import, qualified reference or export, at any level of the path; a parent's failure is reported through a reference to its child; declared and repaired, both compile (green from S127 wave 3; S127 evidence delta §12, condition 52)]
+
 ### 8.1.2 No Inline Module Declaration
 
 A file's module identity is determined entirely by its filesystem path. There is no in-file declaration of module identity -- a file does not name itself.
 
-## 8.2 Module Declaration [Tested tests/spec_08_modules::mod_test_child_in_trait_module_does_not_redefine_parent_trait]
+## 8.2 Module Declaration
+<!-- coverage: [Tested tests/spec_08_modules::mod_test_child_in_trait_module_does_not_redefine_parent_trait] -->
 
 The `mod` special form declares that the current module has a submodule, and triggers loading of the corresponding `.cl` file.
 
@@ -67,15 +76,17 @@ After extraction, the submodule is indistinguishable from one created manually. 
 
 In the REPL, an inline `(mod name ...)` writes the backing file and loads the submodule via the standard file-based path.
 
-### 8.2.3 Private Submodule Declaration [S127 — nonconforming: a qualified reference through a private submodule from outside the declaring module's subtree is accepted, and no cell fails on it. tests/spec_08_modules::mod_dash_private_submodule_not_importable_from_peer_neg passes and cannot tell the refusal from an unrelated one; no cell for access from inside the subtree (S126 evidence delta §35)]
+### 8.2.3 Private Submodule Declaration
+<!-- coverage: [Tested+Neg tests/spec_08_modules::s126_private_submodule_qualified_access_not_allowed_neg, tests/spec_08_modules::s127_private_submodule_alias_access_not_allowed_neg, tests/spec_08_modules::s126_private_submodule_access_controls, tests/spec_08_modules::s127_private_submodule_alias_access_controls, tests/spec_08_modules::mod_dash_private_submodule_not_importable_from_peer_neg — from outside the declaring module's subtree a qualified reference, an alias-only import and a names-list import through a private submodule are refused; from inside they are accepted (green from S127 wave 1). Tested+Neg tests/s127_module_rules::private_submodule_outside_export_not_allowed_neg, tests/s127_module_rules::private_submodule_cold_import_not_allowed_neg, tests/s127_module_rules::private_submodule_cold_qualified_not_allowed_neg, tests/s127_module_rules::private_submodule_ancestor_level_neg, tests/s127_module_rules::private_submodule_ancestor_level_qualified_neg, tests/s127_module_rules::private_submodule_cached_acceptance_revoked, tests/s127_module_rules::private_submodule_ancestor_level_subtree_control — an export from outside the subtree, an import or qualified reference that reaches the submodule before its parent is loaded, a private ancestor level, and a cached acceptance after the parent turns private are refused; from inside the subtree the ancestor level is reachable (green from S127 wave 3; S127 evidence delta §3.2, §12 condition 49)] -->
 
 ```clojure
 (mod- internal)
 ```
 
-Declares `internal` as a private submodule. The private submodule, and names reached through it, MAY be imported or accessed by qualified reference only from within the declaring module's subtree ([§8.7.3](#873-private-name-semantics)); a qualified reference through it from outside that subtree is a compile-time error. Surfacing a private submodule's symbol as an importable result outside the declaring module's subtree — e.g. advertising it in a REPL `/search` row with an `(import …)` hint (`repl/spec/17a-agent-language-awareness.md §17.19.2`) — counts as such a reference and MUST NOT occur.
+Declares `internal` as a private submodule. The private submodule, and names reached through it, MAY be imported, exported, or accessed by qualified reference only from within the declaring module's subtree ([§8.7.3](#873-private-name-semantics)); an import, export, or qualified reference through it from outside that subtree is a compile-time error. Surfacing a private submodule's symbol as an importable result outside the declaring module's subtree — e.g. advertising it in a REPL `/search` row with an `(import …)` hint (`repl/spec/17a-agent-language-awareness.md §17.19.2`) — counts as such a reference and MUST NOT occur.
 
-### 8.2.5 File Resolution [Tested+Neg tests/spec_08_modules::s124_declared_child_run_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_link_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_cached_not_replaced_by_new_project_file, tests/spec_08_modules::s124_declared_child_not_replaced_by_earlier_library_file, tests/spec_08_modules::bare_mod_decl_resolves_nested_child_for_entry_main, tests/spec_08_modules::s124_declared_child_project_module_override_control — a declared child resolves only beside its declaring file; a project-root `(mod helper)` whose child exists only in a library is refused (S125: tests/spec_08_modules::stdlib_module_compiles_and_runs asserts the superseded acceptance and is re-baselined)]
+### 8.2.5 File Resolution
+<!-- coverage: [Tested+Neg tests/spec_08_modules::s124_declared_child_run_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_link_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_cached_not_replaced_by_new_project_file, tests/spec_08_modules::s124_declared_child_not_replaced_by_earlier_library_file, tests/spec_08_modules::bare_mod_decl_resolves_nested_child_for_entry_main, tests/spec_08_modules::s124_declared_child_project_module_override_control — a declared child resolves only beside its declaring file; a project-root `(mod helper)` whose child exists only in a library is refused (S125: tests/spec_08_modules::stdlib_module_compiles_and_runs asserts the superseded acceptance and is re-baselined)] -->
 
 When `(mod name)` appears in a file (after inline extraction, if applicable), the implementation MUST resolve the corresponding `.cl` file to the child directory path only:
 
@@ -85,7 +96,8 @@ For example, if `app.cl` contains `(mod handler)`, the implementation resolves t
 
 Sibling files (e.g., `handler.cl` in the same directory as `app.cl`) are NOT considered. A sibling file is a peer module, not a submodule. Allowing sibling fallback would create ambiguity: the same file could be both `app.handler` (via `mod`) and root module `handler` (via the search path in §8.11.2), violating §8.1's principle that file path determines module identity. To reference a peer module, use `import` with the module's own name (e.g., `(import [handler [...]])`), not `mod`.
 
-### 8.2.6 Placement [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_mixed_forms]
+### 8.2.6 Placement
+<!-- coverage: [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_mixed_forms] -->
 
 `mod` declarations MUST appear as top-level forms. They are extracted from the raw S-expression stream before macro expansion. A `mod` form encountered in any other position (inside a function body, let binding, etc.) is an error.
 
@@ -120,7 +132,8 @@ project/
 (defn double [:Int x] :Int (* x 2))
 ```
 
-## 8.3 Import [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs]
+## 8.3 Import
+<!-- coverage: [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs] -->
 
 The `import` special form brings names from other modules into the current module's scope as bare (unqualified) symbols.
 
@@ -141,7 +154,8 @@ name         = symbol                            ; bare import — local name = 
 member_glob  = symbol '.*'                       ; e.g. Display.*
 ```
 
-### 8.3.1 Specific Name Import [S127 — partial: Tested+Neg crates/cranelisp-frontend/src/module_extract/tests.rs::test_import_specific_names, tests/spec_08_modules::import_of_non_existent_name_errors_neg — a listed name is imported and a missing one refused; no cell imports a private name from the subtree; its refusal elsewhere is annotated at §8.7.3 (S126 evidence delta §35)]
+### 8.3.1 Specific Name Import
+<!-- coverage: [S127 — partial: Tested+Neg crates/cranelisp-frontend/src/module_extract/tests.rs::test_import_specific_names, tests/spec_08_modules::import_of_non_existent_name_errors_neg — a listed name is imported and a missing one refused; no cell imports a private name from the subtree; its refusal elsewhere is annotated at §8.7.3 (S126 evidence delta §35)] -->
 
 ```clojure
 (import [core.option [Some None]])
@@ -200,7 +214,7 @@ The accessibility-matrix entries from §8.3.11 extend naturally to renamed forms
 
 A rename of a symbol to itself (e.g. `[(Some Some)]`) MUST NOT be rejected; it is redundant but valid. An implementation MAY emit a style warning.
 
-Two imports MAY produce the same local symbol when they lead to distinct canonical identities. The local symbol then denotes the candidate set governed by §8.6.4–§8.6.5. Imports that lead to the same terminal identity deduplicate.
+Subject to §8.6.4 registration, two imports MAY produce the same local symbol when they lead to distinct canonical identities. [Tested+Neg tests/s127_overlap_registration::overlap_disjoint_candidates_control, tests/s127_overlap_registration::overlap_inferred_disjoint_control, tests/s127_overlap_registration::overlap_origin_two_imports, tests/s127_overlap_registration::overlap_origin_renamed_controls — two imports whose schemes do not unify share a spelling and each call selects; a unifying pair is refused, and renamed apart both register (green from S127 wave 3; S127 evidence delta §12, condition 51)] The local symbol then denotes the candidate set governed by §8.6.4–§8.6.5. Imports that lead to the same terminal identity deduplicate.
 
 **Composition with aliases.** Renamed forms compose with module aliases (§8.3.4):
 
@@ -212,11 +226,12 @@ Imports `concat` as local `join-strings`, imports `chars` unchanged, AND registe
 
 **Candidate and negative cases:**
 
-- `(import [m [(Some X) (None X)]])` is permitted. Bare `X` denotes both canonical candidates until a use selects one; `m/Some` and `m/None` remain explicit references. [Uncovered S121]
-- `(import [m [(Some X)] n [Y X]])` is likewise permitted when the two sources have distinct canonical identities.
+- `(import [m [(Some X) (None X)]])` is permitted only when §8.6.4 registration succeeds. Bare `X` denotes both canonical candidates until a use selects one; `m/Some` and `m/None` remain explicit references. [Tested+Neg tests/s127_overlap_registration::s127_overlap_renamed_disjoint_control, tests/s127_overlap_registration::s127_overlap_renamed_import_refused — two imports renamed to one spelling are both candidates when their schemes do not unify, and refused when they do (green from S127 wave 3; S127 evidence delta §13.4)]
+- `(import [m [(Some X)] n [Y X]])` is likewise subject to §8.6.4 registration despite the sources having distinct canonical identities. [Tested+Neg tests/s127_overlap_registration::s127_overlap_renamed_disjoint_control, tests/s127_overlap_registration::s127_overlap_renamed_import_refused — two imports renamed to one spelling are both candidates when their schemes do not unify, and refused when they do (green from S127 wave 3; S127 evidence delta §13.4)]
 - After `(import [m [(Option.None X)]])`, writing `:Option` MUST be a compile-time error — the parent type `Option` is NOT in bare scope (only local `X` is).
 
-### 8.3.6 Alias-Only Import [Tested tests/spec_08_modules::alias_only_import_alias_resolves_qualified_call, src/process_form/tests.rs::alias_only_import_registers_alias_without_loading]
+### 8.3.6 Alias-Only Import
+<!-- coverage: [Tested tests/spec_08_modules::alias_only_import_alias_resolves_qualified_call, src/process_form/tests.rs::alias_only_import_registers_alias_without_loading] -->
 
 ```clojure
 (import [(core.option opt) []])
@@ -224,7 +239,8 @@ Imports `concat` as local `join-strings`, imports `chars` unchanged, AND registe
 
 Registers `opt` as an alias for `core.option` without importing any bare names. Useful when you only want qualified access: `opt/Some`.
 
-### 8.3.7 Null Import [Tested+Neg tests/spec_08_modules::null_import_does_not_load_its_module, tests/spec_08_modules::null_import_module_resolves_all_names_via_explicit_imports, tests/spec_08_modules::null_import_module_neg_unimported_name_is_undefined, src/process_form/tests.rs::null_import_registers_no_alias_and_loads_nothing]
+### 8.3.7 Null Import
+<!-- coverage: [Tested+Neg tests/spec_08_modules::null_import_does_not_load_its_module, tests/spec_08_modules::null_import_module_resolves_all_names_via_explicit_imports, tests/spec_08_modules::null_import_module_neg_unimported_name_is_undefined, src/process_form/tests.rs::null_import_registers_no_alias_and_loads_nothing] -->
 
 ```clojure
 (import [core.option []])
@@ -232,7 +248,8 @@ Registers `opt` as an alias for `core.option` without importing any bare names. 
 
 Imports nothing and does not trigger module loading or resolution. Useful to suppress the implicit prelude import (§8.8.1) — an explicit `(import [prelude []])` replaces the implicit glob without loading the prelude module.
 
-### 8.3.8 Super Import [Tested+Neg tests/spec_08_modules::super_import_resolves_parent_fn]
+### 8.3.8 Super Import
+<!-- coverage: [Tested+Neg tests/spec_08_modules::super_import_resolves_parent_fn] -->
 
 ```clojure
 (import [super [*]])
@@ -269,11 +286,12 @@ Multiple modules MAY be imported in a single `import` form:
 
 Module-names-list pairs are processed left to right.
 
-### 8.3.10 Placement [Tested+Neg tests/spec_08_modules::import_below_use_still_available_before_definitions, tests/spec_08_modules::import_inside_let_rejected_neg]
+### 8.3.10 Placement
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_08_modules::import_below_use_still_available_before_definitions, tests/spec_08_modules::import_inside_let_rejected_neg; registration across several import forms is uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
 `import` forms MUST appear as top-level forms. They are extracted from the raw S-expression stream before macro expansion. An implementation MUST process `import` before compiling definitions in the same module, so that imported names are available during type checking and code generation.
 
-A module MAY contain multiple `import` forms. Their effects accumulate: names imported by each form are merged into the module's symbol table. Section 8.6.4 applies across all forms: paths to the same terminal deduplicate, while distinct canonical declarations sharing a spelling form a candidate set.
+A module MAY contain multiple `import` forms. Their effects accumulate: names imported by each form are merged into the module's symbol table. Section 8.6.4 applies across all forms: paths to the same terminal deduplicate, while distinct canonical declarations sharing a spelling are subject to §8.6.4 registration before forming a candidate set. [Tested+Neg tests/spec_08_modules::glob_and_reexport_of_same_terminal_dedup, tests/s127_overlap_registration::overlap_origin_two_imports, tests/s127_overlap_registration::overlap_origin_glob_and_named_import — two paths to one terminal deduplicate; two import forms that bring distinct unifying declarations are refused, a glob beside a named import included (green from S127 wave 3; S127 evidence delta §12, condition 51)]
 
 **Example -- importing types and constructors:**
 
@@ -293,7 +311,8 @@ A module MAY contain multiple `import` forms. Their effects accumulate: names im
 (defn make-point [:Int x :Int y] :Point (Point x y))
 ```
 
-### 8.3.11 Accessibility After Import [S124 — partial: tests/spec_08_modules::glob_import_bare_ctor_still_resolves and tests/spec_08_modules::selective_member_glob_control evidence the `*` and `Symbol.*` bare-member rows; the `Symbol.member` row binds nothing (ACT-1055; RED tests/spec_08_modules::selective_member_ctor_binds_bare_value_and_pattern, tests/spec_08_modules::selective_member_trait_method_binds_bare_name), so its parent and sibling negatives (tests/spec_08_modules::selective_member_does_not_bind_sibling_neg, tests/spec_08_modules::selective_member_does_not_bind_parent_dotted_member_neg, tests/spec_08_modules::selective_member_does_not_bind_parent_type_neg) hold only vacuously; a member glob in a multi-entry list drops its neighbours (ACT-1056; RED tests/spec_08_modules::mixed_parent_and_member_glob_keeps_both, tests/spec_08_modules::mixed_member_glob_and_function_keeps_both; control tests/spec_08_modules::mixed_member_glob_two_specs_control); the rename rows and the remaining negatives are not assessed]
+### 8.3.11 Accessibility After Import
+<!-- coverage: [S127 — partial: Tested tests/spec_08_modules::glob_import_bare_ctor_still_resolves and tests/spec_08_modules::selective_member_glob_control evidence the `*` and `Symbol.*` bare-member rows; the `Symbol.member` row binds its member (ACT-1055; tests/spec_08_modules::selective_member_ctor_binds_bare_value_and_pattern, tests/spec_08_modules::selective_member_trait_method_binds_bare_name; green in S127 wave 4's full run; the turn is older and not dated by `qa`), so its parent and sibling negatives hold against a binding that exists (tests/spec_08_modules::selective_member_does_not_bind_sibling_neg, tests/spec_08_modules::selective_member_does_not_bind_parent_dotted_member_neg, tests/spec_08_modules::selective_member_does_not_bind_parent_type_neg); a member glob in a multi-entry list keeps its neighbours (ACT-1056; tests/spec_08_modules::mixed_parent_and_member_glob_keeps_both, tests/spec_08_modules::mixed_member_glob_and_function_keeps_both; control tests/spec_08_modules::mixed_member_glob_two_specs_control; green in S127 wave 4's full run; the turn is older and not dated by `qa`); the rename rows and the remaining negatives are not assessed; registration of distinct terminals in a multi-entry list is uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
 Each entry in an import name list independently affects what is in bare scope after the import resolves. The following base cases enumerate the effects for an import from a module that exports a type `Option` with constructors `Some` and `None`. Multi-entry name lists union their effects (see §8.3.10 for accumulation rules across forms; the same rules apply within a single name list).
 
@@ -319,7 +338,7 @@ A conforming implementation MUST classify each name-list entry independently per
 - After `(import [m [Option.*]])`, writing `:Option` MUST be a compile-time error (same reason).
 - After `(import [m [Option.*]])`, writing `Option.Some` as a dotted reference MUST be a compile-time error (same reason).
 - After `(import [m [Option]])` (with no explicit member import), writing bare `Some` MUST be a compile-time error unless `Some` is brought in by another import or defined locally.
-- Multi-entry composition: `(import [m [Option Option.*]])` MUST NOT be an error; the effects union, with same-terminal projections deduplicated and distinct terminals retained as candidates.
+- Multi-entry composition: `(import [m [Option Option.*]])` MUST NOT be an error; the effects union, with same-terminal projections deduplicated and distinct terminals subject to §8.6.4 registration. [S127 — uncovered: no cell imports `[m [Option Option.*]]` in one list; the registration it defers to is condition 51's (S127 evidence delta §12)]
 
 **Renames in the accessibility matrix.** For any entry of the form `(source-name local-name)` (per §8.3.5), the resulting bare scope contains `local-name` (not `source-name`); the resolution chain points at the source. Accessibility-after-import substitutes the local name everywhere the source name appears in the base matrix above.
 
@@ -333,7 +352,8 @@ The same rules apply symmetrically when consumers import from a renamed re-expor
 
 See §8.6.4 for candidate registration and structural route conflicts, and §8.6.5 for use-site selection.
 
-## 8.4 Export [Tested+Neg crates/cranelisp-frontend/src/module_extract/tests.rs::test_export_specific, crates/cranelisp-frontend/src/module_extract/tests.rs::test_export_glob, tests/spec_08_modules::export_unmounted_control, tests/spec_08_modules::export_mixed_member_glob_keeps_function, tests/spec_08_modules::s124_modules_exp0_run, tests/spec_08_modules::s124_modules_root_super_refusal_controls — `(export [super …])` from a child is evidenced only in a parent-and-child cycle, which fails (tests/spec_08_modules::s124_modules_super_run; ACT-1016)]
+## 8.4 Export
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/module_extract/tests.rs::test_export_specific, crates/cranelisp-frontend/src/module_extract/tests.rs::test_export_glob, tests/spec_08_modules::export_unmounted_control, tests/spec_08_modules::export_mixed_member_glob_keeps_function, tests/spec_08_modules::s124_modules_exp0_run, tests/spec_08_modules::s124_modules_root_super_refusal_controls — `(export [super …])` from a child is evidenced only in a parent-and-child cycle, which fails (tests/spec_08_modules::s124_modules_super_run; ACT-1016)] -->
 
 The `export` special form brings names from other modules into the current module's scope as bare (unqualified) symbols **and** marks them public — part of the current module's public API (re-exposed to downstream consumers).
 
@@ -344,7 +364,8 @@ export_entry = module_spec names_list      ; same module_spec and names_list as 
 
 The full §8.3 grammar (`module_spec` including the `(module alias)` pair form; `names_list` including the symbol-rename forms `(symbol symbol)` and `(dotted_symbol symbol)`) applies symmetrically to exports. Anywhere an import may rename a name or alias a module, an export may do the same.
 
-### 8.4.0 Import and Export Are One Operation, Differing Only in Visibility `[S102]`
+### 8.4.0 Import and Export Are One Operation, Differing Only in Visibility
+<!-- coverage: [S102] -->
 
 Arbitrated S102. `import` and `export` are the **same** "bring the name into the current module's bare scope" operation. They differ in exactly one respect: the **visibility** attached to each resulting local candidate exposure.
 
@@ -384,7 +405,8 @@ Re-exports all public names from `core` through the current module.
          primitives [vec-len vec-get vec-set]])
 ```
 
-### 8.4.4 Module Mounting on Export [Tested+Neg tests/spec_08_modules::export_mount_reexports_and_exposes_unlisted_member, tests/spec_08_modules::export_mount_only_exposes_qualified_member, tests/spec_08_modules::export_mount_only_does_not_reexport_bare_names_neg, tests/spec_08_modules::s124_modules_mnt_child_before, tests/spec_08_modules::s124_modules_mnt_child_after, tests/spec_08_modules::s124_modules_mnt_different_same_form, tests/spec_08_modules::s124_modules_mnt_different_later_form, tests/spec_08_modules::s124_modules_mnt_different_later_turn, tests/spec_08_modules::s124_modules_mnt_same_target, tests/spec_08_modules::s124_modules_q4_equal_import_first, tests/spec_08_modules::s124_modules_q4_equal_export_first, tests/spec_08_modules::s124_modules_q4_conflict_import_first, tests/spec_08_modules::s124_modules_q4_conflict_export_first, tests/spec_08_modules::s124_modules_q4_conflict_turns, tests/spec_08_modules::s124_modules_exp0_run — every cell reaches the mount from a module that already loaded its owner; a reference through a mount whose owner is not yet loaded, and a mount of a mount, are refused (ACT-1079)]
+### 8.4.4 Module Mounting on Export
+<!-- coverage: [Tested+Neg tests/spec_08_modules::export_mount_reexports_and_exposes_unlisted_member, tests/spec_08_modules::export_mount_only_exposes_qualified_member, tests/spec_08_modules::export_mount_only_does_not_reexport_bare_names_neg, tests/spec_08_modules::s124_modules_mnt_child_before, tests/spec_08_modules::s124_modules_mnt_child_after, tests/spec_08_modules::s124_modules_mnt_different_same_form, tests/spec_08_modules::s124_modules_mnt_different_later_form, tests/spec_08_modules::s124_modules_mnt_different_later_turn, tests/spec_08_modules::s124_modules_mnt_same_target, tests/spec_08_modules::s124_modules_q4_equal_import_first, tests/spec_08_modules::s124_modules_q4_equal_export_first, tests/spec_08_modules::s124_modules_q4_conflict_import_first, tests/spec_08_modules::s124_modules_q4_conflict_export_first, tests/spec_08_modules::s124_modules_q4_conflict_turns, tests/spec_08_modules::s124_modules_exp0_run — every cell reaches the mount from a module that already loaded its owner; a reference through a mount whose owner is not yet loaded, and a mount of a mount, are refused (ACT-1079)] [Tested tests/spec_08_modules::s127_mount_import_cold_run, tests/spec_08_modules::s127_mount_import_warm_run, tests/spec_08_modules::s127_mount_export_run, tests/spec_08_modules::s127_mount_qualified_control_run, tests/spec_08_modules::s127_mount_qualified_control_repl — an `import` or `export` whose module path is reached through a mount resolves, cold and warm, under `--run` and at the REPL (the `_repl` twins), as the qualified reference does (green from S127 wave 3; S127 evidence delta §8.2)] -->
 
 ```clojure
 (export [(core.string str) [concat join]])
@@ -476,8 +498,8 @@ A rename of a symbol to itself in an export (e.g. `[(Some Some)]`) MUST NOT be r
 
 **Candidate cases:**
 
-- `(export [m [(Some X) (None X)]])` is permitted and publicly exposes both canonical candidates under `X`. [Uncovered S121]
-- `(export [m [(Some X)] n [X]])` is likewise permitted when the sources have distinct canonical identities. A downstream import preserves the candidate set; canonical qualification selects a terminal directly (§8.6.5).
+- `(export [m [(Some X) (None X)]])` publicly exposes both canonical candidates under `X` only when §8.6.4 registration succeeds. [Tested+Neg tests/s127_overlap_registration::s127_overlap_renamed_disjoint_control, tests/s127_overlap_registration::s127_overlap_renamed_export_refused — two exports renamed to one spelling are both candidates downstream when their schemes do not unify, and refused when they do (green from S127 wave 3; S127 evidence delta §13.4)]
+- `(export [m [(Some X)] n [X]])` is likewise subject to §8.6.4 registration despite the sources having distinct canonical identities. [Tested+Neg tests/s127_overlap_registration::s127_overlap_renamed_disjoint_control, tests/s127_overlap_registration::s127_overlap_renamed_export_refused — two exports renamed to one spelling are both candidates downstream when their schemes do not unify, and refused when they do (green from S127 wave 3; S127 evidence delta §13.4)] A downstream import preserves the candidate set; canonical qualification selects a terminal directly (§8.6.5).
 
 ### 8.4.6 Semantics
 
@@ -489,7 +511,8 @@ An implementation MUST track re-export provenance so that introspection can disp
 
 `export` forms MUST appear as top-level forms. They are extracted alongside `mod` and `import` before macro expansion.
 
-### 8.4.8 Implicit Impl Re-export [S66]
+### 8.4.8 Implicit Impl Re-export
+<!-- coverage: [S66] -->
 
 Trait implementations are NOT enumerable in `export` (or `import`) lists. An impl form `(impl Trait Type ...)` does not have a name that can appear inside `[...]`. Instead, **re-exporting a trait or a type implicitly re-exports any impl whose trait + type are reachable through the re-exporter's import closure**.
 
@@ -528,7 +551,8 @@ See [§5.11.1](05-definitions.md#5111-impl-visibility--transitive-import-closure
                      str-concat quote-sexp]])
 ```
 
-## 8.5 Qualified Names [Tested tests/spec_08_modules::qualified_name_resolution]
+## 8.5 Qualified Names
+<!-- coverage: [Tested tests/spec_08_modules::qualified_name_resolution] -->
 
 Names MAY be referenced with explicit module qualification, bypassing the need for imports.
 
@@ -555,7 +579,8 @@ core.math/+             ; operator '+' in module 'core.math'
 
 Qualified-name resolution per §8.6.6 walks module alias chains. Alias substitution operates on the dot-separated segments of `module_path` (within the grammar above), NOT across `/`. If the current resolution scope contains a public mount alias under module `current-module` that maps the segment `str` to `core.string` (per §8.4.4), then writing `current-module.str/split` causes the resolver to walk `module_path` segment-by-segment: it finds `current-module`, looks up `str` in that module's alias table, substitutes `core.string`, and then resolves `split` in `core.string`. Mount aliases declared by `export` are public; alias-imports declared by `import` (§8.3.4) are private to the importing module.
 
-### 8.5.2 Dotted Names [Tested+Neg tests/spec_08_modules::qualified_name_resolution, tests/spec_08_modules::same_named_ctors_dotted_value_position_both_resolve, tests/spec_08_modules::product_ctor_dotted_form_does_not_resolve_neg, tests/spec_05_definitions::type_member_field_accessor_disambiguates_poisoned_field, tests/spec_08_modules::imported_trait_dotted_method_resolves_via_import_and_prelude_reexport, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_trait_method_resolves_through_imported_trait_head, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_trait_method_needs_its_trait_in_bare_scope, tests/spec_08_modules::dotted_member_under_ambiguous_trait_parent_is_rejected_neg, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_member_under_type_parent_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_member_under_trait_parent_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/infer/tests.rs::dotted_pattern_head_under_type_parent_contested_by_constructor_resolves_at_core, crates/cranelisp-typecheck/src/infer/tests.rs::dotted_pattern_under_type_parent_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/infer/tests.rs::bare_pattern_under_type_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/infer/tests.rs::exhaustiveness_under_type_contested_by_constructor_reads_the_type, tests/spec_06_pattern_matching::type_named_like_other_types_ctor_matches_its_own_ctors]
+### 8.5.2 Dotted Names
+<!-- coverage: [Tested+Neg tests/spec_08_modules::qualified_name_resolution, tests/spec_08_modules::same_named_ctors_dotted_value_position_both_resolve, tests/spec_08_modules::product_ctor_dotted_form_does_not_resolve_neg, tests/spec_05_definitions::type_member_field_accessor_disambiguates_poisoned_field, tests/spec_08_modules::imported_trait_dotted_method_resolves_via_import_and_prelude_reexport, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_trait_method_resolves_through_imported_trait_head, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_trait_method_needs_its_trait_in_bare_scope, tests/spec_08_modules::dotted_member_under_ambiguous_trait_parent_is_rejected_neg, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_member_under_type_parent_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_member_under_trait_parent_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/infer/tests.rs::dotted_pattern_head_under_type_parent_contested_by_constructor_resolves_at_core, crates/cranelisp-typecheck/src/infer/tests.rs::dotted_pattern_under_type_parent_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/infer/tests.rs::bare_pattern_under_type_contested_by_constructor_resolves, crates/cranelisp-typecheck/src/infer/tests.rs::exhaustiveness_under_type_contested_by_constructor_reads_the_type, tests/spec_06_pattern_matching::type_named_like_other_types_ctor_matches_its_own_ctors] -->
 
 The `.` within a name provides access to members of types and traits. A member is a **constructor** of the type, a **total field accessor of a product type**, or a **method** of the trait:
 
@@ -589,6 +614,7 @@ Only their unqualified projections share a spelling and participate in
 Dotted access is **derived** from the parent type or trait being in bare scope, not from a separate import. Whenever `Option` resolves in the current scope (via import, current-module definition, or qualified reference), `Option.Some` and `Option.None` are accessible as dotted references with no additional import statement required. Per §8.6.5, the dotted form directly selects a canonical member when bare `Some` retains multiple candidates. If the parent spelling `Option` is itself ambiguous, its canonical module qualification is required first.
 
 ### 8.5.3 Combined Qualification
+<!-- coverage: [Tested tests/spec_08_modules::s127_dotted_reexport_constructor_value_and_pattern, tests/spec_08_modules::s127_dotted_reexport_trait_method, tests/spec_08_modules::s127_dotted_reexport_inside_qualified_pattern, tests/spec_08_modules::s127_dotted_reexport_constructor_controls, tests/spec_08_modules::s127_dotted_reexport_trait_method_control — a constructor in value and pattern position and a trait method, written through the re-exporter's qualifier (green from S127 wave 1). Tested tests/spec_08_modules::s127_dotted_reexport_inside_qualified_constructor, tests/spec_08_modules::s127_dotted_reexport_inside_qualified_trait_method, tests/spec_08_modules::s127_dotted_reexport_inside_bare_constructor_control — the same member written inside the re-exporting module (green from S127 wave 2; S127 evidence delta §5, condition 50); the home-qualifier form is evidenced under §8.5.2] -->
 
 Module path and dot notation MAY be combined:
 
@@ -597,9 +623,10 @@ core.option/Option.Some     ; fully qualified constructor
 core.fmt/Display.show       ; fully qualified trait method
 ```
 
-### 8.5.4 Auto-Loading [S109]
+### 8.5.4 Auto-Loading
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_08_modules::fq_ref_autoloads_absolute_module_path, tests/spec_08_modules::fq_ref_autoloads_declared_absolute_module_path_control — a child its parent does not declare is not loaded on reference, and a declared one is (green from S127 wave 3; S127 evidence delta §12, condition 52). Before S127 the heading read S109, and its edges keep their annotations] -->
 
-When a qualified name references a module that has not yet been loaded, the implementation **MUST** attempt to load that module on demand and resolve the qualified reference against it. A fully-qualified name is self-sufficient — it needs no `import` or `mod` declaration to name its target, and a reference to an as-yet-unloaded module MUST NOT fail merely because no `import` preceded it. (This promotes the prior SHOULD to a MUST — arbitrated S109. It makes a file-backed module symmetric with a seeded module: `collections.vec/count` resolves on reference exactly as `primitives/vec-len` does.)
+When a qualified name references a module that has not yet been loaded, the implementation **MUST** attempt to load that module on demand and resolve the qualified reference against it. A fully-qualified name is self-sufficient — the referencing module needs no `import` or `mod` declaration to name its target (a source target's parent declarations and compilation are required by §8.1.1), and a reference to an as-yet-unloaded module MUST NOT fail merely because no `import` preceded it. (This promotes the prior SHOULD to a MUST — arbitrated S109. It makes a file-backed module symmetric with a seeded module: `collections.vec/count` resolves on reference exactly as `primitives/vec-len` does.)
 
 The load-on-reference obligation is subject to the following normative edges.
 
@@ -611,7 +638,7 @@ The load-on-reference obligation is subject to the following normative edges.
 
 4. **Loaded but member absent.** If the module loads but does not export the named member, the error is "module *X* has no member *Y*" (subject to the private-visibility rule, edge 9). This outcome is **order-independent** of load history — whether the module was already loaded or auto-loaded by this reference MUST NOT change the result (§8.6.4 terminal-source discipline).
 
-5. **Dependency fails to compile.** If the referenced module is located but fails to compile, the referencing form fails with a **chained diagnostic** naming the failed module and its underlying error. This is an evaluation/compile error at the reference site, not a session-killer: a REPL session MUST survive it (the failing reference reports and the session continues).
+5. **Dependency fails to compile.** If the referenced module or an indirectly loaded parent fails to compile, the referencing form fails with a **chained diagnostic** naming the failed module and its underlying error. A REPL `import` or qualified-reference form that encounters either failure MUST be refused as that form only. The session MUST continue as if that form had not happened; the failed form MUST NOT itself lock the session. Within a `begin` input, this refusal applies per top-level form: forms that completed successfully before the refused form MUST stay in effect. In particular, a definition that succeeded before a later expression is refused remains available. The non-macro definition cluster itself still publishes atomically under §5.13.2; a refused expression does not undo a successfully published cluster. Other lock triggers are governed by [REPL §14.5](../repl/spec/14-file-watching.md#145-module-state-on-error). [Tested+Neg tests/s127_module_rules::repl_failing_requested_module_refused_input_only, tests/s127_module_rules::repl_failing_requested_module_refused_input_only_qualified, tests/s127_module_rules::parent_failure_reported_through_child, tests/s127_module_rules::repl_import_failing_parent_refused_input_only, tests/s127_module_rules::repl_qualified_reference_failing_parent_refused_input_only, tests/s127_module_rules::repl_refused_turn_leaves_nothing_loaded, tests/s127_module_rules::repl_refused_import_discards_compiled_dependency, tests/s127_module_rules::repl_refused_turn_succeeds_after_parent_is_fixed, tests/s127_module_rules::parent_failure_repaired_control, tests/s127_module_rules::repl_parent_load_controls — a REPL `import` or qualified reference whose requested module or indirectly loaded parent fails is refused as that form only, with the chained diagnostic, in three modes for the batch legs (the `_link`, `_repl` and `_qualified_` siblings); the session continues, nothing the turn loaded stays, a compiled dependency is discarded, and the repeated turn succeeds after the repair. The `begin` scope is on §5.13.2's row (green from S127 wave 3; S127 evidence delta §12 condition 52, §15.2)]
 
 6. **Cycles.** A qualified reference that closes a module dependency cycle MUST be reported as a **circular-dependency error naming the cycle path**, at parity with `import`-induced cycles (§8.10.2). It MUST NOT deadlock, and MUST NOT surface as "undefined variable." [Tested+Neg tests/spec_08_modules::fq_ref_cycle_reports_circular_dependency_path, tests/spec_08_modules::fq_ref_mixed_cycle_import_plus_fq_reports_cycle — `--run` only: the cycle is reported, and not as `undefined variable`] [Tested+Neg tests/spec_08_modules::fq_ref_cycle_repl_startup_reports_circular_dependency_like_run, tests/repl_persist::watch_save_closing_qualified_module_cycle_reports_circular_dependency, tests/repl_persist::watch_save_adding_acyclic_qualified_call_reloads_control, tests/spec_08_modules::import_cycle_repl_startup_reports_circular_dependency — REPL: a fresh load and a reload that close the cycle report it naming the path, at parity with `--run` and with an `import` cycle; an acyclic reload is accepted] [Tested tests/repl_persist::repl_definition_closing_qualified_module_cycle_refused_and_not_written — REPL increment: a definition turn closing the cycle is refused naming the path and not written; a later definition is accepted] [Tested+Neg tests/repl_persist::repl_defmacro_clause_closing_qualified_module_cycle_refused_and_not_written, tests/repl_persist::repl_defmacro_clause_calling_acyclic_qualified_dependency_accepted_control — REPL `defmacro` turn: a clause closing the cycle is refused naming the path and not written, and a later definition is accepted; an acyclic clause is accepted] [Tested+Neg tests/repl_persist::prelude_save_calling_x_qualified_neg_refused_as_cycle_like_restart — a prelude's qualified reference closing a cycle through a module's implicit prelude import (§8.8.1): a save and a restart report the cycle, and the restart does not report the module's prelude type unresolved]
 
@@ -623,23 +650,29 @@ The load-on-reference obligation is subject to the following normative edges.
 
 10. **No scope pollution.** Auto-load is NOT an implicit import. It installs **no bare-name bindings** in the referencing module — only the qualified reference resolves. Bare names in the referencing module are unaffected, and no ambiguity (§8.6.5) is introduced by an auto-load.
 
-## 8.6 Name Resolution [Tested tests/spec_08_modules::local_let_shadows_imported_name]
+## 8.6 Name Resolution
+<!-- coverage: [Tested tests/spec_08_modules::local_let_shadows_imported_name] -->
 
 Name resolution converts source-level names into their definitions. An implementation MUST follow the resolution layers defined in this section.
 
-### 8.6.1 Resolution Layers [Tested+Neg tests/spec_09_macros::s125_arg_scope_unimported_argument_refused_repl, tests/spec_09_macros::s125_arg_scope_unimported_argument_refused_run, tests/spec_09_macros::s125_arg_scope_bare_call_refused_control_repl, tests/spec_09_macros::s125_arg_scope_bare_call_refused_control_run, tests/spec_09_macros::s125_arg_scope_caller_import_control_repl, tests/spec_09_macros::s125_arg_scope_caller_import_control_run, tests/spec_09_macros::s125_arg_scope_template_dependency_control_repl, tests/spec_09_macros::s125_arg_scope_template_dependency_control_run — module scope is the caller's for a bare name written in a macro argument: a name the caller has not imported is refused though the macro's module imports it, and accepted once the caller imports it; the expansion's own reference still resolves] [Tested+Neg tests/qualified_self_reference_mc_x3::s126_own_home_parameter_shadow_run_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_parameter_shadow_repl_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_let_shadow_run_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_match_shadow_run_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_parameter_renamed_run_control, tests/qualified_self_reference_mc_x3::s126_own_home_parameter_renamed_repl_control, tests/qualified_self_reference_mc_x3::s126_own_home_let_renamed_run_control, tests/qualified_self_reference_mc_x3::s126_own_home_match_renamed_run_control — a qualified name bypasses layer 1: a `fn` parameter, `let` or `match` binder named like the module's definition does not capture the module-qualified spelling, under `--run` and at the REPL, against renamed-binder controls; unit crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_parameter_binder_does_not_capture, crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_binders_inside_own_body_do_not_capture, crates/cranelisp-typecheck/src/checker/tests.rs::qualified_reference_with_local_verdict_is_refused]
+### 8.6.1 Resolution Layers
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_09_macros::s125_arg_scope_unimported_argument_refused_repl, tests/spec_09_macros::s125_arg_scope_unimported_argument_refused_run, tests/spec_09_macros::s125_arg_scope_bare_call_refused_control_repl, tests/spec_09_macros::s125_arg_scope_bare_call_refused_control_run, tests/spec_09_macros::s125_arg_scope_caller_import_control_repl, tests/spec_09_macros::s125_arg_scope_caller_import_control_run, tests/spec_09_macros::s125_arg_scope_template_dependency_control_repl, tests/spec_09_macros::s125_arg_scope_template_dependency_control_run — module scope is the caller's for a bare name written in a macro argument: a name the caller has not imported is refused though the macro's module imports it, and accepted once the caller imports it; the expansion's own reference still resolves; registration before a candidate set forms is uncovered (S127 evidence delta §11, §12 condition 51)] [Tested+Neg tests/qualified_self_reference_mc_x3::s126_own_home_parameter_shadow_run_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_parameter_shadow_repl_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_let_shadow_run_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_match_shadow_run_selects_module_function, tests/qualified_self_reference_mc_x3::s126_own_home_parameter_renamed_run_control, tests/qualified_self_reference_mc_x3::s126_own_home_parameter_renamed_repl_control, tests/qualified_self_reference_mc_x3::s126_own_home_let_renamed_run_control, tests/qualified_self_reference_mc_x3::s126_own_home_match_renamed_run_control — a qualified name bypasses layer 1: a `fn` parameter, `let` or `match` binder named like the module's definition does not capture the module-qualified spelling, under `--run` and at the REPL, against renamed-binder controls; unit crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_parameter_binder_does_not_capture, crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_binders_inside_own_body_do_not_capture, crates/cranelisp-typecheck/src/checker/tests.rs::qualified_reference_with_local_verdict_is_refused] -->
 
 Resolution proceeds through three layers, in order:
 
 1. **Local environment**: `let` bindings, `fn` parameters, and `match` pattern variables. These are lexically scoped -- pushed on entry to a binding form and popped on exit.
 
-2. **Module scope**: Definitions within the current module, names brought in via `import` or `export`, derived type/trait members, and names supplied by the implicit prelude import (§8.8.1). Distinct canonical declarations are peers and MAY project the same unqualified spelling; the module-scope lookup returns their candidate set (§8.6.4). An implementation MAY store prelude candidates in an outer structure, but it MUST merge them with inner candidates for the same spelling rather than make either tier silently win. The only shadowing relation is layer 1 — `let`/`fn`/`match` bindings (§8.6.3) — which lexically shadow the whole module-scope candidate set.
+2. **Module scope**: Definitions within the current module, names brought in via `import` or `export`, derived type/trait members, and names supplied by the implicit prelude import (§8.8.1). Distinct canonical declarations are peers and MAY project the same unqualified spelling subject to §8.6.4 registration; the module-scope lookup returns their candidate set (§8.6.4). An implementation MAY store prelude candidates in an outer structure, but it MUST merge them with inner candidates for the same spelling rather than make either tier silently win. The only shadowing relation is layer 1 — `let`/`fn`/`match` bindings (§8.6.3) — which lexically shadow the whole module-scope candidate set.
 
 3. **Root module**: Special forms (`if`, `let`, `fn`, `match`, `do`, etc.) live in a distinguished root module that is always consulted. Special forms are available without import or qualification.
 
+For an inherited default body, the module scope is determined by
+[§7.1.5](07-traits.md#715-default-method-implementations).
+
 For qualified names (`module/name`), resolution bypasses layers 1 and 2 and goes directly to the named module's symbol table — auto-loading that module first if it is not yet loaded (§8.5.4). Only declarations whose home is that module and names it exports are reachable this way; an import alone creates no qualified name under the importing module (§8.6.5 rule 1).
 
-### 8.6.2 Import Resolution [Tested+Neg tests/spec_08_modules::glob_and_reexport_of_same_terminal_dedup, tests/spec_08_modules::distinct_terminal_overlap_collides]
+### 8.6.2 Import Resolution
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_08_modules::glob_and_reexport_of_same_terminal_dedup, tests/spec_08_modules::distinct_terminal_overlap_collides; same-terminal deduplication, and constructors of two nominal types left as candidates; the registration refusal of overlapping distinct terminals is uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
 A module-scope spelling denotes the terminal canonical candidates exposed by
 local declarations, imports, exports, derived members, and the prelude. An
@@ -648,8 +681,8 @@ terminal references directly. Before deduplication or use-site selection it
 MUST reach each candidate's terminal identity.
 
 Candidates that reach the same terminal identity deduplicate; candidates that
-reach distinct terminals remain available for use-site resolution
-(§8.6.4–§8.6.5). An implementation that follows reference chains MUST bound
+reach distinct terminals are subject to registration under §8.6.4 before
+use-site resolution under §8.6.5. [Tested+Neg tests/s127_overlap_registration::overlap_origin_two_imports, tests/s127_overlap_registration::overlap_origin_glob_and_named_import, tests/s127_overlap_registration::overlap_origin_import_export, tests/s127_overlap_registration::overlap_origin_renamed_controls — distinct terminals whose schemes unify are refused, from two imports, a glob beside a named import, and an import beside an export; renamed apart they register (green from S127 wave 3; S127 evidence delta §12, condition 51)] An implementation that follows reference chains MUST bound
 pathological cycles.
 
 ### 8.6.3 Shadowing Rules
@@ -664,11 +697,47 @@ Local bindings shadow module-scope names:
 
 This is permitted without error -- local bindings are lexically scoped and always take priority through the local environment layer.
 
-### 8.6.4 Module-Scope Candidate Registration [S127 — partial: Tested+Neg tests/spec_08_name_shadowing::def_over_import_repl_rejected, tests/spec_08_name_shadowing::deftrait_over_prelude_mode_parity_all_modes, tests/spec_08_modules::glob_and_reexport_of_same_terminal_dedup, tests/spec_08_modules::distinct_terminal_overlap_collides, tests/spec_06_pattern_matching::type_named_like_other_types_ctor_matches_its_own_ctors, tests/spec_08_modules::s124_modules_alias_conflict_file, tests/spec_08_modules::s124_modules_alias_conflict_turn, tests/spec_08_modules::s124_modules_alias_distinct_control, tests/spec_08_modules::s124_modules_mnt_different_later_form, tests/spec_08_modules::s124_modules_q4_conflict_import_first — re-read against the prose of 2026-12-04: a local declaration beside an import or a prelude binding, terminal identity and module-routing names; no fixture defines a name its module also exports. The definition/export restriction below is nonconforming (S126 evidence delta §34)]
+### 8.6.4 Module-Scope Candidate Registration
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_08_name_shadowing::deftrait_over_prelude_mode_parity_all_modes, tests/spec_08_modules::glob_and_reexport_of_same_terminal_dedup, tests/spec_08_modules::distinct_terminal_overlap_collides, tests/spec_06_pattern_matching::type_named_like_other_types_ctor_matches_its_own_ctors, tests/spec_08_modules::s124_modules_alias_conflict_file, tests/spec_08_modules::s124_modules_alias_conflict_turn, tests/spec_08_modules::s124_modules_alias_distinct_control, tests/spec_08_modules::s124_modules_mnt_different_later_form, tests/spec_08_modules::s124_modules_q4_conflict_import_first — non-value categories, terminal identity, candidates of disjoint type and module-routing names. The overlap refusal is tested on its rows below, and tests/spec_08_name_shadowing::def_over_import_repl_rejected with its siblings evidences it for a definition beside an import or a prelude name (green from S127 wave 3; S127 evidence delta §11, §12 condition 51). The definition/export restriction below is tested, with cells still unallocated on its row] -->
 
-Subject to the definition/export restriction below, a module-local declaration, an `import` or `export`, an implicit-prelude binding, and a derived type or trait member MAY expose the same unqualified spelling when they have distinct canonical identities. Registering the later declaration is not an ambiguity error, does not shadow an earlier module-scope declaration, and does not depend on textual order or compilation mode. Instead, the spelling denotes all such canonical candidates and is resolved separately at each use under §8.6.5.
+After terminal-identity deduplication (§8.6.2) and syntactic-category separation,
+a module MUST be refused at registration if two distinct value declarations
+exposed under one module-scope spelling overlap under the comparison below.
+This applies across all origins: local declarations, named and glob imports,
+exports, the implicit prelude, constructors, accessors and trait methods.
+The refusal applies even if the spelling is unused, every use is qualified,
+or another candidate could provide a unique match at some use. [Tested+Neg tests/s127_overlap_registration::overlap_unused_pair_refused, tests/s127_overlap_registration::overlap_unused_pair_refused_link, tests/s127_overlap_registration::overlap_unused_pair_refused_repl, tests/s127_overlap_registration::overlap_unused_pair_renamed_control, tests/s127_overlap_registration::overlap_qualified_uses_do_not_rescue, tests/s127_overlap_registration::overlap_qualified_uses_do_not_rescue_unique_call, tests/s127_overlap_registration::overlap_origin_two_imports, tests/s127_overlap_registration::overlap_origin_glob_and_named_import, tests/s127_overlap_registration::overlap_origin_prelude_local, tests/s127_overlap_registration::overlap_origin_import_export, tests/s127_overlap_registration::overlap_origin_two_traits, tests/s127_overlap_registration::overlap_origin_constructor_function, tests/spec_05_definitions::impl_method_named_like_field_accessor_registers_beside_accessor, tests/s127_overlap_registration::overlap_origin_renamed_controls, tests/s127_overlap_registration::overlap_origin_constructor_renamed_control, tests/s127_overlap_registration::overlap_later_import_refused_repl, tests/s127_overlap_registration::overlap_redefinition_refused_repl, tests/s127_overlap_registration::overlap_cluster_siblings_refused, tests/s127_overlap_registration::overlap_cluster_siblings_either_order — an overlapping pair is refused at registration: unused, in three modes; when every use is qualified or only one candidate fits; from each origin pairing; and for a later REPL import or redefinition. Renamed apart, each pair registers (green from S127 wave 3; S127 evidence delta §12, condition 51; the local-definition pairs with the cluster-end caller)]
 
-**Definition/export restriction.** A module that defines `f` and also exports a different canonical declaration under the name `f` MUST be rejected at compile time, even if its own `f` is private. [S127 — nonconforming: the module is accepted. tests/qualified_self_reference_mc_x3::s126_definition_export_private_conflict_run_refused and tests/qualified_self_reference_mc_x3::s126_definition_export_private_conflict_repl_refused fail on it, against the passing controls tests/qualified_self_reference_mc_x3::s126_definition_export_without_definition_run_control and tests/qualified_self_reference_mc_x3::s126_definition_export_without_definition_repl_control. No cell: a public definition, a module no other module references, the two forms in separate REPL inputs, `--link` (S126 evidence delta §34)]
+An overlap-registration refusal diagnostic MUST name the contested
+module-scope spelling and both distinct canonical declarations whose schemes
+overlap, and explain that their overlap prevents registration. Exact wording
+is implementation-defined. [Tested+Neg tests/s127_overlap_registration::overlap_diagnostic_names_spelling_and_both_declarations, tests/s127_overlap_registration::overlap_diagnostic_names_canonical_not_local, tests/s127_overlap_registration::overlap_diagnostic_names_only_the_overlapping_pair_neg, tests/s127_overlap_registration::overlap_diagnostic_origin_legs, tests/s127_overlap_registration::overlap_diagnostic_repl_later_import, tests/s127_overlap_registration::overlap_diagnostic_absent_for_disjoint_pair_control, tests/s127_overlap_registration::overlap_diagnostic_canonical_origin_control — the refusal names the spelling and both canonical declarations and says the overlap prevents registration, in three modes (the `_link` and `_repl` siblings), for renamed imports, for each origin (the `_trait` and `_constructor` siblings) and for a later REPL import; it names only the overlapping pair, and a disjoint pair draws none (green from S127 wave 3; S127 evidence delta §15.6)]
+
+**Overlap comparison.** Two declarations overlap if their inferred, generalised
+schemes unify on type structure, with trait constraints disregarded. Compare
+these schemes after their dependencies have been typechecked. Differing bounds
+do not make declarations disjoint. Written signatures are not the comparison input; their effect on
+inference is reflected in the resulting schemes. For multi-signature
+declarations, any one unifying pair of constituent signatures, one from each
+declaration, MUST cause registration refusal. [Tested+Neg tests/s127_overlap_registration::overlap_polymorphic_against_concrete, tests/s127_overlap_registration::overlap_bounds_disregarded, tests/s127_overlap_registration::overlap_bounds_trait_method_function, tests/s127_overlap_registration::overlap_inferred_through_dependency, tests/s127_overlap_registration::overlap_any_constituent, tests/s127_overlap_registration::overlap_inferred_disjoint_control, tests/s127_overlap_registration::overlap_bounds_trait_method_function_renamed_control, tests/s127_overlap_registration::overlap_any_constituent_disjoint_control, tests/s127_overlap_registration::overlap_any_constituent_disjoint_control_bool, tests/s127_overlap_registration::overlap_any_constituent_disjoint_control_qualified_pair — overlap is unification on structure with bounds disregarded: a polymorphic scheme against a concrete one, differing bounds, an unannotated scheme inferred through a dependency, and one unifying pair of clauses are each refused; the disjoint controls register (green from S127 wave 3; S127 evidence delta §12, condition 51)]
+
+This comparison is between distinct declarations. The separate written-signature
+rule for sibling clauses of one definition in §5.1.2 remains unchanged.
+
+Distinct value declarations that do not overlap under this comparison MAY remain
+candidates for use-site selection under §8.6.5. No candidate shadows another
+at module scope; declaration order and compilation mode give no precedence.
+Lexical shadowing, non-value categories and pre-type resolution retain their
+existing rules. The definition/export restriction below also remains in force.
+[Tested tests/s127_overlap_registration::overlap_disjoint_candidates_control, tests/s127_overlap_registration::overlap_inferred_disjoint_control, tests/s127_module_rules::definition_import_disjoint_control, tests/s127_overlap_registration::overlap_any_constituent_disjoint_control_int_pair, tests/s127_overlap_registration::overlap_any_constituent_disjoint_control_bool_pair, tests/s127_overlap_registration::s127_multi_signature_candidates_select_by_any_clause — declarations that do not overlap both stay candidates and a use selects by argument; two multi-signature candidates select by any clause, in either clause order. The registration refusal is on its row above (green from S127 wave 3; S127 evidence delta §8.7, §12 condition 51)]
+
+**Boundary and motivation (non-normative).** Refuse early what can collide;
+distinct non-unifying types remain candidates for operator-style overloading.
+The user expects to broaden the accepted combinations when programs need them.
+The approving rulings are recorded in
+[appendix D S127-Q1](appendix-d-open-questions.md#s127-q1-when-should-overlapping-declarations-be-refused-and-what-may-a-module-expose).
+
+**Definition/export restriction.** A module that defines `f` and also exports a different canonical declaration under the name `f` MUST be rejected at compile time, even if its own `f` is private. [S127 — partial: Tested+Neg tests/qualified_self_reference_mc_x3::s126_definition_export_private_conflict_run_refused, tests/qualified_self_reference_mc_x3::s126_definition_export_private_conflict_repl_refused, tests/qualified_self_reference_mc_x3::s126_definition_export_without_definition_run_control, tests/qualified_self_reference_mc_x3::s126_definition_export_without_definition_repl_control, tests/s127_module_rules::s127_definition_export_overlapping_pair_refused — a module that defines a private `f` and exports a different `f` is refused under `--run` and at the REPL, also when the two overlap; without the definition the export is valid (green from S127 wave 3; S127 evidence delta §19.9). No cell: a public definition, a module no other module references, the two forms in separate REPL inputs, `--link` (S126 evidence delta §34)]
 
 **Informative example (non-normative).** Suppose modules `m` and `n` each define `+` as an ordinary function, on `Int` and `Float` respectively:
 
@@ -679,12 +748,12 @@ Subject to the definition/export restriction below, a module-local declaration, 
 
 Both declarations remain candidates. The call's syntactic context retains values, then the argument types select the compatible function: `Int` arguments select `m/+`, and `Float` arguments select `n/+`. If the call stays ambiguous, write `(m/+ a b)` to choose that declaration. The operator spelling has no special status; these are ordinary functions, not trait methods.
 
-The same motivation arises within one module: `(deftype Box [v])` supplies accessor `Box.v`, while a trait `HasV` declares method `HasV.v`. Both expose `v`; syntactic context retains both as values, then ordinary type constraints may select one. If both accept the supplied `Box`, `(v box)` stays ambiguous, so write `(Box.v box)` or `(HasV.v box)`.
+The S121 accessor/trait-method example is now refused at registration: an accessor `Box.v` and a trait method `HasV.v` that overlap under the comparison above cannot both expose bare `v` in one module scope. Qualifying every call does not rescue that registration.
 
 **Terminal identity.** Every import and re-export chain MUST be followed to its terminal `(home_module, canonical_symbol)` before candidates are compared (§8.6.2).
 
 - Paths reaching the same terminal identity denote one candidate and deduplicate silently.
-- Paths reaching distinct terminal identities remain distinct candidates even when they have the same spelling or type.
+- Paths reaching distinct terminal identities denote distinct declarations; their registration is subject to the overlap refusal above. [Tested tests/s127_overlap_registration::overlap_origin_two_imports, tests/s127_overlap_registration::overlap_origin_import_export — distinct terminals whose schemes unify are refused before any use selects (green from S127 wave 3; S127 evidence delta §12, condition 51)]
 - Repetition does not manufacture a second candidate. The declaration
   category still governs whether repeated forms are legal: separate
   same-canonical-name `defn` forms in one file-level or `begin` compilation
@@ -697,9 +766,10 @@ Glob and selective imports are peers. Neither import shape, visibility, prelude 
 
 This permission concerns declarations in language namespaces. **Module-routing names are not candidate sets.** Two import aliases binding the same local module alias, two export mounts binding the same path segment, or a mount colliding with an actual submodule remain compile-time errors because a path walk must select one route before it can reach a declaration (§8.3.4, §8.4.4). An import alias and an export mount sharing a spelling follow §8.4.4's target-equality rule. Lexical bindings remain ordinary shadowing layers under §8.6.3.
 
-### 8.6.5 Use-Site Selection and Ambiguity [Uncovered S121 — partial: accessor and trait-method members tests/spec_05_definitions::impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg; rule 1 for a qualified return-dispatched trait method tests/spec_07_traits::trait_qualified_nullary_return_dispatch_unpinned_is_ambiguous_neg, tests/spec_07_traits::trait_qualified_nullary_return_dispatch_pinned_dispatches; ambiguous dotted parent lists only its surviving type/trait canonicals tests/spec_08_modules::dotted_member_under_ambiguous_trait_parent_is_rejected_neg, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_member_ambiguity_lists_only_parent_candidates; the remaining rules not assessed]
+### 8.6.5 Use-Site Selection and Ambiguity
+<!-- coverage: [S127 — partial: rule 1 for a qualified return-dispatched trait method tests/spec_07_traits::trait_qualified_nullary_return_dispatch_unpinned_is_ambiguous_neg, tests/spec_07_traits::trait_qualified_nullary_return_dispatch_pinned_dispatches; ambiguous dotted parent lists only its surviving type/trait canonicals tests/spec_08_modules::dotted_member_under_ambiguous_trait_parent_is_rejected_neg, crates/cranelisp-typecheck/src/checker/tests.rs::dotted_member_ambiguity_lists_only_parent_candidates; the accessor and trait-method pair is refused at registration and is annotated at §8.6.4 (S127 evidence delta §11); the remaining rules not assessed] -->
 
-An unqualified module-scope use is valid when ordinary resolution leaves exactly one canonical declaration. Resolution applies only information already available from the program; it MUST NOT select by declaration, import, or candidate iteration order.
+After successful registration under §8.6.4, an unqualified module-scope use is valid when ordinary resolution leaves exactly one canonical declaration. Use-site selection or qualification cannot make a refused overlapping registration valid. [Tested tests/s127_overlap_registration::overlap_qualified_uses_do_not_rescue, tests/s127_overlap_registration::overlap_qualified_uses_do_not_rescue_unique_call — a qualified use, and a use only one candidate fits, do not rescue an overlapping pair (green from S127 wave 3; S127 evidence delta §12, condition 51)] Resolution applies only information already available from the program; it MUST NOT select by declaration, import, or candidate iteration order.
 
 1. **Canonical qualification.** A canonical module-qualified name (`home/name`) or canonical dotted member (`Type.member`, `Trait.method`) selects that declaration directly. A name `cur/f` names only a declaration whose home is `cur`, or a name `cur` exports. Importing `f` into `cur` alone does not define `cur/f`. A qualifier that names a re-exporting module where the local spelling still exposes several terminals is not canonical enough to choose among them; the terminal home or member identity is required. [Tested+Neg tests/qualified_self_reference_mc_x3::s126_own_home_qualified_repl_selects_local, tests/qualified_self_reference_mc_x3::s126_own_home_qualified_run_selects_staged_local, tests/qualified_self_reference_mc_x3::s126_own_home_neg_bare_call_stays_ambiguous, tests/qualified_self_reference_mc_x3::s126_own_home_other_module_control, tests/qualified_self_reference_mc_x3::s126_own_home_imported_definition_control — a name qualified with the current module selects that module's declaration though the module also imports the spelling, at the REPL and under `--run`, while the bare spelling stays ambiguous (condition 47); unit crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_call_selects_local_over_import] [Tested+Neg tests/qualified_self_reference_mc_x3::s126_own_home_dotted_run_selects_local_parent, tests/qualified_self_reference_mc_x3::s126_own_home_dotted_repl_selects_local_parent, tests/qualified_self_reference_mc_x3::s126_own_home_dotted_run_no_import_control, tests/qualified_self_reference_mc_x3::s126_own_home_dotted_repl_no_import_control — a self-qualified dotted constructor in value position selects the current module's parent though the module also imports the parent's spelling; unit crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_dotted_member_selects_local_parent, crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_call_refuses_argument_fitting_only_import — the own-home candidate is not abandoned for an import whose argument types fit] [Tested+Neg tests/qualified_self_reference_mc_x3::s126_import_only_neg_qualified_repl_value_is_undefined, tests/qualified_self_reference_mc_x3::s126_import_only_neg_qualified_run_is_undefined, tests/qualified_self_reference_mc_x3::s126_import_only_neg_qualified_sig_is_undefined, tests/qualified_self_reference_mc_x3::s126_import_only_defining_home_control, tests/qualified_self_reference_mc_x3::s126_import_only_bare_name_control, tests/qualified_self_reference_mc_x3::s126_import_only_exported_name_control, tests/qualified_self_reference_mc_x3::s126_import_only_local_definition_control — an import alone defines no name under the importing module: the spelling qualified with that module is refused at the REPL, under `--run` and by `/sig`, while the defining home, the bare spelling, a name exported by another module and a local definition all resolve; unit crates/cranelisp-types/src/resolve/tests.rs::own_module_qualifier_does_not_reach_an_import, crates/cranelisp-types/src/resolve/tests.rs::own_module_qualifier_reaches_an_export, crates/cranelisp-types/src/resolve/tests.rs::own_module_qualifier_prefers_home_over_an_export, crates/cranelisp-typecheck/src/program/body/tests.rs::own_module_qualified_import_only_is_undefined_without_gap] [Tested+Neg tests/qualified_self_reference_mc_x3::s126_own_home_dotted_pattern_run_selects_local_parent — a self-qualified dotted constructor in pattern position selects the current module's parent, and a value of the imported parent is refused against it] Limits (tests/plan/s126-evidence-delta.md §33.3): a module's own export reached through its own qualifier is evidenced at the unit layer only; an import-only dotted member is observed refused in value and pattern position but has no cell; the rule's last sentence, on a re-exporting qualifier with several terminals, is not assessed
 2. **Syntactic context.** A position first retains only declarations that can occur there. Type positions retain types, pattern heads retain constructors, and value positions retain values. The type-before-trait annotation rule is §3.9.3. A candidate that must be resolved before type inference, including a macro in invocation position, cannot be selected by later HM information; if the pre-type context leaves several possible declarations, the source MUST qualify one.
@@ -714,7 +784,7 @@ After ordinary constraints settle:
 
 Candidate filtering is not a runtime overload and creates no union value. It MUST NOT branch, backtrack, or enumerate combinations of candidate choices; §3.10 defines that HM boundary. Constraints MAY propagate and filtering MAY be revisited to a fixed point, but a program whose unique answer could be found only by combinatorial search is rejected as ambiguous.
 
-**Members follow the same rule.** Given `Box.v : (Fn [Box] Int)` and `Cup.v : (Fn [Cup] Bool)`, `(v box)` selects `Box.v`, while an unconstrained first-class `v` may require qualification. Given an accessor `Box.v` and a trait method `HasV.v` that are both compatible with `Box`, `(v box)` remains ambiguous and the source writes `(Box.v box)` or `(HasV.v box)`. Constructors use the same rule in value and pattern positions.
+**Members follow the same rule.** Given `Box.v : (Fn [Box] Int)` and `Cup.v : (Fn [Cup] Bool)`, `(v box)` selects `Box.v`, while an unconstrained first-class `v` may require qualification. An accessor `Box.v` and trait method `HasV.v` that overlap under §8.6.4's inferred-scheme comparison are refused at registration, before this selection step. [Tested+Neg tests/spec_05_definitions::impl_method_named_like_field_accessor_registers_beside_accessor, tests/spec_05_definitions::impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg, tests/spec_05_definitions::impl_method_with_distinct_name_registers_beside_accessor — a field accessor and a trait method whose schemes unify are refused under one spelling, with or without a bare call; a method of a distinct name registers beside the accessor (green from S127 wave 3; S127 evidence delta §11.1, §12 condition 51)] Constructors use the same rule in value and pattern positions.
 
 Diagnostics for ambiguity MUST list the surviving canonical alternatives. Explicit qualification bypasses only the contested unqualified spelling; it does not change either declaration's type, visibility, or identity.
 
@@ -732,15 +802,17 @@ For a qualified name `module_path/local_name` (per §1.4.3, where `module_path` 
 
 The target symbol MUST be public in the resolved module or accessible under the private-name rules of §8.7.3; otherwise it is a compile-time error.
 
-### 8.6.7 Impl Resolution Boundary [S66]
+### 8.6.7 Impl Resolution Boundary
+<!-- coverage: [S66] -->
 
 When resolving a trait method call (per [§7.4](07-traits.md#74-method-resolution-static-dispatch)), the implementation MUST consider only impls reachable through the **transitive import closure of the current module**. Impls in modules that the current module does not transitively import — even modules that happen to be loaded into the same compilation unit — MUST NOT participate in resolution.
 
-This is the operational consequence of the visibility rule in [§5.11.1](05-definitions.md#5111-impl-visibility--transitive-import-closure): two unrelated modules in a project, each defining its own impl for the same `(Trait, Type)` pair, do not collide so long as no third module transitively imports both. The impl search space is bounded by the import graph, not by global module-table iteration.
+This is the operational consequence of the visibility rule in [§5.11.1](05-definitions.md#5111-impl-visibility--transitive-import-closure): the impl search space for a method call is bounded by the import graph, not by global module-table iteration. Coherence is separately governed by [§7.3](07-traits.md#73-trait-implementation). Unrelated modules, each defining its own impl for the same `(Trait, Type)` pair, remain legal only when their implementations never meet in one program. Under §7.3, all implementations loaded into one REPL session meet, even without a common importer.
 
 The lookup mechanism — whether the typechecker pre-computes a per-module impl index at module-load time, or walks `current_module.imports` on demand at each call site — is **implementation-defined**. The spec pins the visibility rule (which impls a call site CAN see), not the algorithm.
 
-## 8.7 Visibility [Tested tests/spec_08_modules::private_defn_not_importable_neg]
+## 8.7 Visibility
+<!-- coverage: [Tested tests/spec_08_modules::private_defn_not_importable_neg] -->
 
 ### 8.7.1 Public by Default
 
@@ -762,14 +834,29 @@ Private variants of definition forms use a `-` suffix on the form name:
 
 These are special forms, not macros.
 
-### 8.7.3 Private Name Semantics [S127 — partial: Tested+Neg tests/spec_05_definitions::private_defn_callable_in_module, tests/spec_08_modules::private_defn_not_importable_neg, tests/spec_08_modules::fq_ref_private_member_rejected_neg, tests/spec_08_modules::fq_ref_public_member_resolves, tests/spec_08_modules::fq_ctor_pattern_private_constructor_rejected_neg — use in the defining module, and refusal of an import and of a qualified reference from outside the subtree; no cell for the subtree bullet or for a glob; nonconforming on a qualified private constructor from the subtree and on an export from the subtree, with no failing cell (S126 evidence delta §35)]
+### 8.7.3 Private Name Semantics
+<!-- coverage: [S127 — partial: annotated per rule below; the subtree, re-export, import-locality and glob rules are tested on their rows (green by S127 wave 3; S127 evidence delta §3, §4, §6, §12 condition 49). The bare name in a submodule without an import has no cell] -->
 
 A private name:
 
-- Is accessible within the defining module.
-- MAY be imported or accessed by qualified reference by a module in the defining module's submodule subtree. It is not brought into a submodule's scope automatically.
-- MUST NOT be exported, even with `[*]` glob exports. Glob exports include only public names.
-- MUST NOT be accessed via qualified reference from outside the defining module's subtree. A qualified reference to a private name from an external module is a compile-time error.
+- Is accessible within the defining module. [Tested tests/spec_05_definitions::private_defn_callable_in_module]
+- MAY be imported or accessed by qualified reference by a module in the defining module's submodule subtree. It is not brought into a submodule's scope automatically. [S127 — partial: Tested tests/spec_08_modules::s126_private_subtree_constructor_controls — from a child, in three modes: a private function by qualified reference, a private constructor by import in value and pattern position, and a private type in an annotation. Tested tests/spec_08_modules::s126_private_subtree_qualified_constructor, tests/spec_08_modules::s127_private_subtree_qualified_trait_method, tests/spec_08_modules::s127_private_subtree_qualified_trait_method_controls — the short member name of a private type or trait written qualified from the subtree (green from S127 wave 1). Tested+Neg tests/spec_08_modules::private_product_accessor_not_reachable_from_outside_neg with its `_link` and `_repl` siblings, tests/spec_08_modules::private_product_accessor_access_controls, tests/spec_08_modules::private_import_is_not_an_exposure_neg, tests/spec_08_modules::public_value_spelled_like_private_type_exposes_no_member_neg — the canonical accessor of a private product type is refused from outside the subtree in three modes and reachable from a child; a private import and a public value of the type's spelling expose no member (green from S127 wave 2; S127 evidence delta §17.1). No cell: the bare name is undefined in a submodule without an import]
+- MAY be re-exported by a module that can access it. The re-export is public in the exporting module: a consumer that can import the name from that module MUST also be able to access it by qualified reference through that module. [Tested+Neg tests/spec_08_modules::s127_private_subtree_export_importable, tests/spec_08_modules::s126_private_subtree_export_controls, tests/spec_08_modules::s127_private_subtree_export_qualified, tests/spec_08_modules::s127_private_subtree_export_qualified_public_control — a child's export of its ancestor's private name is importable from outside and reachable by qualified reference through the exporter; a parent's export of its child's private name is refused. tests/spec_08_modules::reexported_private_type_member_through_exporter evidences a member of the re-exported type through the exporter's qualifier (S127 evidence delta §17.1)]
+- Is not included by `[*]` glob exports, which include only public names. [Tested tests/spec_08_modules::s126_private_subtree_export_controls — a child's glob export does not carry its ancestor's private name]
+- MUST NOT be accessed directly via qualified reference from outside the defining module's subtree. Such a reference is a compile-time error; access through a public re-export follows the preceding re-export rule. [Tested+Neg tests/spec_08_modules::private_defn_not_importable_neg, tests/spec_08_modules::fq_ref_private_member_rejected_neg, tests/spec_08_modules::fq_ref_public_member_resolves, tests/spec_08_modules::fq_ctor_pattern_private_constructor_rejected_neg]
+
+Privacy belongs to the defining module. A child that can access its parent's
+private definition MAY explicitly re-export it under the re-export rule above;
+there is no additional requirement that the definition be public at its home.
+A parent that needs to prevent outside access through that child declares the
+child with `mod-` (§8.2.3). `[*]` imports and exports still carry only public
+names. [Tested+Neg tests/s127_module_rules::private_submodule_closes_child_export, tests/s127_module_rules::private_subtree_bare_name_needs_import, tests/spec_08_modules::s126_private_subtree_export_controls, tests/s127_module_rules::private_submodule_outside_export_not_allowed_neg, tests/s127_module_rules::private_submodule_outside_glob_not_allowed_neg, tests/s127_module_rules::private_submodule_parent_export_control — `mod-` closes a child's export of its ancestor's private name, and a glob import or export carries no private name; an export or glob of a private submodule's names from outside the subtree is refused, and the parent's own export is accepted (green from S127 wave 3; S127 evidence delta §12, condition 49)]
+
+An import is local to the importing module. Its children gain no special
+visibility of that imported binding: they MUST import their own dependencies.
+A child MUST NOT import, export, or access by qualified reference a name through
+its parent merely because the parent imported it. A name the parent defines or
+exports follows the rules for that definition or export instead. [Tested+Neg tests/s127_module_rules::ancestor_import_not_qualified_from_child_neg, tests/s127_module_rules::ancestor_import_controls, tests/s127_module_rules::ancestor_import_not_importable_from_child_neg, tests/s127_module_rules::ancestor_import_not_exportable_from_child_neg — a child cannot reach its parent's import by qualified reference, import or export, and reaches a name the parent defines or exports (green from S127 wave 3; S127 evidence delta §12, condition 49)]
 
 **Example:**
 
@@ -787,7 +874,8 @@ A private name:
 (main.util/internal 42)         ; error: 'internal' is private
 ```
 
-## 8.8 Prelude [Tested tests/spec_08_modules::def1_prelude_provided_defn_called_bare_enters_codegen_batch — a prelude name is available bare; the dependency rule is annotated on its paragraph]
+## 8.8 Prelude
+<!-- coverage: [Tested tests/spec_08_modules::def1_prelude_provided_defn_called_bare_enters_codegen_batch — a prelude name is available bare; the dependency rule is annotated on its paragraph] -->
 
 ### 8.8.1 Implicit Import
 
@@ -797,7 +885,7 @@ When a module's source does not reference `prelude` in any `import` or `export` 
 (import [prelude [*]])    ; implicit -- injected by the compiler
 ```
 
-An implementation MAY store these bindings in an **outer scope** rather than copy them into the module's inner table, but this is only a storage choice. Prelude, explicit-import, re-export, derived-member, and module-local candidates with the same spelling MUST be merged for §8.6.4–§8.6.5 resolution; an outer-scope implementation MUST NOT consult the prelude only after an inner miss and thereby give a local declaration silent precedence. Same-terminal paths deduplicate, while distinct terminals remain candidates. Lexical `let`/`fn`/`match` bindings still shadow the entire module-scope set under §8.6.3. [Tested+Neg tests/spec_08_name_shadowing::deftrait_over_prelude_provided_trait_rejected_neg, crates/cranelisp-typecheck/src/checker/tests.rs::prelude_fallback_unions_local_and_prelude_candidates]
+An implementation MAY store these bindings in an **outer scope** rather than copy them into the module's inner table, but this is only a storage choice. Prelude, explicit-import, re-export, derived-member, and module-local candidates with the same spelling MUST be merged for §8.6.4–§8.6.5 resolution; an outer-scope implementation MUST NOT consult the prelude only after an inner miss and thereby give a local declaration silent precedence. Same-terminal paths deduplicate, while distinct terminals are subject to §8.6.4 registration before remaining candidates. Lexical `let`/`fn`/`match` bindings still shadow the entire module-scope set under §8.6.3. [S127 — partial: Tested tests/spec_08_name_shadowing::deftrait_over_prelude_provided_trait_rejected_neg, crates/cranelisp-typecheck/src/checker/tests.rs::prelude_fallback_unions_local_and_prelude_candidates; a prelude trait and a local trait merge with no silent precedence, and the unit union; the registration refusal of an overlapping prelude and local value is uncovered (S127 evidence delta §11, §12 condition 51)]
 
 An explicit `(import [prelude [...]])` or `(export [prelude [...]])` suppresses the implicit prelude — i.e. the prelude-resolution fallback is NOT activated for that module. The module author may import specific prelude names (those named bindings enter the inner scope as ordinary explicit imports, with no fallback), suppress the prelude entirely with a null import (§8.3.7), or re-export prelude symbols without receiving the implicit fallback. In every case the rule is the same: a module that references `prelude` gets no implicit fallback; a module that does not gets the fallback activated.
 
@@ -824,15 +912,16 @@ A project MAY provide its own `prelude.cl` that shadows a library prelude, since
 
 An empty prelude is valid. The core language -- primitives, special forms, type inference -- works without any prelude content. The prelude provides convenience (traits, operators, types, macros) but is not required for the language to function.
 
-This specification MUST NOT depend on the prelude. Every construct the language defines MUST be self-sustaining: any helper it requires MUST be provided as a built-in or primitive, without depending on a library. A built-in macro MUST emit fully-qualified references to primitives so that it depends on no imports. A high-level construct that can be implemented in a library or by a user SHOULD belong to the library, not the language. [S124 — partial. The suite's own cells run with no standard library, by its isolation rule. Splicing with no prelude and no import is Tested: tests/spec_09_macros::s124_splice_without_prelude_or_import_run. A user trait spelled `Num`, `Eq`, `Ord` or `Display` is overridden by a compiler table: tests/spec_07_traits::s124_trait_spelling_num_direct_uses_impl_or_refuses and five sibling cells fail (ACT-1103). The S124-Q16 classification is confirmed; its consequences for the compiler (the opaque `IO`, `race` as library, the display markers) are carried (ACT-1108, ACT-1109)]
+This specification MUST NOT depend on the prelude. Every construct the language defines MUST be self-sustaining: any helper it requires MUST be provided as a built-in or primitive, without depending on a library. A built-in macro MUST emit fully-qualified references to primitives so that it depends on no imports. A high-level construct that can be implemented in a library or by a user SHOULD belong to the library, not the language. [S124 — partial. The suite's own cells run with no standard library, by its isolation rule. Splicing with no prelude and no import is Tested: tests/spec_09_macros::s124_splice_without_prelude_or_import_run. A user trait spelled `Num`, `Eq`, `Ord` or `Display` dispatches through its own implementation, Tested: tests/spec_07_traits::s124_trait_spelling_num_direct_uses_impl_or_refuses and five sibling cells, with three renamed controls (green from S127 wave 4; defect 1103). The S124-Q16 classification is confirmed; its consequences for the compiler (the opaque `IO`, `race` as library, the display markers) are carried (ACT-1108, ACT-1109)]
 
 ```clojure
 ;; A valid, empty prelude.cl
 ```
 
-Suppressing some or all prelude names reduces the module's candidate sets but is not required in order to define a same-spelled local declaration. With the prelude active, the local and prelude declarations coexist under §8.6.4; each use must resolve to one or use canonical qualification under §8.6.5. With an empty or selectively suppressed prelude, the absent prelude declarations simply contribute no candidates. [Tested tests/spec_08_name_shadowing::suppressed_prelude_allows_local_def_of_prelude_name, tests/spec_08_name_shadowing::no_prelude_allows_local_def_of_would_be_prelude_name]
+Suppressing some or all prelude names removes those candidates. With the prelude active, a same-spelled local declaration is subject to §8.6.4 registration, including refusal when distinct value declarations overlap under that section’s inferred-scheme comparison. Only after successful registration does §8.6.5 use-site selection apply. [S127 — partial: Tested tests/spec_08_name_shadowing::suppressed_prelude_allows_local_def_of_prelude_name, tests/spec_08_name_shadowing::no_prelude_allows_local_def_of_would_be_prelude_name; a suppressed or absent prelude leaves the spelling free; with the prelude active, refusal of an overlapping local declaration is uncovered (S127 evidence delta §11, §12 condition 51)]
 
-## 8.9 Synthetic Modules [Tested tests/spec_08_modules::synthetic_primitives_module_available]
+## 8.9 Synthetic Modules
+<!-- coverage: [Tested tests/spec_08_modules::synthetic_primitives_module_available] -->
 
 Synthetic modules are registered by the runtime without corresponding `.cl` source files. They provide compiler-seeded types, built-in functions, and platform bindings.
 
@@ -864,7 +953,8 @@ The `macros` module contains the `Sexp` and `SList` algebraic data types used by
 
 The `macros` module is NOT implicitly imported. The macro expander and `quote-sexp` primitive emit qualified references (`macros/SexpSym`, `macros/SCons`, etc.), so quasiquote-based macros work without importing the module. Modules that directly reference Sexp constructors (e.g., for pattern matching on macro arguments) MUST import or use qualified references eg. `(import [macros [*]])`.
 
-### 8.9.3 Platform Modules [Tested+Neg src/platform/tests.rs::platform_fn_io_return_accepted, src/platform/tests.rs::platform_fn_non_io_return_is_rejected]
+### 8.9.3 Platform Modules
+<!-- coverage: [Tested+Neg src/platform/tests.rs::platform_fn_io_return_accepted, src/platform/tests.rs::platform_fn_non_io_return_is_rejected] -->
 
 **User ruling, 2026-11-15.** Accepted platform and ordinary-module source names MUST remain accepted when their internal symbol encodings would otherwise collide. The implementation MUST distinguish their internal identities rather than impose a new source-name restriction.
 
@@ -884,9 +974,11 @@ Platform module names follow the pattern `platform.<name>`.
 
 Synthetic modules are always known to the module system. Their names are seeded into the module name registry so that `(import [primitives [*]])` resolves without file discovery.
 
-## 8.10 Module Compilation Order [Tested tests/spec_08_modules::module_cycle_detection_neg]
+## 8.10 Module Compilation Order
+<!-- coverage: [Tested tests/spec_08_modules::module_cycle_detection_neg] -->
 
-### 8.10.1 Dependency Graph [Tested tests/spec_08_modules::s124_declared_child_graph_batch_routes_agree, tests/spec_08_modules::s124_declared_child_graph_repl_orders_agree — a `mod` declaration alone is no edge (S125-Q1); S125 — the importing twin, whose import from the child is an edge, allocated (T-1081)]
+### 8.10.1 Dependency Graph
+<!-- coverage: [Tested tests/spec_08_modules::s124_declared_child_graph_batch_routes_agree, tests/spec_08_modules::s124_declared_child_graph_repl_orders_agree — a `mod` declaration alone is no edge (S125-Q1); S125 — the importing twin, whose import from the child is an edge, allocated (T-1081)] -->
 
 The implementation MUST construct a dependency graph from module dependencies (`import`, `export`, `platform`) and the implicit prelude import (§8.8.1), and compile modules in **topological order** -- dependencies before dependents. [Tested+Neg tests/spec_08_modules::prelude_dependency_without_opt_out_neg_rejected_as_cycle_in_every_mode, tests/spec_08_modules::prelude_dependency_with_null_import_runs_in_every_mode_control, tests/repl_persist::prelude_save_exporting_x_neg_refused_as_cycle_like_restart — the implicit prelude import as a graph edge, and a null import as none; the other declaration kinds are evidenced under §8.3–§8.5 and §8.10.2]
 
@@ -896,7 +988,8 @@ from the declared child does introduce a dependency edge. For example, if
 relationships do not form a dependency cycle. If `P` also imports from `P.c`,
 the dependency chain `P → P.c → z → P` is a cycle and MUST be refused.
 
-### 8.10.2 Circular Dependencies [Tested+Neg tests/spec_08_modules::s124_declared_child_graph_neg_failed_module_evaluates_next_turn, tests/spec_08_modules::s124_declared_child_graph_batch_acyclic_control; S125 — a cycle through an import from a declared child, on every route, allocated (T-1081)]
+### 8.10.2 Circular Dependencies
+<!-- coverage: [Tested+Neg tests/spec_08_modules::s124_declared_child_graph_neg_failed_module_evaluates_next_turn, tests/spec_08_modules::s124_declared_child_graph_batch_acyclic_control; S125 — a cycle through an import from a declared child, on every route, allocated (T-1081)] -->
 
 Circular dependencies MUST be detected and reported as a compile-time error. Two modules that mutually depend on each other (directly or transitively) cannot be compiled.
 
@@ -904,7 +997,8 @@ Circular dependencies MUST be detected and reported as a compile-time error. Two
 
 Each module is a compilation unit. A module is fully processed -- parsed, macro-expanded, AST-built, type-checked, and code-generated -- before any module that depends on it begins compilation. This is required because macro exports and type definitions must be fully available before importers can use them.
 
-### 8.10.4 Definition Execution Order [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, tests/s76_macro_availability::macro_used_before_defmacro_is_unresolved_neg]
+### 8.10.4 Definition Execution Order
+<!-- coverage: [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, tests/s76_macro_availability::macro_used_before_defmacro_is_unresolved_neg] -->
 
 Macro processing traverses a module in source order. A `defmacro` becomes
 available only after its compilation checkpoint succeeds, so an earlier form
@@ -933,11 +1027,13 @@ main.cl                 ; depends on prelude (implicit)
 
 ## 8.11 Search Paths
 
-### 8.11.1 Project Root [Tested tests/spec_08_modules::project_root_shadows_stdlib]
+### 8.11.1 Project Root
+<!-- coverage: [Tested tests/spec_08_modules::project_root_shadows_stdlib] -->
 
 The **project root** is the directory containing the entry file (the `.cl` file passed to the compiler or the REPL's working directory). It anchors all relative path resolution for both modules and platform DLLs.
 
-### 8.11.2 Module Resolution Search Order [Tested+Neg tests/spec_08_modules::project_root_shadows_stdlib, tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module, tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module, tests/spec_08_modules::s124_declared_child_project_module_override_control, tests/search::s124_child_index_not_offering_project_file, tests/search::s124_child_index_offering_library_child, tests/search::s124_child_index_qualified_project_member_not_callable — the search order, and a project file at a library child's path is neither loaded nor offered]
+### 8.11.2 Module Resolution Search Order
+<!-- coverage: [Tested+Neg tests/spec_08_modules::project_root_shadows_stdlib, tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module, tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module, tests/spec_08_modules::s124_declared_child_project_module_override_control, tests/search::s124_child_index_not_offering_project_file, tests/search::s124_child_index_offering_library_child, tests/search::s124_child_index_qualified_project_member_not_callable — the search order, and a project file at a library child's path is neither loaded nor offered] -->
 
 When resolving a module name to a file, the implementation MUST search in this order:
 
@@ -952,7 +1048,8 @@ When `m` resolves to the library file `lib/m.cl`, a project file
 loaded, because it cannot be addressed from a fully-qualified name. Its
 presence alone MUST NOT be an error.
 
-#### 8.11.2.1 Bare-Name Precedence: Current-Module-Relative Submodule Wins [S126 — partial: Tested+Neg tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module, tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module, tests/spec_08_modules::project_root_shadows_stdlib — the precedence rule, unchanged by S125-Q10-R1, in `import`, `export`, alias and qualified position under `--run`: a declared child wins over the root module, also when the root was loaded first, and an undeclared file-backed child does not. The later-declaration refusal and its unchanged-state clause are unimplemented, no cell (ACT-0995; condition in the S125 evidence delta §26.2)]
+#### 8.11.2.1 Bare-Name Precedence: Current-Module-Relative Submodule Wins
+<!-- coverage: [S126 — partial: Tested+Neg tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module, tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module, tests/spec_08_modules::project_root_shadows_stdlib — the precedence rule, unchanged by S125-Q10-R1, in `import`, `export`, alias and qualified position under `--run`: a declared child wins over the root module, also when the root was loaded first, and an undeclared file-backed child does not. The later-declaration refusal and its unchanged-state clause are unimplemented, no cell (ACT-0995; condition in the S125 evidence delta §26.2)] -->
 
 The search order above is **first-match**: the first tier that yields a file resolves the name, and later tiers are not consulted. This is normative in the one shape where two tiers can both match a bare name — the **dual-name shape**:
 
@@ -984,7 +1081,8 @@ Inside `parent`, `(import [child [f]])` resolves `child` to the submodule `paren
 
 The standard library is not a special language feature beyond this search mechanism. Modules named `core`, `prelude`, `std`, or anything else are ordinary Cranelisp source files found through the module search order — there is no distinction at the language level between "standard library" modules and user modules.
 
-### 8.11.3 Platform DLL Resolution Search Order [S122 — partial: src/platform/tests.rs::test_resolve_platform_path_local, src/platform/tests.rs::test_resolve_platform_path_extra_dir, src/platform/tests.rs::test_resolve_platform_path_local_priority and src/platform/tests.rs::test_resolve_platform_path_not_found evidence tier 1, tier 3 with the Cargo filename, tier 1 over tier 3, and not-found; tier 2 (lib directories) and its ordering against tiers 1 and 3 are unevidenced]
+### 8.11.3 Platform DLL Resolution Search Order
+<!-- coverage: [S122 — partial: src/platform/tests.rs::test_resolve_platform_path_local, src/platform/tests.rs::test_resolve_platform_path_extra_dir, src/platform/tests.rs::test_resolve_platform_path_local_priority and src/platform/tests.rs::test_resolve_platform_path_not_found evidence tier 1, tier 3 with the Cargo filename, tier 1 over tier 3, and not-found; tier 2 (lib directories) and its ordering against tiers 1 and 3 are unevidenced] -->
 
 When resolving a platform name to a DLL (§8.9.3), the implementation MUST search in this order:
 
@@ -996,7 +1094,8 @@ The file extension `.{ext}` is platform-dependent (`.dylib` on macOS, `.so` on L
 
 Platform resolution mirrors module resolution: project root is checked first, then lib directories in order. This means a project can ship platform DLLs alongside its source (`{project_root}/platforms/custom-io.dylib`), and a standard library can ship platforms alongside its modules (`{lib_dir}/platforms/stdio.dylib`).
 
-### 8.11.4 Lib Directory Configuration [Tested tests/spec_platforms::cranelisp_toml_lib_dirs_resolves_module]
+### 8.11.4 Lib Directory Configuration
+<!-- coverage: [Tested tests/spec_platforms::cranelisp_toml_lib_dirs_resolves_module] -->
 
 **The resolved lib-directory set is the additive UNION of all sources (FIXME 0410, settled S91).** [Tested+Neg tests/spec_platforms::cranelisp_lib_env_searched_before_toml_lib_dirs, tests/project_config::lib_dir_union_neg_empty_toml_does_not_suppress] No source ever *replaces* or *suppresses* another: each source only ever **contributes** directories to the set. A `Cranelisp.toml` `lib-dirs` value therefore only ever **adds** paths — it cannot suppress `CRANELISP_LIB`, the programmatic additions, or the `{project_root}/stdlib/` default. (This dissolves the prior "a present/empty config file suppresses the stdlib fallback" footgun entirely: there is no replacing tier, so a default or empty-`lib-dirs` scaffold is always safe.)
 
@@ -1049,7 +1148,8 @@ These directories are searched after project root and lib directories (§8.11.3,
 
 There is no language-level requirement for the standard library structure.
 
-## 8.12 Macro Interaction [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_passthrough, tests/spec_09_macros.rs::cross_module_macro_calls_helper_in_other_module]
+## 8.12 Macro Interaction
+<!-- coverage: [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_passthrough, tests/spec_09_macros.rs::cross_module_macro_calls_helper_in_other_module] -->
 
 ### 8.12.1 Pre-Expansion Processing
 
@@ -1063,7 +1163,8 @@ Macros from imported modules are available for expansion in the importing module
 
 Macro authors SHOULD use qualified names for non-prelude references within macro bodies to avoid capture by the importing module's local names.
 
-## 8.13 REPL Integration [Tested crates/cranelisp-typecheck/src/checker/tests.rs::test_default_module_is_user]
+## 8.13 REPL Integration
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/checker/tests.rs::test_default_module_is_user] -->
 
 A conforming REPL implementation SHOULD support the following module-related behaviors.
 
@@ -1092,7 +1193,8 @@ The REPL SHOULD support `(import ...)` as an interactive command. Importing a mo
 
 Typing a module name at the REPL SHOULD display information about that module: its public definitions, types, and traits. This is consistent with the self-documenting design principle.
 
-## 8.14 Summary of Forms [Tested]
+## 8.14 Summary of Forms
+<!-- coverage: [Tested] -->
 
 | Form | Purpose | Visibility |
 |---|---|---|
@@ -1110,7 +1212,8 @@ Typing a module name at the REPL SHOULD display information about that module: i
 | `Type.member` | Dotted member access | N/A |
 | Leading `;;` comment block (file head) | Module preamble — module-level documentation (§8.16) | Metadata (public-readable) |
 
-## 8.15 Complete Example [S10]
+## 8.15 Complete Example
+<!-- coverage: [S10] -->
 
 The following example demonstrates the full module system in a project with multiple files, imports, exports, visibility, and qualified access.
 
@@ -1169,11 +1272,13 @@ project/
     ))
 ```
 
-## 8.16 Module Preamble [S88]
+## 8.16 Module Preamble
+<!-- coverage: [S88] -->
 
 A **module preamble** is module-level documentation: the module analogue of a definition docstring (§5.12). Where a `defn` docstring documents a function, a module preamble documents the module as a whole — its purpose, its public surface's intent, design notes. It is purely additive: a module **without** a preamble is valid, exactly as the optional-prelude principle requires (§8.8.3). It is the module-level realization of the self-documenting principle ([root AGENTS.md, Design Principles](../AGENTS.md#design-principles)).
 
-### 8.16.1 Syntax and Position [S88]
+### 8.16.1 Syntax and Position
+<!-- coverage: [S88] -->
 
 The module preamble is the **contiguous leading line-comment block** at the top of the file — file-header documentation, the natural place a module's purpose is written. It is the module-level analogue of a `defn` docstring (§5.12), but realized through comments rather than a string literal (§8.16.6 explains the deliberate asymmetry). It requires no new keyword and no new reader construct: a `;;` comment block is already valid syntax (§1.2); the preamble role is purely positional.
 
@@ -1207,7 +1312,8 @@ A module with no leading comment block has **no preamble** (the common, valid ca
 (defn helper [:Int x] :Int (+ x 1))   ; util.cl -> module "util" — no preamble, valid
 ```
 
-### 8.16.2 Stored Representation [S88]
+### 8.16.2 Stored Representation
+<!-- coverage: [S88] -->
 
 The stored preamble **text** is the comment block's content with comment markers stripped and lines joined:
 
@@ -1216,19 +1322,22 @@ The stored preamble **text** is the comment block's content with comment markers
 - This joined text is the value stored on the per-module symbol table as `SymbolTable.module_preamble: Option<String>` (FIXME 0428 — the field shape is `Option<String>`, **unchanged**; only the *source* of the text is the leading comment block rather than a string literal).
 - A module with **no** leading comment block stores `None` — a valid, common state, consistent with the optional-prelude principle (§8.8.3). The absence of a preamble is never an error.
 
-### 8.16.3 Semantics [S88]
+### 8.16.3 Semantics
+<!-- coverage: [S88] -->
 
 - The preamble has **no effect on program semantics**. Like a docstring (§5.12) — and like any comment — it is metadata only: not evaluated, producing no value, entering no module's value namespace.
 - The preamble is stored in the module's compilation metadata (§8.16.2), parallel to per-definition docstrings (§5.12), and is available for introspection (§8.16.4).
 - Recognizing the preamble requires the **reader to surface the leading comment block** rather than discard it, and associate it with the module. Comments are ordinarily discarded; the leading comment block is **semantically captured, not discarded**. (The implementation is a frontend-reader concern — `/design (cranelisp-frontend)`'s — not the spec's; the spec pins only that the leading comment block is captured and stored, leaning on the `Sexp::Comment` preservation added in Sprint 24, §1.2.)
 
-### 8.16.4 Reading the Preamble [S88]
+### 8.16.4 Reading the Preamble
+<!-- coverage: [S88] -->
 
 The preamble is the module-level entry on the same introspection surface as docstrings. A conforming REPL's module-documentation command (the `/doc <module>` family) MUST be able to return a module's preamble text, and MUST indicate when a module has no preamble (the documentation-read analogue of a definition with no docstring, §5.12).
 
 > **NOTE — experience is `/repl`-owned.** This subsection pins only the spec-level *read result*: `/doc <module>` returns the module's preamble text (or a no-preamble indication). The command's exact output formatting, framing, aliases, and interaction with `/doc <name>` (the definition-docstring read, `repl/spec/03-slash-commands.md` §3.1) are the REPL experience contract in `repl/spec/`. This section does not constrain that presentation beyond the read-result requirement above.
 
-### 8.16.5 Edit Path and Source-Regeneration Stability [S88]
+### 8.16.5 Edit Path and Source-Regeneration Stability
+<!-- coverage: [S88] -->
 
 A module preamble is **editable in-session** (the basis for the agent's Document-mode preamble maintenance, `design/arch/repl-embedded-agent.md` §3.1/§3.4): a REPL or tool MAY set or replace a module's preamble, which rewrites the leading comment block in the module's backing file.
 
@@ -1240,7 +1349,8 @@ When a module's source is regenerated — the same source-regeneration path that
 
 This byte-stability requirement **coordinates with the live FIXME 0423 fix.** The round-trip leans on `Sexp::Comment` preservation (added Sprint 24, §1.2): the **frontend reader captures the leading comment block** (rather than discarding it, §8.16.3), and the **regen pretty-printer must re-emit it verbatim** — the same source-regen path FIXME 0423 is correcting (CWD-relative write + annotation spacing) for `(mod …)` backing-file regeneration (§8.2.5). The preamble comment block participates in that round-trip on equal footing with the rest of the file: an extraction or regen that touches a module carrying a preamble MUST preserve the preamble comment block verbatim unless the preamble itself is the thing being edited. The preamble round-trip and the 0423 fix therefore share, and must be reconciled on, the one regen pretty-printer path.
 
-### 8.16.6 Why a Comment Block, Not a String Literal [S88]
+### 8.16.6 Why a Comment Block, Not a String Literal
+<!-- coverage: [S88] -->
 
 The preamble is a **comment block**, whereas a `defn` docstring (§5.12) is a leading **string literal**. This asymmetry is deliberate:
 
@@ -1250,7 +1360,8 @@ The preamble is a **comment block**, whereas a `defn` docstring (§5.12) is a le
 
 So the two documentation surfaces use different lexis by design: string-literal docstrings for *named definitions* (anchored by a binding form), and a leading comment block for the *module as a whole* (anchored by file-header position).
 
-### 8.16.7 Summary Row [S88]
+### 8.16.7 Summary Row
+<!-- coverage: [S88] -->
 
 Added to the §8.14 form summary:
 

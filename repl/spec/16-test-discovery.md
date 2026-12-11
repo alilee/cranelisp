@@ -1,6 +1,7 @@
 > [REPL specification index](index.md)
 
-## 16. Test Discovery and Execution [R4]
+## 16. Test Discovery and Execution
+<!-- coverage: [R4] -->
 
 The REPL provides commands for discovering and running test functions, and `--test` discovers and runs them from the command line (§0.2.2). The slash commands and `--test` use one runner that belongs to the compiler (§16.2); they do not rely on the primitives below or on library code.
 
@@ -17,7 +18,8 @@ A **test function** is any zero-argument function whose name begins with `test-`
 
 There is no module naming requirement. Test functions may be defined in any module. A `test-`prefixed function whose scheme is not exactly `(Fn [] (Option String))` is **excluded from discovery**. **User ruling, 2026-11-15:** only the compiler runners (`/run-tests`, `/run-all-tests` and `--test`) warn about it; in-language `discover-tests` excludes it silently. [Tested+Neg tests/test_runner.rs::test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests, tests/test_runner.rs::test_mode_selects_exactly_the_import_chain_fresh_and_cached, tests/spec_12_runtime::discover_tests_excludes_mistyped_test_neg — `None` passes and `(Some reason)` fails with its reason; tests in several modules run; the pinned bare-`None` test runs and a mistyped `(Fn [] (Option Int))` test is excluded, and the shared runner warns by FQ name under `--test` and `/run-tests`; the excluded-signature matrix is unit-pinned at src/session_v4/test_runner/discovery/tests.rs::each_mistyped_test_is_excluded_with_one_warning_naming_it. In-language `discover-tests` excludes without a warning, so the warning clause is unrealized there (design/int/test-runner.md §12; ACT-0986)]
 
-### 16.2 Running Tests [Tested+Neg — except the Tracing bullet and the non-zero-status reason end to end; see the paragraphs]
+### 16.2 Running Tests
+<!-- coverage: [Tested+Neg — except the Tracing bullet and the non-zero-status reason end to end; see the paragraphs] -->
 
 `/run-tests`, `/run-all-tests` and `--test` (§0.2.2) are one test runner. They
 differ only in the modules they select, and in what the host does with the
@@ -56,7 +58,8 @@ distinguish two kinds of module:
   module. This holds even when the lib directory lies inside the project
   directory, such as the default `{project_root}/stdlib/`.
 
-#### 16.2.1 `/run-tests [module]` [R4]
+#### 16.2.1 `/run-tests [module]`
+<!-- coverage: [R4] -->
 
 Run the tests of one module. With no argument, it selects the current module;
 with a module path argument, it selects that module. [Tested tests/test_runner.rs::test_mode_runs_every_test_reports_fq_lines_and_matches_run_tests, tests/cache.rs::cache_restored_parent_enrols_private_test_child — no argument, and a module-path argument naming a module other than the current one]
@@ -76,7 +79,8 @@ user> /run-tests user.math.test
 1 passed in 0.45ms
 ```
 
-#### 16.2.2 `/run-all-tests` [R4]
+#### 16.2.2 `/run-all-tests`
+<!-- coverage: [R4] -->
 
 Run the tests of every loaded project module (§16.2). Library modules are excluded. [Tested+Neg tests/test_runner.rs::run_all_tests_neg_excludes_library_modules_under_the_project_root — a project module loaded only through a library module is included; a library module in a lib directory inside the project, and its child, are excluded]
 
@@ -116,7 +120,7 @@ Returns one `(Pair name callable)` per eligible `test-*` function:
 
 **Module scope.** Discovery searches only the modules its `(Vec String)` argument names. An empty vector means the session's current module, not the module lexically containing the discovery call: a helper defined in one module that calls `(discover-tests [])` discovers the tests of whichever module is current when it runs. Discovery does not extend its scope through imports; a module imported by a searched module is searched only if it is itself named.
 
-**Library convenience (non-normative).** The reference standard library's `testing.runner` module provides optional sugar over the vector form, the `discover-here` macro: `(discover-here)` expands to `(primitives/discover-tests [])`, and `(discover-here "user.math")` or `(discover-here "a" "b")` collects the individual module arguments into the vector. `discover-here` is library code, not a shape of the primitive; a program that does not use it calls `discover-tests` with a vector.
+**Library convenience (non-normative).** The reference standard library's `test-runner` module provides optional sugar over the vector form, the `discover-here` macro: `(discover-here)` expands to `(primitives/discover-tests [])`, and `(discover-here "user.math")` or `(discover-here "a" "b")` collects the individual module arguments into the vector. `discover-here` is library code, not a shape of the primitive; a program that does not use it calls `discover-tests` with a vector. See §16.6 for an isolated-root example.
 
 `Pair`, `Result` and `Option` are compiler-seeded `primitives` ADTs (language §3.2), used independently of any library. The bare names in this section require explicit imports; `discover-tests` and its result types have qualified access without a prelude. `catch-runtime-error` is removed (user ruling, 2026-11-15; language §12.7).
 
@@ -145,7 +149,8 @@ Process launching and continuation after a child ends without a result belong to
 
 Standard library convenience functions (e.g., `format-test-run`, `failures-only`, `test-passed?`) MAY be provided in a `core.testing` module but are not required by this specification.
 
-### 16.6 Availability by Invocation Mode [S122]
+### 16.6 Availability by Invocation Mode
+<!-- coverage: [S122] -->
 
 `discover-tests` is a test-harness capability, available only in the REPL. It
 is not available under `--run`, `--link` or `--test`. Under `--test` the
@@ -163,3 +168,36 @@ name `--test` (§0.2.2) only as the way to have the compiler discover and run
 the program's tests, not as a mode in which `discover-tests` can be called.
 The process exits with a non-zero status. An `import` of the name alone is not
 a reference and is not rejected. [Tested+Neg tests/test_runner.rs::batch_modes_neg_refuse_uncalled_discover_tests_reference_with_one_diagnostic, tests/test_runner.rs::run_neg_refuses_discover_tests_reference_restored_from_cache, tests/test_runner.rs::batch_modes_accept_import_only_of_discover_tests, tests/link.rs::link_module_referencing_discover_tests_extern_fails_with_friendly_message — an uncalled reference, including one in an imported module and one in a cache-restored body, is refused with exit 1 before `main` runs, an executable is written or a report is printed; one diagnostic, identical in the three modes, names `discover-tests`, the referencing function, the REPL and `--test`; an import alone is accepted. The remedy's phrasing is matched by substring against its single source in `src/exe.rs`, not asserted as a phrase. A reference in a macro clause executed during expansion is unevidenced (design/int/test-runner.md §12)]
+
+**Isolated-root example (non-normative).** With the reference standard library
+available, start `cranelisp entry.cl` beside an existing, empty `scratch.cl` in
+the project root. For example, `entry.cl` contains:
+
+```clojure
+(import [primitives [pure Option String None]])
+(defn test-entry [] :(Option String) None)
+(defn main [] (pure 37))
+```
+
+Enter these REPL commands (responses omitted):
+
+```text
+entry> /mod scratch
+scratch> (import [test-runner [run-all report discover-here]])
+scratch> (defn test-scratch [] :(primitives/Option primitives/String) primitives/None)
+scratch> (report (run-all))
+scratch> (discover-here "entry")
+```
+
+`/mod` switches to the existing root module (§3.9). The import and definition
+are saved in `scratch.cl` (§15.4), so they are available again when that module
+is loaded after a restart. `run-all` calls `(discover-tests [])`: with
+`scratch` current, its report contains `scratch/test-scratch`, not
+`entry/test-entry`. The separate named discovery selects `entry`'s tests.
+
+Isolation depends on `entry` never reaching `scratch` or `test-runner`, directly
+or transitively, through imports or qualified references. In this example,
+`entry.cl` remains usable under `--run`, `--link` and `--test`; importing the
+saved scratch module into the entry would reach the runner's compiled
+references to `discover-tests` and trigger the refusal above, even without
+calling discovery.

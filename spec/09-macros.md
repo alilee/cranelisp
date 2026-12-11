@@ -1,4 +1,5 @@
-# 9. Macros [Uncovered S121]
+# 9. Macros
+<!-- coverage: [Uncovered S121] -->
 
 This section defines the compile-time macro system in Cranelisp. Macro clause
 bodies obey ordinary Cranelisp function typing and use the same code generation
@@ -7,7 +8,8 @@ than language-visible functions for its clauses. Compiled clauses transform
 S-expression values before type checking and are invoked during expansion — no
 separate interpreter is required.
 
-## 9.1 Sexp Data Model [Uncovered S121]
+## 9.1 Sexp Data Model
+<!-- coverage: [Uncovered S121] -->
 
 The macro system operates on S-expression values. Two algebraic data types are provided by the compiler in a synthetic `macros` module. These types are immutable and not user-modifiable.
 
@@ -72,9 +74,11 @@ At macro expansion time, the implementation MUST convert between its internal S-
 
 The heap layout of marshalled values follows the standard ADT representation defined in Section 12.1.4. The details of the marshalling functions are implementation-defined.
 
-## 9.2 Macro Definition [S124 — partial: Tested+Neg tests/spec_09_macros::macro_body_calls_helper_function_in_run_mode, tests/annotation_fold_macro_arg_0708.rs::annotation_folds_in_macro_argument_position, tests/annotation_fold_macro_arg_0708.rs::macro_two_arg_call_without_annotation_control_green; §9.2.3 fails for a clause without a fixed parameter]
+## 9.2 Macro Definition
+<!-- coverage: [S124 — partial: Tested+Neg tests/spec_09_macros::macro_body_calls_helper_function_in_run_mode, tests/annotation_fold_macro_arg_0708.rs::annotation_folds_in_macro_argument_position, tests/annotation_fold_macro_arg_0708.rs::macro_two_arg_call_without_annotation_control_green; §9.2.3 fails for a clause without a fixed parameter] -->
 
-### 9.2.1 Syntax [Tested+Neg tests/spec_09_macros::s124_r1_rest_tail, tests/spec_09_macros::s124_r1_spaced_rest, tests/spec_09_macros::s124_r1_two_rest, tests/spec_09_macros::s124_r1_nested_tail, tests/spec_09_macros::s124_r1_nested_two, tests/spec_09_macros::s124_r1_trailing, tests/spec_09_macros::s124_r1_rest_destructure_control, tests/spec_09_macros::s124_r1_destructure_control, tests/spec_09_macros::s124_r1_rest_control, tests/spec_09_macros::s124_r1_nested_control, tests/spec_09_macros::s124_r1_zero_control]
+### 9.2.1 Syntax
+<!-- coverage: [Tested+Neg tests/spec_09_macros::s124_r1_rest_tail, tests/spec_09_macros::s124_r1_spaced_rest, tests/spec_09_macros::s124_r1_two_rest, tests/spec_09_macros::s124_r1_nested_tail, tests/spec_09_macros::s124_r1_nested_two, tests/spec_09_macros::s124_r1_trailing, tests/spec_09_macros::s124_r1_rest_destructure_control, tests/spec_09_macros::s124_r1_destructure_control, tests/spec_09_macros::s124_r1_rest_control, tests/spec_09_macros::s124_r1_nested_control, tests/spec_09_macros::s124_r1_zero_control] -->
 
 ```ebnf
 defmacro_form  = '(' 'defmacro' name docstring? clause+ ')'
@@ -132,7 +136,8 @@ The `& rest` syntax captures all remaining arguments as a single value of type `
   (thread-first-fold x forms))
 ```
 
-### 9.2.3 Return Type Constraint [S124 — partial: the fixed-parameter shape is Tested+Neg tests/spec_09_macros::macro_body_non_sexp_int_rejected_neg, tests/spec_09_macros::macro_body_non_sexp_bool_rejected_neg, tests/spec_09_macros::macro_nullary_quoted_body_control; a clause with no fixed parameter escapes the check (ACT-1057; RED tests/spec_09_macros::macro_nullary_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::macro_rest_only_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::macro_multi_clause_nullary_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::macro_nullary_non_sexp_repl_rejects_without_publication_neg)]
+### 9.2.3 Return Type Constraint
+<!-- coverage: [S124 — partial: the fixed-parameter shape is Tested+Neg tests/spec_09_macros::macro_body_non_sexp_int_rejected_neg, tests/spec_09_macros::macro_body_non_sexp_bool_rejected_neg, tests/spec_09_macros::macro_nullary_quoted_body_control; a clause with no fixed parameter is checked too (ACT-1057; tests/spec_09_macros::macro_nullary_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::macro_rest_only_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::macro_multi_clause_nullary_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::macro_nullary_non_sexp_repl_rejects_without_publication_neg; green in S127 wave 4's full run; the turn is older and not dated by `qa`)] -->
 
 The body of a macro MUST return a value of type `Sexp`. If the body has any other type, the implementation MUST report a compile-time error.
 
@@ -167,7 +172,8 @@ Macro bodies are full Cranelisp expressions. They MAY use:
 
 Macro bodies MUST NOT perform IO operations. Their result type is `Sexp`, not `IO Sexp`.
 
-### 9.2.6 Multi-Clause Macros [Tested+Neg tests/spec_09_macros::defmacro_multi_clause_dispatch, src/expander.rs::no_matching_clause_error_reports_user_span_and_clause_arities]
+### 9.2.6 Multi-Clause Macros
+<!-- coverage: [Tested+Neg tests/spec_09_macros::defmacro_multi_clause_dispatch, src/expander.rs::no_matching_clause_error_reports_user_span_and_clause_arities] -->
 
 A `defmacro` form MAY contain multiple clauses. Each clause is a `([params] body)` pair enclosed in parentheses:
 
@@ -243,7 +249,8 @@ Bracket destructuring composes with multi-clause dispatch. The `derive` macro us
   ...)  ; traits is a bracket pattern, dt is a plain Sexp
 ```
 
-## 9.3 Macro Expansion [Tested tests/spec_09_macros::macro_used_before_defmacro_is_unresolved]
+## 9.3 Macro Expansion
+<!-- coverage: [Tested tests/spec_09_macros::macro_used_before_defmacro_is_unresolved] -->
 
 ### 9.3.1 Pipeline Position
 
@@ -286,7 +293,8 @@ Implementations SHOULD limit the number of expansion iterations to prevent infin
 ;; Fixed point reached (no more macros)
 ```
 
-### 9.3.4 Macro Availability and Definition Order [Tested+Neg tests/spec_09_macros::s125_q4_macro_private_outside_run, tests/spec_09_macros::s125_q4_macro_private_submodule_run, tests/spec_09_macros::s125_q4_macro_public_run, tests/spec_09_macros::s125_q4_function_private_outside_run, tests/spec_09_macros::s125_q4_function_private_submodule_run, tests/spec_09_macros::s125_q4_function_public_run, tests/spec_09_macros::s125_q4_macro_private_outside_repl, tests/spec_09_macros::s125_q4_macro_private_submodule_repl, tests/spec_09_macros::s125_q4_macro_public_repl, tests/spec_09_macros::s125_q4_function_private_outside_repl, tests/spec_09_macros::s125_q4_function_private_submodule_repl, tests/spec_09_macros::s125_q4_function_public_repl — a reference introduced by an expansion is checked against the caller's visibility (S125-Q4): a private macro or function of the defining module is refused outside its subtree and accepted inside it, and a public one is accepted, REPL and `--run`] [Tested tests/spec_09_macros::s124_macro_sibling_outerq_subject_repl, tests/spec_09_macros::s124_macro_sibling_outerq_subject_run, tests/spec_09_macros::s124_macro_sibling_outerq_subject_link, tests/spec_09_macros::s124_macro_sibling_outer_subject_repl, tests/spec_09_macros::s124_macro_sibling_outer_subject_run, tests/spec_09_macros::s124_macro_sibling_outer_subject_link, tests/spec_09_macros::s125_1100_expand_parity_preserves_user_argument — an expansion that calls a macro of its own module, bare or qualified, expands in a using module that imports only the outer macro, in every mode; a user argument stays as written] [Tested+Neg tests/s76_macro_availability::macro_used_before_defmacro_is_unresolved_neg, tests/s76_macro_availability::macro_defined_before_use_expands, tests/spec_09_macros::macro_persists_across_evals]
+### 9.3.4 Macro Availability and Definition Order
+<!-- coverage: [Tested+Neg tests/spec_09_macros::s125_q4_macro_private_outside_run, tests/spec_09_macros::s125_q4_macro_private_submodule_run, tests/spec_09_macros::s125_q4_macro_public_run, tests/spec_09_macros::s125_q4_function_private_outside_run, tests/spec_09_macros::s125_q4_function_private_submodule_run, tests/spec_09_macros::s125_q4_function_public_run, tests/spec_09_macros::s125_q4_macro_private_outside_repl, tests/spec_09_macros::s125_q4_macro_private_submodule_repl, tests/spec_09_macros::s125_q4_macro_public_repl, tests/spec_09_macros::s125_q4_function_private_outside_repl, tests/spec_09_macros::s125_q4_function_private_submodule_repl, tests/spec_09_macros::s125_q4_function_public_repl — a reference introduced by an expansion is checked against the caller's visibility (S125-Q4): a private macro or function of the defining module is refused outside its subtree and accepted inside it, and a public one is accepted, REPL and `--run`] [Tested tests/spec_09_macros::s124_macro_sibling_outerq_subject_repl, tests/spec_09_macros::s124_macro_sibling_outerq_subject_run, tests/spec_09_macros::s124_macro_sibling_outerq_subject_link, tests/spec_09_macros::s124_macro_sibling_outer_subject_repl, tests/spec_09_macros::s124_macro_sibling_outer_subject_run, tests/spec_09_macros::s124_macro_sibling_outer_subject_link, tests/spec_09_macros::s125_1100_expand_parity_preserves_user_argument — an expansion that calls a macro of its own module, bare or qualified, expands in a using module that imports only the outer macro, in every mode; a user argument stays as written] [Tested+Neg tests/s76_macro_availability::macro_used_before_defmacro_is_unresolved_neg, tests/s76_macro_availability::macro_defined_before_use_expands, tests/spec_09_macros::macro_persists_across_evals] -->
 
 **A macro MUST be defined before it is used, in source order.** Within a module (and within a REPL `(begin …)` cluster), a `defmacro` is available only to forms that *follow* its successful compilation checkpoint (§9.12.1). A use of a name that appears textually before its `defmacro`, or after a failed `defmacro` attempt for which no prior definition exists, is **not** a macro call: it is an ordinary reference that passes through to the AST builder, and fails name resolution there if the name is otherwise undefined. (This is the *defmacro-before-use* rule; it is the same rule whether the code runs in the REPL or in a batch file — see [Section 5.13.2](05-definitions.md#5132-repl-input-boundary-and-begin-clusters).) Once a checkpoint succeeds, a failure in a later form does not withdraw that macro.
 
@@ -305,15 +313,17 @@ Forbidding same-module non-macro expansion-time references is what makes REPL se
 
 The expanded S-expressions SHOULD carry the source location (span) of the original macro call site. This means that error messages resulting from expanded code point to where the macro was invoked, not where the macro was defined.
 
-### 9.3.6 Qualified Macro References [Tested tests/s76_macro_availability::fq_macro_reference_expands_without_import, tests/process_form_dispatch::process_form_dispatch_macro_after_import_succeeds_in_one_eval]
+### 9.3.6 Qualified Macro References
+<!-- coverage: [Tested tests/s76_macro_availability::fq_macro_reference_expands_without_import, tests/process_form_dispatch::process_form_dispatch_macro_after_import_succeeds_in_one_eval] -->
 
 Macros MAY be invoked through qualified names (`module/macro-name`) without an explicit `import`. A qualified macro reference is resolved during macro expansion (the compile-time pass): the compiler lazy-loads, typechecks, and compiles the referenced module just-in-time (per §8.5.4), then expands the macro. There is no syntactic distinction between a qualified macro call and a qualified function call; the distinction is made when the compiler resolves the entry.
 
 Qualified macro references are **not** constrained by source order within the referring module — they target a dependency module, which is always typechecked before the referring module (the dependency graph is acyclic, §9.3.4). This asymmetry is intentional: in-module macro availability follows the defmacro-before-use rule (§9.3.4), while cross-module macro references are available as soon as their defining module can be loaded and typechecked.
 
-**Same-spelled macro candidates. [Uncovered S121]** Imports, re-exports, and module-local declarations MAY expose several canonical declarations under one bare spelling (§8.6.4). Macro expansion occurs before HM inference, so later value-type information MUST NOT select among candidates at a macro call head. If compile-time syntactic resolution does not leave exactly one macro declaration — including when a same-spelled function remains a possible ordinary call — the bare call is ambiguous and MUST use the macro's canonical `module/macro-name`. The macro declaration introduced by `defmacro` is not a value outside invocation position and is eliminated by syntactic context under §8.6.5. Compiler-generated clause bindings are not language-namespace candidates at all (§9.2.6).
+**Same-spelled macro candidates. [Uncovered S121 — kept at S127: the edit adds only the deferral to §8.6.4, which compares value declarations; no cell selects among same-spelled macro candidates]** Imports, re-exports, and module-local declarations MAY expose several canonical declarations under one bare spelling subject to §8.6.4 registration. Macro expansion occurs before HM inference, so later value-type information MUST NOT select among candidates at a macro call head. If compile-time syntactic resolution does not leave exactly one macro declaration — including when a same-spelled function remains a possible ordinary call — the bare call is ambiguous and MUST use the macro's canonical `module/macro-name`. The macro declaration introduced by `defmacro` is not a value outside invocation position and is eliminated by syntactic context under §8.6.5. Compiler-generated clause bindings are not language-namespace candidates at all (§9.2.6).
 
-## 9.4 Quasiquote [Tested+Neg tests/spec_09_macros::quasiquote_with_unquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::quote_and_quasiquote_preserve_annotated_node_shape, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_half_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_subject_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::unquote_is_processed_in_both_annotated_halves]
+## 9.4 Quasiquote
+<!-- coverage: [Tested+Neg tests/spec_09_macros::quasiquote_with_unquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::quote_and_quasiquote_preserve_annotated_node_shape, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_half_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_subject_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::unquote_is_processed_in_both_annotated_halves] -->
 
 Quasiquote is reader syntax for template-based S-expression construction. It avoids the verbosity of manually calling `Sexp` constructors.
 
@@ -406,7 +416,8 @@ meaningful only within an enclosing quasiquote template (unquote-splicing only
 inside a list or bracket form). Lifting the macro-body restriction concerns
 **where a quasiquote may appear**, not those template-internal rules.
 
-## 9.5 Bare-Symbol Expansion [Tested tests/spec_11_stdlib::prelude_loads_without_errors]
+## 9.5 Bare-Symbol Expansion
+<!-- coverage: [Tested tests/spec_11_stdlib::prelude_loads_without_errors] -->
 
 Zero-argument macros expand when referenced as bare symbols, without parentheses. This enables named constants and value aliases.
 
@@ -425,7 +436,8 @@ An implementation MUST check for zero-argument macros during expansion whenever 
 
 This mechanism can be used to implement named constants. For example, the reference implementation provides `const` and `def` macros (Section 9.10.1, 9.10.2) built on bare-symbol expansion.
 
-## 9.6 Multi-Form Expansion (`begin`) [Tested+Neg tests/spec_09_macros::macro_emitted_definition_batch_lists_all_definitions_in_order, tests/spec_09_macros::macro_expanded_begin_deftype_then_impl_registers_in_source_order, tests/spec_09_macros::macro_expanded_begin_impl_neg_before_deftype_is_rejected — S124 re-judgment: retains / partial total (evidence delta §14.14, row 35)]
+## 9.6 Multi-Form Expansion (`begin`)
+<!-- coverage: [Tested tests/spec_09_macros::macro_expanded_begin_impl_before_deftype_dispatches, tests/spec_09_macros::macro_emitted_definition_batch_lists_all_definitions_in_order, tests/spec_09_macros::macro_expanded_begin_deftype_then_impl_registers_in_source_order — an impl placed before its type in one expansion registers and dispatches, as does the source order (green from S127 wave 4; S127 evidence delta §9, ACT-0985 item 2)] -->
 
 A macro MAY return a form whose head symbol is `begin`. The `begin` form causes the expander to splice multiple top-level forms into the surrounding context:
 
@@ -462,7 +474,8 @@ source-ordered compilation-checkpoint semantics as an authored `defmacro`;
 generation by macro expansion does not join it to a later non-macro publication
 cluster (§9.12.1).
 
-### 9.6.1 Redefinition of Macro-Generated Definitions [S125 — partial: a later written form or another call is refused, Tested+Neg tests/generated_definition_persistence::s125_q51_function_turn_redefinition_neg, tests/generated_definition_persistence::s125_q51_type_turn_redefinition_neg, tests/generated_definition_persistence::s125_q51_impl_turn_redefinition_neg, tests/generated_definition_persistence::s125_q52_arguments_neg, tests/generated_definition_persistence::s125_q52_other_macro_neg, tests/generated_definition_persistence::s125_q51_written_redefinition_control, tests/generated_definition_persistence::s125_q51_function_file_redefinition_neg, tests/generated_definition_persistence::s125_q51_type_file_redefinition_neg, tests/generated_definition_persistence::s125_q51_impl_file_redefinition_neg, tests/repl_persist::s125_w7_r2_generated_macro_turn_redefinition_refused, tests/repl_persist::s125_w7_r2_generated_macro_file_redefinition_refused — functions, types, impls and macros, generated at the REPL or by a file's call, the macro case through its checkpoint; identical re-entry replaces, Tested tests/generated_definition_persistence::s125_q52_same_replaces, tests/generated_definition_persistence::s125_q52_qualified_replaces; a shrinking re-entry is refused naming the dropped definition, with live definitions and backing file unchanged, Tested+Neg tests/generated_definition_persistence::s125_q9_shrinking_reentry_refused_without_changing_live_definitions_or_file, tests/generated_definition_persistence::s125_q9_superset_reentry_control, tests/generated_definition_persistence::s125_q9_unchanged_reentry_control; a reload whose file drops the call accepts a written definition, Tested+Neg tests/generated_definition_persistence::s125_q53_reload_retires_generated_origin, tests/generated_definition_persistence::s125_q53_one_file_duplicate_neg_run, tests/generated_definition_persistence::s125_q53_one_file_duplicate_neg_link, tests/generated_definition_persistence::s125_q53_one_file_duplicate_neg_reload — a file holding both the call and a written duplicate is refused in every mode. Named residual: a definition generated by a continuation resumed inside an expansion (S125 evidence delta §19.3)]
+### 9.6.1 Redefinition of Macro-Generated Definitions
+<!-- coverage: [S125 — partial: a later written form or another call is refused, Tested+Neg tests/generated_definition_persistence::s125_q51_function_turn_redefinition_neg, tests/generated_definition_persistence::s125_q51_type_turn_redefinition_neg, tests/generated_definition_persistence::s125_q51_impl_turn_redefinition_neg, tests/generated_definition_persistence::s125_q52_arguments_neg, tests/generated_definition_persistence::s125_q52_other_macro_neg, tests/generated_definition_persistence::s125_q51_written_redefinition_control, tests/generated_definition_persistence::s125_q51_function_file_redefinition_neg, tests/generated_definition_persistence::s125_q51_type_file_redefinition_neg, tests/generated_definition_persistence::s125_q51_impl_file_redefinition_neg, tests/repl_persist::s125_w7_r2_generated_macro_turn_redefinition_refused, tests/repl_persist::s125_w7_r2_generated_macro_file_redefinition_refused — functions, types, impls and macros, generated at the REPL or by a file's call, the macro case through its checkpoint; identical re-entry replaces, Tested tests/generated_definition_persistence::s125_q52_same_replaces, tests/generated_definition_persistence::s125_q52_qualified_replaces; a shrinking re-entry is refused naming the dropped definition, with live definitions and backing file unchanged, Tested+Neg tests/generated_definition_persistence::s125_q9_shrinking_reentry_refused_without_changing_live_definitions_or_file, tests/generated_definition_persistence::s125_q9_superset_reentry_control, tests/generated_definition_persistence::s125_q9_unchanged_reentry_control; a reload whose file drops the call accepts a written definition, Tested+Neg tests/generated_definition_persistence::s125_q53_reload_retires_generated_origin, tests/generated_definition_persistence::s125_q53_one_file_duplicate_neg_run, tests/generated_definition_persistence::s125_q53_one_file_duplicate_neg_link, tests/generated_definition_persistence::s125_q53_one_file_duplicate_neg_reload — a file holding both the call and a written duplicate is refused in every mode. A refused shrinking re-entry names the definitions it would drop and the macros kept in effect: Tested+Neg tests/s127_module_rules::shrinking_reentry_diagnostic_names_the_macros_kept, tests/s127_module_rules::shrinking_reentry_without_a_checkpointed_macro_names_none_kept_control (green from S127 wave 6; S127 evidence delta §19.39, §19.47). Named residual: a definition generated by a continuation resumed inside an expansion (S125 evidence delta §19.3)] -->
 
 A definition generated by a live macro call MUST NOT be redefined by a later
 form, including a different call to the same macro or a call to another macro.
@@ -474,8 +487,12 @@ Identically re-entering a macro call at the REPL (same macro, same arguments)
 MAY replace the definitions previously generated by that call. If, after the
 macro is redefined, the identical call's new expansion would omit any name
 previously defined by that call, the re-entry MUST be refused with a diagnostic
-naming the definitions it would drop; the live definitions and backing file
-MUST remain unchanged. This refusal rule does not apply when the new expansion
+naming both the definitions it would drop and the macros kept in effect. The
+live definitions MUST remain unchanged except for macros already in effect
+through successful checkpoints under [§9.12.1](#9121-defmacro-compilation-checkpoints);
+those macros MUST remain in effect. The re-entry's other definitions MUST NOT
+publish, and the backing file MUST remain unchanged. This refusal rule
+does not apply when the new expansion
 retains every previously defined name, with or without additional names. A call to the same macro with
 different arguments is refused if it would redefine a live generated
 definition. To change a generated definition otherwise, the user edits the
@@ -485,7 +502,8 @@ A reloaded file replaces the module. If it no longer contains the macro call,
 a hand-written definition of a previously generated name MUST be accepted
 under this rule: it is not a redefinition of a live generated definition.
 
-## 9.7 SList Helper Functions [Uncovered S121]
+## 9.7 SList Helper Functions
+<!-- coverage: [Uncovered S121] -->
 
 Macro authors typically need helper functions for `SList`. A standard library may provide functions such as the following; these optional library helpers are distinct from the public primitive `macros/sconcat` (§9.7.3), also used by unquote-splicing (§9.7.0).
 
@@ -574,7 +592,8 @@ the declaration labels (§5.2.6, §6.2).
    SNil 0])                         ; -> 1
 ```
 
-## 9.8 Hygiene [Tested tests/spec_09_macros::auto_gensym_introduced_binding_does_not_capture_outer]
+## 9.8 Hygiene
+<!-- coverage: [Tested tests/spec_09_macros::auto_gensym_introduced_binding_does_not_capture_outer] -->
 
 Cranelisp macros are **unhygienic** by default. Names introduced by macro expansion are subject to capture by the expansion context, and names from the expansion context are visible inside macro-generated code.
 
@@ -608,9 +627,11 @@ For cases where auto-gensym is not sufficient, macro authors MAY also use:
       (SCons (case-fold "__case__" clauses) SNil)))))
 ```
 
-## 9.9 Macro Errors [S124 — partial: Tested tests/spec_09_macros::defmacro_malformed_no_params; §9.9.1 fails]
+## 9.9 Macro Errors
+<!-- coverage: [S124 — partial: Tested tests/spec_09_macros::defmacro_malformed_no_params; §9.9.1 fails] -->
 
-### 9.9.1 Return Type Mismatch [Tested+Neg tests/spec_09_macros::macro_return_mismatch_located_at_definition_neg, tests/spec_09_macros::macro_rest_only_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::s124_q3_clauses, tests/spec_09_macros::s124_q3_shorthand]
+### 9.9.1 Return Type Mismatch
+<!-- coverage: [Tested+Neg tests/spec_09_macros::macro_return_mismatch_located_at_definition_neg, tests/spec_09_macros::macro_rest_only_non_sexp_rejected_at_definition_neg, tests/spec_09_macros::s124_q3_clauses, tests/spec_09_macros::s124_q3_shorthand] -->
 
 If a macro body's inferred type is not `Sexp`, the implementation MUST report a compile-time error at the offending clause body within the `defmacro` form.
 
@@ -635,7 +656,8 @@ reported at the `defmacro` form.
 ;; Error: SCons expects an (SList a) tail, got Int
 ```
 
-### 9.9.4 Runtime Error During Expansion [Tested+Neg tests/robust_primitive_results::s126_macro_division_none_run, tests/robust_primitive_results::s126_macro_division_none_link, tests/robust_primitive_results::s126_macro_division_none_repl — a clause dividing by zero expands through its `None` arm in every mode, and no compile error names a runtime error. The defect and trap sentence is a permission with no cell]
+### 9.9.4 Runtime Error During Expansion
+<!-- coverage: [Tested+Neg tests/robust_primitive_results::s126_macro_division_none_run, tests/robust_primitive_results::s126_macro_division_none_link, tests/robust_primitive_results::s126_macro_division_none_repl — a clause dividing by zero expands through its `None` arm in every mode, and no compile error names a runtime error. The defect and trap sentence is a permission with no cell] -->
 
 Expansion executes robust primitives under [§12.7](12-runtime.md#127-error-model). Operation failure is a typed value, not a runtime error converted into a compile-time error at the call site. A compiler or runtime defect, including an otherwise unspecified hardware trap in a compiled macro clause, MAY end the compiler process on its signal without a language reporting or recovery guarantee (§12.7.8).
 
@@ -643,7 +665,8 @@ Expansion executes robust primitives under [§12.7](12-runtime.md#127-error-mode
 
 Calling a macro with the wrong number of arguments is a compile-time error. For non-variadic macros, the number of arguments MUST exactly match the number of parameters. For variadic macros, the number of arguments MUST be at least the number of fixed parameters.
 
-## 9.10 Example Prelude Macros [S124 — library-only; was Tested tests/spec_11_stdlib::macro_when_true, tests/spec_11_stdlib::macro_cond_first_match, tests/spec_11_stdlib::macro_thread_first_single, tests/spec_11_stdlib::macro_vec_elements (evidence delta §14.14, row 36)]
+## 9.10 Example Prelude Macros
+<!-- coverage: [S124 — library-only; was Tested tests/spec_11_stdlib::macro_when_true, tests/spec_11_stdlib::macro_cond_first_match, tests/spec_11_stdlib::macro_thread_first_single, tests/spec_11_stdlib::macro_vec_elements (evidence delta §14.14, row 36)] -->
 
 This subsection is non-normative. These optional library macros illustrate the
 macro system; their names, helper names, validation rules and expansions are not
@@ -958,7 +981,8 @@ With zero arguments, returns the empty string `""`.
        (str-fold (SexpList (SCons (SexpSym "show") (SCons x SNil))) rest)]))
 ```
 
-### 9.10.12 `when` / `unless` [S124 — library-only / partial; was S121 (evidence delta §14.14, row 37)]
+### 9.10.12 `when` / `unless`
+<!-- coverage: [S124 — library-only / partial; was S121 (evidence delta §14.14, row 37)] -->
 
 ```clojure
 (when test body)
@@ -982,7 +1006,8 @@ One-armed conditionals. `when` evaluates `body` if `test` is true; `unless` eval
   `(if ~test None (Some ~body)))
 ```
 
-## 9.11 Primitives for Macro Authors [Tested tests/spec_09_macros::quasiquote_with_unquote]
+## 9.11 Primitives for Macro Authors
+<!-- coverage: [Tested tests/spec_09_macros::quasiquote_with_unquote] -->
 
 ### 9.11.1 `quote-sexp`
 
@@ -1010,7 +1035,8 @@ Concatenates two strings. Available as a primitive and commonly used in macro he
 (str-concat "foo" "-def")   ; -> "foo-def"
 ```
 
-## 9.12 Bootstrapping Order [Tested tests/spec_09_macros::macro_persists_across_evals, tests/s76_macro_availability::macro_generates_defmacro_available_to_later_use, tests/s76_macro_availability::generated_macro_checkpoint_is_not_replayed_after_later_dependency_gap_neg — pass 1's checkpoint order; the paragraph on executing clauses: §9.9.4's cells]
+## 9.12 Bootstrapping Order
+<!-- coverage: [Tested tests/spec_09_macros::macro_persists_across_evals, tests/s76_macro_availability::macro_generates_defmacro_available_to_later_use, tests/s76_macro_availability::generated_macro_checkpoint_is_not_replayed_after_later_dependency_gap_neg — pass 1's checkpoint order; the paragraph on executing clauses: §9.9.4's cells] -->
 
 Execution of macro clauses follows [§9.9.4](#994-runtime-error-during-expansion) and the error model of §12.7, including in the REPL and during embedded-agent validation.
 
@@ -1045,7 +1071,8 @@ This ordering ensures that:
 
 A `defmacro` MAY appear at any point in a source file, interleaved with other definitions. It is available to the forms that **follow** it in the same file (§9.3.4) and to any module that imports it.
 
-### 9.12.1 `defmacro` Compilation Checkpoints [Uncovered S121]
+### 9.12.1 `defmacro` Compilation Checkpoints
+<!-- coverage: [Uncovered S121] -->
 
 A `defmacro` is a source-ordered compilation checkpoint. The checkpoint succeeds
 only after its macro declaration, every clause, and all required expansion-time
@@ -1059,7 +1086,10 @@ If the checkpoint fails, none of that attempt's macro declaration, compiled
 clauses, or defining-module generated realizations are committed. Dependency
 results published before the failure remain available. If the checkpoint
 succeeds, it commits as a unit and becomes available to following forms;
-failure of a later form MUST NOT undo it.
+failure of a later form MUST NOT undo it. This includes a checkpoint reached
+inside an identically re-entered macro call whose expansion is later refused
+for dropping a previously defined name: [§9.6.1](#961-redefinition-of-macro-generated-definitions)
+governs that refusal and its diagnostic.
 
 When a successful checkpoint is a redefinition, it affects future expansions
 only. Definitions already expanded and compiled retain that expansion until
@@ -1086,7 +1116,8 @@ publish together only after registration, body checking, and finalization all
 succeed (§5.13); they do not roll back an earlier successful `defmacro`
 checkpoint.
 
-## 9.13 REPL Integration [Tested+Neg tests/spec_09_macros::defmacro_display_clause_signature, tests/spec_09_macros::macro_persists_across_evals, tests/spec_09_macros::repl_error_recovery_no_partial_macro, tests/repl_introspection::expand_user_defmacro]
+## 9.13 REPL Integration
+<!-- coverage: [Tested+Neg tests/spec_09_macros::defmacro_display_clause_signature, tests/spec_09_macros::macro_persists_across_evals, tests/spec_09_macros::repl_error_recovery_no_partial_macro, tests/repl_introspection::expand_user_defmacro] -->
 
 In a REPL session:
 
@@ -1103,7 +1134,8 @@ user> (double 21)
 :primitives/Int 42
 ```
 
-## 9.14 Limitations [Tested tests/spec_09_macros::repl_error_recovery_no_partial_macro]
+## 9.14 Limitations
+<!-- coverage: [Tested tests/spec_09_macros::repl_error_recovery_no_partial_macro] -->
 
 The following features are NOT supported by the macro system:
 

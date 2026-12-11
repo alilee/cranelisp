@@ -1,6 +1,7 @@
 > [REPL specification index](index.md)
 
-## 12. Demo Trampoline [R4 S23]
+## 12. Demo Trampoline
+<!-- coverage: [R4 S23] -->
 
 The demo player (§10.6) SHOULD support `/quit` within a demo script by restarting the REPL process and continuing with the remaining script lines. The new process restores persisted definitions under [§15](15-session-persistence.md); restarting does not clear them. This allows demo scripts to demonstrate session restart naturally:
 

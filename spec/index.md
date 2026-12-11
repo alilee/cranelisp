@@ -20,7 +20,8 @@ Per AGENTS.md §"Applying Annotations", MUST/MUST NOT requirements should have b
 
 This document specifies the Cranelisp programming language. It describes the syntax, type system, and evaluation semantics in implementation-agnostic terms. Section 11 and Appendix A are non-normative reference documentation describing the reference implementation's standard library. Appendix C defines normative non-functional requirements that constrain implementation strategies. A conforming implementation may use any compilation strategy (JIT, AOT, interpretation) provided it satisfies the behavioral and non-functional requirements described herein.
 
-## Design Philosophy [Tested]
+## Design Philosophy
+<!-- coverage: [Tested] -->
 
 Cranelisp is a statically typed, pure functional Lisp. Its design priorities are:
 
@@ -30,9 +31,11 @@ Cranelisp is a statically typed, pure functional Lisp. Its design priorities are
 - **Self-documenting**: Every construct in the language produces useful feedback when queried — its type, value, or description.
 - **Clojure-inspired naming**: Where a standard library is provided, naming follows Clojure conventions where possible.
 
-## Notation Conventions [S124 — editorial / no runtime cell; was Tested (evidence delta §14.14, row 108)]
+## Notation Conventions
+<!-- coverage: [S124 — editorial / no runtime cell; was Tested (evidence delta §14.14, row 108)] -->
 
-### EBNF Grammar [Tested]
+### EBNF Grammar
+<!-- coverage: [Tested] -->
 
 Grammar rules use Extended Backus-Naur Form:
 
@@ -49,7 +52,8 @@ Grammar rules use Extended Backus-Naur Form:
 | `[^ c]` | Any character except `c` |
 | `( ... )` | Grouping |
 
-### Requirement Levels [Tested]
+### Requirement Levels
+<!-- coverage: [Tested] -->
 
 This specification uses terminology from RFC 2119:
 
@@ -86,7 +90,8 @@ functions and platform operations are schematic context, not additional
 primitive requirements. Appendix B labels its reference-library environment
 separately.
 
-### Annotations [Tested]
+### Annotations
+<!-- coverage: [Tested] -->
 
 - **Note**: Informational context that is not normative.
 - **Implementation-defined**: Behavior where implementations may choose freely, provided the choice is documented.
@@ -114,7 +119,8 @@ separately.
 
 [D: Open requirement questions](appendix-d-open-questions.md) — register of unresolved normative decisions; proposals are non-normative.
 
-## Compilation Pipeline [Tested]
+## Compilation Pipeline
+<!-- coverage: [Tested] -->
 
 A conforming implementation MUST process source code through the following logical phases (though phases may be combined or reordered as an optimization):
 

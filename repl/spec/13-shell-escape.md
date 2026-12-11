@@ -1,10 +1,12 @@
 > [REPL specification index](index.md)
 
-## 13. Shell Escape [R4 S52]
+## 13. Shell Escape
+<!-- coverage: [R4 S52] -->
 
 The REPL supports a `/sh` slash command for running operating system commands without leaving the REPL session. This is useful for checking file contents, running external tools, or verifying output during iterative development.
 
-### 13.1 Syntax [R4 S52]
+### 13.1 Syntax
+<!-- coverage: [R4 S52] -->
 
 The shell escape command is `/sh <command>`:
 
@@ -14,13 +16,15 @@ user> /sh ls -la
 
 `/sh` follows the same slash-command convention as all other REPL commands (§3). Everything after `/sh` and optional whitespace is the shell command string.
 
-### 13.2 Execution [Tested tests/repl_shell::shell_escape_basic_echo_command_runs]
+### 13.2 Execution
+<!-- coverage: [Tested tests/repl_shell::shell_escape_basic_echo_command_runs] -->
 
 The command string (everything after `/sh` and optional whitespace) MUST be passed to the system shell for execution. On Unix-like systems, this means invoking `/bin/sh -c "<command>"`. The REPL MUST NOT attempt to parse or interpret the command itself.
 
 The command runs synchronously — the REPL blocks until the command completes. The REPL prompt is not displayed until the command finishes.
 
-### 13.3 Output Handling [Tested tests/repl_shell::shell_escape_quoted_args_pass_through_to_stdout]
+### 13.3 Output Handling
+<!-- coverage: [Tested tests/repl_shell::shell_escape_quoted_args_pass_through_to_stdout] -->
 
 The command's stdout and stderr MUST be passed through directly to the terminal. The REPL does NOT capture, buffer, or reformat the output. The user sees exactly what the command produces, interleaved as the OS delivers it.
 
@@ -30,7 +34,8 @@ hello from shell
 0+0ms; user>
 ```
 
-### 13.4 Exit Code Display [Tested+Neg tests/repl_shell::shell_escape_nonzero_exit_code_is_displayed]
+### 13.4 Exit Code Display
+<!-- coverage: [Tested+Neg tests/repl_shell::shell_escape_nonzero_exit_code_is_displayed] -->
 
 If the command exits with a non-zero status, the REPL MUST display the exit code after the command output:
 
@@ -50,7 +55,8 @@ killed by signal: 9
 0+0ms; user>
 ```
 
-### 13.5 No REPL State Interaction [Tested+Neg tests/repl_shell::shell_escape_does_not_disturb_repl_state]
+### 13.5 No REPL State Interaction
+<!-- coverage: [Tested+Neg tests/repl_shell::shell_escape_does_not_disturb_repl_state] -->
 
 Shell escape passes the command to a child process. The shell command MUST NOT directly change the parent REPL’s in-memory state:
 - No variables, definitions, or imports are modified.
@@ -63,7 +69,8 @@ A shell command may change a watched source file. Such a change follows
 and report the result before the next prompt. That reload can change session
 state or lock the session; it is governed by §14.
 
-### 13.6 Edge Cases [Tested+Neg tests/repl_shell::shell_escape_neg_empty_command_does_not_error_or_crash]
+### 13.6 Edge Cases
+<!-- coverage: [Tested+Neg tests/repl_shell::shell_escape_neg_empty_command_does_not_error_or_crash] -->
 
 **No arguments:** `/sh` with no command (or only whitespace) MUST print a usage hint: `Usage: /sh <command>`. [R4 S52]
 
@@ -86,7 +93,8 @@ exit status: 127
 
 **Timing:** The prompt after a shell escape MUST show `0+0ms` — shell commands are not Cranelisp evaluations and do not contribute to compile/eval timing.
 
-### 13.7 `/help` Integration [Tested tests/repl_shell::shell_escape_listed_in_help_output]
+### 13.7 `/help` Integration
+<!-- coverage: [Tested tests/repl_shell::shell_escape_listed_in_help_output] -->
 
 `/sh` MUST appear in `/help` output as:
 

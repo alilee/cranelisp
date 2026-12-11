@@ -1,6 +1,7 @@
 > [REPL specification index](index.md)
 
-## 17. Embedded Agent Experience [S88]
+## 17. Embedded Agent Experience
+<!-- coverage: [S88] -->
 
 This section is **additive and behaviorally feature-gated.** It specifies the user-visible experience of the optional embedded LLM agent — a development partner that lives inside the live REPL session ([design/arch/repl-embedded-agent.md](../../design/arch/repl-embedded-agent.md)). **None of §1–§16 changes.** Apart from the startup state banner (§0.6.1), when the agent is compiled out, disabled or dormant (§17.4), the REPL follows the deterministic behavior of §1–§16 — every requirement below that references the agent is gated on it being **both compiled-in and runtime-enabled**.
 
@@ -10,7 +11,8 @@ The agent extends the self-documentation principle (§4) into a conversational p
 - **Everything the agent changes is a visible REPL line.** The agent has no private capability surface: it acts only through ordinary REPL commands, and its proposed writes and shell proposals appear as ordinary REPL commands and ordinary REPL output (§17.2). Its read probes are private reasoning, recorded in the log and trace sinks rather than echoed (§17.2.1); the user sees their conclusions. The session remains a legible, replayable script (§15).
 - **Deterministic output and model output are unmistakable.** The agent's *prose* is rendered in a distinct reserved visual frame (§17.2); the deterministic `:Type value` format and the `;`-comment drawer remain exclusively the deterministic REPL's (§1, §4).
 
-### 17.1 Agent Dispatch — The Classifier From the User's POV [S88]
+### 17.1 Agent Dispatch — The Classifier From the User's POV
+<!-- coverage: [S88] -->
 
 When the agent is enabled, the REPL classifies each completed line of input into one of the existing deterministic destinations or the agent, **without regressing any §4 self-documentation behavior.** The classifier is a routing decision made one step earlier than evaluation; it does not change what any deterministic destination does.
 
@@ -45,7 +47,8 @@ A line is routed as follows (the first matching rule wins):
 
 This fallback keeps the feature-off REPL deterministic: single forms and slash commands route exactly as §1–§16 specify; the only new live-agent behavior is the `Agent` arm for multi-form / unparseable input, and the only corrected deterministic behavior is that a multi-form line now surfaces its first per-form error instead of swallowing it (E7). [S108]
 
-### 17.2 Agent Output Frame — Prose vs. Commands [S88]
+### 17.2 Agent Output Frame — Prose vs. Commands
+<!-- coverage: [S88] -->
 
 When the agent takes a turn, its output has two kinds, rendered differently so the user can never confuse model output with deterministic output:
 
@@ -61,7 +64,8 @@ A turn therefore reads on screen as an interleaving of framed prose, un-guttered
 
 **Guards this touches (for `/qa`).** Revising the code-line framing changes the bytes `render_agent_prose` emits for any fixture containing a ```lisp fence: the non-TTY byte-identical golden for agent output (the `--no-color` no-literal-escape transcript, §17.13.3) and the design-side §14.6 leaf-styling guard (`design/int/agent.md` §14.6) MUST be re-baselined to the un-guttered code shape when this lands. The change is agent-feature-gated (`#[cfg(feature = "agent")]`); the default REPL render path is untouched. [S107]
 
-#### 17.2.1 The Probe Channel — The Agent's Self-Checks Are Private Reasoning, Not the User Session [S109]
+#### 17.2.1 The Probe Channel — The Agent's Self-Checks Are Private Reasoning, Not the User Session
+<!-- coverage: [S109] -->
 
 Echoing each agent-issued read as a normal REPL line assumed that the user learns the
 introspection vocabulary by watching the agent reach for it. In practice a
@@ -111,7 +115,8 @@ This is agent-feature-gated; feature-off there is no agent and no probe traffic.
 render/experience change only — the agent still auto-runs its reads (§17.3 Reads row: reads need
 no consent); it does not **echo** its self-checks into the user's view. [S109]
 
-### 17.3 Consent Model [S88]
+### 17.3 Consent Model
+<!-- coverage: [S88] -->
 
 The agent's actions are gated by **what they touch**, not by which "mode" the user selected. The S88 MVP is **read-only Advise**: it reads and shows, and it MAY *propose* code (shown, never submitted), but it performs no writes. The fuller consent model (Build and Document writes) is specified here as the **target** for the agentic-Phase-2 work (S89); the S88 MVP implements only the read-only row. **S89 realizes the Build and Document write rows** — the Build confirm-gate UX is §17.14, the Document consultative-edit UX is §17.15; both extend (never relax) the "auto-approve reads only" floor.
 
@@ -124,13 +129,15 @@ The agent's actions are gated by **what they touch**, not by which "mode" the us
 
 **The default is "auto-approve reads only."** No write of any kind — code, documentation, or shell — happens without an explicit user action in the turn. [S88]
 
-#### 17.3.1 The MVP "proposed, not submitted" Read-Out [S88]
+#### 17.3.1 The MVP "proposed, not submitted" Read-Out
+<!-- coverage: [S88] -->
 
 In the S88 read-only MVP, when the agent answers a request that warrants code, it MUST present the proposed code as a **normal definition echo** (the same rendering a user-typed `(defn …)` produces visually) inside the turn, and MUST make clear in its framed prose that the code is a **proposal the user can submit**, not something already in the session. The session symbol table MUST be unchanged by the proposal — typing the proposed name afterward MUST still report it as unbound (§4.1.10) until the user actually submits it. [S88]
 
 This satisfies the Stage C acceptance shape: `/ask "how do I define a constrained function over Num?"` → a spec-grounded, session-aware answer with a proposed `(defn …)` **shown, not submitted.** [S88]
 
-### 17.4 Default Enablement and Dormancy [Tested+Neg tests/agent.rs::default_repl_has_dormant_state, tests/agent.rs::default_repl_has_active_stub_and_model, tests/agent.rs::no_agent_has_off_state, tests/agent.rs::ambient_key_alone_is_dormant_and_sends_no_request, tests/environment_supply.rs::project_provider_precedes_user_file — except a file-supplied provider combined with a process-environment key; S124]
+### 17.4 Default Enablement and Dormancy
+<!-- coverage: [Tested+Neg tests/agent.rs::default_repl_has_dormant_state, tests/agent.rs::default_repl_has_active_stub_and_model, tests/agent.rs::no_agent_has_off_state, tests/agent.rs::ambient_key_alone_is_dormant_and_sends_no_request, tests/environment_supply.rs::project_provider_precedes_user_file — except a file-supplied provider combined with a process-environment key; S124] -->
 
 **User rulings, 2026-11-15.** The default build includes the agent; an agent-free build remains supported. In the REPL the agent is enabled unless `--no-agent` is given. Activation requires an explicit `CRANELISP_AGENT_PROVIDER` plus the selected provider's configuration (§17.10). An ambient `ANTHROPIC_API_KEY` alone MUST NOT activate it.
 
@@ -138,11 +145,13 @@ With no explicit provider the agent remains dormant and `/ask` MUST name `CRANEL
 
 The effective configuration may come from either environment file (§0.8), including a project `.env` provider combined with a process-environment key. The user accepted this privacy interaction on 2026-11-15; the existing first-use disclosure (§17.8.1) remains unchanged.
 
-### 17.5 `/doc <module>` and the Module-Preamble Edit UX [S88]
+### 17.5 `/doc <module>` and the Module-Preamble Edit UX
+<!-- coverage: [S88] -->
 
 A **module preamble** (`spec/08-modules.md §8.16`) is module-level documentation — the leading `;;` comment block at the head of a module file, the module analogue of a `defn` docstring. The REPL surfaces it on the same introspection family as docstrings.
 
-#### 17.5.1 Reading a Module Preamble — `/doc <module>` [S88]
+#### 17.5.1 Reading a Module Preamble — `/doc <module>`
+<!-- coverage: [S88] -->
 
 `/doc` is overloaded by what its argument resolves to:
 
@@ -171,7 +180,8 @@ The `; module <name>` header and the no-preamble line are comment-drawer lines (
 
 **Ambiguity note.** When a name could denote both a definition and a module (rare), `/doc` SHOULD prefer the definition reading and offer the module reading via the fully-qualified module path, OR clearly indicate which it resolved. The implementation MUST NOT silently pick one with no signal to the user. [S88]
 
-#### 17.5.2 Module-Preamble Edit UX (read now; consultative edit in S89) [S88]
+#### 17.5.2 Module-Preamble Edit UX (read now; consultative edit in S89)
+<!-- coverage: [S88] -->
 
 The preamble is **editable in-session** (`spec/08-modules.md §8.16.5`): setting or replacing a module's preamble rewrites the leading comment block in the module's backing file, and the change MUST round-trip byte-stably through source regeneration (§8.16.5; coordinated with the FIXME 0423 regen fix). The S88 work specs the **read** (§17.5.1) and the **shape** of the edit UX; the edit flow itself is the agent's **Document mode**, which is **consultative** and lands in S89 (§17.3).
 
@@ -184,13 +194,15 @@ The edit UX shape (normative on the experience when implemented in S89; specifie
 
 Because the preamble is also the agent's primary durable memory (`design/arch/repl-embedded-agent.md` §3.1), improving a module's documentation and growing the agent's memory are the **same activity** — the user benefits from every preamble the agent helps write. [S88]
 
-### 17.6 Reverse-Query Commands — `/refs` and `/tests-for` [S88]
+### 17.6 Reverse-Query Commands — `/refs` and `/tests-for`
+<!-- coverage: [S88] -->
 
 These commands answer **reverse** questions (which sites reference X?) that the existing introspection family — all **forward** (name → sig/doc/source) — cannot. They are **LLM-free**, available in the **default build** (no agent feature required), and useful to humans directly. They exist because the agent needs them and "the agent's needs are also a human's" (`design/arch/repl-embedded-agent.md` §4.4 corollary) — the agent is a forcing function that grows the REPL's introspection vocabulary for everyone. [S88]
 
 Both are an **on-demand scan over the in-memory bodies** of the live session — no maintained reverse index, no cache to invalidate in a mutating session. (The implementation strategy is `/int`-owned; the spec pins the user-visible result + format.) [S88]
 
-#### 17.6.1 `/refs <sym>` [S88]
+#### 17.6.1 `/refs <sym>`
+<!-- coverage: [S88] -->
 
 `/refs <sym>` lists the **definitions in scope whose body references `<sym>`** — the call/use sites of a symbol. [S88]
 
@@ -207,7 +219,8 @@ user> /refs unused-helper
 ; no references to unused-helper
 ```
 
-#### 17.6.2 `/tests-for <sym>` [S88]
+#### 17.6.2 `/tests-for <sym>`
+<!-- coverage: [S88] -->
 
 `/tests-for <sym>` lists the **test functions whose body references `<sym>`** — "what tests exercise this?" A test function is one recognized by the test convention (the `test-` prefix and the test signature, §16.1). [Tested+Neg tests/agent.rs::tests_for_filters_to_test_functions — an exact-typed referencing test is listed and a non-test referer is not; the mistyped nullary `test-` referer's exclusion, beside an exact-typed sibling, with no warning in the output, is unit-pinned at src/repl/commands.rs::tests_for_filter_tests::tests_for_lists_only_referers_with_the_test_signature]
 
@@ -223,15 +236,18 @@ solver/test-solve-easy solver/test-solve-hard
 
 Both commands MUST appear in `/help` (§3.2) and MUST NOT crash or alter session state on any input (§5.2). [S88]
 
-### 17.7 Shell Proposals [S88]
+### 17.7 Shell Proposals
+<!-- coverage: [S88] -->
 
 The agent has **no direct shell tool.** When the agent would run a shell command, it MUST do so by **proposing a `/sh <cmd>` line** (§13) that the user approves — confirm-and-show (§17.3). The agent proposes the exact command (shown as a normal REPL line, §17.2); the user runs it. This is **S89** (a write-class action); the S88 read-only MVP issues no shell proposals. [S88]
 
-### 17.8 Privacy and First-Use Disclosure [S88]
+### 17.8 Privacy and First-Use Disclosure
+<!-- coverage: [S88] -->
 
 The agent's view is bounded by the introspection surface and the embedded spec — **not** the host filesystem (no raw file-read tool; §17.6's scans are over in-memory session structures, not files). When the agent is enabled and a turn would transmit data to the backend, the REPL MUST satisfy the **explicit-provider activation** rule (§17.4; user ruling, 2026-11-15) and the **first-use disclosure** below.
 
-#### 17.8.1 First-Use Disclosure — Normative Wording [S88]
+#### 17.8.1 First-Use Disclosure — Normative Wording
+<!-- coverage: [S88] -->
 
 The **first time** in a session that the agent would transmit anything to the configured backend, the REPL MUST present a one-time disclosure **before** the transmission, stating plainly **what is sent** and **to where**. The disclosure is normative in content (the exact phrasing is at implementation discretion, but it MUST convey all of the following):
 
@@ -257,7 +273,8 @@ The disclosure MUST appear in the agent prose frame (§17.2) so it is unmistakab
 
 The disclosure's honesty about **source excerpts** is the user's only signal that their code bodies — not just abstract type information — are leaving the machine. Understating it would be a conformance failure, not a wording nicety. [S88]
 
-### 17.9 Relationship to the Deterministic Spec [S88]
+### 17.9 Relationship to the Deterministic Spec
+<!-- coverage: [S88] -->
 
 This section is the **complete** set of additive agent requirements on the REPL experience. The deterministic contract (§1–§16) is unchanged; the only deterministic-surface additions are:
 
@@ -272,15 +289,18 @@ The **S89** additions (§17.12–§17.16) are all *inside* the agent surface —
 
 Of these, `/refs`, `/tests-for`, and `/doc <module>` are **LLM-free** and live in the default build; `/ask`, the agent frame, and the agent flags follow §0.6, including its feature-off errors. The form-count dispatch classifier (§17.1) — which routes a **single form** to the deterministic REPL and **multi-form / unparseable prose** to the agent — is itself **entirely feature-gated**: feature-off, a single unbound bare symbol still lands on today's §4.1.10 unbound display, a genuine parse error on the §5 display, and a multi-form line evaluates sequentially and surfaces its first error (§5), so §1–§16 stay deterministic. [S88]
 
-### 17.10 Enabling & Configuring the Agent [S88]
+### 17.10 Enabling & Configuring the Agent
+<!-- coverage: [S88] -->
 
 This subsection specifies agent configuration. Environment variables and the file supply in §0.8 are the configuration channel; `Cranelisp.toml` does not supply provider, model or key.
 
-#### 17.10.1 Enabling — the `agent` Cargo feature [Tested+Neg tests/agent.rs::default_build_includes_agent, tests/agent.rs::ask_feature_off_prints_not_built_in, tests/agent.rs::agent_free_banner_names_not_built_in — the feature-off cells run in the agent-free lane]
+#### 17.10.1 Enabling — the `agent` Cargo feature
+<!-- coverage: [Tested+Neg tests/agent.rs::default_build_includes_agent, tests/agent.rs::ask_feature_off_prints_not_built_in, tests/agent.rs::agent_free_banner_names_not_built_in — the feature-off cells run in the agent-free lane] -->
 
 **User ruling, 2026-11-15.** The `agent` Cargo feature is included in default builds. An agent-free build remains supported. In that build `/ask` reports `agent not built in`, and flag handling follows §0.6.
 
-#### 17.10.2 Configuring — environment and environment files [Tested+Neg tests/environment_supply.rs::process_provider_precedes_both_files, tests/environment_supply.rs::project_provider_precedes_user_file, tests/environment_supply.rs::user_provider_supplies_fallback, tests/environment_supply.rs::empty_process_provider_precedes_files, tests/agent.rs::unknown_provider_is_dormant_and_names_value]
+#### 17.10.2 Configuring — environment and environment files
+<!-- coverage: [Tested+Neg tests/environment_supply.rs::process_provider_precedes_both_files, tests/environment_supply.rs::project_provider_precedes_user_file, tests/environment_supply.rs::user_provider_supplies_fallback, tests/environment_supply.rs::empty_process_provider_precedes_files, tests/agent.rs::unknown_provider_is_dormant_and_names_value] -->
 
 Agent configuration is read once at session construction, after the §0.8 file supply. Files and process environment use the same key meanings and precedence defined there (user ruling, 2026-11-15).
 
@@ -294,7 +314,8 @@ The configuration keys are:
 | `OLLAMA_API_BASE_URL` | The Ollama endpoint. Ollama needs **no key** — it is the local / offline escape hatch (the U6 privacy path, §17.8). | `http://localhost:11434` [S88] |
 | `CRANELISP_AGENT_STUB_SCRIPT` | **Test-only.** Path to a scripted-response fixture for the deterministic `stub` provider. This selects a canned, offline test double — it is **not** an end-user configuration knob. | — [S88] |
 
-#### 17.10.3 Dormancy — the reachability gate [S88]
+#### 17.10.3 Dormancy — the reachability gate
+<!-- coverage: [S88] -->
 
 With the feature compiled in (§17.10.1) but **no provider configured or reachable**, the agent is **dormant** (§17.4) — it never transmits anything (§17.8). Activation requires an explicit provider and its configuration (§17.4; user ruling, 2026-11-15). [S88]
 
@@ -307,11 +328,13 @@ When the agent is dormant for want of configuration, `/ask` MUST report what to 
 
 The reachability gates are, per provider: **Anthropic** — a non-empty key *and* a non-empty model-id; **Ollama** — a non-empty model-id (the endpoint defaults to localhost, no key); **stub** — a loadable fixture from `CRANELISP_AGENT_STUB_SCRIPT`. Absent its gate, each provider yields a dormant agent rather than an error, and `/ask` renders the dormant notice (§17.1) naming what to set. [S88]
 
-#### 17.10.4 Cross-reference — the first-use disclosure [S88]
+#### 17.10.4 Cross-reference — the first-use disclosure
+<!-- coverage: [S88] -->
 
 Configuration determines **where** data goes, so it is bound to the privacy disclosure (§17.8). The **first** time a live agent would transmit in a session, the REPL presents the first-use disclosure (§17.8.1) naming the **configured endpoint** — i.e. the backend selected by `CRANELISP_AGENT_PROVIDER` and its endpoint. Because **Ollama is local** (`OLLAMA_API_BASE_URL` defaults to `http://localhost:11434`), a turn against an Ollama backend transmits to the local host and **nothing leaves the machine** — the offline escape hatch (§17.8). A turn against the Anthropic provider transmits source excerpts to the external Anthropic endpoint, which is exactly what the §17.8.1 disclosure exists to surface. [S88]
 
-### 17.11 Debugging the agent context — `/context` [Tested+Neg tests/agent.rs::context_feature_off_prints_not_built_in, tests/agent.rs::agent_on_context_dumps_request_to_file_dormant] [S88]
+### 17.11 Debugging the agent context — `/context`
+<!-- coverage: [Tested+Neg tests/agent.rs::context_feature_off_prints_not_built_in, tests/agent.rs::agent_on_context_dumps_request_to_file_dormant] [S88] -->
 
 `/context <path>` is a **debug command** for inspecting *what the agent would send the model* — not for invoking it. It writes the agent's **fully assembled next-turn request** — byte-for-byte the grounding, context, and turn structure that an `agent_turn` would transmit on the next turn — to the file at `<path>` as readable text, and **does not call the model**. Its purpose is to let a developer audit the agent's grounding, harvested context, and system primer **offline**, before (or without) ever spending a transmission. [S88]
 
@@ -341,7 +364,8 @@ Configuration determines **where** data goes, so it is bound to the privacy disc
 
 **Feature-OFF behavior.** When the binary is built **without** the `agent` feature (§17.10.1), `/context` prints `agent not built in` — identical to `/ask`'s feature-off behavior (§17.1) — and writes nothing. [S88]
 
-### 17.12 Agent-Input Prompt — Who Typed What [S89]
+### 17.12 Agent-Input Prompt — Who Typed What
+<!-- coverage: [S89] -->
 
 §17.2 establishes that an agent turn interleaves **framed prose** (`▌` gutter) with **unframed deterministic REPL lines** (the agent's proposals and — in S89 — its writes, all rendered as if the user had typed them; its probes are not rendered, §17.2.1). That unframed-equals-keystroke contract created an honesty gap surfaced in live S88 use: when the agent **issues a line itself** — a pulled read command (`/source foo`), or (S89) a submitted form — the line renders with **no prompt prefix at all**, so a reader scanning the replayable transcript (§15) cannot tell whether the agent typed it or the user did. This subsection closes that gap with a distinct **agent-input prompt**. [S89]
 
@@ -371,11 +395,13 @@ The `agent>` line is agent-issued input; the `:(Fn …)` line beneath it is the 
 
 **Feature-off / dormant.** The agent-input prompt exists only when the agent is live (it only ever prefixes agent-issued lines, which only exist when the agent takes a turn). Feature-off or dormant, no agent line is ever issued, so the prompt never appears — apart from the startup state banner, the deterministic REPL is byte-identical (§17.1, §17.9). [S89]
 
-### 17.13 Markdown Rendering Within the Agent-Prose Frame [S89]
+### 17.13 Markdown Rendering Within the Agent-Prose Frame
+<!-- coverage: [S89] -->
 
 The agent returns **markdown** prose. S88 rendered it raw inside the `▌` frame (§17.2) — headings, lists, emphasis, and fenced code all passed through verbatim, and (the live-use defect, §17.13.3) raw ANSI escape codes could leak as literal text. S89 specifies that the model's markdown is **formatted for the terminal inside the §17.2 prose frame**, that fenced Lisp renders through the deterministic pretty-printer, and — normatively — that **no raw ANSI escape code ever appears as literal text** in any rendering mode. [S89]
 
-#### 17.13.1 Markdown Formatting (inside the `▌` frame) [S89]
+#### 17.13.1 Markdown Formatting (inside the `▌` frame)
+<!-- coverage: [S89] -->
 
 The agent's prose MUST be formatted as terminal text — not emitted as raw markdown source — **within** the §17.2 agent-prose frame (every formatted prose line still carries the `▌` gutter; the markdown formatting lives *inside* the frame, not beside it). The formatter MUST handle the common markdown the model actually produces:
 
@@ -388,13 +414,15 @@ This is a **bounded** terminal formatter for the markdown the model emits — no
 
 **Degrades cleanly under `--no-color`.** Under `--no-color`, `NO_COLOR`, or a non-TTY (§10.1), the markdown formatting MUST degrade to **plain text with the `▌` gutter still present** (per §17.2's frame-degradation rule) and **no SGR codes** — headings/lists read as plain text lines, emphasis markers are stripped to their words, inline code shows its text. The prose stays legible and frame-marked in piped output and the showcase, exactly as the bare prose did in S88. [S89]
 
-#### 17.13.2 Fenced Lisp Renders via the Pretty-Printer [S89]
+#### 17.13.2 Fenced Lisp Renders via the Pretty-Printer
+<!-- coverage: [S89] -->
 
 When the model's prose contains a fenced code block whose info-string is `lisp` (or `cranelisp`) — `` ```lisp … ``` `` — the block's body MUST be rendered through the **deterministic S-expression pretty-printer** (the same printer `/source` and `/sexp` use, §3.1, §3.11, §10) — syntax-highlighted, indented, and (for `let`/`match`) pair-aligned per §3.11 — **not** emitted as a raw fence. It is part of the agent's *answer* — the agent *showing* code — distinct from an agent-issued `/source` pull, which is a private probe and is not rendered (§17.2.1). A fence with a **non-Lisp** info-string (e.g. `` ```sh ``) is left as a literal block (markdown-formatted, not pretty-printed). [S89]
 
 **Copy-clean, un-guttered [S107].** Per §17.2 item 3 (FIXME 0556), the pretty-printed code block MUST render with **no per-line `▌` gutter** — the surrounding prose stays guttered, but every code line the user might select-and-copy is gutter-free, and the block's bytes are **byte-identical (colour-off) to `pretty_print_str` / `/sexp` output for the same form**. (Before S107 this block was routed through the prose frame and carried the gutter on every line, polluting copy-paste — the defect 0556 fixes.) The pretty-printed fence MUST honour the colour mode: syntax-highlighted when colour is enabled, plain indented text under `--no-color`/non-TTY — degrading via the **same** global colour gate as every other styled output (§10.1, §10.7), never a separate one. [S89] [S107]
 
-#### 17.13.3 No Raw ANSI Escape Codes — Normative (the S88 defect) [S89]
+#### 17.13.3 No Raw ANSI Escape Codes — Normative (the S88 defect)
+<!-- coverage: [S89] -->
 
 In live S88 use, agent output sometimes emitted ANSI colour codes as **literal text** (e.g. a visible `\033[36m…` in the rendered prose or a fenced block) instead of rendering as colour. This is a **conformance failure**, not a cosmetic nicety. Normatively:
 
@@ -404,11 +432,13 @@ In live S88 use, agent output sometimes emitted ANSI colour codes as **literal t
 
 (The root cause is an int-internal render-path wiring issue — style-once-at-the-leaf, the global colour gate honoured uniformly — not a missing colour-mode parameter; that is `/int`/`/dev`-owned mechanism. This spec pins only the user-visible contract: no literal escapes, clean `--no-color`. A `/qa` narrow failing-not-ignored repro is owed before closure, per `AGENTS.md §Testing`.) [S89]
 
-### 17.14 Build Mode — The Confirm-Gated Submit UX [S89]
+### 17.14 Build Mode — The Confirm-Gated Submit UX
+<!-- coverage: [S89] -->
 
 S88's read-only MVP **proposed** code — shown, never submitted (§17.3.1). S89 promotes the agent to **propose-then-submit-on-confirm**: the agent MAY submit a form into the live session, but **only past a confirm-gate the user controls**. This realizes the §17.3 "Build writes → confirm-and-show" row, which S88 specified as the target and left unimplemented. The read-only-by-default floor (§17.3) is **extended, not replaced**: a write is reachable **only** past the confirm-gate; reads stay auto-run (§17.3, §17.2.1); non-read, non-submit tools (e.g. `/sh`, §17.7) stay refused. [S89]
 
-#### 17.14.1 The Confirm-Gate Experience [S89]
+#### 17.14.1 The Confirm-Gate Experience
+<!-- coverage: [S89] -->
 
 When the agent wants to submit a form, the user sees, in order:
 
@@ -417,19 +447,22 @@ When the agent wants to submit a form, the user sees, in order:
 
 The consent interaction is a **synchronous prompt at the REPL prompt** — the user types `y`/`n` (or equivalent) on the next line, the same way they answer any prompt; it is not a background dialog or a mode switch. [S89]
 
-#### 17.14.2 Accept and Decline [S89]
+#### 17.14.2 Accept and Decline
+<!-- coverage: [S89] -->
 
 - **On accept** (`y`): the form is submitted — it goes through the *same* path a user keystroke uses, so it is type-checked, defined, and persisted exactly as if the user had typed it, and its normal `:Type name` definition result (§1.3) renders **unframed** below the echo (it is now real session state). Typing the new name afterward reports it as bound (§4). The submission is part of the replayable transcript (§15). [S89]
 - **On decline** (Enter / `n` / anything non-affirmative): **nothing is written to the session.** The proposal is discarded; the session symbol table is **unchanged** — typing the proposed name afterward MUST still report it unbound (§4.1.10), structurally identical to the S88 "proposed, not submitted" floor (§17.3.1). The agent is told the user declined (so it does not assume the code is live) and the turn continues. A decline MUST never partially apply, crash, or leave the session in an inconsistent state. [S89]
 
-#### 17.14.3 The Pre-Flight Validator — The User Never Sees an Agent Compile Error [S89]
+#### 17.14.3 The Pre-Flight Validator — The User Never Sees an Agent Compile Error
+<!-- coverage: [S89] -->
 
 Before a proposed form reaches the confirm-gate (§17.14.1), the REPL **silently validates** it (a behind-the-scenes type-check on a throwaway staging copy) and, on **any** failure — a parse error or a type error, no distinction — **silently repairs** it (asks the model to fix it and re-validates), up to a bounded number of attempts. The user-visible contract (the U5 ratified decision, `design/arch/repl-embedded-agent.md §6.4`):
 
 - **The user NEVER sees a raw agent compiler error.** A broken intermediate the agent generated — the broken form *and* the compiler diagnostic it produced — MUST NOT appear in the transcript at all. Only a form that **at least parses and type-checks** ever reaches the confirm-gate echo. The whole stage→check→discard→repair exchange is invisible. [S89]
 - **No stack of compiler diagnostics, ever.** The user is never shown a sequence of failed attempts, error messages, or internal retry chatter. The validator's work is silent by construction. [S89]
 
-#### 17.14.4 The Validator Give-Up Wording [S89]
+#### 17.14.4 The Validator Give-Up Wording
+<!-- coverage: [S89] -->
 
 If silent-repair exhausts its attempt cap without producing a form that validates, the agent **gives up gracefully** — it does **not** submit broken code, and it does **not** dump a compiler error. Instead it renders, in its prose frame (§17.2), a **single honest, polite notice** that it could not produce valid code here — e.g. *"I wasn't able to produce code that compiles cleanly for this — here's my best attempt, which you may need to adjust."* Normatively, the give-up:
 
@@ -439,7 +472,8 @@ If silent-repair exhausts its attempt cap without producing a form that validate
 
 The exact phrasing is at implementation discretion but MUST convey: it could not produce valid code, nothing was submitted, and (if shown) the remaining code is an unverified suggestion. The user's experience of an agent that cannot get the code right is a **calm apology and a suggestion**, never a wall of diagnostics. [S89]
 
-#### 17.14.5 Autonomous Submit Under `--yes` — Auto-Accept the Confirm-Gate [S89]
+#### 17.14.5 Autonomous Submit Under `--yes` — Auto-Accept the Confirm-Gate
+<!-- coverage: [S89] -->
 
 When the session is started with `--yes` (§0.6.2), the Build confirm-gate (§17.14.1) **auto-accepts**: the agent submits its proposed form **without prompting** for `[y/N]`. Normatively:
 
@@ -447,7 +481,8 @@ When the session is started with `--yes` (§0.6.2), the Build confirm-gate (§17
 - **The confirm prompt is suppressed; submission proceeds as on accept.** In place of the `submit this definition? [y/N]` prompt (§17.14.1 step 2), the form goes straight through the **accept path** (§17.14.2) — type-checked, defined, persisted, with its normal `:Type name` result rendered unframed below the echo, and added to the replayable transcript (§15). The behaviour is exactly as if the user had answered `y`. [S89]
 - **The decline path is unreachable while `--yes` is on, by design.** There is no opportunity to decline an individual Build submit under `--yes`; that is the flag's purpose. (To regain per-action control, restart without `--yes`.) [S89]
 
-#### 17.14.6 The Validation Floor Holds Under `--yes` — Never Submit Raw [S89]
+#### 17.14.6 The Validation Floor Holds Under `--yes` — Never Submit Raw
+<!-- coverage: [S89] -->
 
 `--yes` auto-answers **consent, not validation** (`/arch` ruling, `design/arch/repl-embedded-agent.md §7.4`). The pre-flight validator (§17.14.3) and its give-up path (§17.14.4) are **invariant under the flag** — `--yes` changes nothing about them:
 
@@ -456,11 +491,13 @@ When the session is started with `--yes` (§0.6.2), the Build confirm-gate (§17
 
 `--yes` removes the prompt, not the correctness floor. An implementation that treated `--yes` as "skip the dry-run" would be a conformance defect (the `/arch` validation-floor invariant). [S89]
 
-### 17.15 Document Mode — The Consultative Preamble/Docstring Edit UX [S89]
+### 17.15 Document Mode — The Consultative Preamble/Docstring Edit UX
+<!-- coverage: [S89] -->
 
 S88 specified **reading** a module preamble (`/doc <module>`, §17.5.1) and the **shape** of the edit UX, deferring the edit itself to S89 (§17.5.2). S89 specifies the **edit experience**: the agent records its understanding durably — as a module preamble or a definition docstring — through a **consultative** gate that is deliberately distinct, in wording and posture, from the Build code-submit confirm (§17.14). This realizes the §17.3 "Document writes → consultative" row. [S89]
 
-#### 17.15.1 The Consultative Gate — Distinct From the Build Confirm [S89]
+#### 17.15.1 The Consultative Gate — Distinct From the Build Confirm
+<!-- coverage: [S89] -->
 
 A Document write (set/replace a module preamble or a definition docstring) is **consultative**, not a terse code-submit confirm. The two write classes are distinguished **by the question the user is asked**, so the user always knows whether the agent is changing **code** or changing **documentation**:
 
@@ -469,12 +506,14 @@ A Document write (set/replace a module preamble or a definition docstring) is **
 
 Before asking, the agent MUST **show exactly what it proposes to record** — the proposed preamble/docstring text, rendered as it would be stored (for a module preamble, the canonical leading `;;` comment block, §17.5.2; for a docstring, the docstring text) — so the user endorses the exact wording. The proposal echo carries the `agent>` agent-input prompt (§17.12). [S89]
 
-#### 17.15.2 Accept and Decline [S89]
+#### 17.15.2 Accept and Decline
+<!-- coverage: [S89] -->
 
 - **On accept**: the preamble/docstring is written durably into the code — for a module preamble, as the canonical leading `;;` block at the head of the module's backing file (§17.5.2); for a docstring, into the definition. The edit is shown as a normal REPL line (§17.2) and becomes part of the replayable transcript (§15). The **rest of the file MUST remain byte-stable** (§8.16.5) — an unrelated regeneration MUST leave the hand-written text verbatim (the §17.5.2 no-reflow guarantee). [S89]
 - **On decline**: nothing is written; the existing preamble/docstring (or its absence) is unchanged; the agent is told the user declined and the turn continues. [S89]
 
-#### 17.15.2a Autonomous Edit Under `--yes` — Auto-Accept the Consultative Gate [S89]
+#### 17.15.2a Autonomous Edit Under `--yes` — Auto-Accept the Consultative Gate
+<!-- coverage: [S89] -->
 
 `--yes` (§0.6.2) is **blanket** — it auto-accepts the Document consultative gate (§17.15.1) as well as the Build confirm-gate (§17.14.5). When `--yes` is active:
 
@@ -484,11 +523,13 @@ Before asking, the agent MUST **show exactly what it proposes to record** — th
 
 The byte-stable round-trip (§8.16.5) and the durable-memory promise (§17.15.3) hold unchanged under `--yes` — the flag removes the question, not the correctness or persistence guarantees.
 
-#### 17.15.3 The Durable-Memory Promise — "Next Session It Remembers" [S89]
+#### 17.15.3 The Durable-Memory Promise — "Next Session It Remembers"
+<!-- coverage: [S89] -->
 
 A Document edit is **durable**: it round-trips byte-stably through source regeneration (§17.5.2, §8.16.5) — the recorded text persists in the code exactly as endorsed. Because the agent's harvested context reads module preambles and docstrings back from the live session (§17.8, the agent's durable memory is the code, `design/arch/repl-embedded-agent.md §3.1`), a preamble the agent helps write **this** session is read back by the agent **next** session. The experience-level promise the user can rely on: **what the agent records, it remembers** — and because the record lives in the code as ordinary, readable documentation, improving a module's docs and growing the agent's memory are the **same activity** (§17.5.2). The user never maintains a separate agent memory; the documentation *is* the memory, and it is durable across sessions. [S89]
 
-#### 17.15.4 Honest Failure — No False "Recorded" [Tested+Neg tests/agent.rs::set_doc_missing_target_e2e_refused_no_false_recorded_neg, tests/agent.rs::set_doc_non_function_target_e2e_refused_not_recorded_neg (agent-feature lane: cargo nextest run --features agent --test agent)]
+#### 17.15.4 Honest Failure — No False "Recorded"
+<!-- coverage: [Tested+Neg tests/agent.rs::set_doc_missing_target_e2e_refused_no_false_recorded_neg, tests/agent.rs::set_doc_non_function_target_e2e_refused_not_recorded_neg (agent-feature lane: cargo nextest run --features agent --test agent)] -->
 
 The durable-memory promise (§17.15.3) only holds for a target the edit **can** record durably. When the proposed docstring target is **not durably recordable**, the Document edit MUST **fail honestly**: the agent surfaces a clear error naming why, MUST NOT claim it "recorded" anything, and MUST leave the live state unchanged (no ephemeral in-session write that vanishes on restart). The honesty contract has two faces, both of which are refusals — not silent no-ops:
 
@@ -497,7 +538,8 @@ The durable-memory promise (§17.15.3) only holds for a target the edit **can** 
 
 In both cases the failure reaches the user as the agent's own honest report (the U5 "never a raw compiler error" posture, §16.4); the consultative gate's success line (*"recorded …"*) MUST NOT appear, and a subsequent session's `/doc <symbol>` MUST show no spuriously-recorded docstring. This is the negative face of the durable-memory promise: the agent records what it **can** durably remember, and is honest about what it cannot. [S94]
 
-### 17.16 Autonomous-Submit First-Use Notice — `--yes` Escalation Disclosure [S89]
+### 17.16 Autonomous-Submit First-Use Notice — `--yes` Escalation Disclosure
+<!-- coverage: [S89] -->
 
 `--yes` (§0.6.2) is an **autonomy escalation**: the agent now writes — submits Build forms (§17.14) and records Document edits (§17.15) — **without asking** the per-action `[y/N]`/consultative question. Parallel in spirit to the S88 transmit first-use disclosure (§17.8.1), this escalation warrants its own **one-time** notice (per the `/arch` ruling, `design/arch/repl-embedded-agent.md §7.4 (b)`; wording owned here).
 

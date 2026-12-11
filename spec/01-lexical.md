@@ -1,12 +1,15 @@
-# 1. Lexical Structure [S122 — rollup of children: §1.4 and §1.6 are partial]
+# 1. Lexical Structure
+<!-- coverage: [S122 — rollup of children: §1.4 and §1.6 are partial] -->
 
 This section defines the lexical grammar of Cranelisp — the rules for converting source text into tokens.
 
-## 1.1 Source Encoding [Tested tests/spec_12_runtime::string_utf8_source_encoding_accepted]
+## 1.1 Source Encoding
+<!-- coverage: [Tested tests/spec_12_runtime::string_utf8_source_encoding_accepted] -->
 
 Source text MUST be valid UTF-8.
 
-## 1.2 Whitespace and Comments [Tested]
+## 1.2 Whitespace and Comments
+<!-- coverage: [Tested] -->
 
 Whitespace separates tokens but is otherwise insignificant. The following are whitespace:
 
@@ -32,9 +35,11 @@ Line comments begin with `;` and extend to the end of the line (or end of input)
 
 > **Note (leading comment block — module preamble).** Comments are ordinarily insignificant. One position is an exception: a **contiguous `;;` comment block at the very top of a file**, running up to the first form, has the **module preamble** role (§8.16) — file-header documentation for the module as a whole. The reader does not discard it; it is preserved via `Sexp::Comment` (added Sprint 24) and surfaced so the frontend can associate the captured text with the module. A blank line breaks the leading block, and comments after the first form are ordinary comments. This is purely positional — the lexer treats the tokens as ordinary line comments; §8.16 assigns the role.
 
-## 1.3 Literals [Tested]
+## 1.3 Literals
+<!-- coverage: [Tested] -->
 
-### 1.3.1 Integer Literals [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_integer_literal]
+### 1.3.1 Integer Literals
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_integer_literal] -->
 
 ```ebnf
 integer   = '+' digit+
@@ -53,7 +58,8 @@ Integer literals represent signed 64-bit integers. The range is -2^63 to 2^63 - 
 
 Note: The parser attempts integer before operator, so `-3` is parsed as the integer negative three, not the operator `-` followed by `3`.
 
-### 1.3.2 Float Literals [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_float_literal]
+### 1.3.2 Float Literals
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_float_literal] -->
 
 ```ebnf
 float     = '-'? digit+ '.' digit+
@@ -69,7 +75,8 @@ Float literals represent IEEE 754 double-precision (64-bit) floating-point numbe
 
 Note: The parser attempts float before integer, so `3.14` is parsed as a float, not the integer `3` followed by `.14`.
 
-### 1.3.3 Boolean Literals [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_true]
+### 1.3.3 Boolean Literals
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_true] -->
 
 ```ebnf
 boolean   = 'true' !symbol_char
@@ -78,7 +85,8 @@ boolean   = 'true' !symbol_char
 
 The keywords `true` and `false` are boolean literals. They MUST NOT be followed by a symbol character — `trueness` is a symbol, not a boolean. [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_true_prefix_is_symbol]
 
-### 1.3.4 String Literals [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_string]
+### 1.3.4 String Literals
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_string] -->
 
 ```ebnf
 string    = '"' string_char* '"'
@@ -107,9 +115,11 @@ String literals are enclosed in double quotes. The following escape sequences ar
 
 > **Note (leading-string roles).** A bare string literal is lexically a single token wherever it appears; its *role* is positional. As the leading form of a definition it is a docstring (§5.12); elsewhere it is an ordinary string value. The lexer does not distinguish these — the position does. (The **module preamble** (§8.16) is *not* a leading string literal — it is the contiguous leading `;;` comment block at the head of a file; see the comment note in §1.2.)
 
-## 1.4 Symbols [S122 — rollup of children: §1.4.8 is partial; §1.4.1–§1.4.7 are covered as annotated]
+## 1.4 Symbols
+<!-- coverage: [S122 — rollup of children: §1.4.8 is partial; §1.4.1–§1.4.7 are covered as annotated] -->
 
-### 1.4.1 Simple Symbols [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_simple_symbol, Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow_minimal, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_le, tests/spec_05_definitions.rs::defn_name_with_arrow_in_symbol_parses]
+### 1.4.1 Simple Symbols
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_simple_symbol, Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow_minimal, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_le, tests/spec_05_definitions.rs::defn_name_with_arrow_in_symbol_parses] -->
 
 ```ebnf
 symbol         = symbol_start (symbol_char | interior_op_run)*
@@ -144,7 +154,8 @@ foo ->        ; TWO tokens — symbol `foo` then the trailing operator `->`
 
 A token whose FIRST character is an operator character is an operator symbol (§1.4.2), never a simple symbol — interior absorption applies only after a `symbol_start` has begun the token.
 
-### 1.4.2 Operator Symbols [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_plus, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_less_equal, crates/cranelisp-frontend/src/reader/tests.rs::test_operator_run_followed_by_digit_rejects_for_every_entry, crates/cranelisp-frontend/src/reader/tests.rs::test_signed_numbers_and_spaced_operator_runs_unchanged, crates/cranelisp-frontend/src/reader/tests.rs::test_symbol_then_standalone_arrow_not_merged, crates/cranelisp-frontend/src/reader/tests.rs::test_threading_arrow_head_still_standalone, tests/spec_07_traits::s126_operator_global_value_all_ten_spellings_call_own_body, tests/spec_07_traits::s126_operator_global_direct_call_control — an operator run reads as one symbol, a run followed by a digit is refused at the run while a signed number still reads as a number, and a trailing run is standalone; for the note, an operator-spelled global resolves to its own body in call and value position, so the spelling selects no mechanism]
+### 1.4.2 Operator Symbols
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_plus, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_operator_less_equal, crates/cranelisp-frontend/src/reader/tests.rs::test_operator_run_followed_by_digit_rejects_for_every_entry, crates/cranelisp-frontend/src/reader/tests.rs::test_signed_numbers_and_spaced_operator_runs_unchanged, crates/cranelisp-frontend/src/reader/tests.rs::test_symbol_then_standalone_arrow_not_merged, crates/cranelisp-frontend/src/reader/tests.rs::test_threading_arrow_head_still_standalone, tests/spec_07_traits::s126_operator_global_value_all_ten_spellings_call_own_body, tests/spec_07_traits::s126_operator_global_direct_call_control — an operator run reads as one symbol, a run followed by a digit is refused at the run while a signed number still reads as a number, and a trailing run is standalone; for the note, an operator-spelled global resolves to its own body in call and value position, so the spelling selects no mechanism] -->
 
 ```ebnf
 operator_symbol = operator_char+ !digit
@@ -165,7 +176,8 @@ An operator run is a *standalone* operator symbol whenever it is not interior to
 
 Note: Operator symbols are ordinary symbols. Their use as trait methods, plain functions or other bindings is a library or developer choice; their spelling does not select a resolution or dispatch mechanism.
 
-### 1.4.3 Qualified Symbols [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_qualified_symbol]
+### 1.4.3 Qualified Symbols
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_qualified_symbol] -->
 
 ```ebnf
 qualified_symbol = module_path '/' local_name
@@ -189,7 +201,8 @@ option/Option.Some ; dotted name in module 'option'
 
 Module aliases (from aliased imports per §8.3.4 and module mounts on export per §8.4.4) substitute **within `module_path`** — i.e., on dot-separated segments to the left of the single `/`. There is no two-slash notation: writing `A/str/foo` to mean "module `A`'s `str` alias, name `foo`" is a syntax error. The correct form is `A.str/foo`, where `str` is a segment of `module_path` that the resolver replaces via `A`'s alias table during resolution (see §8.6.6).
 
-### 1.4.4 Dotted Symbols [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_dotted_symbol]
+### 1.4.4 Dotted Symbols
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_dotted_symbol] -->
 
 ```ebnf
 dotted_symbol = symbol_start symbol_char* '.' (symbol_char+ | operator_char+)
@@ -203,7 +216,8 @@ Display.show      ; method 'show' of trait 'Display'
 Num.+             ; operator '+' of trait 'Num'
 ```
 
-### 1.4.5 Colon-Prefixed Symbols [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::test_parse_colon_prefix, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer]
+### 1.4.5 Colon-Prefixed Symbols
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::test_parse_colon_prefix, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer] -->
 
 ```ebnf
 colon_prefix = ':' symbol_start symbol_char*
@@ -245,7 +259,8 @@ Colon-prefixed symbols are used for type annotations. A bare colon `:` (not imme
 >
 > The annotation is never carried as out-of-band metadata: an annotation **asserts** a type (§2.3.8), so it must be visible in the tree that macros and the type checker both see; a side-channel that could be silently dropped was explicitly rejected. Implementation contract: `design/arch/annotated-sexp-node.md`.
 
-### 1.4.6 Gensym Symbols [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_gensym_shorthand]
+### 1.4.6 Gensym Symbols
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_gensym_shorthand] -->
 
 ```ebnf
 gensym_symbol = symbol_start symbol_char* '#'
@@ -257,7 +272,8 @@ Symbols ending in `#` are auto-gensym symbols, used inside quasiquote templates 
 `(let [x# 42] x#)  ; both x# expand to the same unique name
 ```
 
-### 1.4.7 Percent Parameters [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_percent_param_bare — token reading and bare-`%` normalisation only; use inside `#(…)` is pending with the §1.6 `#(body)` row]
+### 1.4.7 Percent Parameters
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_percent_param_bare — token reading and bare-`%` normalisation only; use inside `#(…)` is pending with the §1.6 `#(body)` row] -->
 
 ```ebnf
 percent_param = '%' ('1'-'9')?
@@ -265,7 +281,8 @@ percent_param = '%' ('1'-'9')?
 
 Percent parameters (`%`, `%1`-`%9`) are used inside anonymous function shorthand `#(...)` to refer to positional arguments. Bare `%` is equivalent to `%1`.
 
-### 1.4.8 Ampersand [S122 — partial: both spellings reading as the one rest-marker symbol `&rest` are covered by crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand_with_space, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand_in_bracket; the nameless-`&` error is covered at top level only by crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand_needs_name; the exclusion of `&` from identifiers written in source, and the `(SexpSym "&rest")` value in quoted data and macro arguments, have no committed evidence]
+### 1.4.8 Ampersand
+<!-- coverage: [S122 — partial: both spellings reading as the one rest-marker symbol `&rest` are covered by crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand_with_space, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand_in_bracket; the nameless-`&` error is covered at top level only by crates/cranelisp-frontend/src/reader/tests.rs::test_parse_ampersand_needs_name; the exclusion of `&` from identifiers written in source, and the `(SexpSym "&rest")` value in quoted data and macro arguments, have no committed evidence] -->
 
 ```ebnf
 ampersand = '&' ws symbol    (* one rest-marker form; ws may be empty *)
@@ -279,7 +296,8 @@ The rest marker is read the same way wherever it occurs, including inside quoted
 
 A `&` with no parameter name after it is an error.
 
-## 1.5 Delimiters [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_bracket]
+## 1.5 Delimiters
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_bracket] -->
 
 ```ebnf
 open_paren    = '('
@@ -290,7 +308,8 @@ close_bracket = ']'
 
 Parentheses delimit lists (function calls, special forms). Square brackets delimit parameter lists, binding lists, match arms, field definitions, and vector literals.
 
-## 1.6 Reader Macros [S122 — rollup of children: the `#(body)` row is pending; the quote, quasiquote, unquote and unquote-splicing rows are covered]
+## 1.6 Reader Macros
+<!-- coverage: [S122 — rollup of children: the `#(body)` row is pending; the quote, quasiquote, unquote and unquote-splicing rows are covered] -->
 
 ```ebnf
 quote            = "'" form
@@ -316,7 +335,8 @@ The anonymous function `#(...)` scans the body for `%`, `%1`-`%9` references, no
 
 Note: Quote (`'`) MUST be tried before quasiquote (`` ` ``). Unquote-splicing (`~@`) MUST be tried before unquote (`~`). Anonymous function (`#(`) MUST be tried before list (`(`). These orderings resolve ambiguity for overlapping prefixes.
 
-## 1.7 Token Precedence [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_negative_three_standalone]
+## 1.7 Token Precedence
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_negative_three_standalone] -->
 
 When multiple token rules could match at a given position, the parser MUST try them in the following order:
 
@@ -336,7 +356,8 @@ When multiple token rules could match at a given position, the parser MUST try t
 
 This ordering ensures that longer matches take priority and that ambiguous cases like `-3` (integer, not operator) and `true` (boolean, not symbol) are resolved correctly.
 
-## 1.8 Forms [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_handles_compound_spaced_quoted_and_full_span_forms, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_multiple_forms]
+## 1.8 Forms
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_handles_compound_spaced_quoted_and_full_span_forms, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_multiple_forms] -->
 
 A **form** is the basic unit of Cranelisp syntax:
 

@@ -1,6 +1,7 @@
 > [REPL specification index](index.md)
 
-### 17.17 The `/syntax` Cheat-Sheet Command — Pillar 1 [S90]
+### 17.17 The `/syntax` Cheat-Sheet Command — Pillar 1
+<!-- coverage: [S90] -->
 
 S88/S89 made the agent *act*; the S90 fluency phase makes it *reach* for supplemental
 detail rather than guess. The first reach is **`/syntax`** — a topic-indexed,
@@ -18,7 +19,8 @@ verified-compiling examples — is **`/docs`-owned** (authored from `spec/`, val
 agent-tool allowlist row + the primer topic-name cross-reference) is `/dev (src/)`-owned.
 `/syntax` **references** the topic vocabulary; it does **not** define it. [S90]
 
-#### 17.17.1 The Two Forms — Bare List, Topic Detail [S90]
+#### 17.17.1 The Two Forms — Bare List, Topic Detail
+<!-- coverage: [S90] -->
 
 - **`/syntax` (bare)** — lists the **available topic names**, so a reader (human or agent)
   learns the vocabulary it can pull on. The output is a plain, scannable list of topic
@@ -39,7 +41,8 @@ agent-tool allowlist row + the primer topic-name cross-reference) is `/dev (src/
   is not one of them — the self-documenting principle: a wrong topic name teaches the right
   vocabulary, never a dead end. [S90]
 
-#### 17.17.2 Output Framing — Reuse Existing Roles, Degrade Cleanly [S90]
+#### 17.17.2 Output Framing — Reuse Existing Roles, Degrade Cleanly
+<!-- coverage: [S90] -->
 
 `/syntax` is **deterministic REPL output**, not agent prose — it is a static curated asset
 read off disk, the same category as `/help` or `/list`. Accordingly:
@@ -65,7 +68,8 @@ read off disk, the same category as `/help` or `/list`. Accordingly:
 > lines and would couple the renderer to the asset's content format; the modest gain does
 > not justify it now. [S90 re-pin]
 
-#### 17.17.3 Dual Use — Human Command and Agent Pull-Tool [S90]
+#### 17.17.3 Dual Use — Human Command and Agent Pull-Tool
+<!-- coverage: [S90] -->
 
 `/syntax` is in the agent's **read-only pull allowlist** (§17.3) — the agent issues
 `/syntax <topic>` to ground itself on a syntax point it does not know, exactly as it pulls
@@ -79,7 +83,8 @@ or feature-off** — a human types `/syntax match` in a default (non-`agent`) bu
 the cheat-sheet. (It is the agent's *pull surface* only when the agent is live; the command
 itself is unconditional, like `/help`.) [S90]
 
-#### 17.17.4 Relationship to the Primer Topic Cross-Reference [S90]
+#### 17.17.4 Relationship to the Primer Topic Cross-Reference
+<!-- coverage: [S90] -->
 
 The always-on primer (`src/agent/primer.txt`) carries a **compact core-syntax summary that
 cross-references the `/syntax` topic *names***, so the model knows *which topics exist* and
@@ -98,7 +103,8 @@ It does **NOT** hardcode prelude/stdlib idioms into the primer; those stay **har
 **core syntax → primer summary + `/syntax` depth; prelude/stdlib symbols → harvest (§17.18)**.
 [S90]
 
-### 17.18 Ambient In-Scope Symbol Awareness — Harvest at Signature Grain — Pillar 2 [S90]
+### 17.18 Ambient In-Scope Symbol Awareness — Harvest at Signature Grain — Pillar 2
+<!-- coverage: [S90] -->
 
 The harvester (§17.8, `design/arch/repl-embedded-agent.md §4.1`) already pushes the *shape*
 of the session into every turn's context, silently and without being asked. S90 **enriches
@@ -116,7 +122,8 @@ receives each turn (auditable offline via `/context`, §17.11, where it appears 
 `/imports` (§3.4) and `/list`/`/exports` (§3.3/§3.5) are how a *human* inspects in-scope
 symbols; Pillar 2 gives the *agent* that same picture ambiently, at signature grain. [S90]
 
-#### 17.18.1 The Display Grain — Name + Signature + Docstring [S90]
+#### 17.18.1 The Display Grain — Name + Signature + Docstring
+<!-- coverage: [S90] -->
 
 For each **in-scope** symbol — the current module's own definitions, the symbols the module
 explicitly imports, **and** the implicit prelude symbols (the §3.4 "Prelude (implicit)"
@@ -139,7 +146,8 @@ a **read enrichment** of an existing harvest arm (the export-surface arm of `har
 `src/agent/harvest.rs`) — the symbol table stays the single source of truth (Principle 7); the
 harvest copies nothing, it reads grain it previously skipped. [S90]
 
-#### 17.18.2 How It Reads In Context — and the Budget [S90]
+#### 17.18.2 How It Reads In Context — and the Budget
+<!-- coverage: [S90] -->
 
 The enriched in-scope block reads as a compact symbol-with-signature listing — conceptually
 (the exact rendering is `/dev`-owned; this pins the grain and the read, not the bytes):
@@ -162,7 +170,8 @@ budget elided its detail. The acceptance is experiential: **a fresh agent sessio
 in-scope symbol's actual signature without first having to `/list`/`/exports`** (`SPRINT.md
 §Pillar 2 acceptance`). [S90]
 
-### 17.19 Importable-Symbol Search — `/search` — Pillar 3 [S90 re-pin]
+### 17.19 Importable-Symbol Search — `/search` — Pillar 3
+<!-- coverage: [S90 re-pin] -->
 
 > **Status: current contract.** `/search` is a normal default-build session
 > facility for public non-macro symbols. Source indexing does not execute macro
@@ -256,7 +265,8 @@ indices, while excluding every macro declaration under §17.19.2a. An eligible r
 (§17.19.2) is indistinguishable in shape regardless of which feed produced it.
 [Uncovered S121]
 
-#### 17.19.1 The Command Shape — `/search <query>` [S90 re-pin]
+#### 17.19.1 The Command Shape — `/search <query>`
+<!-- coverage: [S90 re-pin] -->
 
 `/search <query>` searches the indices described above and lists matching symbols. The
 query is matched (per R6, `§11.4`) by either axis, **exact OR partial**:
@@ -292,7 +302,8 @@ symbol by name *or* by what its docstring says, and both kinds of hit are collec
 per §17.19.1a). An empty or no-match query re-prompts with a short "no importable symbols
 matched" note (self-documenting; never an opaque error). [S90 re-pin] [S106]
 
-##### 17.19.1a Relevance Ranking — Exact Before Partial, Name/Scheme Before Docstring-Only [S106]
+##### 17.19.1a Relevance Ranking — Exact Before Partial, Name/Scheme Before Docstring-Only
+<!-- coverage: [S106] -->
 
 Results MUST be ordered by **relevance**, not alphabetically (FIXME 0543 — the original
 alphabetic `(module, name)` sort let a partial match like `trace-show-tree` precede an exact
@@ -317,7 +328,8 @@ alphabetic `(module, name)` sort let a partial match like `trace-show-tree` prec
 deterministic order — alphabetical by `(module, name)` — so output stays exactly reproducible for
 testing (§17.19.5 determinism). [S106]
 
-#### 17.19.2 The Result Row — Name, Signature, Module, How-To-Import [S90 re-pin]
+#### 17.19.2 The Result Row — Name, Signature, Module, How-To-Import
+<!-- coverage: [S90 re-pin] -->
 
 **The row renders through the one canonical envelope (§1.1) — same shape as bare lookup / `/sig`
 / `/info` (S109, FIXME 0572).** A `/search` result row's **primary line** is the canonical
@@ -387,7 +399,8 @@ excerpt line uses the **dim `; ` metadata role** (the classification-comment / m
 and **degrade under `--no-color`/non-TTY** (§10.1) to clean plain text, same rule as `/syntax`
 (§17.17.2) and every other deterministic command. [S90 re-pin] [S106]
 
-##### 17.19.2a Macro Declarations Are Not Search Subjects [Tested+Neg tests/search::search_ignores_macro_declaration_but_keeps_ordinary_definition_neg, src/session_v4/index_worker.rs::public_table_projections_omit_macro_groups]
+##### 17.19.2a Macro Declarations Are Not Search Subjects
+<!-- coverage: [Tested+Neg tests/search::search_ignores_macro_declaration_but_keeps_ordinary_definition_neg, src/session_v4/index_worker.rs::public_table_projections_omit_macro_groups] -->
 
 `/search` MUST ignore macro declarations from every source, including a valid cache, an already
 loaded module, and the compiler-seeded `macros` module. The exact-name-in-scope exception in R13
@@ -396,7 +409,8 @@ placeholder type, or retain declaration-only macro metadata in the search indice
 applies only to `/search`: an imported or locally defined macro remains available through the macro
 introspection surfaces in §11.2.
 
-##### 17.19.2b A Constructor Is Listed Once, Under Its Canonical `Type.Ctor` Form [S109]
+##### 17.19.2b A Constructor Is Listed Once, Under Its Canonical `Type.Ctor` Form
+<!-- coverage: [S109] -->
 
 With the dotted-`Type.Ctor` constructor capability (`sprints/archive/sprint-109.md` bucket 2 — same-named
 constructors coexisting across types, minting a canonical `Type.Ctor` key plus a bare-name alias),
@@ -416,7 +430,8 @@ under its `Type.Ctor` form, no bare-alias second row); because `/search`/`/list`
 through the shared canonical renderer (§1.1), the rule holds across the sibling surfaces by
 construction. [Tested tests/repl_introspection::list_types_includes_constructor_rows_under_canonical_dotted_form, tests/repl_introspection::list_shows_ctor_once_canonical]
 
-#### 17.19.3 Eager Background Index — Partial Results While Indexing [S90 re-pin]
+#### 17.19.3 Eager Background Index — Partial Results While Indexing
+<!-- coverage: [S90 re-pin] -->
 
 The background index is **eager** (R4/R9b): the nice workers **arm** it at **REPL startup** — as
 soon as the session begins, before any `/search` is issued or the agent is activated — and once
@@ -491,7 +506,8 @@ on; the notice MUST NOT perturb the byte-identical scripted/piped-output contrac
 non-interactive `/search` invocation's captured bytes stay exactly as they are without the async
 notice. [Tested src/repl_input.rs::piped_input_is_not_interactive_so_completion_notice_is_gated_off — unit; the non-TTY byte-identical gate (I-3). The no-mid-line-interleave invariant is structural (the notice is polled only at the main.rs prompt boundary), no separate e2e (S108)]
 
-#### 17.19.4 Dual Use — Human Command and Agent Pull-Tool [S90 re-pin]
+#### 17.19.4 Dual Use — Human Command and Agent Pull-Tool
+<!-- coverage: [S90 re-pin] -->
 
 `/search` is both a **human REPL command** (typed at the prompt to find a library function
 before importing) and an **agent read-only pull-tool** (§17.3) — the agent issues `/search …`
@@ -506,7 +522,8 @@ dual use enables: *search → find the symbol + its import form → propose the 
 using code) through the Build confirm-gate (§17.14)* — fluency end-to-end, from "is there a
 function for this?" to a submitted, importing, type-checking form. [S90 re-pin]
 
-#### 17.19.5 Robustness — Searching the Library Must Never Crash the REPL [S90 re-pin]
+#### 17.19.5 Robustness — Searching the Library Must Never Crash the REPL
+<!-- coverage: [S90 re-pin] -->
 
 Because Pillar 3 parses and typechecks the non-macro forms of **arbitrary reachable third-party
 modules** at index time, a malformed or otherwise invalid reachable module on the lib-path ∪

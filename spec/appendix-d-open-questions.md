@@ -133,13 +133,18 @@ error, and the ruling is not presented as a display-format transcript.
 > before we expand. let's consolidate the documentation on no-multi for now,
 > so it is consistent.
 
-[§7.12.1](07-traits.md#7121-current-restrictions) stands: traits take a single
-type parameter (or single type constructor for HKT).
-[Appendix C §C.2.4](appendix-c-nfr.md#c24-collection-extensibility)
-removes the present multi-parameter expressibility obligation and retired-ring
-activation line; multi-parameter collection traits are a non-normative future
-direction, also recorded in [§7.12.2](07-traits.md#7122-future-extensions).
-The ruling is recorded in [Sprint 124 Notes](../sprints/archive/sprint-124.md#notes).
+The ruling was recorded in [Sprint 124 Notes](../sprints/archive/sprint-124.md#notes).
+It removed the present multi-parameter collection expressibility obligation
+from [Appendix C §C.2.4](appendix-c-nfr.md#c24-collection-extensibility).
+
+**Partly revised — user ruling on S127-Q2, 2026-12-07.**
+[§7.1](07-traits.md#71-trait-declaration) now admits `(Trait [a])`, a limited
+associated-type mechanism: one implementing type determines the impl-fixed
+binding. Thus the earlier blanket exclusion of associated types and of a
+conventional trait head variable no longer stands. Independent multi-type
+dispatch remains excluded by [§7.12.1](07-traits.md#7121-current-restrictions)
+and a future direction under [§7.12.2](07-traits.md#7122-future-extensions).
+This revision does not adopt general multi-parameter collection traits.
 
 ## S124-Q12: Does unquote-splicing require a library-provided sconcat?
 
@@ -202,14 +207,17 @@ rule is unchanged. No normative remainder is identified.
 
 ## S124-Q15: When is an undefined name in a default method reported?
 
-**Closed — user ruling, 2026-11-22.** Put as A: an undefined name in
+**Superseded — user ruling, 2026-11-22, reversed by the 2026-12-09
+[S127-Q6 ruling](#s127-q6-when-must-an-undefined-name-in-a-default-body-be-reported).**
+Put as A: an undefined name in
 a default method body is reported when an `impl` inherits the default, not
 at the `deftrait`. Answer, verbatim:
 
 > 1 A
 
-[§7.1.5](07-traits.md#715-default-method-implementations) records the
-reporting point; an overriding impl does not instantiate the default.
+The former reporting point is superseded; the current rule is recorded in
+[§7.1.5](07-traits.md#715-default-method-implementations). An overriding
+impl still does not instantiate the default.
 
 ## S124-Q16: Core/library classification and stage-two specification revision
 
@@ -625,9 +633,14 @@ The user's answer:
 > agree to refuse
 
 [Language §9.6.1](09-macros.md#961-redefinition-of-macro-generated-definitions)
-requires refusal, naming the definitions the new expansion would drop. The
-live definitions and backing file remain unchanged. A re-entry defining the
-same or a larger set of names is unaffected by this refusal rule.
+requires refusal, naming the definitions the new expansion would drop.
+**Follow-up closed — user ruling, 2026-12-09, “1 B”.**
+[§9.12.1](09-macros.md#9121-defmacro-compilation-checkpoints) governs macros
+already in effect: they remain in effect on refusal. No other definitions from
+the refused re-entry publish, and the backing file remains unchanged. The
+refusal diagnostic names both the dropped definitions and the macros kept.
+§9.6.1 records that exception. A re-entry defining the same or a larger set of
+names is unaffected by this refusal rule.
 [REPL §15.4 and §15.6](../repl/spec/15-session-persistence.md#154-regeneration-integrity)
 and [§18](../repl/spec/18-redefinition.md#18-redefinition-semantics--guarded-publication-and-stable-identities)
 refer to that rule.
@@ -846,7 +859,7 @@ or change to requirement prose or coverage annotations.
 | Lead and verified provenance | Existing answer and governing text | Handoff through `sprint` |
 |---|---|---|
 | ACT-0985 item 2: an expanded `begin` places an `impl` before its type | Forward reference is permitted within the same non-macro cluster. [§9.6](09-macros.md#96-multi-form-expansion-begin) treats emitted forms as separate top-level forms; [§9.12](09-macros.md#912-bootstrapping-order) explicitly includes macro-generated definitions in registration before body checking. [§5.13.1–§5.13.2](05-definitions.md#5131-functions-types-traits-and-implementations) and [§8.10.4](08-modules.md#8104-definition-execution-order) apply the forward-reference rule to the fully expanded cluster. This does not admit a forward reference needed during macro execution. | `qa` reassesses the action's refusal expectation and cited negative test; `test` owns any test repair. No new normative question. |
-| ACT-0985 item 4: a constraint on a non-`Self` trait-method variable | A caller-chosen variable remains quantified after the impl's `Self` substitution. [§3.3.2](03-types.md#332-a-constraint-is-a-checkable-claim-at-a-quantified-position) requires a constrained written variable at any quantified position to remain abstract during body checking; it gives no impl-body exception. [§5.4.5](05-definitions.md#545-implementation-semantics) checks bodies against the instantiated trait signature, and [§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments) identifies non-`Self` variables as method-level. Body narrowing to a concrete type is therefore rejected; caller instantiation remains valid. | `qa` investigates the source-read lead with a discriminating reproduction; `design` on typecheck follows the existing requirement. |
+| ACT-0985 item 4: a constraint on a non-`Self` trait-method variable | The original reading applies §3.3.2's rigidity to a caller-chosen variable after substituting `self`. [S127-Q2](#s127-q2-one-method-constraint-rule-for-ordinary-and-higher-kinded-traits) now distinguishes such variables from a declared impl-fixed binder (§7.3.6); determining the latter is not forbidden body narrowing. The legality/spelling of a bound on the former remains the unruled decision 4, carried by ACT-0985. | Return the separate question through `sprint` to the user; `qa` allocates rigidity or refusal-diagnostic evidence after the decision. |
 | Binary design: top-level `(primitives/pure (primitives/pure 1))` | [REPL §1.2.1](../repl/spec/01-display-format.md#121-io-expression-results) executes the outer action, then displays its returned payload under type `a`. Here that payload is `(primitives/IO primitives/Int)`, displayed as `#io` under [REPL §1.5](../repl/spec/01-display-format.md#15-value-display) and [§12.9.1](12-runtime.md#1291-format-by-type). The output is `Executing IO…` followed by `:(primitives/IO primitives/Int) #io`. It does not recursively execute the returned IO value. A result-owner refusal is an implementation/design mismatch, not an alternative display contract. | `design` on `src/` reconciles the reported result-owner restriction; `qa` allocates evidence. |
 | Binary design: a private dependency index drops macros and consequently cannot index an importer until the dependency is loaded or cached | [REPL §17.19 R10](../repl/spec/17a-agent-language-awareness.md#1719-importable-symbol-search--search--pillar-3) forbids omission merely because a dependency is unloaded or compiling. The expansion allowance and [§17.19.5](../repl/spec/17a-agent-language-awareness.md#17195-robustness--searching-the-library-must-never-crash-the-repl) explicitly retain that limit. An import naming a macro is not itself execution of expansion; dropping that name privately does not authorize session-dependent omission of otherwise indexable ordinary definitions. Actual definitions whose indexing requires expansion remain within the allowance. | `design` on `src/` reconciles the private-index design with R10; complete semantic indexing still waits on ACT-0952, not on this question. |
 | Backend design: unary `pure` has no partial application | [§10.2.3](10-io.md#1023-examples) agrees with [§4.6.3](04-expressions.md#463-auto-currying): fewer supplied arguments produce a residual closure, with no positive minimum on the supplied count. [§2.3.6](02-grammar.md#236-function-application) permits zero supplied arguments. For unary `pure`, `n = 1`, `k = 0`: `(primitives/pure)` is the zero-supplied-argument partial application; `(primitives/pure x)` is full application. A bare function value is a separate use. | `design` on backend/typecheck and `qa` reassess the no-partial-form premise against the general rule; a proposed exclusion of zero-argument currying would require a separate user-approved semantic change. |
@@ -949,3 +962,538 @@ The authority for these S126 closures is [Sprint 126, Phase 3 gate decisions](..
   particular performance or library implementation. No additional normative
   question is opened; a requested performance contract or primitive extension
   would return to the user.
+
+
+## S127-Q1: When should overlapping declarations be refused, and what may a module expose?
+
+**Settled — user, fourth through sixth rounds, 2026-12-05–2026-12-06.**
+ACT-1125's study is complete. Owner: `spec`; decision authority: the user.
+This study absorbs ACT-0961's same-type-import question. The current normative
+homes are §8.6.4–§8.6.5 and the related sections listed below; study options and
+historical comparisons are non-normative.
+
+The user chose “any overlap (I think I would want to broaden this once
+programmes need it)” after being shown both the S121 accessor/trait-method
+refusal and QA's zero corpus refusals for the unifiable variant. This replaces
+the earlier identical-scheme B draft. The third- through sixth-round rulings are
+verbatim in [Sprint 127 Notes](../sprints/archive/sprint-127.md#notes).
+
+### Authority and source verification
+
+Opened for this study: [modules §8.2–§8.8](08-modules.md),
+[types §3.10](03-types.md#310-rank-1-hindley-milner),
+[REPL §4.1.11](../repl/spec/04-self-documentation.md#4111-spellings-with-several-candidates),
+[S121's semantic direction](../sprints/archive/sprint-121.md),
+[S126's import-only, candidate-set and definition/export rulings](../sprints/archive/sprint-126.md),
+and the [use-site selection design](../design/typecheck/use-site-candidate-selection.md).
+These are ACT-1125's `refers_to` sources and ACT-0961's two `refers_to`
+sources. At study entry, ACT-0961's central claim held: distinct terminals with the
+same type could register and typed use selected only when unique. The
+fourth-round ruling now replaces that registration permission. Introspection
+remains a separate surface for QA to reassess; this ruling adds no new REPL
+requirement. The retired filing's question and costs are retained in the study.
+
+The [Phase 2 architecture review](../sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module)
+and [QA evidence delta](../tests/plan/s127-evidence-delta.md#3-import-and-qualified-reference-two-rules)
+report the import/qualified divergences discussed below. Their observations
+are implementation evidence, not authority for deciding an open rule.
+The [roadmap, item 3](https://github.com/alilee/cranelisp/blob/66561a42f1097842b7fa31a5e050a6185d46968c/sprints/ROADMAP.md#next-sprint--s127)
+is the source of the user's condition 49 rulings; the
+[Phase 3 scope](../sprints/archive/sprint-127.md#architecture-review-phase-2)
+adds the four access cases. No compiler probe or test suite was run for this study.
+
+### Rules entering this study and how they arose
+
+- Before S121, the import rule rejected the same bare name from different
+  source modules at registration (the history recorded in ACT-1125).
+  [S121, 2026-09-02](../sprints/archive/sprint-121.md) replaced that premise:
+  distinct canonical declarations may share a spelling; syntax and ordinary
+  type constraints select at use, without global overload backtracking.
+  The recorded driver was a field accessor and a trait method named `v`.
+- [§8.6.2](08-modules.md#862-import-resolution) follows chains to terminal
+  identity. Two paths to one terminal deduplicate; matching spelling or type
+  does not merge distinct terminals. §8.6.4 treats named imports, globs,
+  exports, local declarations, the prelude and derived members as peers.
+  Lexical shadowing is a separate rule.
+- [§8.6.5](08-modules.md#865-use-site-selection-and-ambiguity) filters by
+  syntactic category first, then ordinary HM information for typed values and
+  scrutinee information for patterns. Several surviving declarations mean
+  ambiguity. A pre-type name such as a macro cannot wait for HM.
+  [§3.10](03-types.md#310-rank-1-hindley-milner) forbids searching combinations
+  of choices, even if such a search could find one global solution.
+- Early refusal remains for module routes, which must select a path before
+  declaration selection. The 2026-11-27 routing ruling is recorded in
+  ACT-1125; §8.6.4 and §8.11.2.1 are its current homes.
+- On 2026-12-04 the user kept candidate sets, citing ordinary `Int` and
+  `Float` functions named `+`, and also prohibited a local definition beside
+  an export of a different terminal under that spelling. The latter is an
+  unconditional exception, including a private local definition, not a
+  same-type test. Both rulings are recorded in the S126 archive.
+- On 2026-12-05 the user allowed re-exporting a private name, required
+  import/qualified parity, and denied direct access to private symbols merely
+  by writing an FQ name. [§8.7.3](08-modules.md#873-private-name-semantics)
+  records these settled obligations. They do not grant a previously
+  inaccessible exporter access to the source.
+
+### Case table at study entry (before the fourth-round ruling)
+
+Here **registration** means once the module's declarations and import/export
+closure are known, rather than whichever form happens to arrive first.
+Seeing an overlapping spelling then is not proof that a future use is ambiguous.
+**Never** means no ambiguity exists for that case after identity/category
+filtering. Comparison codes refer to the sourced comparison below.
+
+| Case | Current rule / earliest decisive point | Cost of earlier refusal | Comparison |
+|---|---|---|---|
+| Two `[*]` imports expose distinct `f` terminals | Overlap known at registration; ambiguity determined at a use | Rejects unused overlaps and uses types could select | R-glob, H-clash |
+| Two named imports expose distinct `f` terminals | Same timing and peer status as globs | Rejects deliberate typed operator composition; rename or qualify instead | R-named, H-clash |
+| Local definition beside an import | Registers peers; ordinary typed use decides | Refuses a module even if all references are canonical or type-selectable | R-named/R-glob differ by import shape; H-clash |
+| Export beside a local definition of another terminal | Refused at compilation under the definition/export restriction, even if private or differently typed | Already refuses unused clashes and type-distinguishable declarations; removing it reopens the own/external qualified-name problem | R-named; H-export |
+| Prelude name beside an explicit import, definition or derived member | Peers; ambiguity at use | An implicit dependency can prevent registration; opt-out, selective prelude, rename or qualification becomes necessary | H-prelude; R-glob is only an analogy |
+| Derived accessor `Box.v` beside trait method `HasV.v` | Overlap at registration; typed use may select or stay ambiguous | An import-only restriction misses the original same-module driver; rejecting all such pairs forces renaming declarations or avoiding bare projections | Neither comparison supplies Cranelisp's rule |
+| Two paths, including renamed re-export chains, to the same terminal | Never: deduplicate before selection | Treating paths as declarations rejects valid repeated access | R-glob, H-clash both deduplicate identity |
+| Distinct values with identical unconstrained monomorphic types, e.g. both `Fn [Int] Int` | Pair known after signatures settle; a use retaining both cannot distinguish them by type | Rejects unused pairs and programs using only qualified names | H-clash; R-named ignores type |
+| Distinct polymorphic schemes that can unify, e.g. `Fn [a] a` and `Fn [Int] Int` | May be ambiguous at an `Int` use but unique at another use; overlap is not universal ambiguity | Rejecting any unifiable pair removes useful polymorphic composition | H-clash does not use HM selection |
+| Disjoint value types, e.g. `Fn [Int] Int` and `Fn [Float] Float` | A constrained call can select; an unconstrained first-class reference can still be ambiguous | Blanket registration refusal loses the user's operator example | H-clash requires name disambiguation |
+| Macros and other pre-type names | Syntax may distinguish categories; if several remain at invocation/type-name use, qualify before inference | Refusal at registration also rejects unused names; delaying to HM cannot help | R-macro; H has no corresponding macro rule |
+| Canonical module-qualified or dotted member form | Selects one declaration if visible; a re-exporting qualifier with several terminals or an ambiguous dotted parent still needs a canonical choice | Banning the bare overlap also rejects programs that already disambiguate every use | H-qualified; R-route |
+| Conflicting module aliases, mounts or submodule routes | Structural route conflict at registration, without type selection | Delaying permits an unstable path walk; a declaration's type cannot select a module route | R-route; H-qualified permits some shared qualifiers |
+| Private ancestor definition imported or qualified from its subtree | Allowed, but no automatic bare binding; outside direct access refused | Blanket privacy refusal loses the already ruled subtree access | R-private; H has no semantic module subtree |
+| Child imports a name its ancestor only imported: `p` imports public `q/x`, `p.c` imports `[p [x]]` | Settled 2a: both routes refused; no special visibility of parent imports (§8.7.3). The successful import is a defect | Refusing both removes an incidental child route; allowing both requires an explicit exception to the import-only qualified rule | R-private permits descendant access to private bindings; H's dotted hierarchy is conventional |
+| Outside module exports `[p.internal [leaf]]` where `p` declares `(mod- internal)` | Settled 2b: refused; export observes the import boundary (§8.2.3) | Refusing prevents outside publication through a private route; permitting grants an export-only route that imports cannot use | R-private/R-reexport; H has no private module route |
+| Import from `p.internal` before `p` is loaded | Settled 2c and Q-B: parent source and child declaration required; parent compiled and failures reported (§8.1.1) | Refusal without establishing the parent may reject a public route; acceptance can bypass `mod-` by load order | R-private has no analogous load-history exception; H has no private module route |
+| Qualified face of a re-exported private name: `p.c` exports `p/hid`, outside writes `p.c/hid` | Settled: if importable there, qualified access there is allowed; current qualified refusal is contrary to the ruling | Rechecking terminal privacy denies the authorized public exposure; direct `p/hid` remains private | R-reexport is an analogy with different item-visibility constraints |
+| `[*]` export in a child that can see an ancestor's private `hid` | Current §8.4.2/§8.7.3 include public names only; broadening to visible private names is not settled by permission to re-export a named private symbol | Keeping public-only requires explicit publication; broadening can publish newly added private helpers unintentionally | R-glob imports accessible entities; this is not Cranelisp authority |
+
+### Comparable languages (primary sources, checked 2026-12-05)
+
+These comparisons identify tradeoffs; neither language determines Cranelisp policy.
+
+- **R-named / R-glob:** Rust rejects duplicate named bindings in a namespace.
+  Named items can shadow globs. Conflicting globs may coexist unused; their
+  ambiguous use errors. Paths to the same item deduplicate.
+  Sources: [use declarations](https://doc.rust-lang.org/reference/items/use-declarations.html),
+  [name resolution](https://doc.rust-lang.org/reference/names/name-resolution.html).
+- **R-macro / R-route:** Rust resolves imports and macro invocations during
+  expansion and rejects unresolved ambiguities there; later type information
+  cannot repair them. Its namespaces and shadowing differ from Cranelisp's.
+  Source: [name resolution](https://doc.rust-lang.org/reference/names/name-resolution.html).
+- **R-private / R-reexport:** Rust permits private-item access by descendants
+  and public paths through re-exports of accessible items in private modules.
+  This does not establish that a private function can be made public as
+  Cranelisp now permits.
+  Source: [visibility and privacy](https://doc.rust-lang.org/reference/visibility-and-privacy.html).
+- **H-clash / H-prelude / H-qualified / H-export:** Haskell 2010 permits unused
+  clashes, deduplicates the same entity reached along several paths and
+  requires a used name to identify one entity. Its Prelude participates in
+  clashes; hiding or qualification resolves them. Exports must identify their
+  entities unambiguously. Imports establish qualified aliases; module-name
+  dots do not define semantic parent/child access. It is a name-based
+  comparison, not Cranelisp's HM candidate selection.
+  Source: [Haskell 2010, Chapter 5](https://www.haskell.org/onlinereport/haskell2010/haskellch5.html).
+
+### Options considered (superseded by the any-overlap ruling)
+
+At study entry, all three options retained same-terminal deduplication, lexical shadowing,
+structural route refusal, direct privacy, the settled named-private-re-export
+ruling and the no-global-search boundary. None changes rules merely by being
+listed here. The definition/export restriction remains unless separately reversed.
+
+| Option | Registration rule | Benefit | Cost / consequence |
+|---|---|---|---|
+| A — retain candidate sets | Keep §8.6.4, including its definition/export exception; fail only an unresolved use | Preserves typed operators, derived members and unused overlaps | Same-type pairs can remain forever unusable bare; earliest error is their use |
+| B — refuse identical typed peers | A plus refuse distinct same-spelled value candidates whose complete unconstrained schemes are identical up to type-variable renaming, after categories and terminal deduplication; apply across all origins | Moves the clear identical-type case earlier while keeping disjoint operator types | Refuses unused or fully qualified-only compositions; requires settled schemes, not a textual-name check; overlapping nonidentical schemes still need use-site resolution |
+| C — one terminal per spelling and syntactic category | Refuse distinct terminals in the same category once the module closure is known, across imports, prelude, definitions, exports and derived members | Uniform early rule with no typed declaration-choice ambiguity | Removes type-selected bare operator composition and same-category member projections; renames/qualified-only imports or declaration changes are needed |
+
+### Settled access and generalisation rulings
+
+Authority: the verbatim 2026-12-05 ruling entries in
+[Sprint 127 Notes](../sprints/archive/sprint-127.md#notes). This is also the mapping of each
+normative edit to its approving ruling:
+
+| Ruling | Normative home and semantic delta |
+|---|---|
+| 2a, “no special visibility of parent's imports”, reaffirmed as “a more consistent and coherent position” | §8.7.3: import bindings stay local; children import their own dependencies, and cannot use the parent's import as an import/export/qualified route |
+| 2b, “you can export a symbol you can import”, followed by “defect” | §8.2.3: export observes the private-submodule boundary; an outside module cannot export through that private route |
+| 2c, “you need that mod statement for the file to be read” | §8.1.1: dotted source modules need the parent's source and declaration; §8.5.4 distinguishes this from the referrer's lack of any import requirement |
+| Q-B, “the parent module must be compiled” | §8.1.1: a child reference compiles the parent and reports parent failures |
+| Q-D, “dependency order decided” | §3.5.2: generalize helpers before callers regardless of source order; retain §3.10's monomorphic recursion and atomic cluster publication. §5.13.1 points to dependency-order checking and generalization |
+
+Every changed annotated requirement is invalidated in the same edit; new
+obligations are marked uncovered. QA must reassess, including the unchanged
+private-re-export allowance: publication through an accessible exporter remains
+allowed; an outside export directly through the private submodule is refused.
+
+**Settled — 2d, fourth round.** Privacy belongs to the defining module;
+children can access its private definitions but gain no access to its imports.
+A child may explicitly re-export what it can import, without a public-at-home
+qualifier. A parent prevents outside access through the child with `mod-`.
+Globs stay public-only. Normative home: §8.7.3, with §8.2.3's existing private
+submodule boundary. Changed annotations are invalidated.
+
+**Settled — Q-C, third round.** “Use reasonable limits” authorizes a finite
+compilation nesting limit and a located refusal, including macro-expanded code
+that the reader never sees. Normative home: appendix C §C.7. `arch` chooses the
+number from measured stack headroom, accounting for quote lowering's roughly
+three nested applications per quoted level and the reported corpus maximum
+49. Those observations guide the implementation value; neither is a language
+limit. The §3.10 instantiation limit remains a separate obligation.
+
+**Superseded — indirect-parent REPL lock reading, sixth round, 2026-12-06.**
+“yes - same as if p.c fails” was recorded as a lock for every REPL input that
+loads a failing parent. The 2026-12-07
+[S127-Q3 ruling](#s127-q3-repl-lock-after-an-on-demand-load-fails) supersedes
+that reading for `import` and qualified-reference inputs and settles the save
+route separately. Startup and `/mod` lock triggers remain in
+[REPL §14.5](../repl/spec/14-file-watching.md#145-module-state-on-error).
+
+### Any-overlap ruling and remaining questions
+
+The fourth-round ruling authorizes §8.6.4's refusal at registration of distinct
+value declarations sharing a module-scope spelling whose complete schemes
+unify, after terminal deduplication and category separation, across all origins.
+The refusal is independent of uses: another matching candidate or fully
+qualified calls cannot rescue it. Distinct non-unifying types, such as concrete
+`Int` and `Float` operators, remain candidates. The definition/export and module
+route restrictions stand. No changes to lexical shadowing or pre-type category
+selection were authorized.
+
+This deliberately reverses the S121 `Box.v` / `HasV.v` driver described in the
+archive's “SECOND EXECUTING-FALSIFIER REOPEN — 2026-09-01” and “USER-DIRECTED
+SEMANTIC DIRECTION — 2026-09-02”. The user saw and accepted that consequence.
+Constraint treatment must preserve that ruled example, rather than quietly
+restore its old permission.
+
+The fifth- and sixth-round rulings settle all three comparison questions:
+
+| User ruling | Settled comparison |
+|---|---|
+| Constraints: “overlap” | Compare type structure with constraints disregarded; differing bounds do not make declarations disjoint. |
+| Written signatures: “the written type is not important - the inferred type is everything, and we always had to wait until the dependency is typechecked.” | Compare inferred, generalised schemes after dependencies have been typechecked, not written pre-inference signatures. |
+| Multi-signature: “yes” | Any one unifying pair of constituent signatures from the two declarations refuses registration. |
+
+Normative home: §8.6.4, consumed by §8.6.5. The written-signature rule in
+§5.1.2 concerns sibling clauses of one definition and was not revisited.
+Registration compares the inferred, generalised declarations, not a provisional
+registration scaffold or a caller's one instantiation. `arch`/`design` own where
+those schemes become available.
+
+### Normative diff map to approving rulings
+
+| Authority | Sections changed and obligation |
+|---|---|
+| Fourth-round S127-Q1, “any overlap” | §8.6.4 refuses unifying value declarations across origins; §8.6.5 operates only after registration, and qualification cannot rescue refusal. §8.3.5/§8.3.10/§8.3.11, §8.6.1/§8.6.2, §8.8.1/§8.8.3 qualify their candidate permissions by that gate. §8.4.5 does so for renamed exports; §8.4.0–§8.4.4 already refer to the gate and need no independent rule. |
+| Fourth-round S127-Q1, acknowledged S121 consequence | §5.2.6 and §7.3.1 replace accessor/method coexistence with refusal; §7.4.2a removes the contrary same-typed-method example; §7.11/§7.11.2 qualify method-import permission. §3.5.3's module-scope reference paragraph, §3.10, §6.2.1 and §9.3.6 make registration a prerequisite to use-site selection. |
+| Fifth-/sixth-round S127-Q1 comparison rulings | §8.6.4 specifies inferred, generalised schemes after dependency typechecking, type structure with constraints disregarded, and refusal on any unifying constituent pair. §8.6.5 and §8.8.3 refer to that comparison. §5.1.2 is unchanged. |
+| Fourth-round S127-Q1, “any overlap” | REPL §4.1.11 reports only candidates admitted by §8.6.4; removes the contrary coinciding-types obligation and example. The disjoint-type example preserves listing and use-site selection. No new introspection behavior is introduced. |
+| Fourth-round 2d, “confirmed” | §8.7.3 states defining-module privacy, no public-at-home condition on explicit re-export, the parent's `mod-` control and public-only globs. |
+| Third-round Q-C, “use reasonable limits” | Appendix C §C.7 requires a finite compilation nesting limit, covering expanded code, and a located compile-time refusal; the numerical value belongs to `arch`. |
+
+Every changed annotated claim is invalidated in place, retaining its former
+covering names for QA. Existing unchanged qualification, category, privacy and
+operator rules retain their authority. The overlap rulings add no REPL
+introspection requirement; the separate parent-failure route rulings are
+recorded under S127-Q3 and belong in REPL §14.5.
+
+### Measured census and evidence limits
+
+Source: [QA evidence delta §7](../tests/plan/s127-evidence-delta.md#7-the-act-1125-census),
+including the linked instrument, runner, classifier, planted controls and
+[raw report](../tests/plan/s127-census/census-report.txt). QA measured an export of
+`66561a42`; this spec pass ran no probes or tests.
+
+Refused modules / pairs; B and C counts are additional to the condition-48
+baseline, which is zero:
+
+| Corpus | Files assessed | A | B (single unconstrained schemes) | B unassessed pairs | C |
+|---|---:|---|---|---:|---|
+| stdlib | 66 | 0 / 0 | 0 / 0 | 0 | 0 / 0 |
+| examples, including its local library | 44 | 0 / 0 | 0 / 0 | 0 | 1 / 2 |
+| exemplar | 10 | 0 / 0 | 0 / 0 | 0 | 1 / 2 |
+| Combined | 120 | 0 / 0 | 0 / 0 | 0 | 2 / 4 |
+
+All four pairs are derived members with disjoint types: `Some` and `Addr` in
+the then-named `examples/35-ctor-disambiguation.cl` (historical path at `66561a42`; three dotted uses of each, no bare uses), <!-- doc-check: literal reason="Historical example path in the census of 66561a42, before the S127 redesign" -->
+and `body` and `fd` in `exemplar/web.cl` (unused). C would remove lesson 35's
+subject and require field renames in the exemplar. There is no typed bare
+operator composition in this corpus. The 199 same-terminal duplicates are
+accepting controls, never refused pairs (174 stdlib, 25 examples).
+
+No measured route changes under any access answer: zero ancestor-import routes,
+zero outside private-submodule routes, and none of the 27 private submodules
+loaded without its parent. There are 16 glob imports of `primitives` or `macros`,
+no glob exports, and no private additions under broader glob readings.
+
+The instrument dumps resolved exposures and canonical identities after module
+load, before execution, and normalizes quantified variables. Corpus runs use
+their established library isolation; `serve.cl` fails as a standalone entry but
+is assessed through its importer `main.cl`. No cross-run exposure inconsistency
+was found. Planted cases discriminate B identical types, distinct typed
+operators, prelude pairs, derived members, category differences, same-terminal
+deduplication, definition/export conflicts and the access routes. An ambiguous
+bare call is unassessed, not zero.
+
+**Limit:** the measured identical and unifiable variants cover only single unconstrained complete schemes.
+Constrained or grouped value pairs would be unassessed; none occurs in the
+corpus. Thus the unifiable variant has zero measured corpus refusals, but this does not
+validate any constrained/group unification classifier. QA must allocate
+positive and negative examples for the now-confirmed clauses. The suite's
+fixtures were excluded; their policy-driven expectation changes remain to be
+assessed. The use log misses three direct candidate readers listed in QA §7.4,
+so usage classifications have that limitation; QA also read the two unused pairs.
+
+### Evidence handoff to QA and test
+
+Source-inspected expectations made contrary by the ruling (no tests run):
+
+- `tests/spec_05_definitions.rs::impl_method_named_like_field_accessor_registers_beside_accessor`
+  requires the now-refused accessor/method pair to register and both qualified
+  calls to return values.
+- `tests/spec_05_definitions.rs::impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg`
+  requires successful registration followed by use-site ambiguity; it must
+  instead distinguish registration refusal from that later diagnostic.
+- `tests/qualified_self_reference_mc_x3.rs::s126_own_home_qualified_repl_selects_local`
+  and `s126_own_home_qualified_run_selects_staged_local` require two `Int -> Int`
+  functions named `f` to register despite canonical qualification.
+- `tests/qualified_self_reference_mc_x3.rs::s126_own_home_neg_bare_call_stays_ambiguous`
+  requires those same functions to coexist until the bare use.
+- `tests/spec_08_name_shadowing.rs::def_over_import_repl_rejected`,
+  `def_over_import_run_rejected`, `def_over_import_link_rejected`,
+  `import_over_def_run_rejected`, `def_over_glob_import_run_rejected`, and
+  `mode_parity_def_over_import_same_rejection_all_modes` require later
+  use-site ambiguity for unifying local/import schemes. Registration refusal
+  needs different assertions, despite their historical “rejected” names.
+
+Reassess the remaining backlinks and local/prelude fixtures before changing them.
+In particular, duplicate accessors of distinct nominal types (`Box.v`, `Cup.v`),
+`distinct_terminal_overlap_collides`'s distinct nominal `Bar` constructors,
+`glob_and_reexport_of_same_terminal_dedup`, and the `s124_1075_*` selected-value
+fixtures are not automatically contrary: nominal types, terminal identity and
+function arity can keep their schemes disjoint. Preserve these controls.
+The fifth-/sixth-round details require QA to allocate cases for differing
+constraints, inferred schemes narrowed by bodies, and one overlapping
+constituent among otherwise disjoint multi-signature declarations. The
+source-inspected contrary expectations above remain contrary under the settled
+comparison; no tests were run. The direct-load control
+`tests/repl_persist.rs::mod_load_failure_locks_session_until_its_save_compiles`
+expects locking and release after repair, so it is consistent with the
+`/mod` lock obligation, but does not exercise an indirectly loaded parent.
+`qa` alone restores coverage annotations after `test`'s reassessment.
+
+The S127-Q1 “any overlap” ruling also removes REPL §4.1.11's coinciding-types
+obligation. Its former annotation named
+`tests/repl_introspection::identically_typed_candidates_both_list_neg_no_ambiguity_at_lookup`.
+The replacement example uses disjoint `Int -> Int` and `String -> String`
+functions. The affected section summary, admitted-candidate listing row,
+use-site-selection row and command-listing row are invalidated in place,
+retaining their former covering sets. QA §11.1 already identifies the four
+identically-typed introspection tests whose fixtures registration now refuses.
+`qa` reassesses the admitted-set listings and the unconstrained first-class
+ambiguity control; `test` updates fixtures and assertions under that allocation.
+
+ACT-1125 completion evidence is now present in this established appendix:
+source history, case table, alternatives, measured counts and the user's ruling.
+Its action is deleted. All S127-Q1 comparison questions are settled; this is
+not a claim of implementation readiness. `sprint` should next invoke `arch`
+and the affected `design` surfaces for the settled comparison and the
+S127-Q3 route rulings, then `qa` for evidence reassessment. S127-Q2 remains open.
+
+## S127-Q2: One method-constraint rule for ordinary and higher-kinded traits
+
+**Settled for decisions 1–3 — user ruling, 2026-12-07.** The user answered the
+four-decision proposal, verbatim:
+
+> agreed - this resolve this to the spec and tests, but leave implementation.
+
+Authority and scope are recorded in
+[Sprint 127 Notes](../sprints/archive/sprint-127.md#notes), entry “2026-12-07, user ruling on
+S127-Q2”. Decisions 1–3 were adopted as proposed: distinct `(Functor f)` and
+`(Lookup [a])` declaration heads, the inferred impl-fixed binding contract, and
+uniform applied constraints with generic checking and pasteable display.
+The 2026-07-21 “method-level only” rule is reversed for declared impl-fixed
+variables; [S124-Q11](#s124-q11-must-multi-parameter-collection-traits-be-expressible-now)
+is revised only to that extent. Implementation is carried to a later sprint;
+specification and failing evidence are the present scope.
+
+### Normative homes
+
+| Adopted decision | Authoritative home |
+|---|---|
+| 1. Declaration and variable roles | [§7.1](07-traits.md#71-trait-declaration), §7.1.1 and §7.1.4; grammar in [§2.2.3](02-grammar.md#223-deftrait----trait-declaration) and [§5.3](05-definitions.md#53-trait-declaration-deftrait--deftrait-); §5 binder inventory; limitations in §7.12.1–§7.12.2 |
+| 2. Impl determination, shared binding, overlap agreement and replacement compatibility | [§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments), §7.3–§7.3.5; [§5.4](05-definitions.md#54-trait-implementation-impl) and §5.4.5; §5.3.4 and §7.1.6; [REPL §18.6–§18.7](../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment) |
+| 3. Constraint meaning, inference, propagation, checking and display | [§3.3.2](03-types.md#332-a-constraint-is-a-checkable-claim-at-a-quantified-position), §3.4–§3.5.1, §3.9.2–§3.9.3; [§7.4](07-traits.md#74-method-resolution-static-dispatch), §7.8 and §7.10; [REPL §1.4](../repl/spec/01-display-format.md#14-type-display) |
+
+### Unruled decision 4: caller-chosen method-variable bounds
+
+[ACT-0985](../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md)
+remains open. The adopted impl-fixed binder does not decide whether a
+caller-chosen non-`self` method variable may carry a bound such as `:Disp :b`.
+A target bound such as `Eq` in `(impl Lookup (Vec :Eq t) …)` is not that case.
+The user's ruling did not adopt or defer decision 4. Its rigidity-versus-refusal
+diagnostic allocation remains with `qa` after the user decides, as recorded in
+[evidence delta §8.6](../tests/plan/s127-evidence-delta.md#86-act-0985-item-4-and-the-s127-phase-3-second-intake).
+
+**Recommended next invocation:** `sprint` routes the adopted obligations to
+`arch` for cross-crate contracts and compatibility and to `qa` for reassessment
+and failing-test allocation, then `test` for that evidence. Keep ACT-0985's
+separate question with the user; implementation stays carried.
+
+## S127-Q3: REPL lock after an on-demand load fails
+
+**Closed — user rulings, 2026-12-07 and 2026-12-08.** Authority:
+[Sprint 127 Notes](../sprints/archive/sprint-127.md#notes), entry “user rulings on the
+Phase 3 checkpoint”, “user rulings on the two `design` (int) returns”,
+“user ruling on establishing an absent `user`” and “user rulings on the
+appendix D follow-ups”.
+Sources opened before disposition: language
+[§8.5.4 edge 5](08-modules.md#854-auto-loading),
+[REPL §14.2](../repl/spec/14-file-watching.md#142-eager-recompilation),
+[§14.5](../repl/spec/14-file-watching.md#145-module-state-on-error),
+[§18](../repl/spec/18-redefinition.md), and the sprint ruling entries. The
+follow-up also opens language [§5.13.2](05-definitions.md#5132-repl-input-boundary-and-begin-clusters)
+and §8.13.1, REPL §0.5 and §3.9, and
+[the int design §7](../design/int/s127-module-load-drive.md#7-returns-and-handoffs).
+
+| Choice | Verbatim ruling | Normative home and outcome |
+|---|---|---|
+| Q3, option B | “repl should act as if the import/reference didn't happen and be able to continue.” | Language §8.5.4 edge 5; REPL §14.5 refers to it. Failure in the requested module or an indirectly loaded parent refuses only that input. The session continues as if the input had not happened; the input does not itself lock it. |
+| Save route, S-B | “report and continue” | REPL §14.5: a parent first loaded by a save's rebuild that fails is reported; the failed rebuild's definitions are unavailable, and unrelated turns remain permitted. This failure does not itself lock the session. |
+| Retired active module, R-A | “change to entry with warning message” | REPL §14.2: removal of the active module's declaration switches the active module to the entry module with a warning; the next prompt and turn use the entry module. |
+| Dotted entry retired by a save | “another option is to go to user (with a diagnostic message).” | REPL §14.2: when the retired active module is itself the dotted entry, switch to `user` with a diagnostic. |
+| Establishing an absent `user` | “(i)” | REPL §14.2: this fallback creates an empty `user` when none is loaded or file-backed; only this event creates it. |
+| `begin` refusal scope | “take the easy option” | Language §8.5.4 edge 5: refusal applies per top-level form inside `begin`; forms that completed successfully before the refused form stay in effect. Language §5.13.2 and REPL §14.5 refer to this scope. |
+
+The Q3 ruling supersedes the 2026-12-06 reading of “same as if p.c fails” as
+a lock on `import` and qualified-reference routes. Startup and `/mod` lock
+obligations remain; the parent-failure trigger in §14.5 now names `/mod`
+explicitly. The save ruling is an explicit exception to the broad save lock
+rule. Section 18 contains no conflicting lock trigger and needs no edit.
+
+### Normative diff map and evidence handoff
+
+- Q3 option B authorizes §8.5.4 edge 5 and §14.5's route distinction.
+- S-B authorizes §14.5's save exception and step 3 qualification, §14.4's
+  exception, and §14.2 step 4's qualification of its dependent-lock statement.
+- R-A with a warning authorizes §14.2's active-module retirement paragraph.
+- The dotted-entry follow-up authorizes §14.2's `user` destination and
+  diagnostic when the active dotted entry is retired.
+- The absent-`user` ruling “(i)” authorizes §14.2's empty-module creation
+  only at that fallback event; §3.9 cross-references it without changing
+  `/mod`'s existing-module requirement.
+- The `begin` follow-up authorizes §8.5.4 edge 5's per-form refusal and
+  retention of earlier successful forms, including a definition before a later
+  refused expression, with references from §5.13.2 and
+  REPL §14.5.
+
+### Closed follow-up: establishing an absent `user`
+
+The user's 2026-12-07 ruling “(i)” settles the fallback's availability in
+[REPL §14.2](../repl/spec/14-file-watching.md#142-eager-recompilation).
+It does not establish `user` at dotted-entry startup or authorize `/mod`
+to create it. The two further fallback rulings are recorded below.
+
+Changed coverage claims are invalidated in place, preserving former covering
+names. `qa` must reassess condition 52 and the save/retirement cells; `test`
+needs accepted subsequent turns after requested-module and parent failures
+on both input routes, the save-route exception, and the entry-module switch
+with warning. The follow-ups require reassessment of the dotted-entry switch
+to `user` with a diagnostic and retention of earlier successful forms in a
+`begin`, plus creation of an empty `user` only at the fallback event when
+none is loaded or file-backed. The fallback paragraph remains uncovered;
+`qa` must allocate evidence for this settled follow-up and `test` implements
+it. This pass ran no tests and makes no coverage judgment.
+
+### Closed follow-ups: fallback load failure and bare `/mod`
+
+**User rulings, 2026-12-08:** “1. A”, “2. A”, recorded in
+[Sprint 127 Notes](../sprints/archive/sprint-127.md#notes), entry “user rulings on the
+appendix D follow-ups”. Sources opened before disposition:
+[REPL §3.9](../repl/spec/03-slash-commands.md#39-mod--namespace-switch-and-turn-environment-parity),
+[§14.2](../repl/spec/14-file-watching.md#142-eager-recompilation),
+[§14.5](../repl/spec/14-file-watching.md#145-module-state-on-error),
+[evidence delta §15.4–§15.5](../tests/plan/s127-evidence-delta.md#154-a-save-that-retires-the-active-module),
+[load drive §2.5](../design/int/s127-module-load-drive.md#25-a-child-whose-declaration-a-save-removes),
+and the sprint ruling entry.
+
+| Choice | Normative home and outcome |
+|---|---|
+| 1. A — fallback load failure | REPL §14.5 requires a file-backed `user` that fails to compile at the dotted-entry fallback to be handled as a failed `/mod` load: report the failure naming its file, lock the session and leave `user` current so a fixing save can release the lock. Section 14.2 refers to that rule and qualifies the next code turn by the lock. |
+| 2. A — bare `/mod` after retirement | REPL §3.9 retains the original entry target. When that dotted entry has been retired, bare `/mod` applies the unknown-module rule: report the entry's name as unavailable and leave the current module unchanged. |
+
+These two rulings authorize the respective normative changes above. The
+changed §3.9 annotation preserves its former covering tests as uncovered;
+§14.2's affected fallback annotation is invalidated, and the new §14.5
+fallback-load obligation is uncovered. `qa` reassesses the fallback-failure
+cell against normative authority and allocates the bare-command cell; `test`
+implements the allocated evidence. `sprint` routes the rulings to
+`design` (int) for alignment. Neither follow-up has an open normative question.
+
+## S127-Q4: Registration-refusal diagnostic content
+
+**Closed — user ruling, 2026-12-07.** The user answered “yes” to the proposed
+content requirement, recorded in
+[Sprint 127 Notes](../sprints/archive/sprint-127.md#notes), entry “user rulings on the
+Phase 3 checkpoint”. Sources opened before disposition:
+[§8.6.4](08-modules.md#864-module-scope-candidate-registration),
+[§8.6.5](08-modules.md#865-use-site-selection-and-ambiguity), and the sprint
+ruling entry.
+
+Normative home: §8.6.4 now requires an overlap-registration refusal diagnostic
+to name the contested module-scope spelling and both distinct canonical
+declarations whose schemes overlap, and explain that their overlap prevents
+registration. Exact wording remains implementation-defined. This is separate
+from §8.6.5's unchanged use-site ambiguity diagnostic.
+
+The new obligation is marked uncovered. `qa` must allocate diagnostic-content
+evidence for condition 51; `test` implements those assertions. No prior
+annotation claims coverage of this new diagnostic requirement.
+
+**Recommended next invocation:** `sprint` routes the settled route and warning
+obligations to `design`(int), and the diagnostic obligation to the affected
+`design` surface; invoke `qa` for evidence reassessment and allocation, then
+`test` for the allocated evidence. S127-Q3 and S127-Q4 have no open normative
+question.
+
+## S127-Q5: In which module do an inherited default body's names resolve?
+
+**Closed — user ruling, 2026-12-09:** “4 A” selects **Option A — trait
+module**. [§7.1.5](07-traits.md#715-default-method-implementations) records
+that an inherited default body's module-scope references resolve in the trait's
+declaring module, using that module's imports and aliases.
+[§8.6.1](08-modules.md#861-resolution-layers) defers to that rule for the
+inherited body's module scope. Per-impl typing and local-binding priority
+remain unchanged. The deferred undefined-name reporting point retained by this
+ruling is superseded by [S127-Q6](#s127-q6-when-must-an-undefined-name-in-a-default-body-be-reported).
+
+**Recommended next invocation:** `sprint` routes evidence reassessment to `qa`;
+the coverage annotation band is unchanged pending that reassessment.
+
+
+## S127-Q6: When must an undefined name in a default body be reported?
+
+**Closed — user ruling, 2026-12-09**, on ACT-1129. Answer, verbatim:
+
+> 1129: (ii)
+
+The option put as (ii) was:
+
+> An undefined name in a default method body is an error at the declaration, reported once the trait's module (or REPL turn) completes, so later definitions in the same file still count. The missing import produces "undefined name `Int`" where it was written; typos in always-overridden defaults are caught; a default cannot use a helper defined in a later REPL turn (define the helper first).
+
+This reopens and reverses [S124-Q15](#s124-q15-when-is-an-undefined-name-in-a-default-method-reported).
+[§7.1.5](07-traits.md#715-default-method-implementations) records the new
+reporting point and retains per-impl typing. [§7.1](07-traits.md#71-trait-declaration)'s
+trailing-element discrimination is unchanged: a type expression if it resolves
+as a type, otherwise a default body. S127-Q5's trait-module resolution means
+an impl elsewhere cannot supply a name missing from the declaring module.
+
+**Source verification and closure.** Opened §7.1, §7.1.5 and
+[S127 evidence delta §19.22](../tests/plan/s127-evidence-delta.md#1922-after-wave-4-part-b-four-attributions-and-one-test-delta)
+against ACT-1129's claim before disposition. The deferred reporting rule was
+present; this ruling replaces it. ACT-1129 is closed and its action file is
+deleted.
+
+**Recommended next invocation:** `sprint` routes the changed reporting
+obligation to `qa` for evidence reassessment and `test` for evidence, then to
+the owning design and implementation roles. The coverage annotation band is
+unchanged under the dispatch constraint; it still describes the superseded
+reporting rule and requires QA reconciliation.

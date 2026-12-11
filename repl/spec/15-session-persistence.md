@@ -1,8 +1,10 @@
 > [REPL specification index](index.md)
 
-## 15. REPL Session Persistence [R4 S52]
+## 15. REPL Session Persistence
+<!-- coverage: [R4 S52] -->
 
-### 15.1 Source Regeneration [Tested tests/repl_persist::s124_save_after_user_parametric_product_construction, tests/repl_persist::s124_save_after_seeded_pair_construction, tests/repl_persist::s124_save_after_function_body_pair_construction, tests/repl_persist::s124_save_after_named_parametric_constructor_control, tests/repl_persist::s124_save_after_seeded_some_control — after a value of a parametric product type, a parametric type with named constructors or a seeded type is constructed, a later definition is saved without a warning and a cold restart evaluates it] [Tested tests/repl_persist::persist_user_cl_is_created_with_definition_after_session] [Tested+Neg tests/repl_persist::persist_import_omitted_by_save_is_not_in_scope_or_rewritten, tests/repl_persist::persist_import_kept_by_save_stays_in_scope_and_is_written_once_control — after a reload whose saved source omits an `import`, regeneration does not write it back; a kept import is written once]
+### 15.1 Source Regeneration
+<!-- coverage: [Tested tests/repl_persist::s124_save_after_user_parametric_product_construction, tests/repl_persist::s124_save_after_seeded_pair_construction, tests/repl_persist::s124_save_after_function_body_pair_construction, tests/repl_persist::s124_save_after_named_parametric_constructor_control, tests/repl_persist::s124_save_after_seeded_some_control — after a value of a parametric product type, a parametric type with named constructors or a seeded type is constructed, a later definition is saved without a warning and a cold restart evaluates it] [Tested tests/repl_persist::persist_user_cl_is_created_with_definition_after_session] [Tested+Neg tests/repl_persist::persist_import_omitted_by_save_is_not_in_scope_or_rewritten, tests/repl_persist::persist_import_kept_by_save_stays_in_scope_and_is_written_once_control — after a reload whose saved source omits an `import`, regeneration does not write it back; a kept import is written once] -->
 
 The REPL MUST persist interactive definitions to disk by maintaining a backing `.cl` file for the entry module (e.g. `user.cl`). When the user enters a definition that compiles successfully:
 
@@ -17,13 +19,15 @@ While the session is locked, no backing file is regenerated; §14.5 governs it. 
 
 A definition entered in the session that fails to compile MUST NOT trigger regeneration and is never written. The backing file reflects the last successfully compiled state. [Tested+Neg tests/repl_persist::persist_typecheck_rejected_redefinition_not_written_by_later_regeneration, tests/repl_persist::persist_commit_gate_rejected_redefinition_not_written_by_later_regeneration, tests/repl_persist::persist_failed_import_not_written_to_backing_neg, tests/repl_persist::persist_expression_only_session_leaves_hand_authored_user_cl_untouched — a definition rejected at typecheck or at the commit gate and a failed `import` are not written by a later regeneration, which keeps the prior definition; an expression-only session leaves the file untouched]
 
-### 15.2 Session Restore [Tested tests/repl_persist::persist_defn_survives_restart_via_user_cl] [Tested+Neg tests/generated_definition_persistence::s125_ps3_inline_no_ghost_restore, tests/generated_definition_persistence::s125_ps3_inline_module_no_ghost_restore, tests/generated_definition_persistence::s125_ps3_write_failure_no_ghost_restore, tests/repl_persist::s124_refused_save_cached_restart_survives_call_and_next_turn, tests/repl_persist::s124_refused_save_cold_restart_refuses_unsaved_function_control, tests/repl_persist::s124_refused_save_external_edit_restores_only_retained_function_control — a restart restores what the backing file holds and nothing else: after a refused or failed save, a cached restart of the entry or of a module restored on a cache hit, and a cold restart, leave the unsaved definition undefined; after an external edit only the retained definition is restored; the turn after the refused call still evaluates]
+### 15.2 Session Restore
+<!-- coverage: [Tested tests/repl_persist::persist_defn_survives_restart_via_user_cl] [Tested+Neg tests/generated_definition_persistence::s125_ps3_inline_no_ghost_restore, tests/generated_definition_persistence::s125_ps3_inline_module_no_ghost_restore, tests/generated_definition_persistence::s125_ps3_write_failure_no_ghost_restore, tests/repl_persist::s124_refused_save_cached_restart_survives_call_and_next_turn, tests/repl_persist::s124_refused_save_cold_restart_refuses_unsaved_function_control, tests/repl_persist::s124_refused_save_external_edit_restores_only_retained_function_control — a restart restores what the backing file holds and nothing else: after a refused or failed save, a cached restart of the entry or of a module restored on a cache hit, and a cold restart, leave the unsaved definition undefined; after an external edit only the retained definition is restored; the turn after the refused call still evaluates] -->
 
 On REPL startup, the entry module's backing `.cl` file MUST be loaded through the normal module graph pipeline (with cache hit for fast restore). Definitions from the previous session MUST survive restart — the user resumes where they left off. [R4 S52]
 
 If the backing file does not exist (first session, or user deleted it), the REPL MUST start with an empty module. [R4 S52]
 
-#### 15.2.1 Persistence Authority — Restoration Governs, Redefinition Wins [S113]
+#### 15.2.1 Persistence Authority — Restoration Governs, Redefinition Wins
+<!-- coverage: [S113] -->
 
 The backing `.cl` file is **authoritative for restoration only** — it establishes the definitions the session *starts with*, never overriding what the user enters next. The authority model is precise: [S113]
 
@@ -31,7 +35,8 @@ The backing `.cl` file is **authoritative for restoration only** — it establis
 2. **Redefinition wins.** Any definition entered in the session **replaces** a restored definition of the same name (§15.6) — just-entered source always governs. On-disk authority never overrides live input. [S113]
 3. **Input is session input, not a fresh program.** Both interactive typing and **piped stdin** (`cranelisp < script.cl` run in a directory with a persisted `user.cl`) are evaluated **against the restored definitions**. A script that references a name it does not itself (re)define resolves that name to the **previous session's** binding — the input augments a resumed session, it does not start a clean one. This is the correct behaviour, but it is a **sharp edge** for anyone applying the `--run` mental model (a self-contained program) to a piped REPL session: the same script piped into an empty directory versus a directory carrying prior state can produce different results. Fresh-program semantics are `cranelisp --run script.cl` (§0.2) or a REPL launched in an **empty** working directory. [S113]
 
-#### 15.2.2 Startup Restore Notice [S113]
+#### 15.2.2 Startup Restore Notice
+<!-- coverage: [S113] -->
 
 Because a resumed session is not visually distinct from a fresh one, the self-documenting-REPL principle requires the session to **say** it resumed prior state. When startup restores a **non-empty** backing file, the REPL SHOULD emit a single R6-metadata line before the first prompt, naming how much state was restored and from where: [S113]
 
@@ -61,7 +66,8 @@ non-interactive transcripts stay byte-identical (§10.5). [S114]
 a definition that failed to restore at startup (§15.2.3) is not counted, even
 though its source remains in the backing file. [S113/S114]
 
-#### 15.2.3 Startup Load Failure [Tested+Neg]
+#### 15.2.3 Startup Load Failure
+<!-- coverage: [Tested+Neg] -->
 
 If a module's saved source fails to compile at startup, whether the entry
 module's backing `.cl` file (§15.1) or a file the session loads, the REPL MUST
@@ -73,14 +79,16 @@ save a version that compiles. [Tested+Neg tests/repl_persist::persist_startup_lo
 
 A failure caused by a watched file changing during a session is specified in §14.4–§14.6.
 
-### 15.3 Unified Development Model [Tested tests/repl_persist::persist_external_edit_changing_defn_body_reloads_control] [Tested tests/repl_persist::persist_structural_reload_failure_keeps_saved_edit_until_restart — a structural edit takes effect at restart]
+### 15.3 Unified Development Model
+<!-- coverage: [Tested tests/repl_persist::persist_external_edit_changing_defn_body_reloads_control] [Tested tests/repl_persist::persist_structural_reload_failure_keeps_saved_edit_until_restart — a structural edit takes effect at restart] -->
 
 This design unifies interactive and file-based development:
 - Interactive definitions are source files that happen to be managed by the REPL.
 - File watching (§14) applies uniformly — external edits to the backing file MUST be picked up by the watcher and recompiled. An edit that changes the structure of a live nominal type takes effect at restart, not by reload (§14.8).
 - The object cache (§14.7) accelerates both imported modules and the user's own work.
 
-### 15.4 Regeneration Integrity [S125 — partial: rules 1, 2 and 4 are banded at each rule; rule 3 has no cell; rule 6 is partial. The authored-entry model: Tested+Neg tests/repl_persist::s125_w7_r1_begin_macro_member_survives_redefinition_and_restarts, tests/repl_persist::s125_w7_r3_begin_member_redefinition_keeps_order, tests/repl_persist::persist_repl_begin_spanning_sections_written_once, tests/repl_persist::s124_1005_a_begin, tests/repl_persist::s125_w7_r5_macro_call_replaces_written_definition_once_and_restarts, tests/repl_persist::s125_w7_r5_macro_before_written_definition_saved_once_and_restarts, tests/repl_persist::s125_w7_r5_macro_call_without_written_definition_control — a REPL `begin` is saved as its members and never as a `begin`; a macro call is saved once and owns what it generates, also when it takes over a written definition; cold and cached restarts hold. A legacy file `begin` loads and is saved dissolved: tests/repl_persist::persist_file_loaded_begin_spanning_sections_written_once (language §9.6 leniency). The later `(mod q)` paragraph: see language §8.11.2.1's band. Named residuals: a definition entered into a cache-restored module before its first regeneration, and a continuation resumed inside an expansion (S125 evidence delta §26.3)]
+### 15.4 Regeneration Integrity
+<!-- coverage: [S125 — partial: rules 1, 2 and 4 are banded at each rule; rule 3 has no cell; rule 6 is partial. The authored-entry model: Tested+Neg tests/repl_persist::s125_w7_r1_begin_macro_member_survives_redefinition_and_restarts, tests/repl_persist::s125_w7_r3_begin_member_redefinition_keeps_order, tests/repl_persist::persist_repl_begin_spanning_sections_written_once, tests/repl_persist::s124_1005_a_begin, tests/repl_persist::s125_w7_r5_macro_call_replaces_written_definition_once_and_restarts, tests/repl_persist::s125_w7_r5_macro_before_written_definition_saved_once_and_restarts, tests/repl_persist::s125_w7_r5_macro_call_without_written_definition_control — a REPL `begin` is saved as its members and never as a `begin`; a macro call is saved once and owns what it generates, also when it takes over a written definition; cold and cached restarts hold. A legacy file `begin` loads and is saved dissolved: tests/repl_persist::persist_file_loaded_begin_spanning_sections_written_once (language §9.6 leniency). The later `(mod q)` paragraph: see language §8.11.2.1's band. Named residuals: a definition entered into a cache-restored module before its first regeneration, and a continuation resumed inside an expansion (S125 evidence delta §26.3)] -->
 
 The unit of persistence is the **authored entry**, applied identically to
 file-loaded and REPL-entered source. Every live definition MUST have exactly
@@ -147,11 +155,13 @@ the only qualification introduced here; it does not permit rewriting authored
 source or changing an existing live realization without its specified
 typecheck/re-`impl` boundary (§18.4, §18.6).
 
-### 15.5 File Watching Integration [R4 S52]
+### 15.5 File Watching Integration
+<!-- coverage: [R4 S52] -->
 
 The file watcher (§14) MUST ignore writes triggered by the REPL's own source regeneration. Self-triggered writes MUST NOT cause a recompilation cycle. External edits to the backing file (e.g. from a text editor) MUST be detected and recompiled normally. [R4 S52]
 
-### 15.6 Redefinition [Tested tests/repl_lifecycle::redefinition_replaces_value] [Tested+Neg tests/repl_persist::persist_typecheck_rejected_redefinition_not_written_by_later_regeneration, tests/repl_persist::persist_commit_gate_rejected_redefinition_not_written_by_later_regeneration] [Tested+Neg tests/repl_persist::s124_1005_a_macro, tests/repl_persist::s125_w7_r2_generated_macro_turn_redefinition_refused, tests/repl_persist::s125_w7_r2_generated_macro_file_redefinition_refused — a generated definition is not redefined by a later form, and the saved file keeps the macro call and gains no written copy; the rule and the shrinking re-entry refusal are banded at language §9.6.1]
+### 15.6 Redefinition
+<!-- coverage: [Tested tests/repl_lifecycle::redefinition_replaces_value] [Tested+Neg tests/repl_persist::persist_typecheck_rejected_redefinition_not_written_by_later_regeneration, tests/repl_persist::persist_commit_gate_rejected_redefinition_not_written_by_later_regeneration] [Tested+Neg tests/repl_persist::s124_1005_a_macro, tests/repl_persist::s125_w7_r2_generated_macro_turn_redefinition_refused, tests/repl_persist::s125_w7_r2_generated_macro_file_redefinition_refused — a generated definition is not redefined by a later form, and the saved file keeps the macro call and gains no written copy; the rule and the shrinking re-entry refusal are banded at language §9.6.1] -->
 
 When the user successfully redefines a name that already exists in the session,
 the regenerated source file MUST contain only the latest owning authored
@@ -166,6 +176,10 @@ the call and defines the name by hand. A permitted replacement of a macro call
 replaces its owning entry as one unit; regeneration MUST NOT write its products
 individually.
 
+Impl replacement is subject to the declaring-module rule in
+[language §7.3](../../spec/07-traits.md#73-trait-implementation); that section
+also governs coherence when saved implementations meet on reload or restart.
+
 The declaration-class rules, atomic rejection behavior, and template
 reconstruction qualifications are specified in §18. [S121]
 
@@ -174,7 +188,8 @@ visibility. Such a rejected attempt does not change this file. The visibility
 may instead change when externally changed persisted source is loaded at reload
 or restart; introducing a new canonical name is the live-session alternative.
 
-### 15.7 Backing-File Content — Definitions and Structural Forms Only [S106]
+### 15.7 Backing-File Content — Definitions and Structural Forms Only
+<!-- coverage: [S106] -->
 
 The regenerated backing `.cl` file MUST contain **definitions and structural forms only**.
 Transient, **non-defining top-level expression evaluations are session-only and MUST NOT be

@@ -25,13 +25,15 @@ The modifier and worker flags (`--no-color`, `--no-cache`, `--priority-workers`,
 
 > The synopsis above is the specified invocation form. There is **no** `--release` flag (it errors `unknown flag`), and `--version`/`--help` are not yet implemented (§0.4). The keep-this-consistent companion is `user/cli-reference.md` — the two MUST agree.
 
-### 0.1 REPL Mode [Tested]
+### 0.1 REPL Mode
+<!-- coverage: [Tested] -->
 
 When invoked with no arguments, the binary MUST start the interactive REPL with cwd as the project root and `user` as the entry module: display the startup banner (see Section 6.2), load the prelude, and present the primary prompt. The REPL runs until the user enters `/quit` or sends EOF (Ctrl-D). On `/quit` or EOF the process MUST exit with status 0, including while the session is locked (§14.5), and MUST NOT reprint outstanding errors. [Tested+Neg tests/repl_persist::quit_while_locked_exits_zero_without_reprinting_errors, tests/repl_persist::eof_while_entry_locked_exits_zero_without_reprinting_errors, tests/repl_persist::persist_function_replacement_persists_through_restart — `/quit` while a dependency's type failure locks the session, and EOF while the entry's own failure locks it, exit 0 with no reprint of the failure and no text after the last prompt; an unlocked `/quit` exits 0]
 
 When invoked with a positional target (e.g. `cranelisp mymod`, `cranelisp dir/mymod`), the REPL MUST resolve the project root and entry module per §0.5 and start the REPL in that context. [R4 S52]
 
-### 0.2 Run Mode (`--run`) [Tested+Neg tests/spec_10_io.rs::main_returning_io_string_exits_zero_run_and_linked, tests/spec_10_io.rs::run_mode_main_returns_pure_exit_code, tests/spec_10_io.rs::batch_main_pure_int_return_is_rejected, tests/repl_persist_race::repl_dep_load_no_race_with_persistent_workers — result handling (an `Int` inner value is the exit code, a non-`Int` inner value exits 0, a non-`IO` `main` fails compilation with a non-zero status naming `main` and `IO`) and REPL/`--run` parity of compile-and-call; the missing-`main`, missing-source-file and warnings-to-stderr clauses have no committed evidence]
+### 0.2 Run Mode (`--run`)
+<!-- coverage: [Tested+Neg tests/spec_10_io.rs::main_returning_io_string_exits_zero_run_and_linked, tests/spec_10_io.rs::run_mode_main_returns_pure_exit_code, tests/spec_10_io.rs::batch_main_pure_int_return_is_rejected, tests/repl_persist_race::repl_dep_load_no_race_with_persistent_workers — result handling (an `Int` inner value is the exit code, a non-`Int` inner value exits 0, a non-`IO` `main` fails compilation with a non-zero status naming `main` and `IO`) and REPL/`--run` parity of compile-and-call; the missing-`main`, missing-source-file and warnings-to-stderr clauses have no committed evidence] -->
 
 `cranelisp --run [target]` MUST compile the module graph rooted at the resolved entry module, then call `main` in the entry module. The binary MUST NOT print any output itself — all output is produced by IO effects within the program. [R4 S52]
 
@@ -46,7 +48,8 @@ When invoked with a positional target (e.g. `cranelisp mymod`, `cranelisp dir/my
 
 If the resolved entry module source file does not exist, the binary MUST print an error to stderr and exit with status code 1.
 
-### 0.2.1 Link Mode (`--link`) [R4 S52]
+### 0.2.1 Link Mode (`--link`)
+<!-- coverage: [R4 S52] -->
 
 `cranelisp --link [target]` MUST compile the module graph rooted at the resolved entry module and produce a linked, standalone **executable**. It MUST NOT execute any code and MUST NOT produce output to stdout (beyond the `; Linking: …` progress line). [R4 S52]
 
@@ -61,7 +64,8 @@ program, not messages from compiling or linking it, such as warnings or the
 
 `--run` and `--link` MUST NOT be used together. If both are present, the binary MUST print an error to stderr and exit with status code 1.
 
-#### 0.2.1.1 Output-Artifact Name and Location [S106]
+#### 0.2.1.1 Output-Artifact Name and Location
+<!-- coverage: [S106] -->
 
 **Name and location — the uniform rule [S106].** The output executable MUST
 be named after the **entry (root) module's source-file stem** and MUST be written **into the same
@@ -99,7 +103,8 @@ different output`) and exit with status code 1, **rather than** surfacing a raw 
 error. This floor holds independently of the name/location rule above — a directory collision must
 never reach the user as an opaque toolchain error. [S106]
 
-### 0.2.2 Test Mode (`--test`) [S122]
+### 0.2.2 Test Mode (`--test`)
+<!-- coverage: [S122] -->
 
 `cranelisp --test [target]` MUST compile the module graph rooted at the
 resolved entry module (§0.5), then run the tests of every test module with the
@@ -157,11 +162,13 @@ Target resolution (§0.5), including the missing-source error of §0.5.5, and th
 modifier and worker flags (§0.6) apply to `--test`; `-o`/`--output` is rejected
 (§0.2.1.1). [Tested+Neg tests/cli_missing_entry.rs::test_mode_missing_entry_file_is_named_on_stderr, tests/test_runner.rs::test_mode_neg_missing_entry_file_errors_without_report, tests/test_runner.rs::test_mode_neg_combined_with_run_link_or_output_is_usage_error — the missing-source error (the file named in the message body, and no report) and the `-o` rejection; parsing of the target, modifier and worker flags as for `--run` is unit-pinned only, at src/main.rs::tests::test_flag_parses_target_and_modifiers_as_run_does]
 
-### 0.3 Error Handling [Tested tests/link.rs::run_with_output_path_is_rejected_with_usage_and_no_artifact — usage hint to stderr and exit 1 for one invalid-argument class (an output path without `--link`); unknown flags, `--run` with `--link`, and the hint's positional-target content have no committed evidence]
+### 0.3 Error Handling
+<!-- coverage: [Tested tests/link.rs::run_with_output_path_is_rejected_with_usage_and_no_artifact — usage hint to stderr and exit 1 for one invalid-argument class (an output path without `--link`); unknown flags, `--run` with `--link`, and the hint's positional-target content have no committed evidence] -->
 
 Invalid arguments (e.g., unknown flags, `--run` and `--link` together) MUST print a usage hint to stderr and exit with status code 1. The usage hint MUST show the supported invocation form including the positional target syntax.
 
-### 0.4 Future: `--version` and `--help` [R4]
+### 0.4 Future: `--version` and `--help`
+<!-- coverage: [R4] -->
 
 **Not yet implemented.** As built, `cranelisp --version` and `cranelisp --help` both error `unknown flag: --version` / `unknown flag: --help` (the usage hint to stderr) and exit with status code 1 — they are parsed like any other unrecognised flag (§0.3).
 
@@ -173,7 +180,8 @@ When implemented:
 
 When added, they MUST follow standard CLI conventions (GNU-style long flags, stdout for informational output, exit code 0 on success).
 
-### 0.5 Positional Target Resolution [R4 S52]
+### 0.5 Positional Target Resolution
+<!-- coverage: [R4 S52] -->
 
 All invocation modes accept an optional positional `[target]` argument that specifies the **project root** and **entry module**. The target may appear before, after or between options. An option that takes a value keeps that value immediately after it. [Tested src/main.rs::tests::target_between_options_keeps_option_values_adjacent — parser unit only; no process-level cell spawns the target-first or between-options order]
 
@@ -204,11 +212,13 @@ path/to/mymod    path/to/       mymod
 
 A bare name like `mymod` does NOT have a directory component, even if a directory named `mymod` exists. The directory-existence check (rule 3) is a separate, lower-priority rule, and rule 3 only fires when there is no same-named `.cl` file beside the directory (the file wins on ambiguity — see §0.5.1 rule 4 and §0.5.5).
 
-#### 0.5.3 Interaction with `--run` and `--link` [Tested tests/spec_10_io.rs::run_mode_main_returns_pure_exit_code — the options-first order `--run <target>` as a process; the target-first equivalence is unit-pinned at src/main.rs::tests::target_before_or_after_mode_flag_parses_identically for `--run` and `--link`, with no process-level target-first cell]
+#### 0.5.3 Interaction with `--run` and `--link`
+<!-- coverage: [Tested tests/spec_10_io.rs::run_mode_main_returns_pure_exit_code — the options-first order `--run <target>` as a process; the target-first equivalence is unit-pinned at src/main.rs::tests::target_before_or_after_mode_flag_parses_identically for `--run` and `--link`, with no process-level target-first cell] -->
 
 The `--run` and `--link` flags are boolean modifiers — they do not take parameters. The positional target is always resolved via §0.5.1 regardless of which mode flag is present. The target may appear before or after the flags: `cranelisp dir/mymod --run` and `cranelisp --run dir/mymod` MUST be equivalent.
 
-#### 0.5.4 Examples [R4 S52]
+#### 0.5.4 Examples
+<!-- coverage: [R4 S52] -->
 
 | Invocation | Project root | Entry module | Notes |
 |---|---|---|---|
@@ -226,7 +236,8 @@ The `--run` and `--link` flags are boolean modifiers — they do not take parame
 | `cranelisp --run dir/mymod` | `dir/` | `mymod` | Run mode with path |
 | `cranelisp --link dir/mymod` | `dir/` | `mymod` | Link mode with path |
 
-#### 0.5.5 Error Handling [R4 S52]
+#### 0.5.5 Error Handling
+<!-- coverage: [R4 S52] -->
 
 1. If the target contains a directory component and the directory does not exist, the binary MUST print an error to stderr naming the missing directory and exit with status code 1.
 2. If the resolved entry module source file (using the module-to-file mapping of language §8.1 beneath `{project_root}`) does not exist:
@@ -237,17 +248,20 @@ The `--run` and `--link` flags are boolean modifiers — they do not take parame
 3. If the target is ambiguous (e.g. both a file `mymod.cl` and a directory `mymod/` exist in cwd), **the file wins**: the target resolves to the entry module `mymod` (file `mymod.cl`) with project root cwd, and `mymod/` is treated as the directory holding `mymod`'s submodules (per `spec/08-modules.md §8.11`). This is the normal shape of a project whose entry file declares submodules with `(mod child)`. Rule 3 in §0.5.1 (directory-as-project-root) only fires when there is *no* same-named `.cl` file beside the directory.
 4. If the resolved entry module source file exists but cannot be read, for example because it is not valid UTF-8 or permission is denied, the binary MUST report a located error naming the file, in every mode. In `--run`, `--link` and `--test` mode it then exits with status code 1. In REPL mode the entry module stands failed and the session locks (§14.5), so the file is never overwritten. [Tested tests/cli_missing_entry.rs::run_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::link_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::test_mode_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::repl_unreadable_entry_file_locks_session_and_keeps_its_bytes, tests/cli_missing_entry.rs::repl_unreadable_entry_first_readable_save_releases_lock — an entry that is not valid UTF-8: `--run`, `--link` and `--test` exit 1 with a located error naming the file; the REPL locks, keeps the bytes, and is released by the first readable compiling save. The read failure is unit-pinned at src/session_v4/lifecycle.rs::an_unreadable_entry_is_a_located_error_with_no_registration. Permission denied has no cell: it takes the same read-error arm, and a suite run as root can read a mode-000 file]
 
-#### 0.5.6 Dotted Module Paths [Tested]
+#### 0.5.6 Dotted Module Paths
+<!-- coverage: [Tested] -->
 
 **User ruling, 2026-11-15.** A dotted entry-module target uses the same module-to-file mapping as imports (language §8.1), in every invocation mode. `cranelisp core.str` selects entry module `core.str` in the resolved project root and loads `core/str.cl`. File-system paths such as `cranelisp core/str` remain supported. [Tested tests/cli_missing_entry.rs::w4_dotted_entry_run, tests/cli_missing_entry.rs::w4_dotted_entry_test, tests/cli_missing_entry.rs::w4_dotted_entry_link, tests/cli_missing_entry.rs::w4_dotted_entry_repl, tests/cli_missing_entry.rs::dotted_empty_entry_persists_at_mapped_path — `cranelisp core.str` loads `core/str.cl`, not a literal `core.str.cl` decoy, under `--run`, `--test`, `--link` and the REPL, and an absent dotted REPL entry is written to `core/str.cl`; the path target `core/str` is each leg's control. The `--link` leg does not run the executable] [Tested src/main.rs::dotted_entry_file_follows_the_module_mapping_in_the_rule_3_probe, src/main.rs::an_unfiled_error_is_located_in_the_mapped_entry_file, src/session_v4/persistence_tests.rs::an_absent_dotted_entry_is_backed_by_its_module_path — unit]
 
-#### 0.5.7 Project-Root `Cranelisp.toml` Scaffold [S91]
+#### 0.5.7 Project-Root `Cranelisp.toml` Scaffold
+<!-- coverage: [S91] -->
 
 When the REPL is invoked with a **project-root-directory target** — the §0.5.1 rule 3 case (`cranelisp myproject` where `myproject/` exists in cwd and `myproject.cl` does **not** exist beside it, resolving to project root `myproject/`, entry module `user`) — and that directory does **not** already contain a `Cranelisp.toml`, the REPL SHOULD scaffold a default `Cranelisp.toml` in the resolved project root. This is the `cargo new` / `git init` ergonomic: pointing the tool at a fresh project directory leaves behind a discoverable, editable configuration template. [S91]
 
 This scaffold is **always safe by construction** because the lib-directory model is additive (`spec/08-modules.md §8.11.4`, settled S91): the resolved lib-dir set is the UNION of all sources, and a `Cranelisp.toml` `lib-dirs` value only ever **adds** paths — it can never suppress `CRANELISP_LIB`, the programmatic/CLI additions, or the `{project_root}/stdlib/` default. A scaffold that ships an empty or all-commented-out `lib-dirs` therefore changes resolution by exactly nothing; it cannot turn off a tier that an absent file would have used. (This is what dissolves the original §8.11.4 footgun — there is no replacing tier to trip over — and is the precondition that makes auto-scaffolding correct rather than a behaviour-changing side effect.) [S91]
 
-##### Trigger condition [S91]
+##### Trigger condition
+<!-- coverage: [S91] -->
 
 The scaffold MUST be created **only** in the §0.5.1 rule 3 case (explicit project-root directory, entry module `user`, no `{target}.cl` beside the directory). It MUST NOT be created in any other resolution case:
 
@@ -258,11 +272,13 @@ The scaffold MUST be created **only** in the §0.5.1 rule 3 case (explicit proje
 | Rule 3 — project-root directory (`myproject`, `myproject/` exists, no `myproject.cl`) | **SHOULD** | The explicit project-root gesture — the intended trigger. |
 | Rule 4 — bare entry-module name (file wins) | MUST NOT | Root is cwd; same litter concern as rule 1. |
 
-##### Mode [S91]
+##### Mode
+<!-- coverage: [S91] -->
 
 The scaffold is a **REPL-mode-only** behaviour. In `--run` and `--link` mode the REPL MUST NOT scaffold a `Cranelisp.toml` (or write any file as a configuration side effect): a batch compile/link MUST NOT mutate the project tree as a side effect of compiling. The trigger gates on REPL mode **and** rule 3 together; both conditions MUST hold. [S91]
 
-##### Notice [S91]
+##### Notice
+<!-- coverage: [S91] -->
 
 On a successful create, the REPL MUST emit a one-line notice in the existing bracketed-notification format (§14.3):
 
@@ -272,7 +288,8 @@ On a successful create, the REPL MUST emit a one-line notice in the existing bra
 
 The notice mirrors the `[updated: <file>]` / `[errors: <file>]` family and satisfies the self-documenting-REPL principle: the user is told the project root was recognised and a config template now exists to edit. The notice MUST appear at startup, before the first primary prompt (alongside the banner/startup notices), not deferred until the first evaluation. The `<file>` is the bare name `Cranelisp.toml` (the file always lives at the project root, so no path prefix is needed; consistent with §14.3's project-root-relative rendering). Silent-create is the rejected alternative — it leaves a file in the user's tree with no signal, which violates the self-documenting principle. [S91]
 
-##### Safety and idempotence [S91]
+##### Safety and idempotence
+<!-- coverage: [S91] -->
 
 The scaffold MUST observe the following invariants:
 
@@ -281,7 +298,8 @@ The scaffold MUST observe the following invariants:
 3. **Graceful on a read-only / unwritable directory.** If the project root is not writable (permissions, read-only filesystem, etc.), the REPL MUST NOT fail the session launch. It SHOULD emit a single non-fatal warning to stderr naming the directory and the reason (e.g. `[warning: could not create Cranelisp.toml in <dir>: <reason>]`), then proceed to a normal REPL exactly as if no scaffold were attempted. A scaffold failure is never fatal — the config file is a convenience, not a requirement (the optional-prelude / empty-config principle). [S91]
 4. **Benign on resolution.** Because the model is additive (above), a freshly-scaffolded default file MUST resolve identically to its absence — launching, scaffolding, and immediately re-resolving the lib path MUST yield the same lib-directory set as launching with no file at all. The scaffold is a pure documentation/template artefact, not a resolution change. [S91]
 
-##### Scaffold content (cross-skill) [S91]
+##### Scaffold content (cross-skill)
+<!-- coverage: [S91] -->
 
 The literal byte content of the generated file and the file-writing mechanics are **not** part of this experience contract — they are owned by `/int` (the writer lives in `src/session_setup.rs`, beside `load_project_config_lib_dirs`; see `design/int/cranelisp-toml.md`). This section pins only the experience constraints the content MUST satisfy:
 
@@ -306,7 +324,8 @@ These flags modify behaviour but do not select a mode. They may appear in any mo
 
 This table is kept consistent with `user/cli-reference.md`; the two MUST agree.
 
-#### 0.6.1 `--agent` / `--no-agent` — Embedded Agent Toggle [S88]
+#### 0.6.1 `--agent` / `--no-agent` — Embedded Agent Toggle
+<!-- coverage: [S88] -->
 
 **User ruling, 2026-11-15.** The default build includes the agent and a REPL session enables it unless `--no-agent` is given (§17.4). The embedded agent is a **dev-session capability only** — it is never part of `--run`, `--test` or `--link`, and never ships in a release artifact. Accordingly:
 
@@ -321,7 +340,8 @@ This table is kept consistent with `user/cli-reference.md`; the two MUST agree.
 - Enabling is distinct from activation: an explicit `CRANELISP_AGENT_PROVIDER` and the selected provider's configuration are required (§17.10). An ambient `ANTHROPIC_API_KEY` alone leaves the agent dormant.
 - REPL startup prints one line stating **active**, **dormant** or **off**; an active banner includes provider and model. On an agent-free build the banner states that the agent is not built in (user ruling, 2026-11-15). The banner does not name configuration sources or list files loaded.
 
-#### 0.6.2 `--yes` / `-y` — Autonomous-Submit Toggle [S89]
+#### 0.6.2 `--yes` / `-y` — Autonomous-Submit Toggle
+<!-- coverage: [S89] -->
 
 `--yes` (short form `-y`) is a **policy knob** that auto-answers the agent's write-consent gates. Per the `/arch` ruling (`design/arch/repl-embedded-agent.md §7.4`), it auto-*accepts* the consent question; it does **not** relocate, widen, or remove the gate, and it does **not** touch the pre-flight validator (§17.14.3) — it changes who answers the `[y/N]`, not whether code is validated. It is **off by default**: the human answers each write gate unless `--yes` is given. The flag is **blanket** — one `--yes` covers **both** agent write classes (Build form-submit, §17.14, *and* Document preamble/docstring edits, §17.15), following the universal `-y` convention. Accordingly:
 
@@ -332,7 +352,8 @@ This table is kept consistent with `user/cli-reference.md`; the two MUST agree.
 
 When `--yes` is active and the agent first wants to write, the REPL MUST present a one-time first-use notice (§17.16) — the autonomy-escalation disclosure, sibling to the §17.8.1 transmit disclosure.
 
-### 0.7 Execution Environment Variables [S93]
+### 0.7 Execution Environment Variables
+<!-- coverage: [S93] -->
 
 The `cranelisp` binary reads a small set of **environment variables** that tune execution outside the flag set. This subsection is the **normative home** for the *execution* knobs — the ones that affect how a program is scheduled and run in every invocation mode. They are part of the CLI contract on equal footing with the flags of §0.6, and `user/cli-reference.md` cross-links this table rather than originating the contract.
 
@@ -357,7 +378,8 @@ Both knobs ultimately produce the same user-visible effect — serial execution 
 
 Trace/diagnostic-dump variables (e.g. `CRANELISP_CODEGEN_TRACE`, `CRANELISP_IO_TRACE`, `CRANELISP_SCHEDULER_TRACE`, `CRANELISP_RC_TRACE`, `CRANELISP_GOT_TRACE`, `CRANELISP_MODULE_TRACE`) are **internal developer instrumentation**, not part of the user-facing CLI contract, and are intentionally out of scope here. [S93]
 
-### 0.8 Environment Files and Linked Parameters [Tested]
+### 0.8 Environment Files and Linked Parameters
+<!-- coverage: [Tested] -->
 
 **User rulings, 2026-11-15.** Every environment setting the compiler reads at runtime, including agent settings and diagnostic/runtime switches, can also be supplied by a project `.env` and a user configuration file under `~/.config/cranelisp/`. The precedence is **process environment > project `.env` > user file**. This supply applies consistently across compiler invocation modes and before a setting is used. [Tested+Neg tests/environment_supply::project_file_supplies_repl_switch, tests/environment_supply::process_provider_precedes_both_files, tests/environment_supply::project_provider_precedes_user_file, tests/environment_supply::user_provider_supplies_fallback, tests/environment_supply::empty_process_provider_precedes_files — a project-file switch takes effect in `--run`, `--test` and the REPL, each against a no-file control (the `--run` and `--test` cells are macro-generated in `tests/environment_supply.rs`: `project_file_supplies_run_switch`, `project_file_supplies_test_switch`); a process value beats both files, the project file beats the user file, the user file is the fallback, and an empty process value still wins. The ordering is unit-pinned at src/env_files/tests.rs::process_beats_project_beats_user and src/env_files/tests.rs::an_empty_process_value_still_wins. `--link` supply is under the linked-parameter paragraph below]
 

@@ -1,4 +1,5 @@
-# 4. Expressions [S21]
+# 4. Expressions
+<!-- coverage: [S21] -->
 
 This section defines the evaluation semantics for each expression form in Cranelisp. All expressions evaluate to a value of a statically known type. Cranelisp uses strict (eager) evaluation -- sub-expressions are fully evaluated before their results are used.
 
@@ -14,11 +15,13 @@ Evaluation rules use the following notation:
 
 The environment `E` is a chain of lexical scopes: local bindings (from `let`, `fn`, `match`) shadow module-scope names.
 
-## 4.1 Literals [Tested]
+## 4.1 Literals
+<!-- coverage: [Tested] -->
 
 Literal expressions evaluate to themselves. They carry no free variables and require no environment lookup.
 
-### 4.1.1 Integer Literals [Tested tests/spec_04_expressions::literal_integer_positive]
+### 4.1.1 Integer Literals
+<!-- coverage: [Tested tests/spec_04_expressions::literal_integer_positive] -->
 
 An integer literal evaluates to the corresponding signed 64-bit integer value.
 
@@ -33,7 +36,8 @@ E |- 0 => 0 : Int
 -7      ; => -7
 ```
 
-### 4.1.2 Float Literals [Tested tests/spec_04_expressions::literal_float_positive]
+### 4.1.2 Float Literals
+<!-- coverage: [Tested tests/spec_04_expressions::literal_float_positive] -->
 
 A float literal evaluates to the corresponding IEEE 754 double-precision floating-point value.
 
@@ -47,7 +51,8 @@ E |- -0.5 => -0.5 : Float
 -0.5    ; => -0.5
 ```
 
-### 4.1.3 Boolean Literals [Tested tests/spec_04_expressions::literal_boolean_true]
+### 4.1.3 Boolean Literals
+<!-- coverage: [Tested tests/spec_04_expressions::literal_boolean_true] -->
 
 The keywords `true` and `false` evaluate to their respective boolean values.
 
@@ -61,7 +66,8 @@ true    ; => true
 false   ; => false
 ```
 
-### 4.1.4 String Literals [Tested tests/spec_04_expressions::literal_string_basic]
+### 4.1.4 String Literals
+<!-- coverage: [Tested tests/spec_04_expressions::literal_string_basic] -->
 
 A string literal evaluates to the corresponding string value. Escape sequences are resolved during parsing (see [section 1.3.4](01-lexical.md#134-string-literals)).
 
@@ -75,7 +81,8 @@ E |- "" => "" : String
 "line1\nline2"  ; => a string containing a newline
 ```
 
-## 4.2 Variable Reference [Tested tests/spec_04_expressions::data_constructor_undefined_error_names_constructor_strict]
+## 4.2 Variable Reference
+<!-- coverage: [Tested tests/spec_04_expressions::data_constructor_undefined_error_names_constructor_strict] -->
 
 A variable reference looks up a name in the current lexical environment. Resolution follows the scope chain: local bindings (from `let`, `fn` parameters, `match` pattern bindings) are searched first, then module scope. An unbound name is a compile-time error.
 
@@ -88,7 +95,8 @@ E |- x => error         when x is not bound
 (let [x 42] x)         ; => 42, x resolves to the let binding
 ```
 
-### 4.2.1 Constructor References [Tested+Neg tests/spec_05_definitions::single_ctor_product_constructor_as_first_class_value, tests/spec_04_expressions::data_constructor_undefined_error_names_constructor_strict]
+### 4.2.1 Constructor References
+<!-- coverage: [Tested+Neg tests/spec_05_definitions::single_ctor_product_constructor_as_first_class_value, tests/spec_04_expressions::data_constructor_undefined_error_names_constructor_strict] -->
 
 Constructor names are resolved through the module system like any other name.
 
@@ -120,7 +128,8 @@ Some        ; => constructor function (fn [val] ...)
 (Some 42)   ; => (Some 42) : (Option Int)
 ```
 
-### 4.2.2 Qualified and Dotted References [Tested tests/spec_08_modules::qualified_name_resolution]
+### 4.2.2 Qualified and Dotted References
+<!-- coverage: [Tested tests/spec_08_modules::qualified_name_resolution] -->
 
 Qualified references (`module/name`) and dotted references (`Type.Constructor`, `Trait.method`) resolve through the module system. The resolution rules are defined in [section 8: Modules](08-modules.md).
 
@@ -130,7 +139,8 @@ Display.show        ; => trait method (resolved at call site)
 math/sin            ; => function from the math module
 ```
 
-## 4.3 Let Expression [Tested+Neg tests/spec_04_expressions::let_single_binding, tests/dotted_binder_reject_0702.rs::let_dotted_binder_rejected_binder_neg, tests/dotted_binder_reject_0702.rs::let_bare_binder_accepts_twin_green, tests/same_form_rebinding::user_example_same_form_rebinding_evaluates_to_two_in_repl, tests/same_form_rebinding::tail_transfer_releases_the_displaced_same_name_binder_run_and_link]
+## 4.3 Let Expression
+<!-- coverage: [Tested+Neg tests/spec_04_expressions::let_single_binding, tests/dotted_binder_reject_0702.rs::let_dotted_binder_rejected_binder_neg, tests/dotted_binder_reject_0702.rs::let_bare_binder_accepts_twin_green, tests/same_form_rebinding::user_example_same_form_rebinding_evaluates_to_two_in_repl, tests/same_form_rebinding::tail_transfer_releases_the_displaced_same_name_binder_run_and_link] -->
 
 ```clojure
 (let [x1 e1 x2 e2 ... xn en] body)
@@ -187,7 +197,8 @@ The binding list MUST contain an even number of forms -- alternating names and e
 
 Each binding name is a **local binder** — it introduces a fresh binding into the `let`'s lexical scope. It MUST be a **bare (unqualified) symbol**; a qualified **or dotted** spelling (`(let [m/x 1] …)`, `(let [a.x 1] …)`) is a compile-time error, span at the binder. [S115] A lexical scope has no cross-module addressing, so a module qualifier is meaningless on a binder — and `.` is type/trait qualification syntax, never a name-introducing device — only *references* carry qualifiers (§5, *Binder positions*; §8.5). [S113]
 
-## 4.4 If Expression [Tested+Neg tests/spec_04_expressions::if_true_branch]
+## 4.4 If Expression
+<!-- coverage: [Tested+Neg tests/spec_04_expressions::if_true_branch] -->
 
 ```clojure
 (if cond then-expr else-expr)
@@ -235,7 +246,8 @@ E |- (if cond then-expr else-expr) => v
 (if 42 "yes" "no")
 ```
 
-## 4.5 Lambda Expression [Tested tests/spec_04_expressions::lambda_immediate_call]
+## 4.5 Lambda Expression
+<!-- coverage: [Tested tests/spec_04_expressions::lambda_immediate_call] -->
 
 ```clojure
 (fn [param1 param2 ... paramN] body)
@@ -258,7 +270,8 @@ The type of a lambda `(fn [p1 p2 ... pn] body)` where each `p_i` gets type `T_i`
 (fn [T1 T2 ... Tn] R)
 ```
 
-### 4.5.1 Free Variable Capture [Tested tests/spec_04_expressions::lambda_closure_captures, tests/spec_04_expressions::lambda_closure_multi_captures, tests/spec_04_expressions::closure_composition_returns_capturing_two_fn_args]
+### 4.5.1 Free Variable Capture
+<!-- coverage: [Tested tests/spec_04_expressions::lambda_closure_captures, tests/spec_04_expressions::lambda_closure_multi_captures, tests/spec_04_expressions::closure_composition_returns_capturing_two_fn_args] -->
 
 A lambda captures the values of all free variables referenced in its body -- variables that are neither parameters of the lambda nor top-level (global) definitions. Captured values are **copied** at the time the lambda is created. There is no shared mutable state between the lambda and the enclosing scope.
 
@@ -272,7 +285,8 @@ A lambda captures the values of all free variables referenced in its body -- var
 
 Top-level function names and builtins are NOT captured -- they are accessed via direct calls or the global function table.
 
-### 4.5.2 Parameter Type Annotations [Tested+Neg tests/spec_03_types::annotated_params_int, tests/qualified_binder_expansion_0670::fn_param_qualified_binder_rejected_neg]
+### 4.5.2 Parameter Type Annotations
+<!-- coverage: [Tested+Neg tests/spec_03_types::annotated_params_int, tests/qualified_binder_expansion_0670::fn_param_qualified_binder_rejected_neg] -->
 
 Lambda parameters support optional type annotations using the `:Type name` syntax:
 
@@ -284,7 +298,8 @@ Concrete annotations (`:Int`, `:String`, `:(Option Int)`) constrain the paramete
 
 Each parameter name is a **local binder** and MUST be a **bare (unqualified) symbol** (§5, *Binder positions*); a qualified **or dotted** spelling (`(fn [m/x] …)`, `(fn [a.x] …)`) is a compile-time error, span at the parameter. [S115] The same rule holds for `defn`/`defmacro` parameters (§5.1, §5.5). [S113]
 
-### 4.5.3 Calling Convention [Tested tests/spec_04_expressions::lambda_closure_captures, tests/spec_04_expressions::closure_composition_returns_capturing_two_fn_args]
+### 4.5.3 Calling Convention
+<!-- coverage: [Tested tests/spec_04_expressions::lambda_closure_captures, tests/spec_04_expressions::closure_composition_returns_capturing_two_fn_args] -->
 
 All lambda bodies are compiled with a closure calling convention: the closure pointer is passed as an implicit first argument, followed by the declared parameters. This allows the body to access captured values via offsets from the closure pointer. See [section 12.2: Calling Convention](12-runtime.md#122-calling-convention) for runtime details.
 
@@ -297,7 +312,8 @@ All lambda bodies are compiled with a closure calling convention: the closure po
   (fn [x] (+ n x)))        ; closure: [code_ptr, 10]
 ```
 
-## 4.6 Function Application [Tested tests/spec_04_expressions::application_chained, tests/spec_04_expressions::lambda_passed_as_argument_invoked_inside_callee]
+## 4.6 Function Application
+<!-- coverage: [Tested tests/spec_04_expressions::application_chained, tests/spec_04_expressions::lambda_passed_as_argument_invoked_inside_callee] -->
 
 ```clojure
 (callee arg1 arg2 ... argN)
@@ -320,7 +336,8 @@ E |- (callee arg1 ... argN) => result
   (f 5))                        ; => 10, call via variable
 ```
 
-### 4.6.1 Direct Calls [Tested tests/spec_04_expressions::application_chained, tests/build_confidence::mode_equiv_primitive_arithmetic]
+### 4.6.1 Direct Calls
+<!-- coverage: [Tested tests/spec_04_expressions::application_chained, tests/build_confidence::mode_equiv_primitive_arithmetic] -->
 
 When the callee is a known function name (symbol resolving to a top-level definition), the implementation emits a direct call. This avoids closure allocation and the closure calling convention overhead.
 
@@ -329,7 +346,8 @@ When the callee is a known function name (symbol resolving to a top-level defini
 (+ 1 2)                         ; direct call to resolved trait method '+$Int'
 ```
 
-### 4.6.2 Indirect Calls [Tested tests/spec_04_expressions::lambda_closure_captures, tests/spec_04_expressions::lambda_passed_as_argument_invoked_inside_callee]
+### 4.6.2 Indirect Calls
+<!-- coverage: [Tested tests/spec_04_expressions::lambda_closure_captures, tests/spec_04_expressions::lambda_passed_as_argument_invoked_inside_callee] -->
 
 When the callee is an arbitrary expression (variable, lambda, function application result), the call goes through the closure calling convention: load the code pointer from offset 0 of the closure, then call it with the closure pointer as the first argument followed by the evaluated arguments.
 
@@ -341,7 +359,8 @@ When the callee is an arbitrary expression (variable, lambda, function applicati
 (apply-fn inc 5)                ; f is a closure; indirect call
 ```
 
-### 4.6.3 Auto-Currying [S126 — partial: Tested+Neg tests/spec_04_expressions::auto_curry_two_param_partial_apply, tests/spec_04_expressions::auto_curry_three_param_partial_apply, tests/spec_04_expressions::auto_curry_passed_to_higher_order_fn, tests/spec_04_expressions::auto_curry_on_anonymous_lambda_partial_apply_rejected_neg, tests/spec_04_expressions::auto_curry_wrong_type_error_neg, tests/spec_04_expressions::multi_sig_fn_used_as_bare_value_rejected_neg, tests/ownership_fences::curried_partial_and_static_call_of_same_fn_in_one_body_compiles, tests/spec_07_traits::trait_op_plus_single_arg_auto_curries_then_applies, tests/fn_as_value_carrier_loss::trait_operator_partial_app_impl_present_has_got_carrier, tests/spec_04_expressions::make_adder_constrained_auto_curry_monomorphises_for_int, tests/spec_04_expressions::make_adder_constrained_auto_curry_monomorphises_for_float, tests/shadowing_scope_lookup::let_shadowed_trait_operator_auto_curry_resolves_to_local, tests/shadowing_scope_lookup::local_closure_auto_curry_non_trait_control_resolves_to_local — a named function curries at any depth and is refused for an anonymous lambda or a wrong-typed argument; a multi-signature name is refused as a bare value; a trait method defined by the suite's test prelude, `+` and `=`, curries and keeps its constraint until the call site fixes `Int` or `Float`; a local `+` shadowing the trait method curries as the local. The `(- 5)` example and multi-signature arity selection have no cell]
+### 4.6.3 Auto-Currying
+<!-- coverage: [S126 — partial: Tested+Neg tests/spec_04_expressions::auto_curry_two_param_partial_apply, tests/spec_04_expressions::auto_curry_three_param_partial_apply, tests/spec_04_expressions::auto_curry_passed_to_higher_order_fn, tests/spec_04_expressions::auto_curry_on_anonymous_lambda_partial_apply_rejected_neg, tests/spec_04_expressions::auto_curry_wrong_type_error_neg, tests/spec_04_expressions::multi_sig_fn_used_as_bare_value_rejected_neg, tests/ownership_fences::curried_partial_and_static_call_of_same_fn_in_one_body_compiles, tests/spec_07_traits::trait_op_plus_single_arg_auto_curries_then_applies, tests/fn_as_value_carrier_loss::trait_operator_partial_app_impl_present_has_got_carrier, tests/spec_04_expressions::make_adder_constrained_auto_curry_monomorphises_for_int, tests/spec_04_expressions::make_adder_constrained_auto_curry_monomorphises_for_float, tests/shadowing_scope_lookup::let_shadowed_trait_operator_auto_curry_resolves_to_local, tests/shadowing_scope_lookup::local_closure_auto_curry_non_trait_control_resolves_to_local — a named function curries at any depth and is refused for an anonymous lambda or a wrong-typed argument; a multi-signature name is refused as a bare value; a trait method defined by the suite's test prelude, `+` and `=`, curries and keeps its constraint until the call site fixes `Int` or `Float`; a local `+` shadowing the trait method curries as the local. The `(- 5)` example and multi-signature arity selection have no cell] -->
 
 When a function is called with fewer arguments than it declares parameters, the result is a **closure** capturing the applied arguments. This applies to named function references and variables bound to closures — the callee MUST be a variable reference. Anonymous lambda expressions (e.g., `((fn [a b] ...) 1)`) MUST be bound to a variable first.
 
@@ -406,7 +425,8 @@ The monomorphisation rules for constrained polymorphic functions are defined in 
 
 **Restriction**: A multi-signature function name MUST NOT be used as a bare value (without any arguments). This is a compile-time error because the reference is ambiguous -- the compiler cannot determine which variant to reference. Use auto-curry with at least one argument, or wrap in a lambda.
 
-## 4.7 Multi-Signature Dispatch [Tested tests/spec_04_expressions::multi_sig_arity_dispatch]
+## 4.7 Multi-Signature Dispatch
+<!-- coverage: [Tested tests/spec_04_expressions::multi_sig_arity_dispatch] -->
 
 ```clojure
 (defn name
@@ -496,7 +516,8 @@ Multi-signature functions support auto-currying. When fewer arguments are suppli
 (let [f (add 10)] (f 5))       ; => 15, curries the 2-arg variant
 ```
 
-## 4.8 Match Expression [Tested crates/cranelisp-backend/src/compiler/match_codegen.rs::test_compile_match_with_fields]
+## 4.8 Match Expression
+<!-- coverage: [Tested crates/cranelisp-backend/src/compiler/match_codegen.rs::test_compile_match_with_fields] -->
 
 ```clojure
 (match scrutinee [pattern1 body1 pattern2 body2 ...])
@@ -512,7 +533,8 @@ E[b1 -> w1, ...] |- body_i => result
 E |- (match scrutinee [pattern_i body_i ...]) => result
 ```
 
-### 4.8.1 Evaluation Order [Tested tests/spec_06_pattern_matching::pattern_nullary_constructor, tests/spec_06_pattern_matching::nested_match_in_arm_body]
+### 4.8.1 Evaluation Order
+<!-- coverage: [Tested tests/spec_06_pattern_matching::pattern_nullary_constructor, tests/spec_06_pattern_matching::nested_match_in_arm_body] -->
 
 1. The scrutinee is evaluated first, producing a value.
 2. Patterns are tested top-to-bottom against the scrutinee value.
@@ -521,7 +543,8 @@ E |- (match scrutinee [pattern_i body_i ...]) => result
 
 Only the body of the matching arm is evaluated. Bodies of non-matching arms are never executed.
 
-### 4.8.2 Pattern Bindings [Tested tests/spec_06_pattern_matching::pattern_variable_binds_value, tests/spec_06_pattern_matching::pattern_data_constructor_binds_fields]
+### 4.8.2 Pattern Bindings
+<!-- coverage: [Tested tests/spec_06_pattern_matching::pattern_variable_binds_value, tests/spec_06_pattern_matching::pattern_data_constructor_binds_fields] -->
 
 Variables introduced by a pattern are in scope only within that arm's body. They are not visible in other arms or after the `match` expression.
 
@@ -531,7 +554,8 @@ Variables introduced by a pattern are in scope only within that arm's body. They
   [None 0])                 ; x is not in scope here
 ```
 
-### 4.8.3 Type Constraint [Tested tests/spec_06_pattern_matching::pattern_nullary_constructor]
+### 4.8.3 Type Constraint
+<!-- coverage: [Tested tests/spec_06_pattern_matching::pattern_nullary_constructor] -->
 
 All arm bodies MUST have the same type. This is enforced at compile time via unification:
 
@@ -548,7 +572,8 @@ All arm bodies MUST have the same type. This is enforced at compile time via uni
   [Green "green"])
 ```
 
-### 4.8.4 Examples [Tested tests/spec_06_pattern_matching::pattern_wildcard_catchall, tests/spec_06_pattern_matching::pattern_variable_binds_value]
+### 4.8.4 Examples
+<!-- coverage: [Tested tests/spec_06_pattern_matching::pattern_wildcard_catchall, tests/spec_06_pattern_matching::pattern_variable_binds_value] -->
 
 **Simple ADT matching**:
 
@@ -580,7 +605,8 @@ All arm bodies MUST have the same type. This is enforced at compile time via uni
 
 See [section 6: Pattern Matching](06-pattern-matching.md) for the complete pattern syntax, including constructor patterns, wildcard patterns, and variable patterns.
 
-## 4.9 Type Annotation [Tested]
+## 4.9 Type Annotation
+<!-- coverage: [Tested] -->
 
 ```clojure
 :Type expr
@@ -605,14 +631,16 @@ unify(T, Annotation) succeeds
 E |- :Annotation expr => v : T
 ```
 
-### 4.9.1 Simple Annotations [Tested tests/spec_03_types::annotation_expression_standalone, tests/spec_03_types::annotation_expression_applied_type, tests/spec_03_types::annotated_params_int]
+### 4.9.1 Simple Annotations
+<!-- coverage: [Tested tests/spec_03_types::annotation_expression_standalone, tests/spec_03_types::annotation_expression_applied_type, tests/spec_03_types::annotated_params_int] -->
 
 ```clojure
 :Int 42                     ; => 42 : Int (redundant but valid)
 :Bool true                  ; => true : Bool
 ```
 
-### 4.9.2 Applied Type Annotations [Tested tests/spec_03_types::annotated_params_int]
+### 4.9.2 Applied Type Annotations
+<!-- coverage: [Tested tests/spec_03_types::annotated_params_int] -->
 
 For parameterized types, use the `:(Constructor Args...)` syntax:
 
@@ -631,13 +659,15 @@ None                        ; : (Option a) -- 'a' is unconstrained
 :(Option Int) None          ; : (Option Int)
 ```
 
-### 4.9.3 Function Type Annotations [Tested+Neg tests/spec_03_types::unification_int_passed_to_string_arg_errors_neg, tests/spec_03_types::annotated_multiple_params_simultaneously_constrains_each]
+### 4.9.3 Function Type Annotations
+<!-- coverage: [Tested+Neg tests/spec_03_types::unification_int_passed_to_string_arg_errors_neg, tests/spec_03_types::annotated_multiple_params_simultaneously_constrains_each] -->
 
 ```clojure
 :(fn [Int] Bool) f          ; constrain f to Int -> Bool
 ```
 
-## 4.10 Vec Literal [Tested tests/spec_04_expressions::vec_literal_int, tests/spec_04_expressions::vec_literal_empty]
+## 4.10 Vec Literal
+<!-- coverage: [Tested tests/spec_04_expressions::vec_literal_int, tests/spec_04_expressions::vec_literal_empty] -->
 
 ```clojure
 [e1 e2 ... eN]
@@ -681,7 +711,8 @@ E |- [e1 e2 ... eN] => <Vec [v1, v2, ..., vN]> : (Vec T)
 [[1 2] [3 4]]               ; => [[1 2] [3 4]] : (Vec (Vec Int))
 ```
 
-## 4.11 Evaluation Order Summary [S124 — partial rollup; was Tested (evidence delta §14.14, row 23)]
+## 4.11 Evaluation Order Summary
+<!-- coverage: [S124 — partial rollup; was Tested (evidence delta §14.14, row 23)] -->
 
 Cranelisp uses **strict (eager) evaluation** throughout. All sub-expressions are fully evaluated before their results are consumed. The evaluation order within each expression form is:
 
@@ -708,7 +739,8 @@ Cranelisp uses **strict (eager) evaluation** throughout. All sub-expressions are
 
 The left-to-right order shown above for `let` bindings and function arguments is the **observable** evaluation order — it constrains effect sequencing, and a conforming implementation MUST behave as if it holds. Because cranelisp binding values and arguments are pure (effects are sequenced through `IO`/`primitives/bind`, never through raw evaluation), the actual order in which *independent* pure sub-expressions are evaluated is unobservable. Per [§12.4.3](12-runtime.md#1243-lenient-evaluation) (lenient evaluation), an implementation MAY therefore evaluate independent `let` bindings and independent apply-arguments concurrently — exactly because doing so cannot be observed — without weakening this left-to-right guarantee. [S124 — partial; was S92 (evidence delta §14.14, row 24)]
 
-## 4.12 Trace Expression [S126 — partial rollup: §4.12.3 has rows with no cell; see the subsections. Tested+Neg tests/spec_04_expressions::trace_returns_trace_type]
+## 4.12 Trace Expression
+<!-- coverage: [S126 — partial rollup: §4.12.3 has rows with no cell; see the subsections. Tested+Neg tests/spec_04_expressions::trace_returns_trace_type] -->
 
 The trace form produces a data structure for library functions to format and present. User code produces the trace and passes it to those functions. A library’s own trace forms serve its own tests and follow the ordinary coverage rule in §4.12.3.
 
@@ -718,7 +750,8 @@ The trace form produces a data structure for library functions to format and pre
 
 A `trace` expression evaluates `expr` while instrumenting function calls, and returns a `Trace` value that records the call tree. The result is a **pure data value** -- not a side effect. The `Trace` ADT is a compiler-seeded type defined in the `primitives` module (see [Section 3.2.4](03-types.md#324-trace-type) and [Appendix A.2](appendix-a-builtins.md#a2-built-in-compound-types)).
 
-### 4.12.1 Type [Tested tests/spec_12_runtime::trace_returns_trace_value]
+### 4.12.1 Type
+<!-- coverage: [Tested tests/spec_12_runtime::trace_returns_trace_value] -->
 
 `trace` is a special form. For any expression `expr` of type `T`, `(trace expr)` has type `Trace`:
 
@@ -730,7 +763,8 @@ E |- (trace expr) : Trace
 
 The type of the traced expression is not preserved in the static type -- the `Trace` ADT captures runtime information as formatted strings. The original expression's value is discarded; only the call tree is returned.
 
-### 4.12.2 Semantics [Tested crates/cranelisp-intrinsics/src/trace_format/tests.rs::descriptor_int, tests/trace::trace_records_every_call_of_spark_admitted_callee, tests/trace::traced_spark_admitted_callee_releases_every_formatted_string, tests/ownership_reuse::s124_d4_trace_run, tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace::s124_1039_w_subject_run — canonical Int formatting of recorded values; item 2 and the spark face of item 3; item 3's argument format for a one-word ADT; item 3 in every mode and from a cached callee; the root's result is the body's formatted value in every mode: tests/trace::s124_trace_root_call_cold, tests/trace::s124_trace_root_call_cached, tests/trace::s124_trace_root_call_link, tests/trace::s124_trace_root_call_repl, tests/trace::s124_trace_root_literal_cold, tests/trace::s124_trace_root_literal_link, tests/trace::s124_trace_root_heap_result_and_balance, crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs::trace_root_result_is_the_value_display]
+### 4.12.2 Semantics
+<!-- coverage: [Tested crates/cranelisp-intrinsics/src/trace_format/tests.rs::descriptor_int, tests/trace::trace_records_every_call_of_spark_admitted_callee, tests/trace::traced_spark_admitted_callee_releases_every_formatted_string, tests/ownership_reuse::s124_d4_trace_run, tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace::s124_1039_w_subject_run — canonical Int formatting of recorded values; item 2 and the spark face of item 3; item 3's argument format for a one-word ADT; item 3 in every mode and from a cached callee; the root's result is the body's formatted value in every mode: tests/trace::s124_trace_root_call_cold, tests/trace::s124_trace_root_call_cached, tests/trace::s124_trace_root_call_link, tests/trace::s124_trace_root_call_repl, tests/trace::s124_trace_root_literal_cold, tests/trace::s124_trace_root_literal_link, tests/trace::s124_trace_root_heap_result_and_balance, crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs::trace_root_result_is_the_value_display] -->
 
 Evaluation proceeds as follows:
 
@@ -752,7 +786,8 @@ E |- (trace expr) => TraceCall("::trace::", SNil, root_result,
 
 The expression `expr` is evaluated exactly once. Its value `v` is used only to produce the root trace node's formatted result string -- the value itself is not accessible from the returned `Trace`.
 
-### 4.12.3 What Is Traced [S126 — partial. Tested tests/trace::trace_extern_primitive_appears_as_child (REPL), tests/trace::s124_1087_subject_run_first_launch, tests/trace::s126_1087_subject_repl_first_launch, tests/trace::s126_test_runner_drain_records_dependency_frame, tests/trace::s124_1090_mixed_restore_subject, src/worker/tests.rs::covered_set_at_planning::an_unpublished_member_behind_a_restored_member_is_a_gap_until_it_publishes, src/worker/tests.rs::covered_set_at_planning::a_member_publishing_after_the_table_copy_is_a_gap, tests/trace_unrecorded_forms::s126_trace_division_run, tests/trace_unrecorded_forms::s126_trace_division_link, tests/trace_unrecorded_forms::s126_trace_division_repl — a first launch through the prelude records the module's frames, in a `--test` child too, a restored module's rebuilt dependency is recorded end to end, a dependency still compiling when the form is planned is waited for at the module tier, and a traced division is a `primitives/div-i64` frame; and the rows below. The code-pointer and library-search-path rows have no cell]
+### 4.12.3 What Is Traced
+<!-- coverage: [S126 — partial. Tested tests/trace::trace_extern_primitive_appears_as_child (REPL), tests/trace::s124_1087_subject_run_first_launch, tests/trace::s126_1087_subject_repl_first_launch, tests/trace::s126_test_runner_drain_records_dependency_frame, tests/trace::s124_1090_mixed_restore_subject, src/worker/tests.rs::covered_set_at_planning::an_unpublished_member_behind_a_restored_member_is_a_gap_until_it_publishes, src/worker/tests.rs::covered_set_at_planning::a_member_publishing_after_the_table_copy_is_a_gap, tests/trace_unrecorded_forms::s126_trace_division_run, tests/trace_unrecorded_forms::s126_trace_division_link, tests/trace_unrecorded_forms::s126_trace_division_repl — a first launch through the prelude records the module's frames, in a `--test` child too, a restored module's rebuilt dependency is recorded end to end, a dependency still compiling when the form is planned is waited for at the module tier, and a traced division is a `primitives/div-i64` frame; and the rows below. The code-pointer and library-search-path rows have no cell] -->
 
 A trace form MUST record calls into the module containing that form and every module it imports, directly or indirectly, plus the built-in primitives, subject to the function categories and exclusions below. [Tested tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace::s124_1039_w_subject_run, tests/trace::s124_1039_w_subject_link, tests/trace::s124_1039_w_subject_repl, tests/trace::s124_1078_subject_run, tests/trace::s124_1078_subject_link, tests/trace::s124_1088_value_subject_run, tests/trace::s124_1088_value_subject_link, tests/trace::s124_1088_value_subject_repl, tests/trace::s124_1088_partial_subject_run, tests/trace::s124_1088_partial_subject_link, tests/trace::s124_1088_partial_subject_repl — the form's own module and an imported module, cold and from a cached callee, in every mode; a cached object loads under an entry that imports fewer modules; a function of the form's own module taken as a value, whole or partially applied, in the unit that defines it]
 
@@ -773,7 +808,8 @@ The following are NOT instrumented: [S76]
 - **Host-promised extern and intrinsic-backed `primitives` entries**: `primitives`-module entries whose body is a host-supplied extern or runtime intrinsic (e.g. `discover-tests`) hold no indirection-table slot of their own — a call to them has no slot to redirect — so they are likewise structurally untraceable. (Note: the *callables that `discover-tests` returns* are ordinary fn values reached through the indirection table, and so ARE traced when invoked within the coverage above; it is only the `discover-tests` entry itself that is untraceable.) [S124 — no cell; scheduled since S76]
 - **Anonymous lambdas**: Closures created by `fn` expressions do not have named entries in the indirection table and are not individually traced. Their effects appear as part of the enclosing traced function's execution.
 
-### 4.12.4 The Trace ADT [Tested tests/trace::trace_nanos_accessor_resolves_in_repl, tests/trace::s124_template_frame_name_run, tests/trace::s124_template_frame_name_link, tests/trace::s124_template_frame_name_repl]
+### 4.12.4 The Trace ADT
+<!-- coverage: [Tested tests/trace::trace_nanos_accessor_resolves_in_repl, tests/trace::s124_template_frame_name_run, tests/trace::s124_template_frame_name_link, tests/trace::s124_template_frame_name_repl] -->
 
 `Trace` is a compiler-seeded algebraic data type in the `primitives` module with a single constructor:
 
@@ -811,17 +847,20 @@ Per [§5.2.6](05-definitions.md#526-generated-accessors), each named field in th
 
 There is no `trace-nanos` function. The accessor name is `nanos`, matching the field name in the `TraceCall` definition.
 
-### 4.12.5 Nested Trace [Tested+Neg tests/trace_unrecorded_forms::s126_trace_nested_lexical_run, tests/trace_unrecorded_forms::s126_trace_nested_lexical_link, tests/trace_unrecorded_forms::s126_trace_nested_lexical_repl, tests/trace_unrecorded_forms::s126_trace_nested_int_run, tests/trace_unrecorded_forms::s126_trace_nested_int_link, tests/trace_unrecorded_forms::s126_trace_nested_int_repl, tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_foreign_link, tests/trace_unrecorded_forms::s126_trace_foreign_repl, tests/trace_unrecorded_forms::s126_trace_q18_run, tests/trace_unrecorded_forms::s126_trace_q18_link, tests/trace_unrecorded_forms::s126_trace_q18_repl, tests/trace_unrecorded_forms::s126_trace_reenter_subject_run, tests/trace_unrecorded_forms::s126_trace_reenter_subject_link, tests/trace_unrecorded_forms::s126_trace_reenter_subject_repl, tests/trace_unrecorded_forms::s126_trace_reenter_reuse_run, tests/trace_unrecorded_forms::s126_trace_reenter_other_thread_run — a form nested lexically and one reached through a call; a form entered on another thread; a form inside an unrecorded form after the active trace completes; one site entered again while it records. Each reads the outer tree's exact frame counts, so an inner recording or a merged tree fails]
+### 4.12.5 Nested Trace
+<!-- coverage: [Tested+Neg tests/trace_unrecorded_forms::s126_trace_nested_lexical_run, tests/trace_unrecorded_forms::s126_trace_nested_lexical_link, tests/trace_unrecorded_forms::s126_trace_nested_lexical_repl, tests/trace_unrecorded_forms::s126_trace_nested_int_run, tests/trace_unrecorded_forms::s126_trace_nested_int_link, tests/trace_unrecorded_forms::s126_trace_nested_int_repl, tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_foreign_link, tests/trace_unrecorded_forms::s126_trace_foreign_repl, tests/trace_unrecorded_forms::s126_trace_q18_run, tests/trace_unrecorded_forms::s126_trace_q18_link, tests/trace_unrecorded_forms::s126_trace_q18_repl, tests/trace_unrecorded_forms::s126_trace_reenter_subject_run, tests/trace_unrecorded_forms::s126_trace_reenter_subject_link, tests/trace_unrecorded_forms::s126_trace_reenter_subject_repl, tests/trace_unrecorded_forms::s126_trace_reenter_reuse_run, tests/trace_unrecorded_forms::s126_trace_reenter_other_thread_run — a form nested lexically and one reached through a call; a form entered on another thread; a form inside an unrecorded form after the active trace completes; one site entered again while it records. Each reads the outer tree's exact frame counts, so an inner recording or a merged tree fails] -->
 
 The first trace form to activate instrumentation remains the active trace until it completes. Any trace form entered while it is active — lexically nested, reached through a function call, or entered on another thread — MUST evaluate its body normally and return an unrecorded trace as defined in §4.12.6. The active trace continues recording; its coverage alone determines which calls are recorded. There is no independent inner recording or merged inner tree.
 
 A trace form entered inside an unrecorded form on the same thread MUST itself return an unrecorded trace under §4.12.6, even if the active trace has completed before that inner form is entered.
 
-### 4.12.6 Concurrency [Tested+Neg tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_foreign_link, tests/trace_unrecorded_forms::s126_trace_foreign_repl, tests/trace_unrecorded_forms::s126_trace_nested_int_run, tests/trace_unrecorded_forms::s126_trace_nested_string_run, tests/trace_unrecorded_forms::s126_trace_nested_string_link, tests/trace_unrecorded_forms::s126_trace_nested_string_repl, tests/trace_unrecorded_forms::s126_trace_nested_string_balance — the unrecorded root's name, empty parameters and children, and its result as the body's formatted value for an `Int` and a `String`; a form entered on another thread while a trace is active]
+### 4.12.6 Concurrency
+<!-- coverage: [Tested+Neg tests/trace_unrecorded_forms::s126_trace_foreign_run, tests/trace_unrecorded_forms::s126_trace_foreign_link, tests/trace_unrecorded_forms::s126_trace_foreign_repl, tests/trace_unrecorded_forms::s126_trace_nested_int_run, tests/trace_unrecorded_forms::s126_trace_nested_string_run, tests/trace_unrecorded_forms::s126_trace_nested_string_link, tests/trace_unrecorded_forms::s126_trace_nested_string_repl, tests/trace_unrecorded_forms::s126_trace_nested_string_balance — the unrecorded root's name, empty parameters and children, and its result as the body's formatted value for an `Int` and a `String`; a form entered on another thread while a trace is active] -->
 
 Only one trace MAY be active at a time within a program. Forms entered while it is active follow §4.12.5 on every thread. An unrecorded trace has a root named `::untraced::`, no parameters and no recorded children. Its result MUST be the body’s value formatted using §12.9; the result MUST NOT be replaced by an empty string merely because the form did not record.
 
-### 4.12.7 Composability [Tested tests/spec_12_runtime::trace_pattern_match_extracts_name]
+### 4.12.7 Composability
+<!-- coverage: [Tested tests/spec_12_runtime::trace_pattern_match_extracts_name] -->
 
 The `Trace` value returned by `(trace expr)` is an ordinary ADT value. It can be bound with `let`, passed to functions, stored in data structures, and pattern-matched:
 
@@ -839,7 +878,8 @@ The `Trace` value returned by `(trace expr)` is an ordinary ADT value. It can be
 ; => "::trace::"
 ```
 
-### 4.12.8 Examples [Tested tests/spec_04_expressions::trace_returns_trace_type]
+### 4.12.8 Examples
+<!-- coverage: [Tested tests/spec_04_expressions::trace_returns_trace_type] -->
 
 **Basic tracing**:
 
@@ -886,7 +926,8 @@ The `Trace` value returned by `(trace expr)` is an ordinary ADT value. It can be
 ; => the Trace value -- no side effects occurred
 ```
 
-### 4.12.9 Build-Mode Availability [Tested tests/link::link_traced_extern_primitives_appear_as_children_exit_42, tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace::s124_1039_lib_neg_caller_frames_link, tests/trace::s124_finished_module_qualified_link]
+### 4.12.9 Build-Mode Availability
+<!-- coverage: [Tested tests/link::link_traced_extern_primitives_appear_as_children_exit_42, tests/trace::trace_records_user_function_calls_in_every_mode, tests/trace::s124_1039_lib_neg_caller_frames_link, tests/trace::s124_finished_module_qualified_link] -->
 
 `(trace ...)` is available in **all** build modes — REPL, `--run`, and `--link` standalone binaries. The trace runtime is part of the language's runtime support and is present in every produced artefact. A `(trace ...)` form behaves identically across modes: the rules of [§4.12.1](#4121-type) through [§4.12.8](#4128-examples) apply unmodified in every mode. [S76]
 

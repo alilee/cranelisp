@@ -4,9 +4,11 @@
 
 Non-functional requirements (NFRs) differ from functional specification (Sections 1–12) in that they constrain the implementation space rather than the observable behavior. A program that runs correctly under one memory management strategy may violate NFRs if that strategy forecloses future capabilities the language commits to.
 
-## C.1 Memory Management Properties [Tested]
+## C.1 Memory Management Properties
+<!-- coverage: [Tested] -->
 
-### C.1.1 Deterministic Deallocation [Tested tests/spec_12_runtime::string_literal_alloc_drop_balanced]
+### C.1.1 Deterministic Deallocation
+<!-- coverage: [Tested tests/spec_12_runtime::string_literal_alloc_drop_balanced] -->
 
 A conforming implementation MUST deallocate heap values deterministically — at a point in the program that is statically predictable from the source code, not deferred to a later collection phase. This rules out tracing garbage collectors as the primary strategy (though a tracing collector MAY supplement a deterministic allocator for cycle detection if the language later introduces mutable references).
 
@@ -18,7 +20,8 @@ A conforming implementation MUST deallocate heap values deterministically — at
 
 **Activation**: Ring 1 (heap introduction).
 
-### C.1.2 Reference-Count-Equals-One Optimization (RC=1 COW) [Tested tests/spec_12_runtime::vec_set_cow_preserves_original]
+### C.1.2 Reference-Count-Equals-One Optimization (RC=1 COW)
+<!-- coverage: [Tested tests/spec_12_runtime::vec_set_cow_preserves_original] -->
 
 When a heap value has a reference count of exactly 1, operations that would otherwise copy MUST be permitted to mutate in place. This is the **copy-on-write** property: the implementation checks the reference count at runtime and either copies (rc > 1) or mutates (rc == 1). The optimization is semantically invisible — the caller observes pure functional behavior regardless.
 
@@ -34,7 +37,8 @@ This applies to:
 
 **Activation**: Ring 1 (Vec COW in Ring 1 Chunk D or Sprint 3).
 
-### C.1.3 Consuming Calling Convention [Tested tests/spec_12_runtime::string_returned_from_function_freed]
+### C.1.3 Consuming Calling Convention
+<!-- coverage: [Tested tests/spec_12_runtime::string_returned_from_function_freed] -->
 
 Heap-typed function parameters MUST use a consuming calling convention: the callee owns the argument and is responsible for decrementing it (or transferring ownership onward). The caller performs a reference count increment for non-last-use arguments and transfers ownership (no increment) for last-use arguments.
 
@@ -44,7 +48,8 @@ Heap-typed function parameters MUST use a consuming calling convention: the call
 
 **Activation**: Ring 1 (heap introduction).
 
-### C.1.4 Per-Type Drop Glue [Tested tests/spec_12_runtime::adt_product_alloc_and_match_unwrap]
+### C.1.4 Per-Type Drop Glue
+<!-- coverage: [Tested tests/spec_12_runtime::adt_product_alloc_and_match_unwrap] -->
 
 When a heap value's reference count reaches zero, the implementation MUST invoke type-specific drop glue that recursively decrements any heap-typed fields before freeing the allocation. Drop glue functions MUST be generated per type — not dispatched through a generic mechanism that examines runtime type tags.
 
@@ -54,9 +59,11 @@ When a heap value's reference count reaches zero, the implementation MUST invoke
 
 **Activation**: Ring 1 (heap introduction).
 
-## C.2 Data Structure Strategies [S24]
+## C.2 Data Structure Strategies
+<!-- coverage: [S24] -->
 
-### C.2.1 Persistent Vec (RRB Tree) [Tested tests/spec_appendix_a_builtins::primitive_vec_get_first]
+### C.2.1 Persistent Vec (RRB Tree)
+<!-- coverage: [Tested tests/spec_appendix_a_builtins::primitive_vec_get_first] -->
 
 The implementation MUST NOT commit to a flat-array Vec representation in a way that precludes upgrading to a persistent data structure based on Relaxed Radix Balanced (RRB) trees. RRB trees provide O(log₃₂ n) random access, O(log₃₂ n) update, and O(log₃₂ n) concatenation — with structural sharing that makes persistent functional updates cheap.
 
@@ -68,7 +75,8 @@ The implementation MUST NOT commit to a flat-array Vec representation in a way t
 
 **Activation**: Post-Ring 4. The flat-array representation is acceptable through the ring sequence. RRB upgrade is a runtime-only change that does not affect language semantics.
 
-### C.2.2 Persistent Map (HAMT) [S24]
+### C.2.2 Persistent Map (HAMT)
+<!-- coverage: [S24] -->
 
 When the `Map` type is introduced, the implementation SHOULD use a Hash Array Mapped Trie (HAMT) as the backing data structure. HAMTs provide O(log₃₂ n) lookup, insert, and delete with structural sharing.
 
@@ -81,7 +89,8 @@ When the `Map` type is introduced, the implementation SHOULD use a Hash Array Ma
 
 **Activation**: Ring 2 or Ring 3 (when trait dispatch enables `Hash` and `Eq` constraints on key types).
 
-### C.2.3 Rope Strings [Tested tests/spec_appendix_a_builtins::primitive_str_concat]
+### C.2.3 Rope Strings
+<!-- coverage: [Tested tests/spec_appendix_a_builtins::primitive_str_concat] -->
 
 The implementation MUST NOT commit to a flat byte-array String representation in a way that precludes upgrading to a rope data structure. Ropes provide O(log n) concatenation and O(log n) indexing for large strings.
 
@@ -93,7 +102,8 @@ The implementation MUST NOT commit to a flat byte-array String representation in
 
 **Activation**: Post-Ring 4. The flat representation is acceptable through the ring sequence.
 
-### C.2.4 Collection Extensibility [S124 — partial. Item 1 is Tested for a user type and a seeded type: tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_functor_impl_on_option_dispatches_via_match. The built-in `Vec` is refused as an implementation target: tests/spec_07_traits::s124_vec_impl_concrete_applied_target_dispatches and tests/spec_07_traits::s124_vec_impl_polymorphic_applied_target_dispatches fail (ACT-1104). A higher-kinded implementation for `Vec` has no cell yet (T-VEC-FUNCTOR). Items 2 and 3 are future obligations with no cell]
+### C.2.4 Collection Extensibility
+<!-- coverage: [S124 — partial. Item 1 is Tested for a user type and a seeded type: tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_functor_impl_on_option_dispatches_via_match. The built-in `Vec` is accepted as an implementation target: tests/spec_07_traits::s124_vec_impl_concrete_applied_target_dispatches and tests/spec_07_traits::s124_vec_impl_polymorphic_applied_target_dispatches (green in S127 before wave 4, marked at the wave 4 re-mark; ACT-1104). A higher-kinded implementation for `Vec` is Tested: tests/spec_07_traits::s124_vec_functor_maps_builtin_vec, with controls tests/spec_07_traits::s124_vec_functor_option_control and tests/spec_07_traits::s124_vec_functor_helper_control (T-VEC-FUNCTOR; green in S127 wave 4's full run, the turn not dated by `qa`). Items 2 and 3 are future obligations with no cell] -->
 
 The standard library SHOULD be able to provide alternative collection implementations alongside the built-in primitives. Users SHOULD be able to choose the collection type that best fits their use case, and write code that works generically across collection types via traits.
 
@@ -115,13 +125,16 @@ These determinations do not add those facilities or activate a future feature.
 
 **Future direction (non-normative)**: Multi-parameter collection traits, such as
 `(Indexed c a)` parameterized over container and element type, are future work,
-not a present expressibility requirement. The current single-parameter rule in
-[§7.12.1](07-traits.md#7121-current-restrictions) stands; stabilizing the existing
-language precedes expansion. See [§7.12.2](07-traits.md#7122-future-extensions).
+not a present expressibility requirement for independent multi-type dispatch.
+The present impl-fixed binder `(Trait [a])` is determined by one implementing
+type; its scope and limits are [§7.1](07-traits.md#71-trait-declaration) and
+[§7.12.1](07-traits.md#7121-current-restrictions). See [§7.12.2](07-traits.md#7122-future-extensions).
 
-## C.3 Evaluation Properties [S11]
+## C.3 Evaluation Properties
+<!-- coverage: [S11] -->
 
-### C.3.1 Lenient Evaluation [Tested tests/trace::trace_records_every_call_of_spark_admitted_callee, tests/trace::s124_1038_untraced_sparks_control — the strict-trace exception only; the calling-convention design constraint is not assessed]
+### C.3.1 Lenient Evaluation
+<!-- coverage: [Tested tests/trace::trace_records_every_call_of_spark_admitted_callee, tests/trace::s124_1038_untraced_sparks_control — the strict-trace exception only; the calling-convention design constraint is not assessed] -->
 
 The parallel evaluation of independent `let` bindings, including the strict-trace exception, is governed by [§12.4.3](12-runtime.md#1243-lenient-evaluation).
 
@@ -129,7 +142,8 @@ The parallel evaluation of independent `let` bindings, including the strict-trac
 
 **Activation**: Ring 4 (effects and runtime infrastructure). The mechanism requires safe stack management for parallel evaluation of pure sub-expressions.
 
-### C.3.2 Automatic IO Scheduling [S124 — partial / architectural clauses; was S11 (evidence delta §14.14, row 106)]
+### C.3.2 Automatic IO Scheduling
+<!-- coverage: [S124 — partial / architectural clauses; was S11 (evidence delta §14.14, row 106)] -->
 
 The compiler MUST perform independence analysis on core `primitives/bind` chains after macro expansion and insert parallel execution nodes for commutative, data-independent effect pairs. This is normatively specified in [§10.12](10-io.md).
 
@@ -139,7 +153,8 @@ The compiler MUST perform independence analysis on core `primitives/bind` chains
 
 **Activation**: Ring 4 (IO and platform infrastructure).
 
-### C.3.3 Tail Call Optimization [Tested+Neg tests/spec_12_runtime::tco_deep_countdown]
+### C.3.3 Tail Call Optimization
+<!-- coverage: [Tested+Neg tests/spec_12_runtime::tco_deep_countdown] -->
 
 An implementation SHOULD optimize self-recursive tail calls into loops. This is normatively specified in [§12.5](12-runtime.md#125-tail-call-optimization).
 
@@ -147,9 +162,11 @@ An implementation SHOULD optimize self-recursive tail calls into loops. This is 
 
 **Activation**: Self-TCO in Ring 0. Mutual TCO and closure TCO are future extensions.
 
-## C.4 Concurrency Preparation [S11]
+## C.4 Concurrency Preparation
+<!-- coverage: [S11] -->
 
-### C.4.1 Thread-Safe Reference Counting [Tested tests/spec_12_runtime::string_literal_alloc_drop_balanced]
+### C.4.1 Thread-Safe Reference Counting
+<!-- coverage: [Tested tests/spec_12_runtime::string_literal_alloc_drop_balanced] -->
 
 Reference count operations MUST use atomic instructions (or equivalent memory ordering guarantees) so that values can be shared across concurrent evaluation contexts without data races.
 
@@ -159,7 +176,8 @@ Reference count operations MUST use atomic instructions (or equivalent memory or
 
 **Activation**: Ring 1 (heap introduction). Atomic operations MUST be used from the start — retrofitting atomicity is error-prone and requires auditing every RC operation site.
 
-### C.4.2 Value Immutability [Tested tests/spec_12_runtime::vec_set_cow_preserves_original]
+### C.4.2 Value Immutability
+<!-- coverage: [Tested tests/spec_12_runtime::vec_set_cow_preserves_original] -->
 
 All user-visible values MUST be immutable after construction. There is no `set!` or mutable reference. This is a language-level guarantee that enables safe concurrent access without synchronization beyond reference counting.
 
@@ -169,7 +187,8 @@ All user-visible values MUST be immutable after construction. There is no `set!`
 
 **Activation**: Always (language invariant from Ring 0).
 
-### C.4.3 No Global Mutable State in Generated Code [S11]
+### C.4.3 No Global Mutable State in Generated Code
+<!-- coverage: [S11] -->
 
 Generated code MUST NOT use global mutable state (static mutable variables, global registries) for value-level operations. Module-level definitions are immutable after initialization. The GOT (Global Offset Table) used for JIT linking is a compile-time mechanism, not a runtime-mutable store.
 
@@ -179,7 +198,8 @@ Generated code MUST NOT use global mutable state (static mutable variables, glob
 
 **Activation**: Always (structural invariant from Ring 0).
 
-### C.4.4 Concurrent Communication [S124 — architectural / no solution cell; was S11 (evidence delta §14.14, row 107)]
+### C.4.4 Concurrent Communication
+<!-- coverage: [S124 — architectural / no solution cell; was S11 (evidence delta §14.14, row 107)] -->
 
 The architecture MUST NOT preclude adding CSP-style (Communicating Sequential Processes) concurrent channels as a stdlib capability. Channels would enable coordination between concurrent tasks, complementing the automatic parallelism provided by lenient evaluation (§C.3.1) and IO scheduling (§C.3.2).
 
@@ -195,9 +215,11 @@ The architecture MUST NOT preclude adding CSP-style (Communicating Sequential Pr
 
 **Activation**: Post-Ring 4. Channels are a stdlib + runtime addition, not a language change. The shared infrastructure with lenient evaluation must be in place first.
 
-## C.5 Compilation Properties [S11]
+## C.5 Compilation Properties
+<!-- coverage: [S11] -->
 
-### C.5.1 Static Monomorphisation [Tested tests/spec_03_types::constrained_add_int]
+### C.5.1 Static Monomorphisation
+<!-- coverage: [Tested tests/spec_03_types::constrained_add_int] -->
 
 All constrained polymorphic functions MUST be monomorphised at call sites. The compiler generates specialized code for each concrete type instantiation. There is no runtime type dispatch for polymorphic functions.
 
@@ -207,7 +229,8 @@ All constrained polymorphic functions MUST be monomorphised at call sites. The c
 
 **Activation**: Ring 0 (type inference), Ring 2 (trait dispatch and constrained polymorphism).
 
-### C.5.2 Representation Containment [Tested crates/cranelisp-backend/src/heap.rs]
+### C.5.2 Representation Containment
+<!-- coverage: [Tested crates/cranelisp-backend/src/heap.rs] -->
 
 For each heap-allocated type (String, Vec, ADT, Closure), knowledge of the runtime representation MUST be confined to at most three locations:
 
@@ -223,7 +246,8 @@ No other part of the compiler (parser, AST builder, typechecker, pipeline wiring
 
 **Activation**: Ring 1 (heap introduction).
 
-### C.5.3 Three-Mode Compilation Strategy [S11]
+### C.5.3 Three-Mode Compilation Strategy
+<!-- coverage: [S11] -->
 
 The architecture MUST support three compilation modes sharing a common frontend and typechecker:
 
@@ -241,7 +265,8 @@ The runtime extern function contract (function names, calling conventions, signa
 
 **Activation**: Dev mode and quick build mode in Ring 4 (module caching produces relocatable objects). Release mode is post-Ring 4 (LLVM backend is a future crate addition).
 
-### C.5.4 Target Portability [S11]
+### C.5.4 Target Portability
+<!-- coverage: [S11] -->
 
 The architecture MUST NOT preclude targeting compilation platforms beyond the host native platform. Specifically, the architecture MUST support a future WASM (WebAssembly) target, enabling Cranelisp programs to run in browser and WASI environments.
 
@@ -256,13 +281,16 @@ The architecture MUST NOT preclude targeting compilation platforms beyond the ho
 
 **Activation**: Post-Ring 4. No WASM targeting is required during the ring sequence, but architectural decisions during Rings 1–4 MUST NOT foreclose it.
 
-## C.6 Performance Targets [Tested]
+## C.6 Performance Targets
+<!-- coverage: [Tested] -->
 
-### C.6.1 Compilation Latency [Tested tests/build_confidence::perf_simple_eval_latency_under_2000ms]
+### C.6.1 Compilation Latency
+<!-- coverage: [Tested tests/build_confidence::perf_simple_eval_latency_under_2000ms] -->
 
 REPL expressions SHOULD compile and execute in under 10ms for simple expressions and under 100ms for module-sized compilation units. This is not a hard requirement but guides architectural decisions — e.g., preferring Cranelift (fast compilation) over LLVM (slow compilation, faster output) for the JIT tier.
 
-### C.6.2 Allocation Pressure [Tested tests/spec_12_runtime::adt_sum_none_no_heap_alloc]
+### C.6.2 Allocation Pressure
+<!-- coverage: [Tested tests/spec_12_runtime::adt_sum_none_no_heap_alloc] -->
 
 The implementation SHOULD minimize allocation pressure for common patterns:
 - Scalar operations (arithmetic, comparison, boolean logic) MUST NOT allocate.
@@ -270,7 +298,8 @@ The implementation SHOULD minimize allocation pressure for common patterns:
 - Nullary ADT constructors MUST NOT allocate (bare tag representation).
 - RC=1 COW operations MUST NOT allocate when the reference count is 1.
 
-### C.6.3 Test Suite Performance [Tested tests/build_confidence::perf_simple_eval_latency_under_2000ms]
+### C.6.3 Test Suite Performance
+<!-- coverage: [Tested tests/build_confidence::perf_simple_eval_latency_under_2000ms] -->
 
 The full test suite SHOULD complete in under 30 seconds. Individual tests SHOULD complete in under 100ms. These targets guide decisions about test infrastructure (in-process vs. subprocess) and compilation caching.
 
@@ -283,3 +312,15 @@ The full test suite SHOULD complete in under 30 seconds. Individual tests SHOULD
 - [§12.5](12-runtime.md#125-tail-call-optimization) — Tail call optimization
 - [§7](07-traits.md) — Single-parameter traits and higher-kinded types; multi-parameter collection traits are a future direction (§7.12.2)
 - [`design/arch/overview.md`](../design/arch/overview.md) — the architecture these NFRs constrain, and the entry point to the architecture contracts that record how each is met
+
+## C.7 Compilation Nesting Limit
+<!-- coverage: [Tested+Neg tests/s127_nesting_limit::nesting_far_beyond_limit_refused, tests/s127_nesting_limit::nesting_far_beyond_limit_refused_200000, tests/s127_nesting_limit::nesting_limit_each_shape_vector_beyond, tests/s127_nesting_limit::nesting_limit_each_shape_quote_beyond, tests/s127_nesting_limit::nesting_limit_each_shape_let_beyond, tests/s127_nesting_limit::nesting_limit_each_shape_fn_beyond, tests/s127_nesting_limit::nesting_limit_each_shape_annotation_beyond, tests/s127_nesting_limit::nesting_over_limit_file_imported_repl, tests/s127_nesting_limit::nesting_limit_each_shape_vector_shallow_control, tests/s127_nesting_limit::nesting_limit_boundary, tests/s127_nesting_limit::nesting_limit_expanded_code, tests/s127_nesting_limit::s127_nesting_macro_result_beyond, tests/s127_nesting_limit::nesting_limit_expanded_code_shallow_control, tests/s127_nesting_limit::s127_nesting_macro_result_shallow_control, tests/s127_nesting_limit::nesting_limit_exact_boundary, tests/s127_nesting_limit::nesting_limit_exact_boundary_repl — written nesting far past the limit is refused with the limit stated and a location, in five shapes, and an over-limit imported file refuses its REPL turn alone; the boundary is exact, 512 levels of the whole top-level form; nesting produced by expansion and a macro result the reader never saw are bounded the same way; shallow forms compile (green from S127 wave 3; S127 evidence delta §12 condition 53, §17, §19.11)] -->
+
+A conforming implementation MUST impose a finite compilation nesting limit.
+Code exceeding that limit MUST be refused with a compile-time error located at
+the offending source form. The limit MUST cover both source nesting and nesting
+in macro-expanded code, including code never seen by the reader. [Tested+Neg tests/s127_nesting_limit::nesting_limit_boundary, tests/s127_nesting_limit::nesting_limit_expanded_code, tests/s127_nesting_limit::s127_nesting_macro_result_beyond, tests/s127_nesting_limit::nesting_limit_exact_boundary — source nesting past the limit is refused at its location, and expanded code the reader never saw is refused the same way, without stack exhaustion (green from S127 wave 3; S127 evidence delta §12, condition 53)]
+
+The numerical limit is implementation-defined; `arch` sets its value from
+measured stack headroom. This is distinct from the macro expansion iteration
+limit (§9.3.3) and trait instantiation depth limit (§3.10).

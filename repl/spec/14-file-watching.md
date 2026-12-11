@@ -1,10 +1,12 @@
 > [REPL specification index](index.md)
 
-## 14. File Watching [R4 S23]
+## 14. File Watching
+<!-- coverage: [R4 S23] -->
 
 The REPL automatically detects when source files change on disk, eagerly recompiles the affected modules, and notifies the user of the result. The developer edits files in their editor, saves, and the REPL immediately recompiles — no manual reload command needed.
 
-### 14.1 Watch Scope [Uncovered S122 — partial: the watched-directory MUST is tested; its MUST NOT has no cell]
+### 14.1 Watch Scope
+<!-- coverage: [Uncovered S122 — partial: the watched-directory MUST is tested; its MUST NOT has no cell] -->
 
 The file watcher MUST monitor directories that contain source files actually loaded during the current session. This includes:
 - The project root directory (if one was determined at startup).
@@ -16,15 +18,27 @@ New files in watched directories SHOULD be detected, but they do not trigger any
 
 The watcher MUST NOT watch directories that contain no source file loaded during the current session. Stdlib directories are watched only if the session loaded a module from them. [Uncovered S122 — no cell: an unloaded directory's changes produce no notification whether or not it is watched, so the rule is not observable end to end, and no unit cell observes the watched-directory set]
 
-### 14.2 Eager Recompilation [Uncovered S122 — partial: steps 2–4, eagerness, quiescence and the content-hash filter are evidenced on their rows; an omitted export and a save during an evaluation have no cell]
+### 14.2 Eager Recompilation
+<!-- coverage: [Uncovered S122 — partial: steps 2–4, eagerness, quiescence and the content-hash filter are evidenced on their rows; an omitted export and a save during an evaluation have no cell] -->
 
 When a `.cl` source file is modified (content change, not just metadata/timestamp), the watcher MUST:
 
 1. **Identify the module.** Map the changed file path to its module identity in the module graph.
 2. **Start from an empty namespace.** The module is rebuilt from its saved source alone; nothing its previous state held carries into the rebuild. [Tested — observed through step 3's omission cells]
 3. **Recompile immediately.** Re-read, re-parse, re-typecheck and re-compile the module from that source. When the rebuild succeeds, the module's definitions and declarations of every kind, its imports and aliases, its submodule declarations and its exports are exactly those its saved source establishes. Anything the saved source omits is no longer in scope, is not shown by introspection and is not written by regeneration (§15.1). Callers get the rebuilt definitions. [Tested tests/repl_persist::persist_definition_removed_by_save_is_not_callable_or_rewritten, tests/repl_persist::watch_definition_removed_from_imported_file_fails_its_importer — steps 2–3 for a concrete ordinary function the save omits: not callable, not shown by `/sig`, not written back, and an importer that uses it fails; the retained `g` is the control] [Tested tests/repl_persist::persist_generic_definition_removed_by_save_is_not_callable_or_rewritten, tests/repl_persist::persist_save_omitting_generic_caller_and_its_callee_reloads_unlocked, tests/repl_persist::watch_generic_removed_from_imported_file_fails_importer_until_its_save — steps 2–3 for a generic function the save omits, in the file and through an importer that fails, then is released by its own compiling save; a generic caller omitted with its callee does not refuse the save] [Tested+Neg tests/repl_persist::persist_import_omitted_by_save_is_not_in_scope_or_rewritten, tests/repl_persist::persist_import_kept_by_save_stays_in_scope_and_is_written_once_control — steps 2–3 for an `import` the save omits: out of `/imports` and bare scope, and not written back; a kept import stays and is written once] [Tested src/session_v4/persistence_tests.rs::rebuild_prologue_establishes_exactly_what_the_saved_source_keeps — unit; steps 2–3 for the other declaration kinds a save omits (type, trait, impl, macro, submodule, import alias): only what the saved source keeps remains, and the module's state outside its table is reset; no e2e cell for these kinds, and no cell for an omitted export]
-4. **Cascade to dependents.** Once the changed module compiles, its dependents MUST also be recompiled in topological order. Dependents include modules that import the changed module and modules that refer to its functions or types through a fully-qualified reference; a qualified reference makes a module a dependent without an `import` declaration, so the relation is wider than the declaration graph that orders compilation (language spec [`spec/08-modules.md §8.10.1`](../../spec/08-modules.md)). A dependent that fails to recompile locks the session (§14.5); a dependent with any dependency standing failed is not recompiled until every such dependency compiles (§14.5). [S122] [Tested tests/repl_persist::watch_qualified_caller_fails_on_removed_callee_until_it_is_restored, tests/repl_persist::watch_qualified_type_dependent_locked_until_its_module_compiles — step 4 for a dependent reached only by a qualified function call or type reference: a removed callee fails it and locks the session, and a failing dependency locks the session; the dependency's fix releases it] [Tested+Neg tests/repl_persist::watch_parse_failed_dependency_locks_session_without_recompiling_dependents, tests/repl_persist::watch_cascade_failed_importer_locked_until_import_is_fixed, tests/repl_persist::watch_qualified_type_dependent_locked_until_its_module_compiles, tests/repl_persist::watch_fix_of_dependency_failed_in_session_recompiles_its_dependents_control, tests/repl_persist::session_lock_stands_until_no_module_fails_and_names_each_failing_file — a dependent of a module that fails to parse or typecheck, through an `import`, a qualified type reference or transitively, is neither recompiled nor reported until the fixing save, then is rebuilt; a dependent with a second dependency still failing goes on waiting] [Tested src/session_v4/lifecycle.rs::reload_plan_orders_qualified_dependent_after_its_dependency, src/session_v4/persistence_tests.rs::order_check_rebuilds_a_new_qualified_caller_after_its_callee — unit; step 4 order for a qualified dependent, including a reference first introduced in the same reload] [Tested tests/repl_persist::watch_fix_of_dependency_failed_at_startup_recompiles_its_dependents, tests/repl_persist::watch_fix_of_dependency_failed_in_session_recompiles_its_dependents_control — step 4 after a startup failure: fixing the dependency recompiles, in order, the dependents that failed through it, as it does after an in-session failure] [Tested tests/repl_persist::watch_fix_of_module_newly_imported_by_failing_save_recompiles_importer — step 4: fixing a module that a failing save newly imported recompiles the importer] [Tested tests/repl_persist::watch_dependency_save_recompiles_importer_failed_at_startup_in_own_source, tests/repl_persist::watch_dependency_save_recompiles_qualified_caller_failed_at_startup_in_own_source, tests/repl_persist::watch_dependency_save_recompiles_importer_failed_at_startup_resolving_import — step 4 after a module failed at startup in its own source against its dependency, through an `import` or a qualified reference at the type pass and through an unresolved imported name in Pass 0: the dependency's save recompiles it and then its importer] [Tested src/session_v4/persistence_tests.rs::own_source_failure_at_every_stage_records_the_dependency_it_failed_against — unit; every stage, including Pass-1 expansion, a macro-written reference and a macro checkpoint, records the dependency]
+4. **Cascade to dependents.** Once the changed module compiles, its dependents MUST also be recompiled in topological order. Dependents include modules that import the changed module and modules that refer to its functions or types through a fully-qualified reference; a qualified reference makes a module a dependent without an `import` declaration, so the relation is wider than the declaration graph that orders compilation (language spec [`spec/08-modules.md §8.10.1`](../../spec/08-modules.md)). A dependent that fails to recompile locks the session subject to the save-route exception in §14.5; a dependent with any dependency standing failed is not recompiled until every such dependency compiles (§14.5). [S122] [Tested tests/repl_persist::watch_qualified_caller_fails_on_removed_callee_until_it_is_restored, tests/repl_persist::watch_qualified_type_dependent_locked_until_its_module_compiles — step 4 for a dependent reached only by a qualified function call or type reference: a removed callee fails it and locks the session, and a failing dependency locks the session; the dependency's fix releases it] [Tested+Neg tests/repl_persist::watch_parse_failed_dependency_locks_session_without_recompiling_dependents, tests/repl_persist::watch_cascade_failed_importer_locked_until_import_is_fixed, tests/repl_persist::watch_qualified_type_dependent_locked_until_its_module_compiles, tests/repl_persist::watch_fix_of_dependency_failed_in_session_recompiles_its_dependents_control, tests/repl_persist::session_lock_stands_until_no_module_fails_and_names_each_failing_file — a dependent of a module that fails to parse or typecheck, through an `import`, a qualified type reference or transitively, is neither recompiled nor reported until the fixing save, then is rebuilt; a dependent with a second dependency still failing goes on waiting] [Tested src/session_v4/lifecycle.rs::reload_plan_orders_qualified_dependent_after_its_dependency, src/session_v4/persistence_tests.rs::order_check_rebuilds_a_new_qualified_caller_after_its_callee — unit; step 4 order for a qualified dependent, including a reference first introduced in the same reload] [Tested tests/repl_persist::watch_fix_of_dependency_failed_at_startup_recompiles_its_dependents, tests/repl_persist::watch_fix_of_dependency_failed_in_session_recompiles_its_dependents_control — step 4 after a startup failure: fixing the dependency recompiles, in order, the dependents that failed through it, as it does after an in-session failure] [Tested tests/repl_persist::watch_fix_of_module_newly_imported_by_failing_save_recompiles_importer — step 4: fixing a module that a failing save newly imported recompiles the importer] [Tested tests/repl_persist::watch_dependency_save_recompiles_importer_failed_at_startup_in_own_source, tests/repl_persist::watch_dependency_save_recompiles_qualified_caller_failed_at_startup_in_own_source, tests/repl_persist::watch_dependency_save_recompiles_importer_failed_at_startup_resolving_import — step 4 after a module failed at startup in its own source against its dependency, through an `import` or a qualified reference at the type pass and through an unresolved imported name in Pass 0: the dependency's save recompiles it and then its importer] [Tested src/session_v4/persistence_tests.rs::own_source_failure_at_every_stage_records_the_dependency_it_failed_against — unit; every stage, including Pass-1 expansion, a macro-written reference and a macro checkpoint, records the dependency]
 5. **Notify the user of the result.** Display `[updated: <file>]` on success or `[errors: <file>]` on failure (see §14.3).
+
+If a save removes the declaration of the active module, the REPL MUST switch
+the active module to the entry module and show a warning. If the retired
+active module is itself the dotted entry module, the REPL MUST instead switch
+to the `user` module with a diagnostic. When no loaded or file-backed `user`
+exists, this fallback MUST create an empty `user` module. Only this fallback
+event creates an absent `user` in a dotted-entry session. A file-backed `user`
+that fails to compile at this fallback follows §14.5's fallback-load rule.
+The next prompt and code turn MUST use the destination module, subject to the
+session lock in §14.5.
+[Tested+Neg tests/s127_module_rules::retired_active_module_switches_to_entry_with_warning, tests/s127_module_rules::retired_active_module_goes_to_named_entry, tests/s127_module_rules::retired_active_descendant_switches_too, tests/s127_module_rules::retired_active_module_idle_leg, tests/s127_module_rules::retired_dotted_entry_goes_to_loaded_user, tests/s127_module_rules::retired_dotted_entry_loads_file_backed_user, tests/s127_module_rules::retired_dotted_entry_creates_empty_user, tests/s127_module_rules::retired_active_module_control, tests/s127_module_rules::retired_dotted_entry_control, tests/s127_module_rules::dotted_entry_never_creates_user_otherwise_neg — a save that retires the active module, or an ancestor of it, switches to the entry module with a warning, also through the idle poll; a retired dotted entry goes to a loaded `user`, a file-backed `user` or a created empty one; a save keeping the declaration switches nothing, and a dotted entry otherwise never creates `user` (green from S127 wave 3; S127 evidence delta §15.4)]
 
 A reload that would change the structure of a live nominal type fails instead
 (§14.8).
@@ -36,7 +50,8 @@ Recompilation is **eager** — it happens as soon as the change is detected, not
 
 Content hash comparison MUST be used to skip metadata-only changes (e.g., `touch foo.cl`). The watcher records the content hash of each source file when it is first loaded and compares against it on each filesystem event. Only true content changes trigger recompilation. [Tested+Neg tests/repl_watch::watch_recompiles_changed_module_eagerly, tests/repl_watch::watch_does_not_notify_on_metadata_only_change — a content change reloads; a `touch` does not] [Tested src/watch.rs::harvest_content_hash_skips_identical_rewrite_reports_real_change — unit; an identical rewrite is skipped and a changed one reported]
 
-### 14.3 Notification Format [Tested tests/repl_watch::watch_notification_uses_bracketed_file_format]
+### 14.3 Notification Format
+<!-- coverage: [Tested tests/repl_watch::watch_notification_uses_bracketed_file_format] -->
 
 The recompilation result IS the notification. There is no separate `[changed: ...]` message.
 
@@ -67,9 +82,12 @@ A save that newly loads a module whose file fails to compile reports `[errors: <
 
 **Input preservation (nice-to-have):** If the user is mid-input when a notification arrives, the notification SHOULD print on a new line, then reinstate the partial input line so typing is uninterrupted. Implementation SHOULD use rustyline's `ExternalPrinter` API for this — with the S106 line editor (§10.8) now a normative default-build dependency, `ExternalPrinter` is the wired-in home for this behaviour on the interactive branch. As an interim approach, notifications MAY be deferred until the next prompt boundary (before the prompt is printed). Notifications MUST NOT corrupt the user's input.
 
-### 14.4 Error Blocking [Tested tests/repl_watch::watch_errors_block_evaluation_no_last_known_good] [Tested tests/repl_watch::watch_type_error_reload_of_imported_module_blocks_without_hanging — items 2–3 after an imported module fails typecheck, five sessions per run, 15 consecutive stress runs]
+<a id="144-error-blocking-tested-testsrepl_watchwatch_errors_block_evaluation_no_last_known_good"></a>
 
-When a module fails to recompile, it stands **failed** and the session is locked (§14.5):
+### 14.4 Error Blocking
+<!-- coverage: [Tested tests/repl_watch::watch_errors_block_evaluation_no_last_known_good] [Tested tests/repl_watch::watch_type_error_reload_of_imported_module_blocks_without_hanging — items 2–3 after an imported module fails typecheck, five sessions per run, 15 consecutive stress runs; the save-route exception is §14.5's] -->
+
+Except for the save-route exception in §14.5, when a module fails to recompile, it stands **failed** and the session is locked:
 
 1. The module is added to the session's error set.
 2. Expressions and definitions are refused while the session is locked; §14.5 states what the refusal reports.
@@ -92,7 +110,8 @@ Cannot evaluate: math.cl has errors. Fix it and save.
 :primitives/Int 3
 ```
 
-### 14.5 Module State on Error [Tested — items 1–2 for a type, parse or read failure by unit, the parse failure also e2e; the session lock on its rows]
+### 14.5 Module State on Error
+<!-- coverage: [S127 — partial: items 1–2 for a type, parse or read failure by unit, the parse failure also e2e; the session lock on its rows. The `/mod` parent trigger, the fallback-load failure and the save-route exception are tested on their rows (green from S127 wave 3; S127 evidence delta §15.3, §15.4)] -->
 
 A module fails to recompile when §14.2 step 3 does not complete, including
 when its file does not parse or typecheck and when §14.8 refuses the reload,
@@ -102,18 +121,39 @@ When a module fails to recompile:
 
 1. The old module state has already been cleared (§14.2 step 2).
 2. The module is in an error state — its definitions are unavailable. [Tested src/session_v4/persistence_tests.rs::reload_replaces_declaration_records_and_failed_reload_clears_them — unit; a reload that fails at type check leaves no record of the module's displaced declarations, so introspection does not show them] [Tested+Neg src/session_v4/persistence_tests.rs::reload_that_cannot_parse_or_read_keeps_nothing_of_the_module, tests/repl_persist::watch_parse_failed_dependency_locks_session_without_recompiling_dependents — a reload whose source does not parse, or cannot be read, keeps nothing of the module (unit); e2e, after a parse-failing save `/sig math/sq` reports an unknown symbol and the dependent is not recompiled against the previous namespace]
-3. The session is locked (below). [Tested tests/repl_watch::watch_errors_block_evaluation_no_last_known_good]
+3. The session is locked unless the save-route exception below applies. [Tested tests/repl_watch::watch_errors_block_evaluation_no_last_known_good]
 4. The module remains watched. The next file modification triggers another recompilation attempt. [Tested tests/repl_watch::watch_clears_error_state_when_subsequent_edit_fixes_source — a save after the failure is recompiled]
 
 **Session lock.** The session is **locked** while any module stands failed. A
 module comes to stand failed when:
 
+- `/mod` requires loading a parent module and that parent fails to compile
+  [Tested tests/s127_module_rules::mod_child_with_failing_parent_locks, tests/repl_persist::mod_load_failure_locks_session_until_its_save_compiles, tests/s127_module_rules::mod_with_only_an_ancestor_failed_leaves_active_module — `/mod` onto a child whose parent fails reports the parent, locks and leaves the active module unchanged; the repairing save releases it (green from S127 wave 3; S127 evidence delta §12 condition 52, §19.9)];
 - a save leaves the loaded program uncompilable: the saved file does not parse
   or typecheck, §14.8 refuses it, or a dependent recompiled under §14.2 step 4
-  fails against it;
+  fails against it, except for the save-route exception below;
 - it fails to compile at startup (§15.2.3), including an entry file that
-  cannot be read (§0.5.5 rule 4) [Tested tests/cli_missing_entry.rs::repl_unreadable_entry_file_locks_session_and_keeps_its_bytes]; or
-- it fails to compile when `/mod` loads it (§3.9).
+  cannot be read (§0.5.5 rule 4) [Tested tests/cli_missing_entry.rs::repl_unreadable_entry_file_locks_session_and_keeps_its_bytes];
+- it fails to compile when `/mod` loads it (§3.9); or
+- a file-backed `user` fails to compile when loaded by the dotted-entry
+  fallback (§14.2).
+
+**Fallback-load failure.** When a file-backed `user` fails to compile at the
+§14.2 fallback, the REPL MUST report the failure naming its file and lock the
+session as for a failed `/mod` load. `user` MUST remain current, so a fixing
+save can release the lock under this section's release rule.
+[Tested tests/s127_module_rules::retired_dotted_entry_failing_user_locks — a failing `user.cl` at the fallback locks the session naming it, with `user` current and its bytes kept (green from S127 wave 3; S127 evidence delta §15.4)]
+
+**Input-only refusal.** An `import` or qualified-reference form whose requested
+module or indirectly loaded parent fails follows
+[language §8.5.4 edge 5](../../spec/08-modules.md#854-auto-loading), including
+its per-top-level-form scope inside a `begin` and retention of forms that
+completed successfully before the refused form.
+
+**Save-route exception.** If a rebuild first loads a parent module and that
+parent fails to compile, the REPL MUST report the failed rebuild, leave its
+definitions unavailable, and permit unrelated code turns. This failure MUST
+NOT itself lock the session. [Tested+Neg tests/s127_module_rules::save_first_loading_failing_parent_reports_and_continues, tests/s127_module_rules::save_first_loading_failing_parent_refuses_related_turns, tests/s127_module_rules::save_first_loading_failing_parent_recovers_on_parent_fix, tests/s127_module_rules::save_first_loading_failing_parent_idle_leg, tests/s127_module_rules::save_first_loading_parent_control, tests/s127_module_rules::save_first_loading_failing_parent_keeps_saved_file, tests/s127_module_rules::save_first_loading_failing_parent_released_by_dropping_reference, tests/s127_module_rules::save_directly_importing_held_parent_locks_neg — a rebuild that first loads a failing parent is reported and does not lock; the saved file is kept; turns that reach the rebuilt module are refused and others run; the parent's compiling save recovers it, also through the idle poll; dropping the reference releases it; a direct import of the held parent locks (green from S127 wave 3; S127 evidence delta §15.3)]
 
 While the session is locked:
 
@@ -141,9 +181,10 @@ While the session is locked:
 The lock releases when a save leaves no module standing failed. A restart
 releases it only if the saved source then compiles (§14.6). [S122] [Tested tests/repl_persist::persist_type_error_reload_locks_file_until_a_save_compiles, tests/repl_persist::persist_parse_error_reload_lock_survives_restart_until_a_save_compiles, tests/repl_persist::watch_cascade_failed_importer_locked_until_import_is_fixed, tests/repl_persist::watch_qualified_caller_fails_on_removed_callee_until_it_is_restored, tests/repl_persist::watch_qualified_type_dependent_locked_until_its_module_compiles, tests/repl_persist::persist_structural_reload_failure_keeps_saved_edit_until_restart, tests/repl_persist::persist_compatible_save_after_structural_reload_failure_releases_the_file, tests/repl_persist::persist_dependency_change_locks_startup_degraded_entry_until_its_save_compiles — the parse, typecheck, §14.8, dependency and dependent-failure triggers, and an entry failing at startup: a definition in the entry is refused and its file stays as saved, a second failure keeps the lock, and a compiling save releases it] [Tested+Neg tests/repl_persist::session_lock_refuses_every_code_turn_outside_the_failed_module, tests/repl_persist::watch_parse_failed_dependency_locks_session_without_recompiling_dependents, tests/repl_persist::session_lock_stands_until_no_module_fails_and_names_each_failing_file, tests/repl_persist::mod_load_failure_locks_session_until_its_save_compiles, tests/repl_persist::persist_startup_load_failure_locks_session_until_a_save_compiles, tests/repl_persist::persist_reset_does_not_release_startup_lock, tests/repl_persist::watch_unreadable_save_locks_session_and_keeps_its_bytes_until_a_readable_save, tests/repl_persist::watch_one_save_repairing_a_module_and_importing_it_releases_the_lock, tests/repl_persist::watch_save_newly_loading_failing_module_names_it_until_its_own_save_compiles, tests/repl_persist::watch_project_prelude_parse_failure_names_only_the_prelude, tests/repl_persist::watch_qualified_caller_fails_on_removed_callee_until_it_is_restored — the lock outside the failed module and against a structural turn; a dependency that fails to parse; release only when no module stands failed, with each failing file named; the `/mod`, startup and unreadable-save triggers; `/reset` not releasing; one save that repairs a module and makes another import it releases the lock; a newly loaded failing module, not its importer, is named until its own save compiles; a failing prelude, not its dependent, is named; each refusal names the failing file or files and the save remedy, and the file the failure is in when a dependent fails]
 
-This "errors block" approach is preferable to "last-known-good" because it prevents the dangerous situation where the source file says one thing but the runtime does another. The user is forced to address the error before continuing.
+This "errors block" approach is preferable to "last-known-good" because it prevents the dangerous situation where the source file says one thing but the runtime does another. For failures that lock the session, the user must address the error before continuing.
 
-### 14.6 Clearing Errors [Tested — the session-lock release is evidenced under §14.5]
+### 14.6 Clearing Errors
+<!-- coverage: [Tested — the session-lock release is evidenced under §14.5] -->
 
 A failed module is cleared when it next recompiles successfully, after a save of its own file or as a dependent rebuilt after its dependency compiles (§14.2 step 4), and is removed from the error set. The session lock releases as §14.5 states. [Tested tests/repl_watch::watch_clears_error_state_when_subsequent_edit_fixes_source, tests/repl_persist::persist_type_error_reload_locks_file_until_a_save_compiles, tests/repl_persist::watch_qualified_caller_fails_on_removed_callee_until_it_is_restored — a compiling save of its own file clears a failed module, and a dependent that failed against a removed callee is cleared when the callee's module compiles again] [Tested tests/repl_persist::watch_fix_of_dependency_failed_at_startup_recompiles_its_dependents — after a startup failure, fixing the dependency clears its dependents' errors, and a later definition is accepted and written once] [Tested tests/repl_persist::watch_fix_of_module_newly_imported_by_failing_save_recompiles_importer — after a failing save that added an import of a failing module, fixing that module clears the importer's error, and a later definition is accepted] [Tested tests/repl_persist::watch_dependency_save_recompiles_importer_failed_at_startup_in_own_source, tests/repl_persist::watch_dependency_save_recompiles_qualified_caller_failed_at_startup_in_own_source, tests/repl_persist::watch_dependency_save_recompiles_importer_failed_at_startup_resolving_import — after a startup failure in a dependent's own source, the dependency's save clears the errors of the dependent and its importer, and calls through both evaluate]
 
@@ -152,7 +193,8 @@ the saved source (§15.2): source that compiles is established, including a
 changed type structure (§14.8); source that still fails is not established,
 and a failing backing file follows §15.2.3. [Tested tests/repl_persist::persist_parse_error_reload_lock_survives_restart_until_a_save_compiles, tests/repl_persist::persist_mod_definition_keeps_dependency_source_failed_at_startup, tests/repl_persist::persist_structural_reload_failure_keeps_saved_edit_until_restart — an entry file still failing at restart stays locked, a dependency still failing at restart keeps its file against a `/mod` definition (in-session control), and a restart establishes a changed type structure]
 
-### 14.7 Interaction with Object Cache [Tested tests/repl_watch::watch_change_triggers_cache_directory_creation]
+### 14.7 Interaction with Object Cache
+<!-- coverage: [Tested tests/repl_watch::watch_change_triggers_cache_directory_creation] -->
 
 File watching and the object cache work together:
 - Recompilation invalidates and replaces cache entries for changed modules.
@@ -161,7 +203,8 @@ File watching and the object cache work together:
 
 This means that after editing one file, only that file and its dependents are recompiled — unchanged modules load instantly from cache.
 
-### 14.8 Structural Type Changes Require Restart [Tested+Neg]
+### 14.8 Structural Type Changes Require Restart
+<!-- coverage: [Tested+Neg] -->
 
 A watcher reload MUST NOT change the structure of a live nominal type. When a
 changed file redeclares a `deftype` whose canonical name is live in the
@@ -181,7 +224,8 @@ docstrings or positional sum-payload labels, does not fail under this section. [
 A restart compiles the saved source with no prior live declaration (§15.2), so
 saved source that otherwise compiles establishes the changed type. [Tested tests/repl_persist::persist_structural_reload_failure_keeps_saved_edit_until_restart — restart establishes the edit]
 
-### 14.9 Backing File Appearance and Deletion [Tested+Neg]
+### 14.9 Backing File Appearance and Deletion
+<!-- coverage: [Tested+Neg] -->
 
 **User rulings, 2026-11-15.** If `user.cl` was absent at startup and appears
 mid-session, the REPL MUST load it before a later definition can regenerate

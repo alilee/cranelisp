@@ -52,7 +52,8 @@ wording: §5.1 requires a human-readable message but does not prescribe exact
 wording for this error.
 [Tested+Neg tests/repl_introspection::s124_type_err_defn, tests/repl_introspection::s124_type_err_deftype, tests/repl_introspection::s124_type_err_deftrait, tests/repl_introspection::s124_type_err_impl, tests/repl_introspection::s124_type_err_defmacro, tests/repl_introspection::s124_type_err_nonvalue_guards, tests/repl_introspection::s124_type_err_expression_control — each definition form, and `import`, `export`, `mod` and `platform`, reports an error with a category and a message and prints no type, also directly after an expression; an expression prints its type and no error] [Tested+Neg tests/repl_introspection::s124_1089_existing_definition_subject, tests/repl_introspection::s124_1089_new_name_subject, tests/repl_introspection::s124_1089_stale_type_subject, tests/repl_introspection::s124_1089_changed_signature_subject — nothing is defined: an existing definition keeps its body and signature, a new name stays unbound and unlisted, and the session continues]
 
-### 3.2 `/help` Output [Tested tests/repl_introspection::help_lists_commands]
+### 3.2 `/help` Output
+<!-- coverage: [Tested tests/repl_introspection::help_lists_commands] -->
 
 `/help` MUST list all available commands with a brief description. The output MUST be organized by category:
 
@@ -66,7 +67,8 @@ Available commands:
 
 Commands not yet available (due to ring) SHOULD be omitted or marked as unavailable.
 
-### 3.3 `/list` — Module Definitions [Tested tests/repl_introspection::list_empty_session]
+### 3.3 `/list` — Module Definitions
+<!-- coverage: [Tested tests/repl_introspection::list_empty_session] -->
 
 `/list` shows symbols **defined in the current module** — the user's own work. It does NOT show imports or special forms (those belong on `/imports`). Constructors are included alongside other symbols alphabetically.
 
@@ -164,7 +166,8 @@ Row-by-row derivation (for the tests to pin): operators (9) wrap at 6 → `+ - *
 (row full: `abs add ceil concat double drop`); e(2) would make 8>6 → flush, new row count 2;
 f(3)→5; g(1)→6 (`empty? even? filter floor fold get`). [S106]
 
-### 3.4 `/imports` — Imports and Special Forms [Tested+Neg tests/repl_introspection::imports_lists_special_forms]
+### 3.4 `/imports` — Imports and Special Forms
+<!-- coverage: [Tested+Neg tests/repl_introspection::imports_lists_special_forms] -->
 
 `/imports` shows everything available in the current module that was NOT defined here: imported names and language special forms. This is the complement of `/list` — together they cover all symbols in scope.
 
@@ -208,7 +211,8 @@ From prelude:
 **Error cases:**
 - `/imports nonexistent` — no imports from that module; silent re-prompt (not an error) [Tested+Neg tests/repl_introspection::imports_lists_special_forms]
 
-### 3.5 `/exports <module>` — Module Public API [Tested tests/repl_introspection::exports_no_arg_shows_usage]
+### 3.5 `/exports <module>` — Module Public API
+<!-- coverage: [Tested tests/repl_introspection::exports_no_arg_shows_usage] -->
 
 `/exports <module>` resolves a module and lists its importable (public) symbols. This answers "what can I import from this module?" before writing an `(import ...)` form.
 
@@ -244,7 +248,8 @@ owed]
 
 **Filter argument:** `/exports <module> <prefix>` performs a case-insensitive prefix match within the module's exports. [R4 S15]
 
-### 3.6 `/info` Output [Tested tests/repl_introspection::info_resolves_trace_special_form]
+### 3.6 `/info` Output
+<!-- coverage: [Tested tests/repl_introspection::info_resolves_trace_special_form] -->
 
 `/info <name>` MUST display multi-line details using the `:Type name` format:
 
@@ -265,7 +270,8 @@ The code-size line MUST report:
 
 [Tested+Neg tests/repl_introspection::s126_intro_per_fn_neg_no_batch_aggregate, tests/repl_introspection::s126_intro_per_fn_single_function_control — `N bytes` is each function's own size, not its compile's] [Tested+Neg src/code_facts/tests.rs::several_bodies_are_refused_and_listed_by_type, src/code_facts/tests.rs::a_stale_piece_is_refused_by_every_command, src/code_facts/tests.rs::a_restored_sibling_does_not_block_a_current_selection, src/code_facts/tests.rs::a_stale_sibling_does_not_block_a_current_selection — unit: the total of several bodies, no line for an uninstantiated template, `? bytes (restored from the object cache)` and `? bytes`]. Limit: no e2e cell reads `/info` on restored code
 
-### 3.7 `/mem` — Allocation Statistics [Tested]
+### 3.7 `/mem` — Allocation Statistics
+<!-- coverage: [Tested] -->
 
 `/mem` reports the runtime allocation counters maintained by `cranelisp-runtime`: total allocations observed, total deallocations, and bytes currently live. The command has two shapes — a **snapshot** (no argument) and a **delta** (with an expression argument). Both are comment lines (`;`-prefixed), consistent with the self-documentation convention in §1.5.
 
@@ -314,7 +320,8 @@ Because the REPL renders a turn's whole `StyledDoc` before releasing that turn's
 | baseline counters at process start are zero | [Tested tests/repl_introspection::mem_snapshot_emits_live_and_allocs_neg_no_delta] |
 | `/m` short alias produces snapshot | [Tested tests/repl_introspection::mem_snapshot_emits_live_and_allocs_neg_no_delta] |
 
-### 3.8 `/sig` Output — Same Primary Line as Bare Lookup [S102]
+### 3.8 `/sig` Output — Same Primary Line as Bare Lookup
+<!-- coverage: [S102] -->
 
 `/sig <name>` shows the symbol's signature. Its output is not a separate format: the
 primary line(s) `/sig` prints MUST be **byte-identical** to the primary line(s) a bare
@@ -343,14 +350,20 @@ Unqualified type names or an unqualified symbol name in `/sig` output are non-co
 |---|---|
 | `/sig` primary line is byte-identical to bare lookup's (FQ type + FQ name + drawer) | [Uncovered S121 — the prior guard used the retired broken-symbol state] |
 
-### 3.9 `/mod` — Namespace Switch and Turn-Environment Parity [S124 — partial rollup; was S102 (evidence delta §14.14, row 10)]
+### 3.9 `/mod` — Namespace Switch and Turn-Environment Parity
+<!-- coverage: [S124 — partial rollup; was S102 (evidence delta §14.14, row 10)] -->
 
 `/mod [name]` switches the active module namespace. The prompt changes to the new module and
-no confirmation is printed (§8 Scenario 1); bare `/mod` returns to the entry
-module (§0.5) [Tested tests/repl_lifecycle.rs::mod_no_arg_returns_to_entry_module_not_user, tests/repl_lifecycle.rs::mod_no_arg_default_entry_is_user].
+no confirmation is printed (§8 Scenario 1); bare `/mod` attempts to return to the
+original entry module (§0.5). If a save has retired that dotted entry (§14.2),
+bare `/mod` MUST apply the unknown-module rule below: report the entry's name
+as unavailable and leave the current module unchanged.
+[Tested tests/repl_lifecycle.rs::mod_no_arg_returns_to_entry_module_not_user, tests/repl_lifecycle.rs::mod_no_arg_default_entry_is_user — bare `/mod` returns to an entry that exists. Tested+Neg tests/s127_module_rules::retired_dotted_entry_bare_mod_reports_entry_unavailable, tests/s127_module_rules::retired_dotted_entry_bare_mod_returns_after_restore — after a save retires the dotted entry, bare `/mod` reports it unavailable and leaves the current module; once the entry is restored it returns there (green from S127 wave 3; S127 evidence delta §15.10)]
 
 **Target module (MUST).** `/mod <name>` switches only to an existing module; it never creates
-one. `<name>` is a module name resolved from the active module by the language's module-name
+one. The save-triggered fallback that can create an absent `user` is specified
+in [§14.2](14-file-watching.md#142-eager-recompilation).
+`<name>` is a module name resolved from the active module by the language's module-name
 resolution (spec `08-modules.md` §8.11.2, including the bare-name precedence of §8.11.2.1);
 `/mod` applies no resolution rule of its own. A module exists when it is loaded in the session
 or that resolution locates its backing file. A module not yet loaded is loaded when
@@ -386,7 +399,8 @@ cache-restored `/mod M` turns are indistinguishable to the user. [S124 — parti
 | the SAME turn compiles identically in a cache-restored session (parity axis) | [Tested tests/repl_mod_devloop.rs::devloop_cache_restored_prelude_using_mod_turn_compiles — S124 re-judgment: retains with cache limit (evidence delta §14.14, row 15)] |
 | a bare `:Int` resolves in a `/mod M` turn when imported in the file body | [S124 — mismatch; was Tested tests/repl_mod_devloop.rs::devloop_fresh_mod_turn_bare_type_alias_resolves (evidence delta §14.14, row 16)] |
 
-### 3.10 Module-Qualified Arguments to Introspection Commands [S102]
+### 3.10 Module-Qualified Arguments to Introspection Commands
+<!-- coverage: [S102] -->
 
 The introspection commands' argument grammar MUST accept a **module-qualified name**
 (`module/symbol`, spec `08-modules.md` §8.5.1) wherever they accept a bare symbol name. This is
@@ -439,7 +453,8 @@ command MUST recompile the restored module so its bodies can be inspected.
 
 [Tested+Neg tests/repl_introspection::s126_body_selection_overloads_neg_no_implicit_arm, tests/repl_introspection::s126_body_selection_generic_instances_neg_no_arbitrary_instance, tests/repl_introspection::s126_body_selection_imports_neg_no_first_module_winner — several bodies (overload arms, session-compiled generic instances, definitions imported under one spelling) are refused and listed by type with pasteable lines; a bare or module-qualified type qualifier selects the body itself, checked against single-body controls, in both commands] [Tested+Neg tests/repl_introspection::s126_body_selection_neg_unmatched_and_nonconcrete_types, tests/repl_introspection::s126_body_selection_neg_noncompiled_kinds — an unmatched or non-concrete qualifier, a macro, a template with no compiled instance and a primitive are refused with their reasons and no code] [Tested+Neg tests/repl_introspection::s126_body_selection_cache_neg_no_unrecorded_code_then_mod_recompiles — restored code is refused, naming the object cache and `/mod one`, and `/mod` makes it inspectable] [Tested+Neg src/code_facts/tests.rs::several_bodies_are_refused_and_listed_by_type, src/code_facts/tests.rs::a_type_qualifier_selects_exactly_that_body, src/code_facts/tests.rs::a_qualifier_matching_no_body_is_refused, src/code_facts/tests.rs::a_macro_is_refused, src/code_facts/tests.rs::same_typed_definitions_are_refused_and_listed_by_module — unit] [Tested+Neg tests/repl_introspection::s126_own_home_sig_selects_only_local, tests/repl_introspection::s126_own_home_clif_selects_only_local, tests/repl_introspection::s126_own_home_clif_refusal_local_line_pastes, tests/repl_introspection::s126_own_home_disasm_selects_only_local, tests/repl_introspection::s126_own_home_clif_refusal_imported_line_pastes, tests/repl_introspection::s126_own_home_without_import_control — a name qualified with its own module, which also imports the spelling, selects the local body, and each line the bare name's refusal offers pastes to its own body (condition 47)]. Limits: the refusal of a type has no cell; introspection of a self-qualified dotted member (`/sig user/T.MkT` with a local and an imported `T`) selects the local member when probed but has no cell ([S126 evidence §32.3](../../tests/plan/s126-evidence-delta.md#323-the-two-open-edges)) <!-- doc-check: literal reason="Language symbol in module user, not a path" -->
 
-### 3.11 Code Pretty-Printing — Aligned `let`/`match` Column Layout [S107]
+### 3.11 Code Pretty-Printing — Aligned `let`/`match` Column Layout
+<!-- coverage: [S107] -->
 
 `/sexp <name>` and `/source <name>` render a definition's parsed form through the shared
 S-expression pretty-printer (the same printer §17.13.2 routes agent ```lisp fences through).

@@ -96,7 +96,8 @@ follow those, don't restate them here. The open FIXMEs at
 `FIXME(/spec)` comments are older still (superseded Sprint 63).
 
 **Exception — the coverage annotation band (no filing).** `qa` maintains the
-traceability **annotation tags** on requirement rows and headings (`[Tested …]`,
+traceability **annotation tags** inline on requirement rows and in
+`<!-- coverage: [...] -->` comment lines directly under section headings (`[Tested …]`,
 `[Tested+Neg …]`, `[S{M}]`, `[… IGNORED]`) in the `spec/` files **directly**,
 editing the brackets in place with no filing cycle back to `spec` (root
 `AGENTS.md` §"Requirements/Test Traceability"). A `qa` edit confined to those

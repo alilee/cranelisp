@@ -4,7 +4,8 @@
 
 The Cranelisp language does not mandate a specific standard library. Any conforming implementation MAY provide a different set of library modules, provided it satisfies the language-level guarantees defined in Sections 1–10 and 12. This section describes those guarantees from the perspective of a standard library author.
 
-## 11.1 Language Guarantees to Library Authors [Tested crates/cranelisp-typecheck/src/checker/tests.rs::test_bare_module_has_root_contents_only]
+## 11.1 Language Guarantees to Library Authors
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/checker/tests.rs::test_bare_module_has_root_contents_only] -->
 
 The language guarantees the following regardless of which standard library (if any) is provided:
 
@@ -16,7 +17,8 @@ The language guarantees the following regardless of which standard library (if a
 
 - **Special forms**: The structural special forms (`defn`, `deftype`, `deftrait`, `impl`, `defmacro`, `let`, `if`, `fn`, `match`, `mod`, `import`, `export`, `platform`) and `trace` are all **root special forms** — parser keywords with distinct syntax, always available without import and with no module path. `trace` produces a distinct trace node; the `Trace` / `TraceCall` types and the field accessors it returns ARE `primitives`-module entries that DO require import — the deliberate form/ADT asymmetry, mirroring `Sexp`-in-`macros` (see [Section 3.2.4](03-types.md#324-trace-type)).
 
-## 11.2 Compiler-Seeded Types [S124 — partial inventory; was Tested+Neg tests/spec_04_expressions::trace_returns_trace_type, tests/spec_10_io::pure_int_unwraps_inline, tests/trace::trace_adt_names_are_importable_from_primitives, tests/trace::trace_adt_names_not_auto_imported_neg, tests/trace::trace_adt_names_reachable_via_qualified_path_without_import (evidence delta §14.14, row 77)]
+## 11.2 Compiler-Seeded Types
+<!-- coverage: [S124 — partial inventory; was Tested+Neg tests/spec_04_expressions::trace_returns_trace_type, tests/spec_10_io::pure_int_unwraps_inline, tests/trace::trace_adt_names_are_importable_from_primitives, tests/trace::trace_adt_names_not_auto_imported_neg, tests/trace::trace_adt_names_reachable_via_qualified_path_without_import (evidence delta §14.14, row 77)] -->
 
 The following types are seeded by the compiler into synthetic modules. A standard library author does not need to define them — they are always present. They are language-level requirements normatively specified in [Section 3](03-types.md), [Section 8.9](08-modules.md#89-synthetic-modules), and [Section 9.1](09-macros.md#91-sexp-data-model):
 
@@ -32,7 +34,8 @@ The following types are seeded by the compiler into synthetic modules. A standar
 
 Names in these modules are available via qualified reference (`primitives/add-i64`, `macros/SexpSym`) or by importing them (`(import [primitives [*]])`).
 
-## 11.3 Bootstrapping Order [Tested tests/spec_11_stdlib::prelude_loads_without_errors, tests/spec_09_macros::defmacro_identity_expands]
+## 11.3 Bootstrapping Order
+<!-- coverage: [Tested tests/spec_11_stdlib::prelude_loads_without_errors, tests/spec_09_macros::defmacro_identity_expands] -->
 
 A standard library that provides macros must be compiled with care because macro definitions and the types they operate on form a circular dependency. The two-pass bootstrapping order resolves this:
 
@@ -49,7 +52,8 @@ This ordering means a `defmacro` form can reference:
 
 Forward references to macros are not supported — a macro must appear before the code that uses it.
 
-## 11.4 Writing a Standard Library [Tested tests/spec_11_stdlib::prelude_loads_without_errors — a prelude loads; the unquote-splicing statement is evidenced at §9.7.0]
+## 11.4 Writing a Standard Library
+<!-- coverage: [Tested tests/spec_11_stdlib::prelude_loads_without_errors — a prelude loads; the unquote-splicing statement is evidenced at §9.7.0] -->
 
 Practical notes for library authors:
 
@@ -63,7 +67,8 @@ Practical notes for library authors:
 
 **Prelude design**: The prelude module is the mechanism by which library names become globally available. A standard library SHOULD provide a `prelude.cl` that re-exports the names it considers universally useful. The prelude itself must not import the prelude (it is excluded from implicit prelude injection).
 
-## 11.4a Curated Collection-Verb Naming Reservation (Non-Normative) [S87]
+## 11.4a Curated Collection-Verb Naming Reservation (Non-Normative)
+<!-- coverage: [S87] -->
 
 > **This subsection is non-normative guidance to standard-library authors.** It records a forward-compatibility reservation so that the *bare-name surface* a library curates today does not collide with a future trait-dispatched collection abstraction. It changes no language semantics — the reservation operates entirely within the bare-name-curation freedom a library already has under §11.4 and §8.8. The fully-qualified path (`primitives/<name>`, `collections.vec/get`, …) is unaffected and reachable regardless of any reservation (§8.9.1, §8.11.4, §3.1).
 
@@ -106,7 +111,8 @@ The reservation is purely about *which bare names a library promotes to the prel
 - mandate that the future trait ever be built — it is a forward-compatibility courtesy, not a language requirement;
 - prescribe how operator symbols are bound — using them as trait methods is one library choice (§7.5).
 
-## 11.5 Trace Support [S20]
+## 11.5 Trace Support
+<!-- coverage: [S20] -->
 
 The `trace` form is a **root special form** — always available with no import and no module path (see [Section 2.3.10](02-grammar.md#2310-trace----execution-trace) and [Section 3.2.4](03-types.md#324-trace-type)); it is NOT a `primitives` entry and cannot be re-exported. The `Trace` ADT, `TraceCall` constructor, and field accessor functions (`name`, `params`, `result`, `children`, `nanos`) ARE compiler-seeded in the `primitives` module and are NOT auto-imported (the deliberate form/ADT asymmetry, see [Section 3.2.4](03-types.md#324-trace-type)). A standard library SHOULD re-export the ADT names and provide additional display functions through a `core.trace` module:
 

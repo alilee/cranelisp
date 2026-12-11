@@ -1,4 +1,5 @@
-# 5. Definitions [Uncovered S121]
+# 5. Definitions
+<!-- coverage: [Uncovered S121] -->
 
 This section specifies the top-level definition forms in Cranelisp. All definitions appear at the top level of a source file or module. They introduce named functions, types, traits, macros, constants, and module structure into the program.
 
@@ -19,6 +20,7 @@ The **native binder special forms** are `defn`/`defn-`, `deftype`/`deftype-`, `d
 | `deftrait`/`deftrait-` head | §5.3, §7.1 | binder | bare uppercase symbol; qualified/dotted rejects [S115] |
 | `deftrait` method-signature name | §5.3.3 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `deftrait` constructor variables (`con_var`) | §7.2 | binder (type var) | bare lowercase symbol; qualified/dotted rejects [S115] |
+| `deftrait` impl-fixed variable (`(Trait [a])`) | §7.1 | binder (type var) | bare lowercase symbol; qualified/dotted rejects [S127] |
 | `defmacro`/`defmacro-` head | §5.5 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `impl`-body method-defn head | §5.4, §7.3 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `const`/`const-`, `def`/`def-` head (stdlib macros) | §5.6, §5.7 | binder (post-expansion) | bare symbol; qualified/dotted rejects, **span at the written head** [S115] |
@@ -43,9 +45,11 @@ All binder rows reject decisively — the principle admits no exceptions and no 
 
 The surface forms **`def`/`def-` and `const`/`const-` are optional library macros** ([§5.7](#57-named-values-def--def-), [§5.6](#56-constants-const--const-), [§9.10](09-macros.md#910-example-prelude-macros)) — **there is no native `def` special form.** In the illustrated library definitions they **expand** to the native binder forms (`defn`/`defmacro`), so the binder rule reaches them **after expansion**: a qualified **or dotted** head such as `(def fmt/x 1)`, `(const fmt/PI 3.14)` or `(def a.x 1)` is rejected on the same principle. [S124 — partial / two bands; was S115 (evidence delta §14.14, row 25)] Because the rejection fires on the expanded `defn`/`defmacro`, the diagnostic span MUST point at the **user's written form** — the `def`/`const` head as typed — not the synthesized expansion. [S124 — partial / two bands; was S113 (evidence delta §14.14, row 25)]
 
-## 5.1 Function Definition (`defn` / `defn-`) [Tested]
+## 5.1 Function Definition (`defn` / `defn-`)
+<!-- coverage: [Tested] -->
 
-### 5.1.1 Single-Signature [Tested tests/spec_05_definitions::defn_define_and_call]
+### 5.1.1 Single-Signature
+<!-- coverage: [Tested tests/spec_05_definitions::defn_define_and_call] -->
 
 ```ebnf
 defn_form       = '(' ('defn' | 'defn-') name docstring? params body ')'
@@ -87,7 +91,8 @@ A function definition binds a name to a function value. The parameter list uses 
 (fn [acc _ _] acc)                         ; multiple discards -- each is independent
 ```
 
-### 5.1.2 Multi-Signature [Tested+Neg tests/spec_05_definitions::defn_multi_clause_arity, tests/multi_arity_clause_param_51_2::rp4_unannotated_backflow_accepted_and_runs, tests/multi_arity_clause_param_51_2::poly_clause_nonoverlapping_arity_accepted_both_dispatch, tests/multi_arity_clause_param_51_2::backflow_pinned_param_call_with_wrong_type_rejected_neg, tests/multi_arity_clause_param_51_2::f3_delegation_chain_backflow_accepted_and_runs, tests/multi_arity_clause_param_51_2::recursive_poly_clause_accepted_matches_standalone_twin, tests/spec_05_definitions::constrained_clause_nonoverlapping_arity_dispatches_two_instantiations — full matrix: plan/s112-0628-ic-wave.md §1] [S112 — one attributed-carry cell RED: cross-arity sibling self-call from a poly template clause, tests/multi_arity_clause_param_51_2::cross_arity_sibling_self_call_from_poly_clause_accepted_matches_standalone_twin (wrong-reject, owner /dev typecheck)]
+### 5.1.2 Multi-Signature
+<!-- coverage: [Tested+Neg tests/spec_05_definitions::defn_multi_clause_arity, tests/multi_arity_clause_param_51_2::rp4_unannotated_backflow_accepted_and_runs, tests/multi_arity_clause_param_51_2::poly_clause_nonoverlapping_arity_accepted_both_dispatch, tests/multi_arity_clause_param_51_2::backflow_pinned_param_call_with_wrong_type_rejected_neg, tests/multi_arity_clause_param_51_2::f3_delegation_chain_backflow_accepted_and_runs, tests/multi_arity_clause_param_51_2::recursive_poly_clause_accepted_matches_standalone_twin, tests/spec_05_definitions::constrained_clause_nonoverlapping_arity_dispatches_two_instantiations — full matrix: plan/s112-0628-ic-wave.md §1] [Tested tests/multi_arity_clause_param_51_2::cross_arity_sibling_self_call_from_poly_clause_accepted_matches_standalone_twin — a cross-arity sibling self-call from a polymorphic clause (green in S127 wave 4's full run; the turn is older and not dated by `qa`)] -->
 
 ```ebnf
 defn_multi_form = '(' ('defn' | 'defn-') name docstring? variant+ ')'
@@ -173,7 +178,8 @@ compile and dispatch), and is a dispatch-ambiguity error, reported at the
 definition, when they **can** — the same rule that governs any two same-arity
 clauses.
 
-### 5.1.3 Auto-Currying [Tested tests/spec_05_definitions::defn_auto_curry_call_with_fewer_args]
+### 5.1.3 Auto-Currying
+<!-- coverage: [Tested tests/spec_05_definitions::defn_auto_curry_call_with_fewer_args] -->
 
 When any function (single or multi-signature) is called with fewer arguments than it declares, the call returns a closure that captures the provided arguments and accepts the remaining ones. This is auto-currying.
 
@@ -184,7 +190,8 @@ When any function (single or multi-signature) is called with fewer arguments tha
   (inc 5))              ; -> 6
 ```
 
-### 5.1.4 Redefinition [Uncovered S121]
+### 5.1.4 Redefinition
+<!-- coverage: [Uncovered S121] -->
 
 A `defn` entered in a later compilation cluster may replace an already
 committed callable under
@@ -201,7 +208,8 @@ a new name.
 For a multi-signature `defn`, the unit of redefinition is the whole overload
 family and its language type is the complete clause-signature set (§18.3).
 
-## 5.2 Type Definition (`deftype` / `deftype-`) [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green]
+## 5.2 Type Definition (`deftype` / `deftype-`)
+<!-- coverage: [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green] -->
 
 ```ebnf
 deftype_form   = '(' ('deftype' | 'deftype-') type_head docstring? type_body ')'
@@ -224,7 +232,8 @@ A type definition introduces an algebraic data type (ADT) into scope. Three shap
 
 The `type_head` name is a **binder** (§5, *Declaration heads are binders*) — a **bare (unqualified)** symbol; a qualified **or dotted** head (`(deftype fmt/Point …)`, `(deftype (fmt/Pair a b) …)`, `(deftype A.B …)`) is a compile-time error (§5, *Binder positions*). The type parameters are binders on the same rule — `(deftype (Pair prim/a b) …)` is a **located** reject with the span on the parameter, not an incidental resolution failure. [S113] [S115]
 
-### 5.2.1 Product Type (Single Constructor) [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_product_constructor_sharing_type_name_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg]
+### 5.2.1 Product Type (Single Constructor)
+<!-- coverage: [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_product_constructor_sharing_type_name_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg] -->
 
 When the type body is a bracketed field list, the type name doubles as the sole constructor.
 
@@ -248,7 +257,8 @@ This is not a new construct; it is `field_list` with zero `field_def`s, so it ne
 
 The alternative spelling `(deftype Unit)` — a bare head with no body at all — is **rejected**, and deliberately so (user ruling 2026-07-21): a `deftype` with no body is the shape of a **truncated declaration**, and the compiler's existing `deftype missing constructors` diagnostic is what catches it. Legalising the bare spelling would convert a caught truncation (`(deftype Color)`, where the author meant `(deftype Color Red Green Blue)`) into a silently-declared unit type. The brackets are cheap and they make the intent explicit.
 
-### 5.2.2 Sum Type (Multiple Constructors) [Tested+Neg tests/deftype_constructor_form_rulings_s116::deftype_mixed_bare_nullary_and_fielded_control_green, tests/deftype_constructor_form_rulings_s116::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116::deftype_documented_nullary_sharing_type_name_rejected_neg]
+### 5.2.2 Sum Type (Multiple Constructors)
+<!-- coverage: [Tested+Neg tests/deftype_constructor_form_rulings_s116::deftype_mixed_bare_nullary_and_fielded_control_green, tests/deftype_constructor_form_rulings_s116::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116::deftype_documented_nullary_sharing_type_name_rejected_neg] -->
 
 When the type body contains one or more constructor forms, each introduces a distinct variant.
 
@@ -328,7 +338,8 @@ A nullary constructor sharing the name of some *other* type is unaffected; the r
 
 > **Implementation note (non-normative).** The definition-position and arm-shape rejects in this subsection are not yet live. The implementation at S115 **accepts** `(deftype Flag (Flag))`, `(deftype Color (Red) Green Blue)`, `(deftype (Maybe a) (Nothing) (Just [:a val]))`, `(deftype Flag Flag)`, the documented same-name `(deftype Flag (Flag "a documented nullary"))`, and the empty-arm-field-list `(deftype Something (Unit []))` / `(deftype Flag (Flag []))`; it already rejects `(deftype Flag ())` (`empty constructor`), `(deftype Unit)` (`deftype missing constructors`), and the standalone truncated `(deftype None "…")` (`deftype missing constructors`), and already accepts `(deftype Unit [])`. Enforcement of the new rejects is scheduled for **S116**. In pattern position the implementation likewise accepts `(Red)` / `(None)` today; in value position `(None)` / `(Unit)` are already rejected (a non-`Fn` value is not callable — a type error). Until the definition/pattern enforcement lands, a program using a now-illegal form will compile — that is a known implementation gap, not a licence.
 
-### 5.2.3 Enum (All Nullary) [Tested crates/cranelisp-typecheck/src/adt/tests.rs::test_register_enum_type, tests/repl_introspection.rs::deftype_display_enum, tests/spec_05_definitions.rs::deftype_enum_construct_and_match, tests/examples.rs::every_example_runs_with_documented_exit]
+### 5.2.3 Enum (All Nullary)
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/adt/tests.rs::test_register_enum_type, tests/repl_introspection.rs::deftype_display_enum, tests/spec_05_definitions.rs::deftype_enum_construct_and_match, tests/examples.rs::every_example_runs_with_documented_exit] -->
 
 An enum is a sum type where all constructors are nullary.
 
@@ -340,7 +351,8 @@ This is syntactically a sum type with no field lists. Enum values are represente
 
 Each variant is a **bare** name — the empty-paren spelling `(deftype Color (Red) Green Blue)` is a parse error (§5.2.2), and no variant may repeat the type's own name, so `(deftype Flag Flag)` is illegal; a type with one valueless inhabitant is the unit type `(deftype Unit [])` (§5.2.1). [S115]
 
-### 5.2.4 Explicit Type Parameters and Field Types [Tested+Neg tests/spec_05_definitions::deftype_omitted_field_types_rejected_without_partial_registration_neg, tests/spec_05_definitions::deftype_bare_head_rejects_undeclared_field_type_variable_neg, crates/cranelisp-typecheck/src/adt/tests.rs::test_explicitly_parameterised_product_type]
+### 5.2.4 Explicit Type Parameters and Field Types
+<!-- coverage: [Tested+Neg tests/spec_05_definitions::deftype_omitted_field_types_rejected_without_partial_registration_neg, tests/spec_05_definitions::deftype_bare_head_rejects_undeclared_field_type_variable_neg, crates/cranelisp-typecheck/src/adt/tests.rs::test_explicitly_parameterised_product_type] -->
 
 A bare type head declares no type parameters and therefore defines a monomorphic type. A parenthesized type head declares the polymorphic type's complete ordered parameter list. Every type variable used in a field type MUST name one of those declared parameters; fields MUST NOT introduce or infer type parameters.
 
@@ -358,7 +370,8 @@ Every field MUST carry a written type and has the form `:Type name`. A field nam
 (deftype (Box a) [:a value :b extra])       ; ILLEGAL — head does not declare `b`
 ```
 
-### 5.2.5 Docstrings on Types and Constructors [Tested+Neg tests/spec_05_definitions::deftype_with_docstring_does_not_affect_construct_or_match, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_sharing_type_name_rejected_neg]
+### 5.2.5 Docstrings on Types and Constructors
+<!-- coverage: [Tested+Neg tests/spec_05_definitions::deftype_with_docstring_does_not_affect_construct_or_match, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_sharing_type_name_rejected_neg] -->
 
 An optional docstring MAY appear after the type head (before the body) and after each constructor name (before its field list).
 
@@ -370,11 +383,12 @@ An optional docstring MAY appear after the type head (before the body) and after
 
 `(None "Represents absence")` is a **documented nullary** constructor: it keeps its parens because the docstring is the content, and this is its only spelling. Dropping the docstring means dropping the parens too — plain `None` — since parens with neither docstring nor field list are a parse error (§5.2.2). [S115] This documented nullary is legal because `None` is **not** the name of its type (`Option`); a documented nullary that *shares* its type's name is illegal — the docstring never rescues a same-name nullary (§5.2.2, *The docstring never enters this verdict*). A documented nullary carries **no** field list — never a spurious `(None "…" [])` (§5.2.2, *An empty field list is legal only in product position*). [S115]
 
-### 5.2.6 Generated Accessors [Tested+Neg tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives, tests/spec_field_accessor::sum_payload_label_extracts_by_match_and_mints_no_accessor_neg]
+### 5.2.6 Generated Accessors
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives, tests/spec_field_accessor::sum_payload_label_extracts_by_match_and_mints_no_accessor_neg; accessors of two types sharing a field spelling; the registration prerequisite and the accessor and trait-method refusal are uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
 For each named field of a **product type**, a total accessor function is automatically generated. **The canonical name of the accessor is the dotted form `Type.field`** — e.g. `Box.v`, `Point.x` — always available wherever `Type` is in bare scope (§8.5.2). This mirrors the language's qualified-display convention used everywhere else (`:primitives/Int`, `:(Fn [a] a) user/id`): the fully-qualified `Type.field` is the primary, displayed/reported name of the accessor (FIXME 0365/0439, settled S91).
 
-The **unqualified accessor name** (`v`, `x`) is a **convenience projection** of the canonical accessor into module scope. It contributes `Type.field` as a candidate for that spelling; it is not a separate function. When several in-scope types contribute the same spelling, ordinary use-site resolution (§8.6.5) may select one by type, or the source uses the canonical `Type.field` form.
+The **unqualified accessor name** (`v`, `x`) is a **convenience projection** of the canonical accessor into module scope. It contributes `Type.field` as a candidate for that spelling; it is not a separate function. When several in-scope types contribute the same spelling, registration must first succeed under §8.6.4; ordinary use-site resolution (§8.6.5) then selects one by type, or the source uses the canonical `Type.field` form. [Tested tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives — accessors of two types are both admitted, a use selects by type, and an unconstrained use lists both; two accessors never overlap under §8.6.4, because their receiver types differ]
 
 Product accessors are total -- they always succeed:
 
@@ -407,15 +421,16 @@ Product accessor functions are first-class values and can be passed as arguments
 
 **Duplicate product field names share an unqualified spelling, not a canonical identity.** Two product type definitions MAY use the same field name (for example, `(deftype Box [:Int v])` and `(deftype Cup [:Bool v])`). Their canonical accessors `Box.v : (Fn [Box] Int)` and `Cup.v : (Fn [Cup] Bool)` are distinct and always valid. In `(v box)`, `box : Box` eliminates `Cup.v`, so the call resolves to `Box.v`; `(v cup)` analogously resolves to `Cup.v`. A use with no constraints that select exactly one candidate is ambiguous and MUST use `Box.v` or `Cup.v` (§8.6.5). The compiler MUST NOT choose a winner by declaration or import order.
 
-The field stays reachable in every case — the contest never strands a field:
+After successful registration, the field stays reachable:
 - via the canonical accessor `Box.v` / `Cup.v` (§8.5.2) — **always valid**, in both the unique and contested cases, same-module and cross-module. This is the primary form; it is never an "escape hatch" because it is the accessor's real name;
 - cross-module, via module-qualified names (§8.5.1) — `m/Box.v` (or the bare `m/v` where it resolves) reaches the module's accessor.
 
-A trait implementation MAY realize a same-named trait method for the field's type (§7.3.1). The accessor and method retain distinct canonical identities: `Box.v` denotes the accessor, while `HasV.v` denotes the trait method. If both candidates have types compatible with a use such as `(v box)`, typing cannot distinguish them and the source MUST qualify the intended one.
+The accessor and a same-named trait method retain distinct canonical identities: `Box.v` denotes the accessor, while `HasV.v` denotes the trait method. If their complete schemes unify, exposing both under `v` in one module scope MUST be refused at registration (§8.6.4), even if every call is qualified. [Tested+Neg tests/spec_05_definitions::impl_method_named_like_field_accessor_registers_beside_accessor, tests/spec_05_definitions::impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg, tests/spec_05_definitions::impl_method_with_distinct_name_registers_beside_accessor — a field accessor and a trait method whose schemes unify are refused under one spelling, with or without a bare call; a method of a distinct name registers beside the accessor (green from S127 wave 3; S127 evidence delta §11.1, §12 condition 51)]
 
 Candidate selection is scoped to the shared unqualified spelling only. It never changes either canonical accessor and never affects unrelated names. Sum payload extraction remains positional `match` semantics under §6 and creates no accessor candidate.
 
-### 5.2.7 Constructor Semantics [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green]
+### 5.2.7 Constructor Semantics
+<!-- coverage: [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green] -->
 
 - **Nullary constructors** are values, not functions. Entering a nullary constructor at the REPL displays its type. Because a nullary constructor is a value, it is written **bare** in value position — `Unit`, `None` — never `(Unit)` / `(None)`: parens denote application, and applying a non-`Fn` value is ill-formed (§4.2.1). This is the value-position instance of the cross-position principle that no position spells a nullary constructor `(Ctor)` (§5.2.2). [S115]
 - **Data constructors** are functions. They participate in auto-currying: `(let [f Some] (f 42))` works.
@@ -424,7 +439,8 @@ Candidate selection is scoped to the shared unqualified spelling only. It never 
 - A **nullary** constructor MUST NOT repeat its type's name (§5.2.2); a **product** constructor sharing the type name is the normal case (§5.2.1), including the zero-field unit type `(deftype Unit [])`. [S115]
 - Constructor tags are assigned sequentially starting from 0 in definition order.
 
-### 5.2.8 Redefinition [Uncovered S121]
+### 5.2.8 Redefinition
+<!-- coverage: [Uncovered S121] -->
 
 A committed nominal type may be re-established under the same name only with
 the same runtime and naming structure. Visibility, product/sum shape,
@@ -434,12 +450,14 @@ also structural. Type and constructor docstrings and positional sum-payload
 labels are non-structural. The complete rule and atomic-rejection guarantee are
 [`repl/spec/18-redefinition.md` §18.5](../repl/spec/18-redefinition.md#185-type-declaration-re-establishment).
 
-## 5.3 Trait Declaration (`deftrait` / `deftrait-`) [Tested]
+## 5.3 Trait Declaration (`deftrait` / `deftrait-`)
+<!-- coverage: [S127 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 ```ebnf
 deftrait_form  = '(' ('deftrait' | 'deftrait-') trait_head docstring? method_sig+ ')'
 trait_head     = name                         (* simple trait *)
                | '(' name type_var ')'        (* higher-kinded trait *)
+               | '(' name '[' type_var ']' ')' (* conventional trait, impl-fixed variable *)
 method_sig     = '(' name docstring? '[' param* ']' ( type_expr | expr ) ')'
                  (* trailing type_expr => required; any other expr => default method
                     whose type is inferred (§7.1, §7.1.5). param* throughout. *)
@@ -453,7 +471,8 @@ type_expr      = 'self'                       (* implementing type *)
 
 A trait declaration introduces a named interface with one or more method signatures. All methods use named parameters in brackets. A method signature has exactly **one** element after the parameter bracket: a **type expression** makes the method **required**; any other **expression** makes it a **default** method whose type is inferred from that body, optionally pinned by an ordinary `:Type` annotation on the body. There is no three-element `[params] ret_type body` form. [S115] The trait head (`name` in the grammar above) is a **binder** — a **bare (unqualified) uppercase symbol** (§5, *Declaration heads are binders*, and [§7.1](07-traits.md#71-trait-declaration)); a qualified **or dotted** head is a compile-time error (§5, *Binder positions*). [S113] [S115]
 
-### 5.3.1 Simple Traits [Tested tests/spec_07_traits::user_trait_simple, tests/spec_05_definitions::deftrait_impl_and_dispatch]
+### 5.3.1 Simple Traits
+<!-- coverage: [S127 — partial: Tested tests/spec_07_traits::user_trait_simple, tests/spec_05_definitions::deftrait_impl_and_dispatch; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 ```clojure
 (deftrait Display "Convert a value to its string representation"
@@ -468,7 +487,16 @@ A trait declaration introduces a named interface with one or more method signatu
 - A required method ends with a return **type expression**; a default method ends with a **body expression** whose type is inferred (§7.1.5). Which one it is, is discriminated at resolution — the trailing element is a return type iff it resolves as a type expression. [S115]
 - An optional docstring MAY appear on the trait itself and on each method.
 
-### 5.3.2 Higher-Kinded Traits [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::deftrait_bare_arg_convar_never_applied_rejected_neg — one constructor parameter; a second parameter is refused: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg]
+**Conventional trait with an impl-fixed variable. [S127]**
+`(deftrait (Lookup [a]) (contains? [:a needle stack] Bool))` uses the same
+`self` rules: `stack` is the implementing type. The bracketed `a` is shared
+across signatures and default templates and fixed by each impl. Other method
+variables remain caller-chosen. The declaration, occurrence and conformance
+rules are [§7.1](07-traits.md#71-trait-declaration) and
+[§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments).
+
+### 5.3.2 Higher-Kinded Traits
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::deftrait_bare_arg_convar_never_applied_rejected_neg — one constructor parameter; a second parameter is refused: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 When the trait head includes its single type constructor parameter, the trait operates on type constructors rather than concrete types.
 
@@ -481,22 +509,26 @@ When the trait head includes its single type constructor parameter, the trait op
 - The type parameter `f` represents a type constructor (e.g., `Option`, `List`).
 - Method signatures MAY use the type parameter applied to type variables: `(f a)`.
 - HKT method parameters do not use bare names for `self`; instead, all parameters have explicit type annotations.
-- **Kind is determined by usage.** A parenthesized head `(deftrait (X a) …)` is the higher-kinded form **only if** its head variable is **applied** (`(a b)`) somewhere in the method signatures. A parenthesized head whose variable is never applied is **malformed**; a conventional (kind-`*`) trait uses the bare-head form `(deftrait X …)` with `self`. See [§7.1](07-traits.md#71-trait-declaration) and [§7.2.1](07-traits.md#721-constructor-variables).
+- **Kind is determined by usage.** A parenthesized head `(deftrait (X a) …)` is the higher-kinded form **only if** its head variable is **applied** (`(a b)`) somewhere in the method signatures. A parenthesized head whose variable is never applied is **malformed**; a conventional (kind-`*`) trait uses `self`, with a bare head or a bracketed impl-fixed head `(deftrait (X [a]) …)`. [S127] See [§7.1](07-traits.md#71-trait-declaration) and [§7.2.1](07-traits.md#721-constructor-variables).
 
-### 5.3.3 Trait Semantics [Tested+Neg tests/spec_05_definitions::deftrait_impl_and_dispatch, tests/spec_07_traits::trait_method_no_impl_then_recovery, tests/spec_07_traits::deftrait_qualified_method_name_rejected_binder_neg, tests/dotted_binder_reject_0702::deftrait_dotted_method_name_rejected_binder_neg — a declared method dispatches to its implementation and is refused at a type with none; a qualified or dotted method name is refused]
+### 5.3.3 Trait Semantics
+<!-- coverage: [Tested+Neg tests/spec_05_definitions::deftrait_impl_and_dispatch, tests/spec_07_traits::trait_method_no_impl_then_recovery, tests/spec_07_traits::deftrait_qualified_method_name_rejected_binder_neg, tests/dotted_binder_reject_0702::deftrait_dotted_method_name_rejected_binder_neg — a declared method dispatches to its implementation and is refused at a type with none; a qualified or dotted method name is refused] -->
 
 - A trait declaration introduces method names into scope. These names cannot be used until at least one implementation is provided. Each method-signature name is a **binder** (§5, *Declaration heads are binders*) — a **bare (unqualified)** symbol; a qualified **or dotted** method name (`(deftrait Foo (fmt/show [x] Int))`, `(deftrait Foo (Foo.show [x] Int))`) is a compile-time error (§5, *Binder positions*). [S113] [S115]
 - Method signatures declare the type contract. Implementations MUST conform to the declared signature.
 
-### 5.3.4 Redefinition [Uncovered S121]
+### 5.3.4 Redefinition
+<!-- coverage: [Uncovered S121 — kept at S127: trait re-declaration has no cell. The impl-fixed binder that S127 adds to the interface comparison has none either, and none is allocated while the implementation of S127-Q2 is carried (S127 evidence delta §13.6)] -->
 
 A committed trait may be re-established under the same name only with an
-equivalent interface. Documentation updates are live, and a same-interface
-default-body edit affects only future impl realizations. The precise interface
+equivalent interface, including the impl-fixed binder and its relationships
+to method types, modulo alpha-renaming. [S127] Documentation updates are live,
+and a same-interface default-body edit affects only future impl realizations. The precise interface
 boundary and atomic-rejection rule are
 [`repl/spec/18-redefinition.md` §18.6](../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment).
 
-## 5.4 Trait Implementation (`impl`) [Tested+Neg tests/spec_07_traits::trait_impl_concrete_type, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches]
+## 5.4 Trait Implementation (`impl`)
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::trait_impl_concrete_type, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 ```ebnf
 impl_form      = '(' 'impl' impl_head impl_target method_defn+ ')'
@@ -525,6 +557,11 @@ trait. Slot 2 **names the target**: a **type** for a conventional trait
 (`(impl (Functor f) (Functor Option) …)`). The authoritative grammar, examples,
 and rationale live in [§7.3](07-traits.md#73-trait-implementation).
 
+For a declaration `(deftrait (Lookup [a]) …)`, the conventional impl is
+`(impl Lookup Target …)`: neither slot echoes `[a]`. Checking signatures and
+bodies determines the shared binding; undetermined or conflicting bindings
+refuse the impl, and overlapping impls must agree (§7.3.6). [S127]
+
 This reference grammar does not apply to a `deftrait` declaration head. A
 declaration head is the bare-only binder specified by §5.3; qualifying it
 remains a compile-time error.
@@ -540,7 +577,8 @@ remains a compile-time error.
 > The `impl` *syntax* above (echo-the-head, slot-2 target shape) is likewise
 > settled.
 
-### 5.4.1 Concrete Implementation [Tested tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::trait_impl_on_enum_adt_with_match_over_all_constructors, tests/spec_07_traits::trait_multiple_impls]
+### 5.4.1 Concrete Implementation
+<!-- coverage: [Tested tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::trait_impl_on_enum_adt_with_match_over_all_constructors, tests/spec_07_traits::trait_multiple_impls] -->
 
 ```clojure
 (impl Display Int
@@ -554,7 +592,8 @@ remains a compile-time error.
        Blue "Blue"])))
 ```
 
-### 5.4.2 Concrete ADT Instantiation [Tested tests/spec_07_traits::polymorphic_impl_on_concrete_adt_instantiation]
+### 5.4.2 Concrete ADT Instantiation
+<!-- coverage: [Tested tests/spec_07_traits::polymorphic_impl_on_concrete_adt_instantiation] -->
 
 ```clojure
 (impl Display (Option Int)
@@ -566,7 +605,8 @@ remains a compile-time error.
 
 This implements Display for `(Option Int)` specifically. The `(show x)` call in the `Some` arm dispatches to the `Int` implementation.
 
-### 5.4.3 Polymorphic Implementation [S122 — partial. Registration and constant-body dispatch are Tested+Neg: tests/spec_07_traits::conventional_impl_poly_applied_target_accepts_and_dispatches, tests/spec_07_traits::constrained_applied_user_ctor_impl_target_unknown_trait_rejected_neg. The monomorphised method calling its constraint (`(show x)`) is Tested in every mode: tests/spec_07_traits::parametric_impl_instance_calls_same_impl_at_nested_type_all_modes, tests/spec_07_traits::parametric_impl_instance_calls_other_parametric_impl_all_modes (ACT-1034, resolved)]
+### 5.4.3 Polymorphic Implementation
+<!-- coverage: [S122 — partial. Registration and constant-body dispatch are Tested+Neg: tests/spec_07_traits::conventional_impl_poly_applied_target_accepts_and_dispatches, tests/spec_07_traits::constrained_applied_user_ctor_impl_target_unknown_trait_rejected_neg. The monomorphised method calling its constraint (`(show x)`) is Tested in every mode: tests/spec_07_traits::parametric_impl_instance_calls_same_impl_at_nested_type_all_modes, tests/spec_07_traits::parametric_impl_instance_calls_other_parametric_impl_all_modes (ACT-1034, resolved)] -->
 
 ```clojure
 (impl Display (Option :Display a)
@@ -580,7 +620,8 @@ This implements Display for `(Option Int)` specifically. The `(show x)` call in 
 - The implementation methods become constrained polymorphic functions, monomorphised at each call site.
 - `(show (Some 42))` generates a specialization `show$Option$Int`.
 
-### 5.4.4 Higher-Kinded Implementation [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg]
+### 5.4.4 Higher-Kinded Implementation
+<!-- coverage: [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg] -->
 
 For HKT traits, the impl echoes the declared head's **shape and constructor
 variable** in slot 1 while referencing the trait either bare or qualified, and
@@ -599,18 +640,26 @@ named in the pairing is bare, never an applied type — see
 The same trait may be referenced as `(fmt/Functor f)` when its canonical home
 is module `fmt`; the `f` binder still echoes the declaration verbatim.
 
-### 5.4.5 Implementation Semantics [Tested+Neg tests/impl_redefinition_dispatch.rs::reimpl_same_type_hot_reloads_dispatch, tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default, tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles, tests/impl_redefinition_dispatch.rs::reimpl_neg_type_changing_body_rejected_and_prior_impl_keeps_dispatching] [S126 — two `impl` forms for one pair in one cluster refuse the cluster (S125-Q2): unimplemented, no cell] [S125 — a generated implementation is not redefined by a later form (§9.6.1): allocated, T-Q5]
+### 5.4.5 Implementation Semantics
+<!-- coverage: [S127 — partial: Tested+Neg tests/impl_redefinition_dispatch.rs::reimpl_same_type_hot_reloads_dispatch, tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default, tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles, tests/impl_redefinition_dispatch.rs::reimpl_neg_type_changing_body_rejected_and_prior_impl_keeps_dispatching; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] [S126 — two `impl` forms for one pair in one cluster refuse the cluster (S125-Q2): unimplemented, no cell] [S125 — a generated implementation is not redefined by a later form (§9.6.1): allocated, T-Q5] [Tested+Neg tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_run, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_repl, tests/impl_redefinition_dispatch.rs::s127_two_impls_of_distinct_pairs_in_one_cluster_control, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_later_turn_replacement_control — two `impl` forms for one pair in one cluster are refused as a duplicate, naming the trait and the type and located at the second; neither body dispatches; impls of distinct pairs and a later-turn replacement are accepted (green from S127 wave 4; S127 evidence delta §8.3, §19.19, §19.22)] -->
 
 - `impl` has no private variant. All trait implementations are visible wherever both the trait and type are visible — i.e., wherever both are reachable through the current module's transitive import closure. See [§5.11.1](#5111-impl-visibility--transitive-import-closure) for the full visibility rule and worked example, and [§7.11.1](07-traits.md#7111-impl-visibility--transitive-import-closure) for resolution-side consequences.
 - Method definitions within `impl` follow `defn` syntax but MUST NOT include docstrings (the docstring comes from the trait declaration).
 - The method parameter count and types MUST conform to the trait's declared signature.
 - Method bodies are type-checked against the instantiated trait signature.
+  For an impl-fixed trait variable, conformance determines the one shared
+  binding under §7.3.6 while preserving caller-chosen method variables. [S127]
+- A re-`impl` MUST preserve the committed impl-fixed binding as required by
+  REPL §18.7; preserving only each method's source parameter spelling is
+  insufficient. A changed binding requires a new interface/re-establishment,
+  not ordinary body replacement. [S127]
 - A compilation cluster MUST NOT contain two `impl` forms for the same
   `(trait, target-type)` pair. Such a duplicate refuses the whole cluster;
   neither form supersedes the other within that cluster.
-- **Redefinition is whole-pair hot-reload.** [S115] In a later turn, re-entering an `impl` for a
-  `(trait, target-type)` pair replaces the previous implementation only after
-  the complete candidate conforms to the immutable trait interface. Subsequent
+- **Redefinition is whole-pair hot-reload.** [S115] Subject to the declaring-module
+  rule in [§7.3](07-traits.md#73-trait-implementation), in a later turn,
+  re-entering an `impl` for a `(trait, target-type)` pair replaces the previous
+  implementation only after the complete candidate conforms to the immutable trait interface. Subsequent
   dispatch uses the new method bodies; an omitted default is materialized from
   the trait's current template. A failed candidate changes nothing, and an
   implementation MUST NOT confirm the form while continuing to dispatch to the
@@ -623,7 +672,8 @@ Definitions generated by a macro call are subject to the redefinition refusal
 in [§9.6.1](09-macros.md#961-redefinition-of-macro-generated-definitions),
 including where whole-pair hot reload would otherwise permit replacement.
 
-## 5.5 Macro Definition (`defmacro` / `defmacro-`) [Tested tests/spec_05_definitions::defmacro_registers_with_display]
+## 5.5 Macro Definition (`defmacro` / `defmacro-`)
+<!-- coverage: [Tested tests/spec_05_definitions::defmacro_registers_with_display] -->
 
 ```ebnf
 defmacro_form  = '(' ('defmacro' | 'defmacro-') name docstring? macro_params body ')'
@@ -680,7 +730,8 @@ A macro MAY return `(begin form1 form2 ...)` to splice multiple top-level forms 
     (defn ~(make-name2 name) [] ~b)))
 ```
 
-## 5.6 Constants (`const` / `const-`) [S124 — library-only / mismatch; was Tested tests/spec_11_stdlib::macro_const_int, tests/spec_11_stdlib::macro_const_string, tests/exemplar.rs::batch_const_macro_in_main (evidence delta §14.14, row 26)]
+## 5.6 Constants (`const` / `const-`)
+<!-- coverage: [S124 — library-only / mismatch; was Tested tests/spec_11_stdlib::macro_const_int, tests/spec_11_stdlib::macro_const_string, tests/exemplar.rs::batch_const_macro_in_main (evidence delta §14.14, row 26)] -->
 
 This subsection is a non-normative library illustration (§9.10). The language
 requires no macro with this name. Binder and diagnostic requirements apply to
@@ -707,7 +758,8 @@ A constant definition creates an inline substitution. Every reference to the con
 - The value expression MUST be a literal or a form that can be quoted as `Sexp`. It is not evaluated -- it is substituted syntactically.
 - `const-` creates a module-private constant.
 
-## 5.7 Named Values (`def` / `def-`) [S124 — library-only; was Tested tests/spec_11_stdlib::macro_def_basic, tests/spec_11_stdlib::macro_def_expression (evidence delta §14.14, row 28)]
+## 5.7 Named Values (`def` / `def-`)
+<!-- coverage: [S124 — library-only; was Tested tests/spec_11_stdlib::macro_def_basic, tests/spec_11_stdlib::macro_def_expression (evidence delta §14.14, row 28)] -->
 
 This subsection is a non-normative library illustration (§9.10). The language
 requires no macro with this name. Binder and diagnostic requirements apply to
@@ -734,7 +786,8 @@ A named value definition evaluates its expression once and binds the result to a
 - Unlike `const`, the value expression IS evaluated. This means `def` can bind computed values, not just literals.
 - `def-` creates a module-private named value.
 
-## 5.8 Module Declaration (`mod`) [Tested tests/spec_08_modules::synthetic_primitives_module_available, tests/spec_08_modules::qualified_ref_to_missing_module_errors_neg, tests/spec_08_modules::module_cycle_detection_neg]
+## 5.8 Module Declaration (`mod`)
+<!-- coverage: [Tested tests/spec_08_modules::synthetic_primitives_module_available, tests/spec_08_modules::qualified_ref_to_missing_module_errors_neg, tests/spec_08_modules::module_cycle_detection_neg] -->
 
 ```ebnf
 mod_form = '(' 'mod' module_name ')'
@@ -756,7 +809,8 @@ A module declaration introduces a submodule. It triggers module loading: if a so
 - `mod` does not switch into the child module. In a REPL, use `/mod name` to switch.
 - `mod-` declares a private submodule. Access follows [§8.7.3](08-modules.md#873-private-name-semantics). See [Section 8.2.3](08-modules.md#823-private-submodule-declaration).
 
-## 5.9 Import and Export [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs, tests/spec_08_modules::import_glob_brings_in_all_exports]
+## 5.9 Import and Export
+<!-- coverage: [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs, tests/spec_08_modules::import_glob_brings_in_all_exports] -->
 
 ```ebnf
 import_form = '(' 'import' import_body ')'
@@ -788,7 +842,8 @@ Imports bring names from other modules into the current scope. Exports re-export
 - The grammar above is a summary. The full grammar — including module aliases `(mod alias)`, symbol-rename pairs `(source local)`, member globs `Type.*`, and selective dotted members — is defined in [§8.3](08-modules.md#83-import) (import) and [§8.4](08-modules.md#84-export) (export). Renames and module aliases are symmetric across import and export.
 - See [Section 8: Modules](08-modules.md) for full module resolution semantics.
 
-## 5.10 Platform Declaration [S10]
+## 5.10 Platform Declaration
+<!-- coverage: [S10] -->
 
 ```ebnf
 platform_form = '(' 'platform' platform_name ')'
@@ -809,7 +864,8 @@ A platform declaration specifies which platform DLL provides IO primitives for t
 - `platform` is processed during the module loading phase, before macro expansion. It is NOT an AST node.
 - See [Section 10: IO Model](10-io.md) for platform loading and IO semantics.
 
-## 5.11 Visibility [S127 — partial: Tested tests/spec_05_definitions::private_defn_callable_in_module — a private function used in its own module; no cell for the other private forms; access by other modules is annotated at §8.7.3 (S126 evidence delta §35)]
+## 5.11 Visibility
+<!-- coverage: [S127 — partial: Tested tests/spec_05_definitions::private_defn_callable_in_module — a private function used in its own module; no cell for the other private forms; access by other modules is annotated at §8.7.3 (S126 evidence delta §35)] -->
 
 All definitions are **public by default**. A `-` suffix on the definition keyword makes the definition private.
 
@@ -829,7 +885,8 @@ All definitions are **public by default**. A `-` suffix on the definition keywor
 - `impl` has no private variant. Trait implementations are always visible wherever both the trait and the type are in scope. The phrase "in scope" means **reachable through the transitive import closure of the current module** — see §5.11.1 for the precise rule and worked example, and cross-references to [§7.11](07-traits.md#711-scope-and-visibility) (trait-side) and [§8.4.8](08-modules.md#848-implicit-impl-re-export) (module-side).
 - `import`, `export`, and `platform` have no private variants.
 
-### 5.11.1 Impl Visibility — Transitive Import Closure [S66]
+### 5.11.1 Impl Visibility — Transitive Import Closure
+<!-- coverage: [S66] -->
 
 A trait implementation `(impl Trait Type ...)` declared in module L is visible in module N when **both** the trait `Trait` and the type `Type` are reachable from N through the transitive closure of N's `import` declarations. An implementation MUST NOT require N to directly import L for the impl to be visible; if L's impl is reachable through any chain of imports (or re-exports — see §8.4.8) that brings `Trait` and `Type` into N's scope, the impl is in scope at N.
 
@@ -873,7 +930,8 @@ for the full ruling and its edge cells.
 
 **Implementation note (non-normative).** The lookup mechanism — pre-computed per-module impl index, on-demand walk of `current_module.imports`, or another shape — is **implementation-defined**. The spec pins the visibility rule, not the algorithm.
 
-## 5.12 Docstrings [Tested tests/spec_05_definitions::docstring_does_not_affect_call]
+## 5.12 Docstrings
+<!-- coverage: [Tested tests/spec_05_definitions::docstring_does_not_affect_call] -->
 
 Definitions MAY include an optional docstring -- a string literal placed between the name and the parameter list (or body).
 
@@ -894,7 +952,8 @@ Definitions MAY include an optional docstring -- a string literal placed between
 
 The **module-level** analogue of a docstring is the *module preamble* (§8.16) — a **leading `;;` comment block** at the head of a module file (file-header docs) that documents the module as a whole. The lexis is deliberately asymmetric to a docstring: a `defn` docstring is a leading *string literal* (anchored by the binding form), whereas the module preamble is a *comment block*. A module has no binding form to carry a leading string literal unambiguously, and file-header comments are where module documentation naturally lives — so the module preamble uses comment lexis (§8.16.6 explains the asymmetry in full). Like a docstring it is metadata-only, and it is read via the `/doc <module>` family.
 
-## 5.13 Definition Ordering [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, crates/cranelisp-typecheck/src/program/register/tests.rs::same_cluster_duplicate_direct_definition_is_rejected_during_registration]
+## 5.13 Definition Ordering
+<!-- coverage: [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, crates/cranelisp-typecheck/src/program/register/tests.rs::same_cluster_duplicate_direct_definition_is_rejected_during_registration] -->
 
 All non-macro definitions registered together at file scope, or in one REPL
 `begin`, form one **compilation cluster**. Within one cluster, a canonical
@@ -921,12 +980,13 @@ by a prior input remains governed by
   ([x y] (qloop x)))
 ```
 
-### 5.13.1 Functions, Types, Traits, and Implementations [S126 — partial: Tested tests/spec_05_definitions::defns_mutual_forward_references, tests/spec_05_definitions::impl_body_uses_impl_declared_later_in_cluster, tests/spec_07_traits::s124_q7_d_box_first_repl, tests/spec_07_traits::s124_q7_d_opt_first_repl; an implementation that an expanded `begin` places before its type is within the rule (appendix D, S125 leads), and tests/spec_09_macros::macro_expanded_begin_impl_neg_before_deftype_is_rejected asserts the superseded refusal (ACT-0985)]
+### 5.13.1 Functions, Types, Traits, and Implementations
+<!-- coverage: [Tested tests/spec_05_definitions::defns_mutual_forward_references, tests/spec_05_definitions::impl_body_uses_impl_declared_later_in_cluster, tests/spec_07_traits::s124_q7_d_box_first_repl, tests/spec_07_traits::s124_q7_d_opt_first_repl, tests/spec_05_definitions::s127_forward_type_signature_run, tests/spec_05_definitions::s127_forward_type_field_run, tests/spec_05_definitions::s127_forward_type_impl_target_run, tests/spec_05_definitions::s127_forward_type_impl_trait_run, tests/spec_05_definitions::s127_forward_type_mutual_run, tests/spec_09_macros::macro_expanded_begin_impl_before_deftype_dispatches, tests/spec_03_types::helper_after_users_generalised — function and implementation-body forward references; a written type or trait declared later in the cluster, in a signature, a field, an impl target, an impl's trait and a mutual pair (each with an `_earlier_control` twin); a helper written after its users is generalised before them (green from S127 wave 4; S127 evidence delta §8.1, §9.1, §12 condition 54)] -->
 
 Non-macro definitions of functions, types, traits, and implementations in one
 cluster MAY reference each other freely, including by forward reference. The
-cluster registration, shared-state checking, and all-or-nothing publication
-are defined by [§3.5.2](03-types.md#352-two-pass-checking). A function may
+cluster registration, dependency-order checking and generalization, and
+all-or-nothing publication are defined by [§3.5.2](03-types.md#352-two-pass-checking). A function may
 therefore call another function defined later in the cluster, and a trait
 implementation may reference types or functions not yet encountered at that
 point in the source. Macros do not share this forward-reference rule: §9.12
@@ -942,7 +1002,8 @@ its checkpoint succeeds.
   (if (= n 0) false (is-even (- n 1))))
 ```
 
-### 5.13.2 REPL Input Boundary and `begin` Clusters [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, tests/process_form_dispatch::process_form_dispatch_bare_forward_ref_errors_clearly]
+### 5.13.2 REPL Input Boundary and `begin` Clusters
+<!-- coverage: [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, tests/process_form_dispatch::process_form_dispatch_bare_forward_ref_errors_clearly — the cluster's forward reference and the bare forward reference's refusal. The per-form refusal of a module-load failure and the refusal of a module-phase declaration inside a `begin` are tested on their rows (green from S127 wave 3; S127 evidence delta §15.5)] -->
 
 In the REPL, **each input is a single top-level form**. Forward references to definitions defined in subsequent REPL inputs are NOT supported -- non-`begin`-grouped forms are processed in source order, one per eval. A reference in a REPL input to a name that has not yet been defined is an error, with the same diagnostic shape as a reference to a non-existent identifier.
 
@@ -955,6 +1016,14 @@ succeeds. Within that cluster, §5.13.1's MAY-reference-freely rule applies
 across its non-macro forms. This is the REPL analogue of the file-scope
 two-pass behaviour. A `defmacro` is instead a source-ordered checkpoint
 governed by §9.12.1.
+
+For a module-load failure under [§8.5.4 edge 5](08-modules.md#854-auto-loading),
+the refusal applies per top-level form inside the `begin`; that section
+governs retention of forms that completed successfully before the refused
+form. For example, in `(begin (defn h [] 1) (p.c/f))`, if the definition
+succeeds and loading `p.c` for the later expression fails, `h` remains
+available. This does not permit partial publication of a failed non-macro
+definition cluster. [Tested+Neg tests/s127_module_rules::begin_refusal_is_per_form, tests/s127_module_rules::begin_successful_definition_survives_later_refusal, tests/s127_module_rules::begin_refusal_control, tests/s127_module_rules::begin_four_members_expression_refused, tests/s127_module_rules::begin_four_members_definition_refused, tests/s127_module_rules::begin_annotation_load_refused_before_later_definition — a module-load failure inside a `begin` is refused per top-level form: a completed macro stays, a refused cluster publishes nothing, and a definition that succeeded before a refused expression stays callable; a type named only in an annotation is found before a later definition publishes (green from S127 wave 3; S127 evidence delta §15.5, §19.7)]
 
 ```clojure
 ;; REPL: forward reference within a single cluster -- OK
@@ -975,7 +1044,7 @@ that completed earlier in source order remains committed; a failed `defmacro`
 checkpoint publishes none of that macro attempt. On success, all non-macro
 definitions publish together (§9.12.1).
 
-**Module-phase declarations** (`mod`, `import`, `export`, `platform`) MUST NOT appear inside a `begin` cluster. They are processed in the module phase (see §5.13.3 and §2.1), before macro expansion and clusters. A `begin` form in user code that contains a module-phase declaration is a compile-time error.
+**Module-phase declarations** (`mod`, `import`, `export`, `platform`) MUST NOT appear inside a `begin` cluster. They are processed in the module phase (see §5.13.3 and §2.1), before macro expansion and clusters. A `begin` form in user code that contains a module-phase declaration is a compile-time error. [Tested+Neg tests/spec_05_definitions::begin_module_phase_declaration_refused_neg, tests/spec_05_definitions::begin_module_phase_declaration_control — an `import`, `mod`, `export` or `platform` inside a `begin` is refused at the REPL and under `--run`, also when a later member's reference loads a module (the `_mod`, `_export`, `_platform` and `_run` siblings); a `begin` without one is accepted (green from S127 wave 3; S127 evidence delta §15.5, §15.11)]
 
 **Batch (file-level) non-macro semantics**: §5.13.1's MAY-reference-freely rule continues to apply across the file scope for `defn`/`deftype`/`deftrait`/`impl`. The orchestrator treats a file's fully expanded top-level non-macro definitions as one cluster (registered and checked in Passes 2–3 of the three-pass model, §9.12). **Macros are the exception**: each `defmacro` is a source-ordered compilation checkpoint in the compile-time layer (Pass 1), outside the file's non-macro publication cluster. A macro is available only to forms that **follow** its successful checkpoint — the defmacro-before-use rule (§9.3.4), uniform across REPL and batch. A failure later in the file does not undo an earlier successful macro checkpoint (§9.12.1):
 
@@ -990,11 +1059,13 @@ definitions publish together (§9.12.1).
 
 **Why explicit clustering?** This aligns Cranelisp with statically-typed REPL precedent. ML-family languages (OCaml, SML, F#) require explicit `let rec ... and ...` syntax for mutual recursion at any scope; Haskell-family languages (Haskell, Elm, PureScript) do automatic dependency analysis at module scope but treat each REPL input as a separate eval (with explicit grouping syntax such as `:{ ... :}` for multi-form input). Cranelisp matches Haskell-family at file scope (automatic via two-pass per §5.13.1) and ML-family at REPL scope (explicit `begin` cluster).
 
-### 5.13.3 Module-Phase Declarations [Tested tests/spec_08_modules::import_below_use_still_available_before_definitions, crates/cranelisp-frontend/src/module_extract/tests.rs::test_mixed_forms]
+### 5.13.3 Module-Phase Declarations
+<!-- coverage: [Tested tests/spec_08_modules::import_below_use_still_available_before_definitions, crates/cranelisp-frontend/src/module_extract/tests.rs::test_mixed_forms] -->
 
 `mod`, `import`, `export`, and `platform` are extracted before any other processing. Their position in the source file relative to other definitions does not matter, though by convention they appear at the top.
 
-## 5.14 Summary of Top-Level Forms [S124 — rollup / no direct witness; was Tested (evidence delta §14.14, row 31)]
+## 5.14 Summary of Top-Level Forms
+<!-- coverage: [S124 — rollup / no direct witness; was Tested (evidence delta §14.14, row 31)] -->
 
 | Form | Kind | Visibility | Phase |
 |---|---|---|---|

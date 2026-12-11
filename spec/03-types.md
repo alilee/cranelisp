@@ -1,10 +1,12 @@
-# 3. Type System [S126 — partial rollup; see the subsections]
+# 3. Type System
+<!-- coverage: [S126 — partial rollup; see the subsections] -->
 
 This section defines the type system of Cranelisp: the set of types, the type inference algorithm, and the rules for type checking programs.
 
 Cranelisp uses Hindley-Milner type inference extended with traits, constrained polymorphism (monomorphisation), and higher-kinded types. All types can be inferred without annotations, but optional type annotations are available to constrain types or add trait requirements (see [Section 2](02-grammar.md) for annotation syntax).
 
-## 3.1 Primitive Types [S124 — partial: a trait signature accepts a bare primitive type name that is not imported (tests/spec_03_types::s124_trait_scalar_neg_unimported_return, tests/spec_03_types::s124_trait_scalar_neg_unimported_parameter and tests/spec_03_types::s124_trait_scalar_neg_unimported_higher_kinded_argument fail; ACT-1097). Tested tests/spec_03_types::primitive_int_display, tests/spec_03_types::s124_trait_scalar_qualified_control, tests/spec_03_types::s124_trait_scalar_imported_control]
+## 3.1 Primitive Types
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_03_types::primitive_int_display, tests/spec_03_types::s124_trait_scalar_neg_unimported_parameter, tests/spec_03_types::s124_trait_scalar_neg_unimported_higher_kinded_argument, tests/spec_03_types::s124_trait_scalar_qualified_control, tests/spec_03_types::s124_trait_scalar_imported_control, tests/spec_03_types::s124_trait_scalar_unimported_return_inheriting_impl_refused_neg — an unimported bare primitive name in a trait signature's parameter or higher-kinded position is refused as an unknown type (green from S127 wave 4; S127 evidence delta §19.22, §19.24). In the trailing position it is a default body by §7.1 and, by S127-Q6, an undefined name refused at the declaration, with an inheriting or an overriding impl alike: tests/spec_03_types::s124_trait_scalar_unimported_return_refused_at_declaration_neg, tests/spec_03_types::s124_trait_scalar_unimported_return_inheriting_impl_refused_neg, tests/spec_03_types::s124_trait_scalar_unimported_return_overriding_impl_still_refused_neg (green from S127 wave 6; S127 evidence delta §19.40, §19.43). Partial only for the condition 55 rows below] -->
 
 Cranelisp has four primitive types. All are immutable and unboxed at runtime.
 
@@ -21,9 +23,11 @@ Cranelisp has four primitive types. All are immutable and unboxed at runtime.
 
 Primitive types follow the same import rules as other names in the `primitives` module (see [§8.9.1](08-modules.md#891-the-primitives-module)). Bare-name references (e.g., `:Int`) MUST come into scope through either prelude re-export or an explicit import (e.g., `(import [primitives [Int Bool Float String]])`); otherwise they are a compile-time "unknown type" error. Fully-qualified references (e.g., `:primitives/Int`) are always available regardless of imports. [S70]
 
-## 3.2 Compound Types [S10]
+## 3.2 Compound Types
+<!-- coverage: [S10] -->
 
-### 3.2.1 Function Types [Tested crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_fn_type]
+### 3.2.1 Function Types
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_fn_type] -->
 
 ```
 Fn([T1, T2, ..., Tn], R)
@@ -38,7 +42,8 @@ A function type describes a callable value taking parameters of types `T1` throu
 
 All functions are first-class values. At runtime, function values are represented as closures (see [Section 12](12-runtime.md)).
 
-### 3.2.2 Algebraic Data Types [S124 — partial / module seam; was Tested crates/cranelisp-typecheck/src/adt/tests.rs::test_resolution_validates_registered_arity (evidence delta §14.14, row 20)]
+### 3.2.2 Algebraic Data Types
+<!-- coverage: [S124 — partial / module seam; was Tested crates/cranelisp-typecheck/src/adt/tests.rs::test_resolution_validates_registered_arity (evidence delta §14.14, row 20)] -->
 
 ```
 ADT(Name, [A1, A2, ..., An])
@@ -64,7 +69,8 @@ The compiler-seeded `primitives/Option` has the shape
 use this type, independently of any library. Bare names require imports under
 §8.9.1. A local `Option` in an example does not replace the seeded type.
 
-### 3.2.3 IO Type [Tested+Neg — the opaque type at §10.1; an `IO` value in a non-`IO` position is refused at §10.1.2]
+### 3.2.3 IO Type
+<!-- coverage: [Tested+Neg — the opaque type at §10.1; an `IO` value in a non-`IO` position is refused at §10.1.2] -->
 
 ```
 IO(A)
@@ -74,7 +80,8 @@ IO(A)
 
 `IO` is defined in the `primitives` module and participates in standard Hindley-Milner inference. Evaluation never performs an effect. An effect occurs only when the runtime executes an `IO` value ([§10.8](10-io.md#108-deferred-execution-task--trampoline)), so every operation that describes an effect MUST have an `IO` result. “Pure” means that calling a function performs no effect; every Cranelisp function, including `print`, is pure in this sense.
 
-### 3.2.4 Trace Type [Tested crates/cranelisp-typecheck/src/builtins.rs::test_vec_primitives_registered]
+### 3.2.4 Trace Type
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/builtins.rs::test_vec_primitives_registered] -->
 
 ```
 Trace
@@ -100,7 +107,8 @@ Trace
 
 This mirrors the `Sexp`-in-`macros` precedent (see [Section 9.1](09-macros.md#91-sexp-data-model)): quasiquote works without import because the expander emits qualified `macros/Sexp...` constructors, while bare `Sexp` constructors must be imported. Likewise the `trace` form works without import, while destructuring the returned `Trace` value requires importing the ADT names. A standard library MAY re-export the ADT names through a convenience module (e.g., `core.trace`) using the `export` mechanism (see [Section 8.4](08-modules.md#84-export)).
 
-### 3.2.5 Result Type [S77 — tested-by /qa]
+### 3.2.5 Result Type
+<!-- coverage: [S77 — tested-by /qa] -->
 
 ```
 Result(A, B)
@@ -121,7 +129,8 @@ Result(A, B)
 
 `Result` is defined in the `primitives` module and participates in the type system as an ordinary parameterised ADT. It is **not** auto-imported into user scope: user code must import it explicitly (e.g., `(import [primitives [Result Ok Err]])`) or use qualified names (e.g., `primitives/Ok`). `catch-runtime-error` is removed (user ruling, 2026-11-15; §12.7); `Result` remains an ordinary error-value type. Both constructors carry data, so both are heap-allocated.
 
-### 3.2.6 Pair Type [Tested+Neg tests/spec_03_types::s126_pair_heterogeneous_fields_all_modes, tests/spec_03_types::s126_pair_requires_import_control — fields of two types construct and destructure in order in every mode, and a swap's type and value; an unimported bare `Pair` is refused and constructs after the import]
+### 3.2.6 Pair Type
+<!-- coverage: [Tested+Neg tests/spec_03_types::s126_pair_heterogeneous_fields_all_modes, tests/spec_03_types::s126_pair_requires_import_control — fields of two types construct and destructure in order in every mode, and a swap's type and value; an unimported bare `Pair` is refused and constructs after the import] -->
 
 ```
 Pair(A, B)
@@ -142,7 +151,8 @@ Pair(A, B)
 
 A test function is any zero-argument function whose name begins with `test-` and whose type is exactly `(Fn [] (Option String))`. `None` indicates pass; `Some(reason)` indicates failure with a human-readable reason. The REPL's test commands and `--test` discover and run tests with the compiler's own runner; in the REPL, a program can also compose discovery and execution from ordinary code over `discover-tests` (see [Appendix A.3](appendix-a-builtins.md#test-discovery-and-error-capture) and [repl/spec/16-test-discovery.md §16](../repl/spec/16-test-discovery.md#16-test-discovery-and-execution)); there is no dedicated test-result type.
 
-### 3.2.7 Vec Type [Tested crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_applied_builtin_vec_one_arg, crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_applied_builtin_vec_wrong_arity]
+### 3.2.7 Vec Type
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_applied_builtin_vec_one_arg, crates/cranelisp-typecheck/src/resolve/tests.rs::test_resolve_applied_builtin_vec_wrong_arity] -->
 
 ```
 Vec(A)
@@ -157,7 +167,8 @@ Vec(A)
 
 `Vec` is registered as a built-in type in the `primitives` module. It supports indexed access and functional update operations.
 
-## 3.3 Type Variables [Tested tests/spec_03_types::polymorphic_identity_at_int]
+## 3.3 Type Variables
+<!-- coverage: [S127 — partial: Tested tests/spec_03_types::polymorphic_identity_at_int; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 Type variables are lowercase identifiers that stand for unknown or universally quantified types:
 
@@ -177,7 +188,8 @@ This applies equally to a type variable the source author **writes** in a parame
 
 Inference already provides maximal generality (Algorithm W, [§3.5](#35-type-inference-algorithm-w)); a written type variable does not add rigidity of its own. What a written annotation means depends on **which** of three things is written — a **bare** variable, a **constraint**, or a **concrete type** — and **where** it is written: a **quantified position** (a parameter, or a binding that is generalized so a *caller* picks the type) versus a **value position** (a concrete expression). The subsections below fix each case. [S109]
 
-### 3.3.1 A bare type variable is an inference variable with a name [S109]
+### 3.3.1 A bare type variable is an inference variable with a name
+<!-- coverage: [S109] -->
 
 A **bare** written type variable (a lowercase identifier standing alone, e.g. `:a x`) is an **inference variable with a name**. It is treated exactly as an inference-generated variable that survives generalization (see the generalization rule in [§3.5](#35-type-inference-algorithm-w)), except that it carries a display name. The name does two things and no more:
 
@@ -192,7 +204,8 @@ A bare written variable is **NOT** held abstract, **NOT** a rigid skolem, and im
 
 > **MUST (h) — caller instantiation is not an error.** A name introduced by an inner `fn` and **not** in the enclosing scope is that lambda's own variable, quantified at the enclosing definition's boundary. Instantiating it by application at a concrete argument MUST NOT be an error — instantiation-at-use ([§3.10](#310-rank-1-hindley-milner)) always sound. (Row 9: `(defn h [x] ((fn [:b y] y) 3))` is accepted — `b` is lambda-owned and `3` instantiates it.) [S109]
 
-### 3.3.2 A constraint is a checkable claim, at a quantified position [S109]
+### 3.3.2 A constraint is a checkable claim, at a quantified position
+<!-- coverage: [S127 — partial: before S127 the heading read S109, and its MUST rows keep their annotations; that determining an impl-fixed binding narrows no caller-chosen variable is unevidenced: tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
 
 A **constrained** written variable `:C x` — where `C` names a trait ([§3.9.2](#392-trait-constraint-annotations), [§7](07-traits.md)) — is a **claim the compiler checks**, not merely a name. At a **quantified position** (a parameter, or any binding generalized per [§3.5](#35-type-inference-algorithm-w) so that a **caller** chooses the concrete type) the type is **held abstract over `C`** while the body is checked: the body may use only the interface `C` provides. If the body narrows the held-abstract type to a **concrete** type, that is a **skolem escape** and MUST be rejected. The escape arises **only from the body** — never from a caller instantiating the variable at a concrete type, which is always sound (rank-1 instantiation-at-use, [§3.10](#310-rank-1-hindley-milner)). A constraint that the body merely *uses through its interface* keeps the scheme constrained-polymorphic (row 5); a `Num` that inference *derives* from the body's use — rather than the author *asserting* it — is likewise fine and is not held abstract (row 7).
 
@@ -200,7 +213,17 @@ Note the asymmetry with a bare variable: a bare `:a` narrowed to `Int` by the bo
 
 > **MUST (b) — a constraint at a quantified position is held abstract; body narrowing is a skolem escape (body-only).** At a quantified position a constrained written variable `:C x` MUST be held abstract over `C` for the body-check, and MUST be usable only through `C`'s interface. If the definition's own body narrows the variable to a concrete type, the definition MUST be rejected with a skolem-escape type error. The escape MUST arise **only** from the body; a **caller** instantiating the variable at a concrete type MUST NOT be an error. (Row 6 is the error; contrast row 5, accepted as a `Num`-constrained polymorphic scheme, and row 7, where `Num` is inferred from use, not asserted.) [S109]
 
-### 3.3.3 A value-position annotation is a check or a resolution, not an abstraction [S109]
+**Impl-fixed variables are not caller-chosen method variables. [S127]** The
+binder in `(deftrait (Trait [a]) …)` has the scope and conformance rules in
+§7.1 and §7.3.6. Determining its binding at impl checking is permitted; it does
+not narrow an independently caller-chosen variable. A quantified receiver
+annotated `:(Trait Int)` remains abstract over the trait interface while its
+associated type is fixed to `Int`. Bare `:Trait` permits inference of that
+associated binding from body uses (§7.8), not narrowing of the receiver to a
+particular implementing type.
+
+### 3.3.3 A value-position annotation is a check or a resolution, not an abstraction
+<!-- coverage: [S109] -->
 
 An annotation on a **concrete expression** (a value position, not a generalizable binding) is never held abstract. There are two cases:
 
@@ -215,7 +238,8 @@ If such a return-type-polymorphic form is left **unresolved** in a codegen-reach
 
 > **MUST (e) — an unresolved return-type polymorphism is the §3.11 ambiguity error.** A return-type-polymorphic form left unresolved in a codegen-reaching value position — no annotation, no disambiguating context — MUST be rejected as the [§3.11](#311-ambiguous-types) ambiguous-type error (the sibling disposition of an unpinned `[]`), NOT a codegen-level failure. A value-position constraint MUST NOT be treated as disambiguating; only a concrete type is. (Row 16 is the error; row 17 remains ambiguous.) [S109]
 
-### 3.3.4 Rank-1 polymorphic function values are returnable; only rank-2 use is unsupported [S124 — retains with fixture limit; was S109 (evidence delta §14.14, row 21)]
+### 3.3.4 Rank-1 polymorphic function values are returnable; only rank-2 use is unsupported
+<!-- coverage: [S124 — retains with fixture limit; was S109 (evidence delta §14.14, row 21)] -->
 
 A function may freely **return or contain** another function whose type is **rank-1 polymorphic** — every `∀` sits at the enclosing definition's own boundary (prenex; see [§3.10](#310-rank-1-hindley-milner)). `(defn mkid [] (fn [y] y))`, `const` / `(fn [y] x)`, `compose`, and their **written** twins `(defn mk [] (fn [:b y] y))` and `(defn weird [x] (fn [:b y] x))` are **all accepted**: a written `:b` on a returned lambda's parameter is **not** special — a written free type variable is identical to an inference-generated one (written ≡ unwritten, see [§3.3.1](#331-a-bare-type-variable-is-an-inference-variable-with-a-name)). `(defn mk [] (fn [:b y] y))` has type `∀a. (Fn [] (Fn [a] a))` and is **accepted**; each call `(mk)` instantiates `a` fresh, yielding a single monomorphic function instance (row 10). The MUSTs below are consolidated, alongside what the language does *not* support, in the boundary statement at [§3.5.5](#355-the-polymorphism-boundary).
 
@@ -268,7 +292,8 @@ codegen-reaching use in `main` is rejected. [Tested+Neg tests/shadowing_scope_lo
 
 > **MUST (k) — a result-only variable left unresolved at a codegen-reaching use is the §3.11 ambiguity error, not a rank-1 rejection.** A named definition that returns a value whose free type variable appears only in its result MUST be admitted (sound, code-less until instantiated — [§3.11.3](#3113-a-named-polymorphic-definition-with-result-only-free-variables-is-sound-not-ambiguous), disposition 1). A **use** of such a value that reaches code generation without pinning the variable to a concrete type MUST be rejected as the [§3.11](#311-ambiguous-types) ambiguous-type error, exactly as for an unpinned `[]`/`None` and for return-type dispatch — never as a rejection of the returning definition. [S109]
 
-### 3.3.5 Worked examples [S109]
+### 3.3.5 Worked examples
+<!-- coverage: [S109] -->
 
 The following table is normative (EBNF `[:a x]` annotation order; `zed : ∀a. Zeroable a => (Fn [] a)` with `Int` and `Float` impls of `Zeroable`; `nadd : (Fn [a a] a)` — numeric add returns `self`; `mkid = (defn mkid [] (fn [y] y)) : ∀a. (Fn [] (Fn [a] a))`; `pair : (Fn [a b] (Pair a b))`). Each row's verdict is a requirement.
 
@@ -294,7 +319,8 @@ The following table is normative (EBNF `[:a x]` annotation order; `zed : ∀a. Z
 | 18 | `(let [f (mkid)] (pair (f "x") (f 5)))` | **error** | value restriction: one application-result instance used at two types → unification conflict (MUST i) |
 | 19 | `(defn apply2 [f] (pair (f "x") (f 5)))` | **error** | rank-2 argument: param `f` is one monotype, applied at two types (MUST j) |
 
-## 3.4 Type Schemes [Tested tests/spec_03_types::let_polymorphism_identity_two_types]
+## 3.4 Type Schemes
+<!-- coverage: [S127 — partial: Tested tests/spec_03_types::let_polymorphism_identity_two_types; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 A **type scheme** (or **polytype**) is a type with universally quantified variables and optional trait constraints:
 
@@ -304,7 +330,10 @@ forall [v1, v2, ...]. {v1: [T1, T2], v2: [T3]} => T
 
 Where:
 - `v1, v2, ...` are the quantified type variable identifiers
-- The constraint map associates each constrained variable with a list of required trait names
+- The constraints associate each constrained variable with required traits,
+  including any required impl-fixed argument. A relation such as
+  `receiver: Lookup(a)` requires that receiver's impl to bind its associated
+  type to `a`; it does not independently quantify the impl's binding. [S127]
 - `T` is the underlying type
 
 A **monomorphic scheme** (or **monotype**) has no quantified variables and no constraints:
@@ -316,6 +345,7 @@ forall []. {} => Int
 A type scheme is introduced only at a definition boundary (generalization at `defn`, [§3.5.2](#352-two-pass-checking)); `let` bindings carry monotypes. For the full statement of where the language does and does not admit polymorphism, see [§3.5.5](#355-the-polymorphism-boundary).
 
 ### 3.4.1 Constraint Syntax in Display
+<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; the applied constraint `:(Trait Type) var` in display is unevidenced: tests/s127_impl_fixed::impl_fixed_display_pasteable fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
 
 Constrained type schemes are displayed using the `:Trait var` notation in parameter position:
 
@@ -325,6 +355,11 @@ bar :: (Fn [:Num :Eq a :Num :Eq a] a)
 ```
 
 Multiple constraints on the same variable are listed consecutively before the variable name.
+
+A constraint with an impl-fixed argument uses `:(Trait Type) var`, with the
+canonical trait and type names at the REPL. Its argument may itself be a type
+variable shared with other positions. The display contract and pasteable
+examples are [REPL §1.4](../repl/spec/01-display-format.md#14-type-display). [S127]
 
 ### 3.4.2 Examples
 
@@ -336,11 +371,13 @@ show     :: forall [a]. {a: [Display]} => (Fn [a] String)
 fmap     :: forall [f, a, b]. {f: [Functor]} => (Fn [(Fn [a] b) (f a)] (f b))
 ```
 
-## 3.5 Type Inference (Algorithm W) [Tested tests/spec_03_types::defn_return_type_inferred_from_body]
+## 3.5 Type Inference (Algorithm W)
+<!-- coverage: [S127 — partial: Tested tests/spec_03_types::defn_return_type_inferred_from_body; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 Cranelisp implements Algorithm W, the classic Hindley-Milner type inference algorithm. The typechecker maintains a mutable substitution map that accumulates type equalities as expressions are checked.
 
 ### 3.5.1 Core Operations
+<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; that substitution, instantiation and generalisation keep impl-fixed arguments and their relations is unevidenced: tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent and tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg fail at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
 
 The inference algorithm relies on five core operations:
 
@@ -348,13 +385,21 @@ The inference algorithm relies on five core operations:
 
 **`unify(A, B)`** -- Assert that types `A` and `B` are equal. This may extend the substitution map with new bindings. Unification fails (producing a type error) if the types are incompatible. See Section 3.8 for the full unification rules.
 
-**`apply(S, T)`** -- Apply substitution `S` to type `T`, recursively replacing any `Var(id)` that has a mapping in `S` with its resolved type. Application is idempotent when the substitution is fully resolved.
+**`apply(S, T)`** -- Apply substitution `S` to type `T`, recursively replacing any `Var(id)` that has a mapping in `S` with its resolved type. Application is idempotent when the substitution is fully resolved. It MUST
+also substitute through impl-fixed constraint arguments and their type
+relations. [S127]
 
-**`instantiate(scheme)`** -- Replace a scheme's quantified variables with fresh unification variables, producing a monotype. Constraints from the scheme are propagated to the fresh variables.
+**`instantiate(scheme)`** -- Replace a scheme's quantified variables with fresh unification variables, producing a monotype. Constraints from the scheme are propagated to the fresh variables, including
+impl-fixed arguments and their shared-variable relationships; freshening MUST
+preserve those relationships. [S127]
 
 **`generalize(T, env)`** -- Quantify over all type variables in `T` that are not free in the environment `env`. Variables with accumulated trait constraints carry those constraints into the resulting scheme.
+Generalisation MUST retain impl-fixed constraint arguments and their equations,
+including variables occurring in those constraints; callers MUST instantiate
+and satisfy them before code specialisation (§7.8). [S127]
 
-### 3.5.2 Two-Pass Checking [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, crates/cranelisp-typecheck/src/program/register/tests.rs::same_cluster_duplicate_direct_definition_is_rejected_during_registration]
+### 3.5.2 Two-Pass Checking
+<!-- coverage: [S127 — partial: Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, crates/cranelisp-typecheck/src/program/register/tests.rs::same_cluster_duplicate_direct_definition_is_rejected_during_registration, tests/spec_03_types::helper_after_users_generalised, tests/spec_03_types::recursive_group_generalised_outside, tests/spec_03_types::recursive_group_member_not_generalised_within_group_neg, tests/spec_03_types::parameter_named_like_a_definition_adds_no_dependency — mutual forward reference and the duplicate refusal; a helper written after its users is generalised before them; a recursive group is generalised only when every member is checked; a parameter spelled like a definition adds no dependency (green from S127 wave 4; S127 evidence delta §12 condition 54, §19.23). Pass 2 for an impl's methods: tests/spec_07_traits::default_with_a_result_only_variable_is_used_at_two_types, tests/spec_07_traits::impl_method_with_a_result_only_variable_is_used_at_two_types, tests/spec_07_traits::method_with_a_result_only_variable_is_used_at_two_types_in_later_turns_repl — a method general in a result variable of its own is instantiated independently by two callers in its own cluster and in later turns; tests/spec_03_types::renamed_method_import_caller_before_impl, tests/spec_03_types::renamed_method_reexport_caller_before_impl, tests/spec_03_types::renamed_method_import_impl_before_caller — a caller reaches an impl through a renamed method in either order (green from S127 wave 6; S127 evidence delta §19.32, §19.54, §19.58). **Nonconforming, carried:** a function whose result comes from an overloaded call is generalised before the clause is selected; tests/spec_07_traits::function_result_from_an_overloaded_call_is_typed_before_its_use and tests/spec_07_traits::function_result_from_an_overloaded_call_is_typed_in_a_fixed_position fail on it, older than S127 (S127 evidence delta §19.51, §19.53)] -->
 
 To support forward references and mutual recursion, fully expanded non-macro
 definitions are checked as one cluster. At file scope the cluster contains the
@@ -376,22 +421,29 @@ main : Fn([], t2)
 This representation is an inference scaffold, not a typechecked or published
 provisional signature.
 
-**Pass 2 -- Checking**: Every non-macro body is checked against the shared
-private cluster state. For a function, parameter type variables are added to
-the local environment, the body is inferred, and the result is unified with
-the function's return type variable. The substitution map accumulates the
-cluster's constraints.
+**Pass 2 -- Checking**: Definitions, including explicit impl methods and inherited
+defaults under [§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments)
+and [§7.1.5](07-traits.md#715-default-method-implementations), are checked and
+their function types generalized in dependency order, regardless of textual order. A non-recursive
+helper's body is checked and its scheme generalized before its callers are
+checked; each caller instantiates that scheme independently. Mutually recursive
+functions are checked together with monomorphic recursive references under
+[§3.10](#310-rank-1-hindley-milner), then generalized for their callers.
+Parameter variables enter the local environment, the inferred body type unifies
+with the return variable, and substitutions accumulate within the definitions
+being checked.
 
-Only if every non-macro definition succeeds are the inferred types finalized,
-function types generalized into schemes, and the cluster published. A failure
-publishes none of the non-macro definitions.
+Generalization inside the cluster does not publish a definition. Only if every
+non-macro definition succeeds is the cluster published. A failure publishes
+none of the non-macro definitions.
 
 This two-pass approach lets a non-macro definition reference another non-macro
 definition in the same cluster regardless of textual order. Recursive and
 mutually recursive definitions are handled naturally; it does not make a macro
 available before that macro's source-ordered checkpoint succeeds.
 
-### 3.5.3 Inference Rules [Tested]
+### 3.5.3 Inference Rules
+<!-- coverage: [S127 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55); registration as the prerequisite of candidate selection is uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
 The following typing judgments define how types are assigned to each expression form. The notation uses:
 
@@ -431,7 +483,7 @@ G |- x : T'
 
 When a variable is referenced, its scheme is looked up in the environment and instantiated with fresh type variables. This is the source of let-polymorphism: each use of a polymorphic name gets independent type variables.
 
-**Module-scope candidate references. [Tested+Neg tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives]** A module-scope spelling may supply several canonical candidates under §8.6.5. Each typed candidate is instantiated independently by the rule above so ordinary unification can eliminate incompatible candidates. The selected declaration is the sole candidate remaining after ordinary constraints settle; if several remain, the reference is a name-ambiguity error rather than a value with a union or overloaded runtime type.
+**Module-scope candidate references. [S127 — partial: Tested tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives; selection among accessors of two types, and the listing of both when unconstrained; registration as its prerequisite is uncovered (S127 evidence delta §11, §12 condition 51)]** After successful registration under §8.6.4, a module-scope spelling may supply several canonical candidates under §8.6.5. Each typed candidate is instantiated independently by the rule above so ordinary unification can eliminate incompatible candidates. The selected declaration is the sole candidate remaining after ordinary constraints settle; if several remain, the reference is a name-ambiguity error rather than a value with a union or overloaded runtime type.
 
 #### Let Binding
 
@@ -520,7 +572,8 @@ Pattern checking rules:
 - **Variable pattern** `x`: Binds `x` to the scrutinee type.
 - **Wildcard pattern** `_`: Matches anything, introduces no bindings.
 
-#### Trace Expression [S20]
+#### Trace Expression
+<!-- coverage: [S20] -->
 
 ```
 G |- expr : T
@@ -561,7 +614,8 @@ inference scaffold, not a published signature.
 
 3. Result after substitution: `fact :: (Fn [Int] Int)`
 
-### 3.5.5 The polymorphism boundary [S110]
+### 3.5.5 The polymorphism boundary
+<!-- coverage: [S110] -->
 
 Cranelisp draws a deliberate line through the space of polymorphism: it supports **rank-1 (prenex) polymorphism with generalization only at definition boundaries**, and it does **not** support let-polymorphism or rank-2 / first-class polymorphism. This subsection states that line in full and consolidates requirements that also appear at [§3.3.4](#334-rank-1-polymorphic-function-values-are-returnable-only-rank-2-use-is-unsupported), [§3.4](#34-type-schemes), [§3.10](#310-rank-1-hindley-milner), and [§3.11](#311-ambiguous-types). It **changes no behaviour** — it names the existing boundary as one thing and states it unambiguously.
 
@@ -583,7 +637,8 @@ Cranelisp draws a deliberate line through the space of polymorphism: it supports
 - **A result-only variable at a codegen-reaching use, left unpinned.** Admitting the *definition* (above) does not admit an unpinned *use*: a use that forces code generation with the result variable unpinned is the [§3.11](#311-ambiguous-types) ambiguity error ([§3.3.4](#334-rank-1-polymorphic-function-values-are-returnable-only-rank-2-use-is-unsupported) MUST (k); disposition 2 of [§3.11.4](#3114-the-three-dispositions-are-exhaustive-and-consistent)). Full let-generalisation would lift some such cases; under this boundary that is explicitly the road **not taken**, not a deferred obligation.
 - **First-class constrained values / constrained closures.** A constrained function has no concrete monotype until its type variables are pinned at a call site, so it cannot occupy value position ([§3.6.6](#366-restrictions); the constrained-polymorphism corollary of [§3.10](#310-rank-1-hindley-milner)).
 
-## 3.6 Constrained Polymorphism [Tested tests/spec_03_types::constrained_add_int]
+## 3.6 Constrained Polymorphism
+<!-- coverage: [Tested tests/spec_03_types::constrained_add_int] -->
 
 When a function uses trait methods on type variables and multiple trait implementations exist (e.g., `+` is implemented for both `Num Int` and `Num Float`), the function becomes **constrained polymorphic**. Rather than producing an ambiguity error, the typechecker records the constraints and defers compilation.
 
@@ -617,7 +672,8 @@ Constraints propagate through three mechanisms:
 - **Instantiation**: When a constrained scheme is instantiated, constraints are copied to the fresh type variables.
 - **Generalization**: Constraints on variables that are being quantified are preserved in the resulting scheme.
 
-### 3.6.3 Monomorphisation [Tested+Neg tests/shadowing_scope_lookup::result_only_returned_closure_specializes_at_int_and_string, tests/cache::cache_result_only_returned_closure_specializations_agree_uncached_cold_and_warm, tests/spec_03_types::result_only_var_unused_named_wrapper_accepted, tests/spec_03_types::result_only_var_unresolved_use_ambiguity_not_rank1_neg]
+### 3.6.3 Monomorphisation
+<!-- coverage: [Tested+Neg tests/shadowing_scope_lookup::result_only_returned_closure_specializes_at_int_and_string, tests/cache::cache_result_only_returned_closure_specializations_agree_uncached_cold_and_warm, tests/spec_03_types::result_only_var_unused_named_wrapper_accepted, tests/spec_03_types::result_only_var_unresolved_use_ambiguity_not_rank1_neg] -->
 
 A polymorphic definition is specialized using the concrete substitutions for
 its generalized type variables. These substitutions may be determined by
@@ -636,7 +692,8 @@ A codegen-reaching use whose type variables remain unresolved MUST produce
 the ambiguity type error specified in §3.11. A named polymorphic definition
 is not rejected merely because it requires specialization at a later use.
 
-### 3.6.4 Name Mangling [Tested+Neg crates/cranelisp-types/src/module/tests.rs::result_only_substitutions_distinguish_instances_and_reuse_equal_vectors, crates/cranelisp-types/src/module/tests.rs::demand_key_uses_storage_symbol_but_excludes_diagnostic_site]
+### 3.6.4 Name Mangling
+<!-- coverage: [Tested+Neg crates/cranelisp-types/src/module/tests.rs::result_only_substitutions_distinguish_instances_and_reuse_equal_vectors, crates/cranelisp-types/src/module/tests.rs::demand_key_uses_storage_symbol_but_excludes_diagnostic_site] -->
 
 Internal names for generic specializations are implementation-defined. Their
 identity MUST distinguish the definition and its concrete generic
@@ -653,7 +710,8 @@ If a constrained function calls another constrained function, the inner call gen
 
 - **No constrained closures**: Closures that capture constrained functions are not supported.
 
-## 3.7 Higher-Kinded Types [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::hkt_impl_on_primitive_type_is_rejected_neg]
+## 3.7 Higher-Kinded Types
+<!-- coverage: [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::hkt_impl_on_primitive_type_is_rejected_neg] -->
 
 Cranelisp supports **type constructor parameters** in trait declarations. This enables abstractions over type constructors -- types that take type arguments to produce concrete types (e.g., `Option`, `List`).
 
@@ -698,7 +756,8 @@ TyConApp(f1, [A1, ..., An])  ~  TyConApp(f2, [B1, ..., Bn])
   => unify(A1, B1), ..., unify(An, Bn)
 ```
 
-### 3.7.4 Implementing HKT Traits [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_wrong_arity_pair_rejected_neg]
+### 3.7.4 Implementing HKT Traits
+<!-- coverage: [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_wrong_arity_pair_rejected_neg] -->
 
 Implementations supply a trait-constructor pairing whose constructor target is
 a bare type constructor name:
@@ -724,7 +783,8 @@ Primitive types (`Int`, `Bool`, `String`, `Float`) are rejected as HKT impl targ
 
 Kind checking is **implicit**. There is no explicit kind annotation syntax (e.g., `* -> *`). Instead, the arity of a constructor variable is determined by its usage in method signatures: if `f` appears as `(f a)`, it has arity 1; if as `(f a b)`, arity 2. Validation occurs at impl registration time when the target type's parameter count is checked against the expected arity.
 
-### 3.7.6 Dispatch [S126 — a higher-kinded method with no constructor-bearing parameter is refused at its declaration (§7.2.2, S125-Q3): unimplemented, no cell]
+### 3.7.6 Dispatch
+<!-- coverage: [S126 — a higher-kinded method with no constructor-bearing parameter is refused at its declaration (§7.2.2, S125-Q3): unimplemented, no cell] -->
 
 HKT trait methods dispatch through the standard trait resolution mechanism (see [Section 7](07-traits.md)). The dispatch parameter is determined by scanning the method's parameter types for the first one containing a constructor application. For `fmap`, the second parameter `(f a)` carries the constructor, so dispatch uses the second argument. Every HKT method must have such a parameter; declaration-time refusal when none exists is specified in [§7.2.2](07-traits.md#722-method-signatures).
 
@@ -739,7 +799,8 @@ HKT methods are **not** constrained polymorphic functions. Although the scheme c
 (fmap (fn [x] (* x 2)) (Some 3)) ; => (Some 6)
 ```
 
-## 3.8 Unification Rules [Tested tests/spec_03_types::unification_int_vs_string_errors]
+## 3.8 Unification Rules
+<!-- coverage: [Tested tests/spec_03_types::unification_int_vs_string_errors] -->
 
 Unification asserts that two types are equal, extending the substitution map as needed. The following table defines all unification cases. Both input types have the current substitution applied before matching.
 
@@ -819,7 +880,8 @@ unify(Int, Fn(..)):     ERROR "type mismatch"
 
 Unification is symmetric: `unify(A, B)` and `unify(B, A)` produce the same result.
 
-## 3.9 Type Annotations [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, tests/spec_03_types::annotated_params_int, tests/spec_03_types::annotation_expression_standalone, tests/spec_03_types::annotation_expression_neg_not_variable_lookup]
+## 3.9 Type Annotations
+<!-- coverage: [S127 — partial: Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, tests/spec_03_types::annotated_params_int, tests/spec_03_types::annotation_expression_standalone, tests/spec_03_types::annotation_expression_neg_not_variable_lookup; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 The annotation form is **`:Type form`** — the `:Type` (or `:(Applied Type)`) introducer is a reader-macro-style prefix that **binds the immediately-following form**, in **all** positions, and is never a standalone atom or variable reference (e.g. `:(Option Int) None`, `:(Vec Int) []`). It is **not** written `(: Type form)`: a parenthesised bare-colon (or leading-`:Type`) list is an ordinary application, not an annotation. This is the syntax used both to annotate a value expression (see [§4.9](04-expressions.md#49-type-annotation)) and to pin an otherwise-ambiguous polymorphic form to a concrete type (see [§3.11](#311-ambiguous-types)). The remainder of this section covers annotations in parameter position.
 
@@ -834,7 +896,8 @@ Type annotations constrain the inferred type of a parameter. They appear as colo
 
 A concrete type annotation (`:Int`, `:Bool`, `:String`, `:Float`, or a user-defined type name) unifies the parameter's type variable with the named type. This constrains inference and can catch type errors earlier.
 
-### 3.9.2 Trait Constraint Annotations [Tested+Neg tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_03_types::declared_trait_bound_is_checked_at_the_call_site]
+### 3.9.2 Trait Constraint Annotations
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_03_types::declared_trait_bound_is_checked_at_the_call_site, tests/spec_03_types::declared_bound_pinned_through_recursive_group_without_impl_neg, tests/spec_03_types::declared_bound_pinned_through_recursive_group_with_impl, tests/spec_03_types::declared_bound_same_argument_outside_the_group_neg — a declared bound pinned through a recursive group is checked against the impls (green from S127 wave 5; S127 evidence delta §19.31); the applied constraint `:(Trait Type) var` is uncovered; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 A trait name annotation (`:Num`, `:Display`, `:Eq`, `:Ord`, etc.) adds a trait constraint to the parameter's type variable without fixing it to a concrete type. The parameter remains polymorphic but is restricted to types that implement the named trait.
 
@@ -846,11 +909,27 @@ Multiple annotations can be stacked on a single parameter:
 
 Stacking is **nesting**, not a flat run: each `:` binds the immediately-following form at read time (§1.4.5), so `:Num :Display x` is `Num` applied to (`Display` applied to `x`). A chain of length greater than one denotes the conjunction of its constraints on the innermost subject; a chain of length one is the ordinary single annotation of §3.9.1/§3.9.2. [S115]
 
+**Applied trait constraints. [S127]** For `(deftrait (Lookup [a]) …)`,
+`:(Lookup Int) s` requires that the type of `s` implements `Lookup` with its
+impl-fixed binding equal to `Int`. It neither gives `s` type `Int` nor denotes
+a runtime trait object or container type. `:(Lookup a)` relates the binding to
+the type variable `a` in the surrounding definition. Bare `:Lookup s` omits the
+associated argument; inference MUST retain the binding relation determined by
+uses, as in §7.8. No bracket spelling is used in annotations.
+
 ### 3.9.3 Annotation Resolution
+<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; an annotation head that resolves as a trait with an impl-fixed binder is unevidenced: tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
 
 When the annotation name could denote either a type or a trait, the typechecker first considers visible concrete-type candidates. If exactly one exists, it supplies the type reading. If several exist, the annotation name is ambiguous and MUST be canonically qualified (§8.6.5). Only when no type candidate exists does the typechecker consider trait candidates, which likewise require qualification when several remain. If neither category has a candidate, a type error is produced. [Tested+Neg crates/cranelisp-typecheck/src/resolve/tests.rs::named_type_ignores_same_spelling_trait_method_candidate, crates/cranelisp-typecheck/src/resolve/tests.rs::named_type_reports_all_same_spelling_type_candidates]
 
-## 3.10 Rank-1 Hindley-Milner [S124 — partial: tests/regression::mono_tier2_fold_accumulator_not_over_monomorphised is cited on the function-recursion bullet it observes, and the implementation rows below carry their own cells; candidate filtering has no cell]
+The same resolution precedence applies to an application in an annotation:
+a head resolving as a type constructor has the ordinary applied-type meaning;
+a head resolving as a trait with an impl-fixed binder has the parameterised
+constraint meaning of §3.9.2. Qualification disambiguates names under the same
+type-before-trait rule. [S127]
+
+## 3.10 Rank-1 Hindley-Milner
+<!-- coverage: [S124 — partial: tests/regression::mono_tier2_fold_accumulator_not_over_monomorphised is cited on the function-recursion bullet it observes, and the implementation rows below carry their own cells; candidate filtering has no cell] -->
 
 Cranelisp is a **rank-1** (prenex, predicative) Hindley-Milner language. Universal quantification appears only at the outermost level of a type scheme (see [§3.4](#34-type-schemes)) — never nested inside a function parameter, an ADT field, or any other position within a type. This is a normative property of the type system, and the following requirements MUST hold. (Rank-1 with generalization only at definition boundaries — and, correspondingly, no let-polymorphism and no rank-2 polymorphism — is the language's deliberate polymorphism boundary, stated in full at [§3.5.5](#355-the-polymorphism-boundary).)
 
@@ -858,7 +937,7 @@ Cranelisp is a **rank-1** (prenex, predicative) Hindley-Milner language. Univers
 
 - **Instantiation at every use site.** Each reference to a polymorphic name instantiates its scheme with fresh unification variables (see the Variable Reference rule in [§3.5.3](#353-inference-rules)). Distinct uses of the same polymorphic name receive independent instantiations; this is the sole source of polymorphism in the language. [S84]
 
-- **Candidate filtering does not add overload search. [Uncovered S121]** When one module-scope spelling has several typed candidates (§8.6.5), inference MAY eliminate a candidate whose freshly-instantiated scheme cannot unify with the ordinary constraints at that use. It MUST NOT branch, backtrack, or enumerate combinations of choices across uses. Constraints may propagate normally and candidate filtering may be revisited to a fixed point; if that process does not leave exactly one candidate at each reference, the source MUST disambiguate with a canonical qualification or a concrete annotation. This deliberately rejects a program whose only resolution could be discovered by combinatorial overload search.
+- **Candidate filtering does not add overload search. [Uncovered S121 — kept at S127: the edit adds only "after §8.6.4 registration"; no cell shows that filtering never searches combinations of choices across uses]** When one module-scope spelling has several typed candidates after §8.6.4 registration (§8.6.5), inference MAY eliminate a candidate whose freshly-instantiated scheme cannot unify with the ordinary constraints at that use. It MUST NOT branch, backtrack, or enumerate combinations of choices across uses. Constraints may propagate normally and candidate filtering may be revisited to a fixed point; if that process does not leave exactly one candidate at each reference, the source MUST disambiguate with a canonical qualification or a concrete annotation. This deliberately rejects a program whose only resolution could be discovered by combinatorial overload search.
 
 - **Monomorphic recursion (functions).** A recursive (or mutually recursive) call MUST use the *same* monotype instantiation of the recursive definition that is in force while its body is being checked — it MUST NOT instantiate the definition polymorphically at the recursive call. Polymorphic recursion (a recursive call at a type strictly more general than, or otherwise differing from, the enclosing definition's checked instantiation) is **not supported** and MUST be rejected as a type error. This is the standard Hindley-Milner restriction for functions. [Tested+Neg tests/regression::mono_tier2_fold_accumulator_not_over_monomorphised, tests/spec_07_traits::s124_fr_monomorphic_control_run, tests/spec_07_traits::s124_fr_growing_run, tests/spec_07_traits::s124_fr_second_type_run]
 
@@ -874,11 +953,13 @@ Cranelisp is a **rank-1** (prenex, predicative) Hindley-Milner language. Univers
 
 **Why this matters (informative).** Rank-1, monomorphic recursion for functions, and rejection of non-terminating implementation instantiation ensure that **every reachable function instance has fully concrete parameter and result types** once the program is monomorphised from its roots. In an accepted program, the set of `(definition, concrete-type-arguments)` instances reachable from the program entry points is finite, and each is compiled to a concrete specialization. A trait method's type is declared by the trait and the implementation head, so no method type is inferred at re-entry. This is why representation can be a backend-internal detail (see [§12.1](12-runtime.md#121-value-representation)) and why no unresolved type variable ever needs a runtime representation — a property the ambiguity rule in [§3.11](#311-ambiguous-types) makes total by rejecting any *codegen-reaching* use that retains a free variable (a named polymorphic definition stays sound and code-less until a concrete use pins it; a bare polymorphic value at the REPL is displayed by introspection — see [§3.11.4](#3114-the-three-dispositions-are-exhaustive-and-consistent)).
 
-## 3.11 Ambiguous Types [S84]
+## 3.11 Ambiguous Types
+<!-- coverage: [S84] -->
 
 Cranelisp has **no defaulting rule.** There is no Haskell-style numeric defaulting and no implicit selection of a concrete type for an otherwise-unconstrained type variable. An unconstrained type variable is never silently resolved to `Int`, `()`, or any other type.
 
-### 3.11.1 The ambiguity rule is scoped to codegen-reaching value positions [Tested+Neg tests/regression::mono_ambiguous_unconstrained_top_level_var_rejected_neg, tests/spec_05_definitions::unpinned_local_in_clause_matches_standalone_twin_neg, tests/spec_05_definitions::ambiguous_clause_diagnostic_cites_standalone_equivalence]
+### 3.11.1 The ambiguity rule is scoped to codegen-reaching value positions
+<!-- coverage: [Tested+Neg tests/regression::mono_ambiguous_unconstrained_top_level_var_rejected_neg, tests/spec_05_definitions::unpinned_local_in_clause_matches_standalone_twin_neg, tests/spec_05_definitions::ambiguous_clause_diagnostic_cites_standalone_equivalence] -->
 
 **Typecheck produces only concrete types.** A residual type variable remaining in a **codegen-reaching value form** after inference is a **type error** (ambiguous). The source MUST disambiguate it with a `:Type form` annotation (see [§3.9](#39-type-annotations) and [§4.9](04-expressions.md#49-type-annotation)) for the program to compile. A free type variable is **ambiguous** exactly when a value carrying it must be turned into a runtime value — i.e., when it **reaches code generation** — and no reachable use site pins it to a concrete type. Ambiguity is a property of a *use that forces codegen*, not a property of a type or a definition in isolation.
 
@@ -900,17 +981,20 @@ The diagnostic intent is to report this as an **ambiguous type** at the site of 
 
 In each case the annotation is the `:Type form` form — the `:Type` reader-macro-style introducer binding the immediately-following form (see [§4.9](04-expressions.md#49-type-annotation)). It is **not** written `(: Type form)` (a parenthesised bare-colon list is an application, not the annotation — see [§4.9](04-expressions.md#49-type-annotation) and [§2.3.8](02-grammar.md#238-type-annotation)).
 
-#### 3.11.1.1 Why import-site restriction cannot resolve this (rationale) [S84]
+#### 3.11.1.1 Why import-site restriction cannot resolve this (rationale)
+<!-- coverage: [S84] -->
 
 Restricting *import* ambiguity does **not** avoid the use-site ambiguity rule, and so cannot replace it. An imported polymorphic type — e.g. `Option` imported as `(Option a)` with **no concrete type specified** at the import — can legitimately be used at **two different concrete types within a single module** (`(Option Int)` in one expression, `(Option String)` in another). There is therefore no single concrete type the import could be pinned to: pinning at the import would be wrong for at least one use. The ambiguity is intrinsically a property of each **use site**, not of the import. The only sound resolution is to require the **source to annotate the ambiguous form** at the use site that reaches codegen without pinning. This is why §3.11.1 is a use-site/codegen rule, and why no amount of import-level discipline removes the need for it.
 
-### 3.11.2 A bare polymorphic value at the REPL is NOT ambiguous [S84]
+### 3.11.2 A bare polymorphic value at the REPL is NOT ambiguous
+<!-- coverage: [S84] -->
 
 Entering a **bare, unpinned polymorphic value** at the REPL — `None` (type `∀a. (Option a)`), `[]` (type `∀a. (Vec a)`), or any other value whose finalized type retains an unconstrained, legitimately-quantified scheme variable — is **NOT an error.** Such an input does not reach code generation as a runtime value: there is no slot to fill, no specialization to emit, and no machine representation to choose. Instead, the REPL **displays the value's polymorphic type via introspection**, in `:Type value` form (e.g. `:(…/Option a) Option.None`, or the `Vec` type prefix with `[]`). This is the self-documenting-REPL principle: every valid language construct entered at the REPL produces useful feedback — here, the form's polymorphic type — rather than an opaque rejection. §3.11 here fixes only that this case is a **type-display disposition, not an ambiguity error**; the normative display contract for it is owned by `repl/spec/01-display-format.md` §1.5.1. [S84]
 
 This does not weaken the no-defaulting rule: the REPL does **not** pick a concrete type for the displayed value. It reports the value's polymorphic type as-is. The §3.11.1 ambiguity error still fires the moment that same value is placed in a position that forces codegen without pinning the variable (e.g. `(let [x None] (some-runtime-use x))` where `x` must become a runtime value at an unpinned type).
 
-### 3.11.3 A named polymorphic definition with result-only free variables is SOUND, not ambiguous [Tested+Neg tests/spec_03_types::result_only_var_unused_named_wrapper_accepted, tests/spec_03_types::result_only_var_unresolved_use_ambiguity_not_rank1_neg, tests/shadowing_scope_lookup::result_only_returned_closure_specializes_at_int_and_string]
+### 3.11.3 A named polymorphic definition with result-only free variables is SOUND, not ambiguous
+<!-- coverage: [Tested+Neg tests/spec_03_types::result_only_var_unused_named_wrapper_accepted, tests/spec_03_types::result_only_var_unresolved_use_ambiguity_not_rank1_neg, tests/shadowing_scope_lookup::result_only_returned_closure_specializes_at_int_and_string] -->
 
 A **named top-level definition** whose generalized scheme retains free type variables that appear **only in its result** — `(defn empty [] [])` of type `∀a. (Fn [] (Vec a))`, `(defn ambig [] None)` of type `∀a. (Fn [] (Option a))`, or any `pure`/`empty`-style nullary constructor wrapper — is **admitted, not rejected.** Under rank-1 HM (see [§3.10](#310-rank-1-hindley-milner)), such a definition is a legitimate polymorphic scheme: it is **dead for code generation until instantiated at a concrete use site**, where instantiation-at-use (§3.10) pins the variable and monomorphisation mints a concrete instance for that use. The definition itself emits no specialization; only its concrete uses do. [S84]
 
@@ -926,7 +1010,8 @@ The ambiguity error of §3.11.1 is therefore about a **use that forces code gene
 
 Ambiguity arises only when a **use** of one of these reaches code generation with its instantiated type variable left unpinned (disposition 2, §3.11.4). The same `None` may be used at `(Option Int)` in one place and `(Option String)` in another; each such use is pinned independently — which is exactly why import-site restriction cannot resolve the ambiguity (see [§3.11.1.1](#31111-why-import-site-restriction-cannot-resolve-this-rationale)) and the *source must annotate* the unpinned use.
 
-### 3.11.4 The three dispositions are exhaustive and consistent [S84]
+### 3.11.4 The three dispositions are exhaustive and consistent
+<!-- coverage: [S84] -->
 
 A polymorphic form whose finalized type retains a free type variable falls into exactly one of three dispositions, and these are exhaustive:
 

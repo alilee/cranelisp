@@ -1,8 +1,10 @@
 > [REPL specification index](index.md)
 
-## 5. Error Presentation [S122 — partial; see the subsections]
+## 5. Error Presentation
+<!-- coverage: [S122 — partial; see the subsections] -->
 
-### 5.1 Error Format [Tested]
+### 5.1 Error Format
+<!-- coverage: [Tested] -->
 
 The continuation requirements in §5.1–§5.2 apply to compiler and command errors. Primitive operation failures are ordinary typed values under [language §12.7](../../spec/12-runtime.md#127-error-model); resource exhaustion and defects follow its separate provisions.
 
@@ -14,7 +16,8 @@ Compiler and command errors MUST display:
 
 Compiler and command errors MUST be written to stdout (as part of the REPL conversation flow, visible in piped output and the showcase). Stderr is reserved for traces and diagnostic output. Compiler and command errors MUST NOT crash the REPL session — the user MUST be able to continue entering expressions after those errors. [Tested+Neg tests/repl_negative::type_error_arg_mismatch, tests/repl_negative::type_error_neg_stderr_empty_and_session_survives, tests/spec_07_traits::repl_concrete_impl_call_survives_later_parametric_impl, tests/spec_07_traits::repl_concrete_impl_call_survives_parametric_impl_only_begin]
 
-### 5.2 Error Recovery [Tested]
+### 5.2 Error Recovery
+<!-- coverage: [Tested] -->
 
 After a compiler or command error (including parse and type errors), the REPL MUST:
 - Display the error [Tested tests/repl_introspection::sig_unknown_name_graceful]
@@ -23,7 +26,8 @@ After a compiler or command error (including parse and type errors), the REPL MU
 
 The session state (defined functions, types, modules) MUST NOT be corrupted by a compiler or command error in a subsequent expression. [Tested+Neg tests/repl_introspection::sig_unknown_name_graceful]
 
-### 5.3 Type Error Quality [Tested]
+### 5.3 Type Error Quality
+<!-- coverage: [Tested] -->
 
 Type errors MUST include:
 - The expected type (fully qualified) [Tested tests/repl_negative::type_error_names_expected_type_fully_qualified]
@@ -32,7 +36,8 @@ Type errors MUST include:
 
 Type errors SHOULD suggest common fixes when applicable.
 
-### 5.4 Reader-Level Diagnostics Are Self-Documenting [S114]
+### 5.4 Reader-Level Diagnostics Are Self-Documenting
+<!-- coverage: [S114] -->
 
 The self-documenting-REPL principle ([root AGENTS.md, Design Principles](../../AGENTS.md#design-principles)) reaches
 below type checking to the **reader** itself: a malformed lexical or grammatical
@@ -99,7 +104,8 @@ seam (FIXME 0708); the requirement above is on the **located +
 self-documenting + no-silent-degradation** contract, which holds for every case,
 not on any single message's exact prose. [S115]
 
-### 5.5 Compiler-Stage Diagnostics Name User-Facing Subjects [S126 — partial. Tested tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/test_runner::s124_discover_batch_location_run, tests/test_runner::s124_discover_batch_location_link, tests/spec_09_macros::s125_1036_cold_written_location, tests/spec_09_macros::s125_1036_cached_written_location, tests/spec_09_macros::s126_meta_span_after_repl_backing_file_rewrite — the batch refusals carry the written form's location, a macro-produced function restored from the cache is located at its macro call, not at a synthetic offset, and a module whose file a REPL definition turn rewrote is located in the rewritten text, on the run after the rewrite and on a later cache hit. FIXME 0915's subject face is open: `__expr` or an instance key is the rendered noun]
+### 5.5 Compiler-Stage Diagnostics Name User-Facing Subjects
+<!-- coverage: [S126 — partial. Tested tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/test_runner::s124_discover_batch_location_run, tests/test_runner::s124_discover_batch_location_link, tests/spec_09_macros::s125_1036_cold_written_location, tests/spec_09_macros::s125_1036_cached_written_location, tests/spec_09_macros::s126_meta_span_after_repl_backing_file_rewrite — the batch refusals carry the written form's location, a macro-produced function restored from the cache is located at its macro call, not at a synthetic offset, and a module whose file a REPL definition turn rewrote is located in the rewritten text, on the run after the rewrite and on a later cache hit. FIXME 0915's subject face is open: `__expr` or an instance key is the rendered noun] -->
 
 §5.4 carried the self-documenting contract *down* to the reader. This section
 carries it *up* to the stages a user never names: monomorphisation, code

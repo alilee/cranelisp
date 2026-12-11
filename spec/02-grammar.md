@@ -1,10 +1,12 @@
-# 2. Grammar [S10]
+# 2. Grammar
+<!-- coverage: [S10] -->
 
 This section defines the syntactic grammar of Cranelisp -- how S-expression trees (as defined in [1. Lexical Structure](01-lexical.md)) are interpreted as language constructs. The lexical grammar produces a tree of forms (atoms, lists, brackets); the syntactic grammar assigns meaning to those trees.
 
 Throughout this section, EBNF non-terminals in `UPPER_CASE` refer to lexical tokens from Section 1. Non-terminals in `lower_case` are syntactic grammar rules defined here. The notation `(...)` denotes a parenthesized list form, `[...]` denotes a bracket form.
 
-## 2.1 Program Structure [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_repl_expression]
+## 2.1 Program Structure
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_repl_expression] -->
 
 A Cranelisp program is a sequence of top-level forms:
 
@@ -20,7 +22,8 @@ Top-level forms are processed in three phases:
 
 The implementation MUST process these phases in order: module declarations before macro expansion, and macro expansion before AST construction. Forms from one phase MUST NOT appear in a later phase -- for example, a `mod` or `import` form that survives to the AST phase is an error.
 
-### Batch Mode [Tested+Neg tests/spec_10_io.rs::batch_main_pure_int_return_is_rejected]
+### Batch Mode
+<!-- coverage: [Tested+Neg tests/spec_10_io.rs::batch_main_pure_int_return_is_rejected] -->
 
 In batch mode (`--run`), the program MUST define a function named `main` that takes no parameters and returns a value of type `IO _`. Execution begins by calling `main`.
 
@@ -29,7 +32,8 @@ In batch mode (`--run`), the program MUST define a function named `main` that ta
   (print "hello world"))
 ```
 
-### Interactive Mode [Tested tests/repl_introspection::display_int_result]
+### Interactive Mode
+<!-- coverage: [Tested tests/repl_introspection::display_int_result] -->
 
 In interactive mode (REPL), top-level expressions are permitted in addition to definitions:
 
@@ -39,7 +43,8 @@ top_level   += expr                    (* interactive mode only *)
 
 A top-level expression routes through the full `expr` production of §2.3 — which **includes `annotate_expr`**. A leading `:Type` at top level is therefore the annotation introducer of an `annotate_expr` binding the following form (§2.3.8); it is NOT parsed as a `var_ref`. Each expression is evaluated and its type and value are displayed. See [12. Runtime Model](12-runtime.md) for REPL semantics.
 
-## 2.2 Top-Level Forms [Tested tests/spec_platforms::platform_print_via_test_capture, tests/spec_06_pattern_matching::nested_match_in_arm_body, tests/spec_05_definitions::deftrait_impl_and_dispatch]
+## 2.2 Top-Level Forms
+<!-- coverage: [Tested tests/spec_platforms::platform_print_via_test_capture, tests/spec_06_pattern_matching::nested_match_in_arm_body, tests/spec_05_definitions::deftrait_impl_and_dispatch] -->
 
 ```ebnf
 top_level    = defn_form
@@ -55,7 +60,8 @@ top_level    = defn_form
 
 Note: `const`, `const-`, `def`, and `def-` are optional library macros. They are not primitive syntactic forms and are not described here. See [Section 9.10](09-macros.md#910-example-prelude-macros) for non-normative definitions and expansions.
 
-### 2.2.1 `defn` -- Function Definition [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn]
+### 2.2.1 `defn` -- Function Definition
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn] -->
 
 ```ebnf
 defn_form    = '(' defn_kw name docstring? single_sig ')'
@@ -99,7 +105,8 @@ An optional docstring MAY appear between the name and the parameter list (single
   ([x y z] (+ (+ x y) z)))
 ```
 
-### 2.2.2 `deftype` -- Algebraic Data Type Definition [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_control_green]
+### 2.2.2 `deftype` -- Algebraic Data Type Definition
+<!-- coverage: [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green, tests/deftype_constructor_form_rulings_s116.rs::deftype_documented_nullary_control_green] -->
 
 ```ebnf
 deftype_form = '(' deftype_kw type_head docstring? type_body ')'
@@ -187,7 +194,8 @@ Constructors in a sum type MAY also have docstrings:
   (Err "The error case" [:b err]))
 ```
 
-### 2.2.3 `deftrait` -- Trait Declaration [Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_qualified_bare_head_rejected_binder_neg, tests/spec_07_traits::deftrait_qualified_parenthesized_head_rejected_binder_neg — a bare head and a head with one constructor parameter, the binder refusals, and the refusal of a second parameter: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg]
+### 2.2.3 `deftrait` -- Trait Declaration
+<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_qualified_bare_head_rejected_binder_neg, tests/spec_07_traits::deftrait_qualified_parenthesized_head_rejected_binder_neg — a bare head and a head with one constructor parameter, the binder refusals, and the refusal of a second parameter: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg; the bracketed impl-fixed head is uncovered; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 ```ebnf
 deftrait_form   = '(' deftrait_kw trait_head docstring? method_sig* ')'
@@ -196,6 +204,7 @@ deftrait_kw     = 'deftrait' | 'deftrait-'
 
 trait_head      = trait_binder
                 | '(' trait_binder type_param ')'
+                | '(' trait_binder '[' type_param ']' ')'
 
 trait_binder    = TRAIT_NAME
                   (* bare uppercase name only; no module qualifier *)
@@ -211,8 +220,9 @@ param           = annotation SYMBOL          (* typed parameter *)
 The `deftrait` form declares a trait -- a named collection of method signatures. The `deftrait-` variant makes it module-private. All methods use named parameters in brackets.
 
 The **trait head is a declaration binder**, not a reference. It is either a
-bare name (for simple traits) or a parenthesized bare name with one type constructor
-parameter (for higher-kinded traits). `trait_binder` MUST be an uppercase
+bare name (for simple traits), a parenthesized bare name with one type constructor
+parameter (for higher-kinded traits), or `(Trait [a])` with an impl-fixed
+variable as specified by §7.1. [S127] `trait_binder` MUST be an uppercase
 **unqualified** name: a module-qualified spelling such as `fmt/Display` or
 `(fmt/Functor f)` is a compile-time error. Trait names MUST start with an
 uppercase letter. This bare-only declaration rule is distinct from the
@@ -248,7 +258,8 @@ An optional docstring MAY appear between the trait head and the method signature
   (show "Return the string form of a value" [x] String))
 ```
 
-### 2.2.4 `impl` -- Trait Implementation [Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches]
+### 2.2.4 `impl` -- Trait Implementation
+<!-- coverage: [Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches] -->
 
 ```ebnf
 impl_form    = '(' 'impl' impl_head impl_target impl_method* ')'
@@ -332,7 +343,8 @@ qualification:
 
 Methods within an `impl` block MUST use the `defn` keyword (not `defn-`). They are always public. Each method's name MUST correspond to a method declared in the trait being implemented.
 
-### 2.2.5 `defmacro` -- Macro Definition [Tested tests/spec_09_macros::defmacro_identity_expands, tests/spec_09_macros::defmacro_multi_clause_dispatch, tests/spec_09_macros::batch_defmacro_begin_splicing]
+### 2.2.5 `defmacro` -- Macro Definition
+<!-- coverage: [Tested tests/spec_09_macros::defmacro_identity_expands, tests/spec_09_macros::defmacro_multi_clause_dispatch, tests/spec_09_macros::batch_defmacro_begin_splicing] -->
 
 ```ebnf
 defmacro_form = '(' defmacro_kw name docstring? macro_params expr ')'
@@ -385,7 +397,8 @@ An optional docstring MAY appear between the name and the parameter list:
 
 Macros are expanded iteratively to a fixed point before AST construction. The body MAY use quasiquote (`` ` ``), unquote (`~`), and unquote-splicing (`~@`) as described in [1. Lexical Structure](01-lexical.md), Section 1.6.
 
-### 2.2.6 `mod` -- Module Declaration [Tested tests/spec_08_modules::synthetic_primitives_module_available]
+### 2.2.6 `mod` -- Module Declaration
+<!-- coverage: [Tested tests/spec_08_modules::synthetic_primitives_module_available] -->
 
 ```ebnf
 mod_form     = '(' 'mod' MODULE_NAME ')'
@@ -399,7 +412,8 @@ The `mod` form declares a child module. `MODULE_NAME` MUST be a simple symbol (n
 (mod- internal)   ; declares private child module 'internal'
 ```
 
-### 2.2.7 `import` -- Module Import [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs]
+### 2.2.7 `import` -- Module Import
+<!-- coverage: [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs] -->
 
 ```ebnf
 import_form  = '(' 'import' '[' import_spec+ ']' ')'
@@ -441,7 +455,8 @@ The `import` form brings names from other modules into the current scope. The bo
 
 See [§8.3](08-modules.md#83-import) for full import semantics including renames (§8.3.5) and accessibility-after-import (§8.3.11).
 
-### 2.2.8 `export` -- Module Export [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_export_specific]
+### 2.2.8 `export` -- Module Export
+<!-- coverage: [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_export_specific] -->
 
 ```ebnf
 export_form  = '(' 'export' '[' export_spec+ ']' ')'
@@ -462,7 +477,8 @@ The `export` form re-exports names from child or imported modules as part of the
 
 See [§8.4](08-modules.md#84-export) for full export semantics including module mounting (§8.4.4) and renamed re-exports (§8.4.5).
 
-### 2.2.9 `platform` -- Platform Declaration [Tested tests/spec_platforms::platform_print_via_test_capture]
+### 2.2.9 `platform` -- Platform Declaration
+<!-- coverage: [Tested tests/spec_platforms::platform_print_via_test_capture] -->
 
 ```ebnf
 platform_form = '(' 'platform' SYMBOL ')'
@@ -480,7 +496,8 @@ The `platform` form declares which platform DLL provides IO operations for the p
 
 `platform` is processed during the module loading phase. It is NOT an AST node.
 
-## 2.3 Expression Forms [S122 — partial: §2.3.9 is partially evidenced and §2.3.10 carries no test annotation; the other children are annotated]
+## 2.3 Expression Forms
+<!-- coverage: [S122 — partial: §2.3.9 is partially evidenced and §2.3.10 carries no test annotation; the other children are annotated] -->
 
 ```ebnf
 expr         = literal
@@ -494,7 +511,8 @@ expr         = literal
              | apply_expr
 ```
 
-### 2.3.1 Literals [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_integer_literal]
+### 2.3.1 Literals
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_integer_literal] -->
 
 ```ebnf
 literal      = INTEGER
@@ -512,7 +530,8 @@ true          ; Bool
 "hello"       ; String
 ```
 
-### 2.3.2 Variable Reference [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_variable]
+### 2.3.2 Variable Reference
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_variable] -->
 
 ```ebnf
 var_ref      = SYMBOL
@@ -527,7 +546,8 @@ Option.Some   ; constructor reference
 math/sin      ; qualified reference
 ```
 
-### 2.3.3 `let` -- Local Bindings [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_let]
+### 2.3.3 `let` -- Local Bindings
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_let] -->
 
 ```ebnf
 let_expr     = '(' 'let' '[' binding+ ']' expr ')'
@@ -553,7 +573,8 @@ Binding values MAY include type annotations:
   x)
 ```
 
-### 2.3.4 `if` -- Conditional [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_if]
+### 2.3.4 `if` -- Conditional
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_if] -->
 
 ```ebnf
 if_expr      = '(' 'if' expr expr expr ')'
@@ -567,7 +588,8 @@ The `if` form evaluates a condition, then evaluates exactly one of the two branc
   "non-positive")
 ```
 
-### 2.3.5 `fn` -- Lambda Expression [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_lambda]
+### 2.3.5 `fn` -- Lambda Expression
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_lambda] -->
 
 ```ebnf
 fn_expr      = '(' 'fn' param_list expr ')'
@@ -584,7 +606,8 @@ The `fn` form creates an anonymous function (lambda). The parameter list uses th
   (fn [x] (+ x n)))      ; closure capturing n
 ```
 
-### 2.3.6 Function Application [Tested+Neg crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_apply, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_parses_as_call, tests/spec_08_modules.rs::annotation_in_paren_is_application_of_annotated_element, tests/spec_04_expressions.rs::auto_curry_two_param_partial_apply, tests/spec_04_expressions.rs::auto_curry_too_many_args_error_neg]
+### 2.3.6 Function Application
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_apply, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_parses_as_call, tests/spec_08_modules.rs::annotation_in_paren_is_application_of_annotated_element, tests/spec_04_expressions.rs::auto_curry_two_param_partial_apply, tests/spec_04_expressions.rs::auto_curry_too_many_args_error_neg] -->
 
 ```ebnf
 apply_expr   = '(' expr expr* ')'
@@ -608,7 +631,8 @@ If the callee is a keyword (`let`, `if`, `fn`, `match`, `trace`), the form is pa
   (inc 5))                    ; -> 6
 ```
 
-### 2.3.7 `match` -- Pattern Matching [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_match]
+### 2.3.7 `match` -- Pattern Matching
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_match] -->
 
 ```ebnf
 match_expr   = '(' 'match' expr '[' match_arm+ ']' ')'
@@ -631,7 +655,8 @@ The arms bracket MUST contain an even number of elements (alternating patterns a
    Blue "blue"])
 ```
 
-### 2.3.8 Type Annotation [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, tests/annotation_fold_macro_arg_0708.rs::annotation_folds_in_macro_argument_position, tests/spec_08_modules.rs::annotation_binds_top_level_following_form, tests/spec_08_modules.rs::annotation_type_mismatch_is_unify_error, tests/spec_08_modules.rs::annotation_unknown_type_is_error, tests/spec_08_modules.rs::annotation_in_paren_is_application_of_annotated_element, tests/spec_08_modules.rs::annotation_in_paren_unify_precedes_not_a_function]
+### 2.3.8 Type Annotation
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, tests/annotation_fold_macro_arg_0708.rs::annotation_folds_in_macro_argument_position, tests/spec_08_modules.rs::annotation_binds_top_level_following_form, tests/spec_08_modules.rs::annotation_type_mismatch_is_unify_error, tests/spec_08_modules.rs::annotation_unknown_type_is_error, tests/spec_08_modules.rs::annotation_in_paren_is_application_of_annotated_element, tests/spec_08_modules.rs::annotation_in_paren_unify_precedes_not_a_function] -->
 
 ```ebnf
 annotate_expr = annotation expr
@@ -677,7 +702,8 @@ The annotation is checked at compile time -- the expression's inferred type MUST
 | `(:Int 42)` | not-a-function (Int not callable) | the list is the application of the annotated element `(:Int 42)`; the annotation unifies (`Int` ✓) first, then the application fails because an `Int` value is not callable |
 | `(:Float 42)` | unify error preceding the not-a-function error | the annotation's unify check (`Int` vs `Float`) is performed during typechecking before the application's not-a-function check |
 
-### 2.3.9 Vec Literal [S122 — partial: crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_lit_integers and crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_lit_empty evidence the bracket-only literal, crates/cranelisp-typecheck/src/infer/tests.rs::test_infer_vec_lit_type_mismatch the same-element-type rejection, tests/spec_04_expressions.rs::vec_literal_empty the pinned empty literal, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_parses_as_call that `(vec ...)` is no core form, and tests/spec_11_stdlib.rs::macro_vec_elements the prelude macro route; `(vec ...)` rejected where no `vec` macro is available, a user binding named `vec` accepted, and the not-first-class rule are unevidenced]
+### 2.3.9 Vec Literal
+<!-- coverage: [S122 — partial: crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_lit_integers and crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_lit_empty evidence the bracket-only literal, crates/cranelisp-typecheck/src/infer/tests.rs::test_infer_vec_lit_type_mismatch the same-element-type rejection, tests/spec_04_expressions.rs::vec_literal_empty the pinned empty literal, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_vec_parses_as_call that `(vec ...)` is no core form, and tests/spec_11_stdlib.rs::macro_vec_elements the prelude macro route; `(vec ...)` rejected where no `vec` macro is available, a user binding named `vec` accepted, and the not-first-class rule are unevidenced] -->
 
 ```ebnf
 vec_lit      = '[' expr* ']'
@@ -693,7 +719,8 @@ A bracket form in expression position is a Vec literal — a **variadic special 
 []                            ; empty Vec (type inferred)
 ```
 
-### 2.3.10 `trace` -- Execution Trace [S20]
+### 2.3.10 `trace` -- Execution Trace
+<!-- coverage: [S20] -->
 
 ```ebnf
 trace_expr   = '(' 'trace' expr ')'
@@ -710,7 +737,8 @@ The `trace` form evaluates `expr` with function call instrumentation active and 
 
 See [Section 4.12](04-expressions.md#412-trace-expression) for the full evaluation semantics.
 
-## 2.4 Type Expressions [Tested tests/spec_03_types::annotation_expression_standalone]
+## 2.4 Type Expressions
+<!-- coverage: [Tested tests/spec_03_types::annotation_expression_standalone] -->
 
 Type expressions appear in annotations, parameter lists, field definitions, and trait method signatures.
 
@@ -790,7 +818,8 @@ The `Fn` keyword followed by a bracketed parameter type list and a return type d
 (Fn [(Fn [a] b) (List a)] (List b))  ; higher-order
 ```
 
-## 2.5 Pattern Syntax [Tested]
+## 2.5 Pattern Syntax
+<!-- coverage: [Tested] -->
 
 Patterns appear in `match` arms. Each pattern is tested against the scrutinee value.
 
@@ -854,7 +883,8 @@ A symbol in pattern position is interpreted as follows:
 
 There is no nested pattern matching -- constructor patterns bind field values to variables but do not recursively match on those fields.
 
-## 2.6 Visibility [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn_private]
+## 2.6 Visibility
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn_private] -->
 
 Definitions may be public or private, with access governed by [§8.7.3](08-modules.md#873-private-name-semantics). The visibility is indicated by a `-` suffix on the definition keyword:
 
@@ -879,7 +909,8 @@ Library macros such as `const`/`const-` and `def`/`def-` follow `defmacro` visib
 
 By default (without the `-` suffix), all definitions are public. Import, qualified-reference and export access to private definitions follow [§8.7.3](08-modules.md#873-private-name-semantics).
 
-## 2.7 Docstrings [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn_with_docstring]
+## 2.7 Docstrings
+<!-- coverage: [Tested crates/cranelisp-frontend/src/ast_builder/tests.rs::test_build_defn_with_docstring] -->
 
 An optional docstring (a string literal) MAY appear between the name and the parameter list or body of a definition. Docstrings are preserved by the implementation and are available for introspection.
 
@@ -913,7 +944,8 @@ The following forms support docstrings:
 
 A docstring MUST be a string literal. It MUST NOT be a variable reference or expression -- only a literal `"..."` form in the correct position is recognized as a docstring.
 
-## 2.8 Common Grammar Elements [Tested]
+## 2.8 Common Grammar Elements
+<!-- coverage: [Tested] -->
 
 This section collects grammar elements referenced by multiple rules above.
 
@@ -977,7 +1009,8 @@ Where `COLON_PREFIX` is a colon-prefixed symbol from the lexical grammar (e.g., 
 
 The colon serves as the annotation introducer — a `^`-style reader macro binding the following type form (§2.3.8), so **whitespace between the colon and that form is permitted** (`: Int` ≡ `:Int`). A colon followed (with or without intervening whitespace) by an uppercase-led name is a named type annotation; by a lowercase-led name, a type variable or trait constraint; by a parenthesized form, a compound type annotation. The bound form MUST be a type expression (§2.4). [S114] The introducer and its two halves are read as **one** form (`annotated_form`, §1.8) — the fold is a reader rule, so the `annotation` non-terminal above never stands alone in a read tree. [S115]
 
-## 2.9 Reserved Words [S122 — partial: crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defn_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_let_binder, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_fn_param, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_match_pattern_var, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_constructor_pattern_binding, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_param and crates/cranelisp-frontend/src/ast_builder/tests.rs::test_constructor_name_unaffected evidence the `trace` binding rejection with its control; that `vec` is outside the reserved set (bindable) and that the other reserved words cannot be shadowed are unevidenced]
+## 2.9 Reserved Words
+<!-- coverage: [S122 — partial: crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defn_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_let_binder, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_fn_param, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_match_pattern_var, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_constructor_pattern_binding, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_param and crates/cranelisp-frontend/src/ast_builder/tests.rs::test_constructor_name_unaffected evidence the `trace` binding rejection with its control; that `vec` is outside the reserved set (bindable) and that the other reserved words cannot be shadowed are unevidenced] -->
 
 The following names are **reserved words** — they are recognised directly by the parser and AST builder (and, for the special forms below, the typechecker) and have dedicated syntax. They are not ordinary identifiers, are always available with no import and no module path, and **cannot be shadowed**:
 

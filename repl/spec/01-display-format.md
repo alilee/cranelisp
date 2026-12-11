@@ -2,7 +2,8 @@
 
 ## 1. Display Format
 
-### 1.1 Universal Output Format [Tested+Neg tests/repl_introspection::bare_primitive_type_int_displays_type_info, tests/repl_introspection::display_defn_with_docstring_uses_dash_separator]
+### 1.1 Universal Output Format
+<!-- coverage: [Tested+Neg tests/repl_introspection::bare_primitive_type_int_displays_type_info, tests/repl_introspection::display_defn_with_docstring_uses_dash_separator] -->
 
 All REPL output uses a unified format that mirrors Cranelisp type annotation syntax. **Colour styling of this format is governed by §10.3, the single token/element styling authority** (the `:Type` annotation is R4 cyan, a literal value R2/R3, a `module/` name prefix R7 dim, the `; classification` comment R6 dim). The primary line is always:
 
@@ -80,7 +81,8 @@ own `name :: (Fn …)` primary-line shape is a conformance defect against this e
 stylistic variation. Macro declarations are outside `/search` rather than being forced into a
 typed envelope (§17.19.2a). [S109]
 
-### 1.2 Expression Results [S124 — partial; was S122 (evidence delta §14.14, row 1)]
+### 1.2 Expression Results
+<!-- coverage: [S124 — partial; was S122 (evidence delta §14.14, row 1)] -->
 
 An expression evaluation MUST display the result in the format:
 
@@ -109,7 +111,8 @@ Examples:
 
 **Ring 4**: `Trace` — displayed using the standard ADT format per [spec §12.9](../../spec/12-runtime.md#129-value-display-format). The REPL does NOT auto-format trace trees — the raw ADT value is shown. A library may supply human-readable formatting, for example `core.trace/trace-show-tree`; this is a non-normative library illustration. [R4 S20]
 
-### 1.2.1 IO Expression Results [S124 — fixture migration; was Tested+Neg tests/spec_10_io.rs::repl_pure_int_result_prints_io_notice_then_payload, tests/spec_10_io.rs::repl_pure_string_result_prints_io_notice_then_payload, tests/spec_10_io.rs::repl_bind_pure_lambda_result_prints_io_notice_then_payload_without_double_free, tests/spec_10_io.rs::repl_io_notice_precedes_effect_output_neg_not_on_pure_defn_or_lookup_turns, tests/output_equivalence::output_equiv_single_print (evidence delta §14.14, row 4)]
+### 1.2.1 IO Expression Results
+<!-- coverage: [S124 — fixture migration; was Tested+Neg tests/spec_10_io.rs::repl_pure_int_result_prints_io_notice_then_payload, tests/spec_10_io.rs::repl_pure_string_result_prints_io_notice_then_payload, tests/spec_10_io.rs::repl_bind_pure_lambda_result_prints_io_notice_then_payload_without_double_free, tests/spec_10_io.rs::repl_io_notice_precedes_effect_output_neg_not_on_pure_defn_or_lookup_turns, tests/output_equivalence::output_equiv_single_print (evidence delta §14.14, row 4)] -->
 
 An expression whose type is `IO a` ([spec §10.1](../../spec/10-io.md#101-io-type)) is an IO action. The REPL MUST execute it automatically as part of evaluating the expression, and MUST present it in this order:
 
@@ -133,7 +136,8 @@ user> (+ 1 2)
 :primitives/Int 3
 ```
 
-### 1.3 Definition Results [S124 — partial; was Tested (evidence delta §14.14, row 5)]
+### 1.3 Definition Results
+<!-- coverage: [S124 — partial; was Tested (evidence delta §14.14, row 5)] -->
 
 When the user enters a definition form, the REPL confirms the definition using the universal format (§1.1). The response follows the same per-class rules as bare symbol lookup (§4.1) — a definition is immediately followed by its lookup display.
 
@@ -177,7 +181,8 @@ A function definition MUST NOT display `#closure` — the user defined a *named*
 **Ring 2**: trait declarations, trait implementations, constrained functions.
 **Ring 3**: macros.
 
-### 1.4 Type Display [Tested]
+### 1.4 Type Display
+<!-- coverage: [S127 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 Types MUST be displayed using Cranelisp type notation with fully-qualified names:
 
@@ -189,6 +194,7 @@ Types MUST be displayed using Cranelisp type notation with fully-qualified names
 | ADT (with args) | `(user/Option primitives/Int)` | [Tested tests/repl_negative::display_neg_type_always_qualified] |
 | Type variable | lowercase letter: `a`, `b`, `c`, ... | [Tested tests/repl_negative::display_neg_type_always_qualified] |
 | Constrained variable | `:num.num/Num a` | [Tested+Neg tests/repl_introspection::constraint_trait_name_displays_canonical_home_neg_no_bare_trait, tests/repl_introspection::constraint_display_is_identical_across_definition_sig_and_bare_lookup] |
+| Constraint with impl-fixed argument | `:(user/Lookup primitives/Int) a`, or `:(user/Lookup a) b` | [S127] |
 
 Type names MUST always be fully qualified with their module path. Type variables are bare lowercase — they are not module-scoped.
 
@@ -198,6 +204,23 @@ Polymorphic type schemes MUST display quantified variables as consecutive lowerc
 :(Fn [a] a) user/id
 :(Fn [:num.num/Num a :a] a) num.num/+
 ```
+
+**Impl-fixed constraints are pasteable. [S127]** For the trait
+`(deftrait (Lookup [a]) (contains? [:a needle stack] Bool))` and the generic
+functions of [language §7.8](../../spec/07-traits.md#78-constrained-polymorphism-interaction),
+all defined in `user`, the primary lines MUST be:
+
+```clojure
+:(Fn [:(user/Lookup primitives/Int) a] primitives/Bool) user/has-zero?
+:(Fn [a :(user/Lookup a) b] primitives/Bool) user/member?
+:(Fn [a :(user/Lookup a) b] primitives/Bool) user/Lookup.contains?
+```
+
+The displayed `Fn` type MUST be accepted as a type annotation and preserve the
+stored scheme's associated-binding relation. Canonical names and ordinary
+lowercase variables follow the rules above; there is no display-only equation
+notation. Trait declaration introspection MUST preserve the binder distinction
+`(deftrait (Lookup [a]) …)` versus `(deftrait (Functor f) …)`. [S127]
 
 ### 1.5 Value Display
 
@@ -259,7 +282,8 @@ as a field of an outer ADT MUST likewise recurse to its constructor form.
 Value semantics (construct / match / extract) are independent of representation
 [Tested tests/display_exact.rs::r5_value_layout_construct_match_extract_is_sound].
 
-### 1.5.1 Bare Polymorphic Values — Type Display via Introspection [Tested+Neg tests/repl_introspection::prelude_option_none_value_display_neg_definition_metadata] [Tested+Neg tests/repl_introspection::s125_resid_display_unused_user_type_parameter, tests/repl_introspection::s125_resid_display_unused_result_type_parameter, tests/repl_introspection::s125_resid_display_pinned_values_control, tests/repl_introspection::s125_resid_display_ambiguous_field_refused_control — a value whose constructor does not use the unresolved type parameter displays its fields after its polymorphic type, with no internal marker; a field of unresolved type is still refused as ambiguous]
+### 1.5.1 Bare Polymorphic Values — Type Display via Introspection
+<!-- coverage: [Tested+Neg tests/repl_introspection::prelude_option_none_value_display_neg_definition_metadata] [Tested+Neg tests/repl_introspection::s125_resid_display_unused_user_type_parameter, tests/repl_introspection::s125_resid_display_unused_result_type_parameter, tests/repl_introspection::s125_resid_display_pinned_values_control, tests/repl_introspection::s125_resid_display_ambiguous_field_refused_control — a value whose constructor does not use the unresolved type parameter displays its fields after its polymorphic type, with no internal marker; a field of unresolved type is still refused as ambiguous] -->
 
 A **result-only-polymorphic value** is a value whose finalised type is polymorphic with no concrete instantiation forced by the surrounding context — e.g. a bare `None` (type `∀a. (Option a)`) or a bare empty literal `[]` (type `∀a. (Vec a)`) entered alone at the prompt. Such a value has **no concrete runtime representation** to show: under the slot⟺concrete model it is *slot-less* (`UserFnState::Polymorphic`) — it has no GOT slot and is not compiled as a runtime value.
 

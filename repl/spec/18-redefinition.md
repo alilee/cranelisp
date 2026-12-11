@@ -2,7 +2,8 @@
 
 <a id="18-redefinition-semantics--dependent-recompilation-broken-symbols-and-the-frozen-world"></a>
 
-## 18. Redefinition Semantics — Guarded Publication and Stable Identities [S121] [S125 — the language §9.6.1 restriction and the shrinking re-entry refusal: see language §9.6.1's band] [S126 — the refusal of a later `(mod q)` after an import of `q`: see language §8.11.2.1's band]
+## 18. Redefinition Semantics — Guarded Publication and Stable Identities
+<!-- coverage: [S121] [S125 — the language §9.6.1 restriction and the shrinking re-entry refusal: see language §9.6.1's band] [S126 — the refusal of a later `(mod q)` after an import of `q`: see language §8.11.2.1's band] -->
 
 Redefinition is a later compilation cluster proposing a new definition for a
 canonical name that is already committed in the live session. A second form for
@@ -35,7 +36,9 @@ governs redefinition of macro-generated definitions: it refuses replacement
 of a live generated definition by a later form, governs identical-call
 re-entry (including refusal when a redefined macro would drop a previously
 generated name), and accepts reload that drops the call and defines the name
-by hand. The declaration-class permissions below are subject to that rule.
+by hand. For a refused shrinking re-entry, §9.6.1 also governs macros already
+committed through successful [§9.12.1 checkpoints](../../spec/09-macros.md#9121-defmacro-compilation-checkpoints).
+The declaration-class permissions below are subject to that rule.
 Persistence
 replaces the owning authored entry under §15.4 and §15.6: a written form owns
 itself, and a macro call owns all its generated definitions as one unit. A
@@ -64,7 +67,8 @@ deliberately leave already-generated definitions at their materialized bodies
 until an explicit recompilation boundary; those definitions are neither stale
 nor broken.
 
-### 18.1 Callable Redefinition [Uncovered S121]
+### 18.1 Callable Redefinition
+<!-- coverage: [Uncovered S121] -->
 
 Declaration visibility is immutable during live redefinition of an existing
 canonical callable. Changing `defn` to `defn-`, or `defn-` to `defn`, MUST be
@@ -129,7 +133,8 @@ new generic template. No dependent caller is re-typechecked or recompiled. If
 any part of the candidate fails, the complete prior base or family and all its
 prior realizations remain live.
 
-### 18.2 Blocking Dependents and Caller Discovery [Uncovered S121]
+### 18.2 Blocking Dependents and Caller Discovery
+<!-- coverage: [Uncovered S121] -->
 
 A **blocking dependent** is a committed, settled definition whose stored
 `callees` contains the canonical target, whether the target occurs in direct
@@ -166,7 +171,8 @@ Transient top-level expression results are not definitions and do not create a
 stored caller edge. This rule does not introduce runtime reference counting,
 live-value inspection, or another dynamic admission check.
 
-### 18.3 Multi-Signature Callable Redefinition [Uncovered S121]
+### 18.3 Multi-Signature Callable Redefinition
+<!-- coverage: [Uncovered S121] -->
 
 One multi-signature `defn` is one **overload family**. Its language type is the
 complete set of clause signatures:
@@ -190,7 +196,8 @@ as one unit under the turn/publication atomicity defined above. A rejection
 retains the complete prior family; it MUST NOT publish a subset of new clauses,
 remove an old clause, or mix generations.
 
-### 18.4 Macro Redefinition [Uncovered S121]
+### 18.4 Macro Redefinition
+<!-- coverage: [Uncovered S121] -->
 
 Declaration visibility is likewise immutable during live macro redefinition.
 Changing `defmacro` to `defmacro-`, or `defmacro-` to `defmacro`, MUST be
@@ -220,7 +227,8 @@ stored `callees`. They participate in §18.2 when an ordinary callable they use
 is proposed with a new language type. Only the source-level invocation of the
 macro disappears at expansion and creates no durable macro-use edge.
 
-### 18.5 Type Declaration Re-establishment [Uncovered S122 — partial: a live field-count change (tests/repl_persist::persist_live_deftype_adding_product_field_rejected_and_not_written_neg) and a live field-type change with a prior value (tests/repl_persist::persist_live_deftype_changing_field_type_rejected_and_not_written_neg) are rejected, keep the prior type and prior values live and are not written; field order is refused on reload (tests/repl_persist::watch_imported_type_field_reorder_fails_requiring_restart); a docstring update is live (tests/repl_persist::persist_reloaded_docstring_edit_of_repl_entered_type_survives_regeneration); the other facets are unit-evidenced only]
+### 18.5 Type Declaration Re-establishment
+<!-- coverage: [Uncovered S122 — partial: a live field-count change (tests/repl_persist::persist_live_deftype_adding_product_field_rejected_and_not_written_neg) and a live field-type change with a prior value (tests/repl_persist::persist_live_deftype_changing_field_type_rejected_and_not_written_neg) are rejected, keep the prior type and prior values live and are not written; field order is refused on reload (tests/repl_persist::watch_imported_type_field_reorder_fails_requiring_restart); a docstring update is live (tests/repl_persist::persist_reloaded_docstring_edit_of_repl_entered_type_survives_regeneration); the other facets are unit-evidenced only] -->
 
 A committed nominal `deftype` may be re-established under the same canonical
 name only when its runtime and naming structure is identical. Structural
@@ -246,12 +254,15 @@ new name, or a restart that compiles the changed persisted declaration; a
 watcher reload does not establish it (§14.8). The implementation MUST NOT
 reinterpret existing values under an unversioned changed layout.
 
-### 18.6 Trait Declaration Re-establishment [Uncovered S121]
+### 18.6 Trait Declaration Re-establishment
+<!-- coverage: [Uncovered S121 — kept at S127: trait re-declaration has no cell. The impl-fixed binder that S127 adds to the interface comparison has none either, and none is allocated while the implementation of S127-Q2 is carried (S127 evidence delta §13.6)] -->
 
 A committed trait's **interface is immutable**. Re-establishment under the same
-canonical name requires equivalent visibility, conventional-versus-
-higher-kinded head shape, method set, required-versus-default classification,
-method arities, parameter and result types, and constraints. Renaming bound type
+canonical name requires equivalent visibility, declaration-head role
+(bare conventional, conventional with an impl-fixed binder, or higher-kinded),
+method set, required-versus-default classification, method arities, parameter
+and result types, and constraints. The impl-fixed binder and its relationships
+to all method types are part of the interface. [S127] Renaming bound type
 variables is permitted when the complete interface remains alpha-equivalent.
 
 Trait and method docstrings are not part of the interface and update live
@@ -268,9 +279,12 @@ impls and dispatch remain live. A different interface requires a new trait
 name; the implementation MUST NOT reinterpret existing impls or checked trait
 constraints under an unversioned changed interface.
 
-### 18.7 Impl Redefinition — Re-entering an `impl` [S115]
+### 18.7 Impl Redefinition — Re-entering an `impl`
+<!-- coverage: [S127 — partial: annotated per paragraph below; before S127 the heading read S115. The impl-fixed binding is unevidenced (S127 evidence delta §12, condition 55)] -->
 
-A trait implementation is replaced at whole `(trait, target-type)` pair grain.
+A trait implementation is replaced at whole `(trait, target-type)` pair grain,
+subject to the declaring-module and coherence rule in
+[language §7.3](../../spec/07-traits.md#73-trait-implementation).
 A re-`impl` MUST conform completely to the committed trait interface. Once the
 whole candidate succeeds, subsequent dispatch for that pair uses its new
 method bodies. An omitted default method is materialized from the trait's
@@ -279,14 +293,21 @@ current default template. [Tested+Neg
 `tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default`,
 `tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles`]
 
-A conforming re-`impl` preserves every materialized method's language type. A
-candidate that would change one of those types is rejected as non-conforming;
-it does not enter the ordinary-callable no-dependent path.
-[Tested
+A conforming re-`impl` MUST preserve every materialized method's language
+type and the impl-fixed binding for the pair, so already checked callers retain
+their contract. A candidate changing either is rejected as non-conforming; it
+does not enter the ordinary-callable no-dependent path. A changed binding
+requires a new interface/re-establishment under §18.6, not ordinary method-body
+replacement; this does not widen dependent recompilation or watcher reload.
+[S127 — partial: Tested
 `tests/repl_redefinition.rs::s124_d7_impl_moves_on`,
 `tests/repl_redefinition.rs::s124_d7_impl_moves_off`
 — a same-type re-`impl` whose inferred ownership modes change publishes and
-balances]
+balances; the rejection of a candidate that changes a method's type is cited on
+the next paragraph. That a re-`impl` with another impl-fixed binding is rejected
+is unevidenced: `tests/s127_impl_fixed::impl_fixed_reimpl_preserves_binding`
+fails at the trait declaration, before the clause (S127 evidence delta §12,
+condition 55)]
 
 Replacement uses the turn/publication atomicity defined above. The complete
 impl candidate is validated and compiled before publication. If any method
@@ -300,7 +321,8 @@ The ordinary impl confirmation line is unchanged and carries no `redefined`
 marker. `/info`, `/list`, and every other impl enumeration MUST show exactly one
 current impl for the pair, not its replacement history.
 
-### 18.8 Persistence and Reload [Uncovered S121]
+### 18.8 Persistence and Reload
+<!-- coverage: [Uncovered S121] -->
 
 Redefinitions persist as §15.1 and §15.6 specify [Tested tests/repl_persist::persist_function_replacement_persists_through_restart, tests/repl_persist::persist_macro_replacement_persists_through_restart],
 including the rule that a rejected redefinition is never written. [Tested tests/repl_persist::persist_typecheck_rejected_redefinition_not_written_by_later_regeneration, tests/repl_persist::persist_commit_gate_rejected_redefinition_not_written_by_later_regeneration] Reload and restart compile the current authored source; they do not
@@ -308,4 +330,6 @@ replay the interactive edit history and do not restore obsolete callable
 generations, broken-symbol state, cascade reports, or trap stubs.
 
 Persisted macro invocations and impls that omit a default method are
-reconstructed under §15.4's template qualification.
+reconstructed under §15.4's template qualification. Impl coherence on reload
+and restart is governed by
+[language §7.3](../../spec/07-traits.md#73-trait-implementation).

@@ -1,8 +1,10 @@
 > [REPL specification index](index.md)
 
-## 6. Discoverability [Tested]
+## 6. Discoverability
+<!-- coverage: [Tested] -->
 
-### 6.1 First Five Minutes [Tested tests/repl_lifecycle::first_session_journey_launch_to_confidence]
+### 6.1 First Five Minutes
+<!-- coverage: [Tested tests/repl_lifecycle::first_session_journey_launch_to_confidence] -->
 
 A new user opening the REPL with no prior knowledge MUST be able to:
 
@@ -12,7 +14,8 @@ A new user opening the REPL with no prior knowledge MUST be able to:
 4. Find imported operators and functions via `/imports`, and their own definitions via `/list` (§3.3–§3.4)
 5. Get help on any symbol via `/info` or `/sig`
 
-### 6.2 Startup Banner [Tested tests/repl_lifecycle::boot_shows_banner]
+### 6.2 Startup Banner
+<!-- coverage: [Tested tests/repl_lifecycle::boot_shows_banner] -->
 
 The REPL MUST display a startup banner including:
 - The language name and version
@@ -20,7 +23,8 @@ The REPL MUST display a startup banner including:
 
 The banner SHOULD be concise (3 lines or fewer).
 
-### 6.3 First Session Journey [Tested tests/repl_lifecycle::first_session_journey_launch_to_confidence]
+### 6.3 First Session Journey
+<!-- coverage: [Tested tests/repl_lifecycle::first_session_journey_launch_to_confidence] -->
 
 The "first five minutes" (§6.1) lists capabilities. This section scripts the **narrative arc** — the sequence a new user follows from launch to confidence. Each step builds on the previous one; nothing requires prior knowledge. This journey defines the `first-session.demo` showcase script.
 
@@ -58,7 +62,8 @@ The user combines what they've learned: a closure over an ADT, applied via a hig
 
 Later rings extend this journey with modules (`/mod`), traits, macros (`/expand`), and IO, but the core loop — evaluate, inspect, make mistakes, recover — is established by Ring 1.
 
-### 6.4 Tab Completion [R4 S11]
+### 6.4 Tab Completion
+<!-- coverage: [R4 S11] -->
 
 The REPL SHOULD support tab completion for:
 - Symbol names (functions, types, constructors)

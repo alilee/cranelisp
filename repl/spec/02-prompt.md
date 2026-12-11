@@ -1,8 +1,10 @@
 > [REPL specification index](index.md)
 
-## 2. Prompt [Tested]
+## 2. Prompt
+<!-- coverage: [Tested] -->
 
-### 2.1 Primary Prompt [Tested tests/repl_lifecycle::boot_prompt_format_timing_and_module]
+### 2.1 Primary Prompt
+<!-- coverage: [Tested tests/repl_lifecycle::boot_prompt_format_timing_and_module] -->
 
 The primary prompt MUST display:
 
@@ -21,7 +23,8 @@ On startup (before any expression), the timing SHOULD be `0+0ms`.
 **Ring 0**: timing and prompt display.
 **Ring 2**: module name changes when `/mod` switches namespace.
 
-### 2.2 Continuation Prompt [Tested tests/repl_lifecycle::continuation_prompt_for_unclosed_paren]
+### 2.2 Continuation Prompt
+<!-- coverage: [Tested tests/repl_lifecycle::continuation_prompt_for_unclosed_paren] -->
 
 When multi-line input is in progress (unmatched parentheses or brackets), the continuation prompt MUST be:
 
@@ -31,7 +34,8 @@ When multi-line input is in progress (unmatched parentheses or brackets), the co
 
 Where `{spaces}` aligns the `...` with the start of user input on the primary prompt line.
 
-### 2.3 Empty and Comment-Only Input [Tested tests/repl_introspection::empty_input_silent]
+### 2.3 Empty and Comment-Only Input
+<!-- coverage: [Tested tests/repl_introspection::empty_input_silent] -->
 
 Blank lines (empty or whitespace-only) MUST silently re-prompt with no output. The REPL MUST NOT produce an error, evaluation result, or any visible output — it simply presents the next prompt.
 

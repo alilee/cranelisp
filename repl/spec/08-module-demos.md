@@ -1,6 +1,7 @@
 > [REPL specification index](index.md)
 
-## 8. Module Demo Scenarios [R4 S10]
+## 8. Module Demo Scenarios
+<!-- coverage: [R4 S10] -->
 
 These seven REPL scenarios show the module experience. Each scenario has a concrete expected behavior.
 
@@ -31,7 +32,7 @@ After defining `foo` in the `math` module (via `/mod math` + `defn`), importing 
 user> math/foo
 :(Fn [primitives/Int] primitives/Int) math/foo
 ```
-Without importing, any symbol can be accessed via its qualified path.
+Without importing, a symbol accessible under language §8.6.6 and §8.7.3 can be accessed via its qualified path.
 
 **Scenario 5: `/list` shows only definitions**
 ```
@@ -68,7 +69,7 @@ The source module filter groups names by source. Type `foo` for its type signatu
 math> /mod
 user>
 ```
-Bare `/mod` with no argument switches back to the entry module (§0.5). The transcript shows a session started without a target, whose entry module is `user`. The current module is always visible in the prompt, so a "show current" command is redundant. `/mod` is the quickest way home.
+Bare `/mod` attempts to return to the original entry module; an entry retired by a save follows §3.9's unavailable-entry rule. The transcript shows a session started without a target, whose entry module is `user` (§0.5). The current module is always visible in the prompt, so a "show current" command is redundant.
 
 **Scenario 7: Unknown module gives clear error** [Tested+Neg tests/repl_lifecycle::mod_unknown_module_neg_not_created_and_active_module_unchanged — the error names the module; the prompt, the definition's module and `/exports` show nothing was created, and no file is written]
 ```

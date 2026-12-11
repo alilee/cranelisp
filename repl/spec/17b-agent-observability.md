@@ -1,6 +1,7 @@
 > [REPL specification index](index.md)
 
-### 17.20 Silent Agent Activity Log — Pillar 4 [S90]
+### 17.20 Silent Agent Activity Log — Pillar 4
+<!-- coverage: [S90] -->
 
 Pillar 4 is a **two-sink** recording surface: a compact, greppable **index** (this log, §17.20)
 and a full-content **trace** (§17.21), joined by a shared `turn` key (§17.21.3). This section
@@ -15,7 +16,8 @@ ruling makes it a **new feature-gated sibling sink** (`src/agent/log.rs` / the r
 section owns the **`/repl` experience details** of the index — that it is silent, where it goes,
 its format, and the `turn` key it shares with the trace. [S90]
 
-#### 17.20.1 Silent — Nothing Extra in the REPL [S90]
+#### 17.20.1 Silent — Nothing Extra in the REPL
+<!-- coverage: [S90] -->
 
 The log is **SILENT**: writing it produces **nothing extra in the REPL** — no banner, no
 "logging to …" line, no per-event echo, no change to any transcript. The human's session looks
@@ -24,7 +26,8 @@ lines, and its results are exactly as specified in §17.1–§17.19. The log is 
 artifact** (NG4, `repl-embedded-agent.md §1.3`) — it is written **off to the side**, never
 surfaced, and (like the whole agent) never present in a `--link`/`--release` artifact. [S90]
 
-#### 17.20.2 Env-Configurable Location — Sibling to `CRANELISP_AGENT_TRACE` [S90]
+#### 17.20.2 Env-Configurable Location — Sibling to `CRANELISP_AGENT_TRACE`
+<!-- coverage: [S90] -->
 
 The log is **opt-in via an environment variable**, a sibling to the §17.10.2 agent env surface
 and to `CRANELISP_AGENT_TRACE`. The normative `/repl` recommendation:
@@ -52,7 +55,8 @@ Rationale and rules:
   (consistent with §17.20.1) it does **not** spew errors into the REPL. Logging is a side
   channel; its failure never disturbs the session. [S90]
 
-#### 17.20.3 Format — Persistent JSONL, Greppable by Hand [S90]
+#### 17.20.3 Format — Persistent JSONL, Greppable by Hand
+<!-- coverage: [S90] -->
 
 The log is **JSONL** — one JSON object per line, one line per agent event — chosen precisely so
 `grep`/`jq` extract insight **without a query UI** (`SPRINT.md §Pillar 4`). The **`/repl`
@@ -80,7 +84,8 @@ short **structured** value (a tool argument, an error-class enum, a cause enum, 
 an env tag, an integer counter) — the *subject* of an event, never the *content* of the exchange,
 which stays in the trace. [S90]
 
-##### 17.20.3a Explanatory Fields — Each Derived From a Harness-Visible Event, Each Feeding a Named Metric [S109]
+##### 17.20.3a Explanatory Fields — Each Derived From a Harness-Visible Event, Each Feeding a Named Metric
+<!-- coverage: [S109] -->
 
 The §17.20.3 keys record **that** the agent struggled; the six fields below record **why the
 context did or did not serve it**, so the log closes a **tuning loop** rather than only marking
@@ -128,7 +133,8 @@ The efficiency metrics (probes-per-submit, first-submit rate) prove a context ed
 diagnostic fields (`question`, `error_class`, give-up `cause`) say **what to edit**; the stamp
 (F4) and tag (F5) make the before/after **rigorous** rather than eyeballed. [S109]
 
-##### 17.20.3b Probe Tools Carry a `question` Argument; the Scenario Tag Is an Env [S109]
+##### 17.20.3b Probe Tools Carry a `question` Argument; the Scenario Tag Is an Env
+<!-- coverage: [S109] -->
 
 Two harness-surface requirements the F1/F5 fields depend on:
 
@@ -147,7 +153,8 @@ Two harness-surface requirements the F1/F5 fields depend on:
   contract. Unset ⇒ the field is absent (or a neutral default); it never gates logging, only
   slices it. [S109]
 
-##### 17.20.3c The Primer-Gap Loop — `question` Log Is the Per-Sprint Worklist [S109]
+##### 17.20.3c The Primer-Gap Loop — `question` Log Is the Per-Sprint Worklist
+<!-- coverage: [S109] -->
 
 The F1 `question` log is a **standing signal for primer completeness** (thread D of the S109
 agent-context filing, FIXME 0577, closed S113). Recurring questions across scenarios are the primer's **uncovered
@@ -174,7 +181,8 @@ read it back to curate the primer/cheat-sheet — plus the §4.7/U4 push-transpa
 **deferred** (`SPRINT.md §Out of scope`): capture the signal now, extract insight by hand, automate
 once the pattern proves worth it. [S90]
 
-### 17.21 Persistent Full-Content Agent Trace — `CRANELISP_AGENT_TRACE=<path>` — Pillar 4 (companion) [S90]
+### 17.21 Persistent Full-Content Agent Trace — `CRANELISP_AGENT_TRACE=<path>` — Pillar 4 (companion)
+<!-- coverage: [S90] -->
 
 The §17.20 log is metadata-only — too thin, on its own, to extract insight (it names *where* the
 agent struggled, not *what* it said or saw). Its companion is the **trace**: a **persistent,
@@ -189,7 +197,8 @@ one turn live, useless as a durable record. The new normative behaviour: `CRANEL
 a **path**, and the agent appends the **full, untruncated** transcript to that file. **The stderr sink
 is removed** — there is no longer any `eprintln!` trace view; the trace is **path-only**. [S90]
 
-#### 17.21.1 The Contract — Identical to `CRANELISP_AGENT_LOG`, Full-Content Payload [S90]
+#### 17.21.1 The Contract — Identical to `CRANELISP_AGENT_LOG`, Full-Content Payload
+<!-- coverage: [S90] -->
 
 `CRANELISP_AGENT_TRACE` is a **sibling sink** to `CRANELISP_AGENT_LOG` (§17.20.2) with the
 **identical env-path / silent / graceful / feature-gated** contract, differing only in payload (full
@@ -217,7 +226,8 @@ content vs. compact metadata):
   MUST **degrade silently** — never crash the session, never spew errors into the REPL. The trace is a
   side channel; its failure never disturbs the session. [S90]
 
-#### 17.21.2 The Payload — Full, Untruncated Request/Response Transcript [S90]
+#### 17.21.2 The Payload — Full, Untruncated Request/Response Transcript
+<!-- coverage: [S90] -->
 
 Where the log records *that* an exchange happened (§17.20.3), the trace records its **full content**.
 Per exchange it appends, **untruncated** (no ~80-char cap):
@@ -233,7 +243,8 @@ what the provider returns); this section pins the **experience requirement**: wh
 the **full** request/response — enough to re-read *exactly* what the agent was shown and what it
 returned for the turn a §17.20 log line points at — with **nothing truncated**. [S90]
 
-#### 17.21.3 The Shared `turn` Correlation Key — Joining Index to Content [S90]
+#### 17.21.3 The Shared `turn` Correlation Key — Joining Index to Content
+<!-- coverage: [S90] -->
 
 The two sinks are **joined by a shared `turn` key** — a per-turn/exchange index, monotonic within a
 session, stamped identically in both:
@@ -248,7 +259,8 @@ produced it. The `turn` index is the only coupling required between the sinks �
 independently writable (one may be set without the other), but when **both** are set they share the
 index so the index→content join is mechanical. [S90]
 
-### 17.22 Streaming the Agent's Terminal Answer [S107]
+### 17.22 Streaming the Agent's Terminal Answer
+<!-- coverage: [S107] -->
 
 Before S107 the agent produced its whole answer with a single blocking completion, then rendered it
 all at once: the user watched a dead prompt until the complete answer materialised (FIXME 0555).
