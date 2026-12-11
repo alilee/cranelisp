@@ -25,6 +25,19 @@ pub struct SourceContinuation {
     /// whose forms are their own origin (`design/int/io-integration.md` §1,
     /// the definition-origin span).
     authored_origins: std::sync::Arc<[Sexp]>,
+    /// What expanding each of `forms` established, one per form, under the
+    /// same rule as `authored_origins`.
+    expansions: std::sync::Arc<[Option<std::sync::Arc<Expansion>>]>,
+    /// How many leading forms the attempt already expanded: they are built
+    /// as they stand, and the rest are walked
+    /// (`design/int/s127-module-load-drive.md` §2.7).
+    expanded: usize,
+    /// How many emitted calls each form after the expanded ones stands below
+    /// its written form, so the expansion limit holds across a yield.
+    walk_depths: std::sync::Arc<[usize]>,
+    /// The call entry the walk had open when it yielded, with the index among
+    /// `forms` at which its end stands.
+    open_entry: Option<(usize, std::sync::Arc<OpenEntry>)>,
     macro_lookup_dependencies: BTreeSet<ModuleFullPath>,
     provenance: SourceProvenance,
 }
@@ -35,6 +48,53 @@ pub struct SourceContinuation {
 pub(crate) struct OriginatedForm {
     pub(crate) form: Sexp,
     pub(crate) authored: Sexp,
+    /// What expanding `authored` established, once it has expanded; `None`
+    /// for a form not yet expanded.
+    pub(crate) expansion: Option<std::sync::Arc<Expansion>>,
+}
+
+/// What expanding one written form established, carried with each form it
+/// produced, so an attempt that resumes or partitions them never expands
+/// them again and never records a generated definition as written
+/// (`design/int/s127-module-load-drive.md` §2.3, item 2).
+#[derive(Debug, Clone)]
+pub(crate) struct Expansion {
+    /// The call's whole expansion, for its record; `None` for a written form.
+    pub(crate) expanded: Option<Sexp>,
+    pub(crate) origin: crate::session_v4::DefinitionOrigin,
+    /// For a macro call, every key its expansion defines.
+    pub(crate) entry_keys: Vec<crate::session_v4::EntryKey>,
+    /// The form's own module's macros its expansion recognised.
+    pub(crate) macros_used: Vec<cranelisp_types::FQSymbol>,
+    /// The modules of the qualified macro heads its expansion recognised
+    /// (`design/int/int.md` §7.6.2), so a form kept after a later refusal
+    /// publishes with them.
+    pub(crate) macro_heads: BTreeSet<ModuleFullPath>,
+    /// The authored form's entry position, once one was given.
+    pub(crate) position: Option<crate::session_v4::AuthoredPosition>,
+}
+
+/// A macro call's entry that the walk has opened and not yet ended
+/// (`design/int/s127-module-load-drive.md` §2.7): what the walk has
+/// accumulated for it. Its key set is complete only at its end.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenEntry {
+    /// The written call.
+    pub(crate) authored: Sexp,
+    pub(crate) call: crate::session_v4::MacroCall,
+    /// The expansion every emitted form of the entry carries until it ends:
+    /// its origin and position, with no keys yet.
+    pub(crate) expansion: std::sync::Arc<Expansion>,
+    /// The keys the live entry it re-enters owned; empty for a first entry.
+    pub(crate) previous: Vec<crate::session_v4::EntryKey>,
+    /// Whether §9.6.1's guard has run.
+    pub(crate) guarded: bool,
+    /// The keys its forms have defined so far, in source order.
+    pub(crate) keys: Vec<crate::session_v4::EntryKey>,
+    pub(crate) macros_used: Vec<cranelisp_types::FQSymbol>,
+    pub(crate) macro_heads: BTreeSet<ModuleFullPath>,
+    /// The generated `defmacro`s it has checkpointed.
+    pub(crate) published: Vec<cranelisp_types::FQSymbol>,
 }
 
 /// What a continuation's source stands for when its generation publishes
@@ -61,6 +121,10 @@ impl SourceContinuation {
         SourceContinuation {
             forms: forms.into(),
             authored_origins: std::sync::Arc::from(Vec::new()),
+            expansions: std::sync::Arc::from(Vec::new()),
+            expanded: 0,
+            walk_depths: std::sync::Arc::from(Vec::new()),
+            open_entry: None,
             macro_lookup_dependencies: BTreeSet::new(),
             provenance: SourceProvenance::Increment,
         }
@@ -84,22 +148,61 @@ impl SourceContinuation {
     }
 
     /// The remainder of an attempt that expanded part of its source; it keeps
-    /// the attempt's provenance.
+    /// the attempt's provenance. `expanded` are the forms it expanded, built
+    /// as they stand when it resumes; `walk` the forms still to walk, with the
+    /// entry it had open and the index in `walk` at which that entry ends.
+    /// Each form still to walk carries its expansion depth.
     pub(crate) fn resumed(
-        forms: Vec<OriginatedForm>,
+        expanded: Vec<OriginatedForm>,
+        walk: Vec<(OriginatedForm, usize)>,
+        open_entry: Option<(usize, std::sync::Arc<OpenEntry>)>,
         macro_lookup_dependencies: BTreeSet<ModuleFullPath>,
         provenance: SourceProvenance,
     ) -> Self {
-        let (forms, authored_origins): (Vec<Sexp>, Vec<Sexp>) = forms
+        let expanded_count = expanded.len();
+        let total = expanded_count + walk.len();
+        let mut sexps = Vec::with_capacity(total);
+        let mut authored_origins = Vec::with_capacity(total);
+        let mut expansions = Vec::with_capacity(total);
+        let walk_depths: Vec<usize> = walk.iter().map(|(_, depth)| *depth).collect();
+        for originated in expanded
             .into_iter()
-            .map(|originated| (originated.form, originated.authored))
-            .unzip();
+            .chain(walk.into_iter().map(|(form, _)| form))
+        {
+            sexps.push(originated.form);
+            authored_origins.push(originated.authored);
+            expansions.push(originated.expansion);
+        }
         SourceContinuation {
-            forms: forms.into(),
+            forms: sexps.into(),
             authored_origins: authored_origins.into(),
+            expansions: expansions.into(),
+            expanded: expanded_count,
+            walk_depths: walk_depths.into(),
+            open_entry: open_entry.map(|(end, entry)| (expanded_count + end, entry)),
             macro_lookup_dependencies,
             provenance,
         }
+    }
+
+    /// The expansion depth of `forms()[index]`, a form still to walk: how
+    /// many emitted calls it stands below its written form.
+    pub(crate) fn walk_depth(&self, index: usize) -> usize {
+        index
+            .checked_sub(self.expanded)
+            .and_then(|at| self.walk_depths.get(at).copied())
+            .unwrap_or(0)
+    }
+
+    /// How many leading forms are already expanded.
+    pub(crate) fn expanded_count(&self) -> usize {
+        self.expanded
+    }
+
+    /// The entry the walk had open, with the index of the form before which
+    /// it ends (`forms().len()` when it ends after them all).
+    pub(crate) fn open_entry(&self) -> Option<(usize, &std::sync::Arc<OpenEntry>)> {
+        self.open_entry.as_ref().map(|(end, entry)| (*end, entry))
     }
 
     /// The written top-level form `forms()[index]` came from.
@@ -109,11 +212,18 @@ impl SourceContinuation {
             .unwrap_or(&self.forms[index])
     }
 
+    /// What expanding `forms()[index]` established; `None` when it has not
+    /// expanded.
+    pub(crate) fn expansion(&self, index: usize) -> Option<&std::sync::Arc<Expansion>> {
+        self.expansions.get(index).and_then(Option::as_ref)
+    }
+
     /// `forms()[from..]`, each with its written origin.
     pub(crate) fn originated_from(&self, from: usize) -> impl Iterator<Item = OriginatedForm> + '_ {
         (from..self.forms.len()).map(|index| OriginatedForm {
             form: self.forms[index].clone(),
             authored: self.authored_origin(index).clone(),
+            expansion: self.expansion(index).cloned(),
         })
     }
 
@@ -253,6 +363,11 @@ pub struct ModuleState {
     /// The `object_gen` value at the current/most-recent nice-worker claim.
     pub object_claimed_gen: u64,
 
+    /// The newest generation closed: settled, its table and hash published
+    /// (`design/int/int.md` §7.7, step 2). The module is claimable only while
+    /// `object_closed_gen == object_gen`; an open generation is never claimed.
+    object_closed_gen: u64,
+
     /// The unpublished member this module's object pass is held on
     /// (`design/int/int.md` §7.6.4, *The object pass waits*). The pass is
     /// claimable again once the member has published.
@@ -347,10 +462,19 @@ pub struct ModuleState {
     /// yet ended it by publication, a fresh queueing or a failure
     /// (`design/int/int.md` §7.1, *One claim per load*).
     load_claim_open: bool,
+    /// The module's current registration; a pass's report under any other
+    /// is stale and is discarded.
+    registration: Registration,
+    /// A re-registration made while a pass was working, holding its
+    /// continuation: the stale pass's next report dispatches the module
+    /// afresh with it.
+    pending_reregistration: Option<Option<SourceContinuation>>,
 }
 
 impl ModuleState {
     fn new(pool: ModulePool, continuation: Option<SourceContinuation>) -> Self {
+        // A fresh generation starts unclaimed, with no older claim to refuse.
+        let generation = next_object_generation();
         Self {
             pool,
             waiters: HashMap::new(),
@@ -359,8 +483,9 @@ impl ModuleState {
             cached_object_load: CachedObjectLoad::Absent,
             object_working: false,
             object_done: false,
-            object_gen: 0,
-            object_claimed_gen: 0,
+            object_gen: generation,
+            object_claimed_gen: generation,
+            object_closed_gen: generation,
             object_held_on: None,
             error: None,
             static_closure_memo: None,
@@ -374,10 +499,14 @@ impl ModuleState {
             generation_published: false,
             awaited_children: None,
             load_claim_open: false,
+            registration: next_registration(),
+            pending_reregistration: None,
         }
     }
 
     fn new_cached(symbols: HashSet<Symbol>) -> Self {
+        // A fresh generation starts unclaimed, with no older claim to refuse.
+        let generation = next_object_generation();
         // Cache-hit modules enter TypecheckDone with object_done = true
         // and inmem_done = false (code not loaded into memory yet).
         // jit_reserved is unused since there are no active reservations.
@@ -390,8 +519,9 @@ impl ModuleState {
             cached_object_load: CachedObjectLoad::Absent,
             object_working: false,
             object_done: true,
-            object_gen: 0,
-            object_claimed_gen: 0,
+            object_gen: generation,
+            object_claimed_gen: generation,
+            object_closed_gen: generation,
             object_held_on: None,
             error: None,
             static_closure_memo: None,
@@ -405,6 +535,8 @@ impl ModuleState {
             generation_published: false,
             awaited_children: None,
             load_claim_open: false,
+            registration: next_registration(),
+            pending_reregistration: None,
         }
     }
 
@@ -415,6 +547,8 @@ impl ModuleState {
     /// scan never picks it up — there is nothing to mmap or wire (its schemes,
     /// available as mono SOURCES, are already installed into the symbol table).
     fn new_cached_no_object(symbols: HashSet<Symbol>) -> Self {
+        // A fresh generation starts unclaimed, with no older claim to refuse.
+        let generation = next_object_generation();
         let _ = symbols;
         Self {
             pool: ModulePool::TypecheckDone,
@@ -424,8 +558,9 @@ impl ModuleState {
             cached_object_load: CachedObjectLoad::Absent,
             object_working: false,
             object_done: true,
-            object_gen: 0,
-            object_claimed_gen: 0,
+            object_gen: generation,
+            object_claimed_gen: generation,
+            object_closed_gen: generation,
             object_held_on: None,
             error: None,
             static_closure_memo: None,
@@ -439,6 +574,8 @@ impl ModuleState {
             generation_published: false,
             awaited_children: None,
             load_claim_open: false,
+            registration: next_registration(),
+            pending_reregistration: None,
         }
     }
 
@@ -593,6 +730,8 @@ pub enum PriorityWork<'s> {
         module: ModuleFullPath,
         continuation: SourceContinuation,
         generation_started: bool,
+        /// The registration this pass completes, and only that one.
+        registration: Registration,
     },
     /// Load a cache-restored module's object into memory.
     JitCodegen(CachedLoadClaim<'s>),
@@ -921,6 +1060,10 @@ struct SchedulerState {
     /// wait is parked.
     #[cfg(test)]
     execution_waits_parked: usize,
+    /// How many object generations have closed, for module tests that
+    /// require none closed inside a window.
+    #[cfg(test)]
+    closes: HashMap<ModuleFullPath, usize>,
 
     shutdown: bool,
 }
@@ -940,6 +1083,8 @@ impl SchedulerState {
             claim_waits_parked: 0,
             #[cfg(test)]
             execution_waits_parked: 0,
+            #[cfg(test)]
+            closes: HashMap::new(),
             shutdown: false,
         }
     }
@@ -957,6 +1102,99 @@ pub(crate) enum ObjectHold {
     Held,
     /// Objects are awaited, so the pass stops; its claim stands.
     Stop,
+}
+
+/// The one source of registrations (`design/int/int.md` §7.1, *A pass
+/// completes only its own registration*).
+static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One registration of a module: drawn at every registration and
+/// re-registration, carried by the typecheck pass it dispatches and by every
+/// report that pass makes. A report counts only for the current registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Registration(u64);
+
+fn next_registration() -> Registration {
+    Registration(REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+}
+
+/// The one source of object generations (`design/int/int.md` §7.7, the
+/// object-pass generation rule). Every bump draws from it, so a module
+/// unloaded and registered again never reuses a generation a claim has seen.
+static OBJECT_GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn next_object_generation() -> u64 {
+    OBJECT_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// An object pass's own claim: the module and the generation it was claimed
+/// at. Every artifact the pass writes comes from this generation, or it
+/// writes nothing (`design/int/int.md` §7.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectClaim {
+    pub(crate) module: ModuleFullPath,
+    pub(crate) generation: u64,
+}
+
+/// What became of a pass's report ([`CompileScheduler::admit_report_locked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportAdmission {
+    Current,
+    Stale,
+    /// Stale, and the pending re-registration was dispatched.
+    StaleDispatched,
+}
+
+/// Proof that a module's object generation was opened
+/// ([`CompileScheduler::open_object_generation`]), required by every
+/// mutation of its table or recorded source hash, which reads the module
+/// from it (`design/int/int.md` §7.7, step 2). Only the opener mints one.
+/// Where the close falls in the opening function, [`Self::close`] consumes
+/// it; elsewhere it is dropped after its mutation, and the generation's
+/// settle closes it.
+#[must_use = "an opened generation is proof for a mutation of its module"]
+#[derive(Debug)]
+pub(crate) struct OpenGeneration {
+    module: ModuleFullPath,
+    /// `None`: the module was unregistered, so nothing was opened.
+    generation: Option<u64>,
+    was_closed: bool,
+}
+
+impl OpenGeneration {
+    /// The module this generation was opened for.
+    pub(crate) fn module(&self) -> &ModuleFullPath {
+        &self.module
+    }
+
+    /// Close the generation: the mutation is settled, and the module may be
+    /// claimed again. The close compares and sets (`design/int/int.md` §7.7,
+    /// *A close settles only its own generation*): if a later open has
+    /// superseded this one, it does nothing, and that open's own close
+    /// settles the module.
+    pub(crate) fn close(self, scheduler: &CompileScheduler) {
+        if let Some(generation) = self.generation {
+            scheduler.close_object_generation(&self.module, generation);
+        }
+    }
+
+    /// End the generation with nothing mutated: close it if it was closed
+    /// before the open, and otherwise leave it as open as it was.
+    pub(crate) fn restore(self, scheduler: &CompileScheduler) {
+        if self.was_closed {
+            self.close(scheduler);
+        }
+    }
+
+    /// A token for a test's direct call to a mutation, opening nothing.
+    #[cfg(test)]
+    pub(crate) fn detached(module: &ModuleFullPath) -> Self {
+        OpenGeneration {
+            module: module.clone(),
+            generation: None,
+            was_closed: false,
+        }
+    }
 }
 
 /// An object pass held on a member that had not published when objects came
@@ -1143,6 +1381,16 @@ impl CompileScheduler {
             .modules
             .get_mut(module)
             .filter(|ms| ms.load_claim_open)?;
+        // A re-registration made while the restore was claimed gets its own
+        // pass, and its source wins over the restored contents
+        // (`design/int/int.md` §7.1, rule 3).
+        if let Some(continuation) = claimed.pending_reregistration.take() {
+            let registration = claimed.registration;
+            Self::start_registration_locked(&mut state, module, continuation, registration);
+            drop(state);
+            self.notify_settled();
+            return None;
+        }
         let has_object = claimed.cached_object_load == CachedObjectLoad::Held;
         let waiters = std::mem::take(&mut claimed.waiters);
         let mut ms = if has_object {
@@ -1200,7 +1448,10 @@ impl CompileScheduler {
         };
         ms.load_claim_open = false;
         ms.cached_object_load = CachedObjectLoad::Absent;
-        ms.continuation = Some(continuation);
+        // A re-registration made while the load was claimed supersedes the
+        // claim's source (`design/int/int.md` §7.1, rule 3).
+        let pending = ms.pending_reregistration.take().flatten();
+        ms.continuation = Some(pending.unwrap_or(continuation));
         let pool = if delays_other {
             ModulePool::TypecheckFirst
         } else {
@@ -1227,6 +1478,18 @@ impl CompileScheduler {
             .get(module)
             .is_some_and(|ms| ms.load_claim_open)
         {
+            return;
+        }
+        // A re-registration made while the load was claimed gets its own
+        // pass rather than the claim's failure (`design/int/int.md` §7.1,
+        // rule 3).
+        if let Some(ms) = state.modules.get_mut(module)
+            && let Some(continuation) = ms.pending_reregistration.take()
+        {
+            let registration = ms.registration;
+            Self::start_registration_locked(&mut state, module, continuation, registration);
+            drop(state);
+            self.priority_work_available.notify_all();
             return;
         }
         Self::notify_module_failed_locked(&mut state, module, error);
@@ -1466,6 +1729,38 @@ impl CompileScheduler {
         }
     }
 
+    /// Wait until no load is outstanding and no module is in flight: the
+    /// settle's wait (`design/int/s127-module-load-drive.md` §2.3). Unlike
+    /// [`Self::wait_execution_ready`] it refuses nothing; the caller reads the
+    /// settled pools. Returns at once at shutdown. The termination argument is
+    /// `wait_execution_ready`'s, and so is the caller's obligation to hold no
+    /// symbol-table guard.
+    pub(crate) fn wait_no_load_in_flight(&self) {
+        let mut state = self.lock();
+        while !state.shutdown
+            && state
+                .modules
+                .values()
+                .any(|ms| ms.cached_load_state().is_outstanding() || ms.pool.is_in_flight())
+        {
+            state = self
+                .completion
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Remove `module` from the scheduler in whatever pool it stands: the
+    /// unload operation's scheduler step (`design/int/s127-module-load-drive.md`
+    /// §2.6). The caller has settled the module, so nothing is in flight.
+    pub(crate) fn forget_module(&self, module: &ModuleFullPath) {
+        let mut state = self.lock();
+        state.modules.remove(module);
+        state.typecheck_first.retain(|m| m != module);
+        state.typecheck_next.retain(|m| m != module);
+        state.typecheck_done.retain(|m| m != module);
+    }
+
     /// How many calls to [`Self::wait_execution_ready`] have parked so far.
     #[cfg(test)]
     pub(crate) fn execution_waits_parked(&self) -> usize {
@@ -1684,15 +1979,24 @@ impl CompileScheduler {
     ) -> bool {
         observability::record_module_event(SchedulerTraceTag::ReRegisterModule, module.as_ref());
         let mut state = self.lock();
-        let ms = match state.modules.get(module) {
-            Some(ms) => ms,
-            None => return false, // Unknown module.
+        let Some(ms) = state.modules.get_mut(module) else {
+            return false; // Unknown module.
         };
 
+        // A re-registration never skips (`design/int/int.md` §7.1, *A pass
+        // completes only its own registration*). It draws a new registration
+        // at once, so every report the running pass makes is stale.
+        let registration = next_registration();
+        ms.registration = registration;
         match ms.pool {
-            ModulePool::TypecheckWorking | ModulePool::TypecheckBlocked => {
-                // Worker is mid-typecheck — skip. Next poll will catch it.
-                return false;
+            ModulePool::TypecheckWorking => {
+                // A worker holds the module: the new continuation waits for
+                // the stale pass's next report, which dispatches it afresh.
+                ms.pending_reregistration = Some(continuation);
+                return true;
+            }
+            ModulePool::TypecheckBlocked => {
+                // The worker freed the module: requeue it as a queued one.
             }
             ModulePool::TypecheckFirst | ModulePool::TypecheckNext => {
                 // Not yet claimed — remove from its queue and re-insert.
@@ -1704,24 +2008,43 @@ impl CompileScheduler {
                 state.typecheck_done.retain(|m| m != module);
             }
         }
+        Self::start_registration_locked(&mut state, module, continuation, registration);
 
+        // Wake priority workers.
+        drop(state);
+        self.priority_work_available.notify_all();
+        true
+    }
+
+    /// Reset `module` for a fresh pass under `registration` and queue it at
+    /// `TypecheckFirst`.
+    ///
+    /// Waiters are kept: other modules may still be waiting on this module's
+    /// symbols. The watcher reload is **pool-driven but eval-synchronous**
+    /// (S93, Invariant SW): a POOL worker re-typechecks the module with the
+    /// uniform block/requeue discipline while the eval thread waits on
+    /// `wait_inmem_complete_blocking`, so the eval thread holds no concurrent
+    /// claim while the pool drives the reload.
+    fn start_registration_locked(
+        state: &mut SchedulerState,
+        module: &ModuleFullPath,
+        continuation: Option<SourceContinuation>,
+        registration: Registration,
+    ) {
+        Self::reset_registration_locked(state, module, continuation, registration);
+        state.typecheck_first.push_back(module.clone());
+    }
+
+    /// Reset `module` for a fresh pass under `registration`, unqueued.
+    fn reset_registration_locked(
+        state: &mut SchedulerState,
+        module: &ModuleFullPath,
+        continuation: Option<SourceContinuation>,
+        registration: Registration,
+    ) {
         // Clear cached-module flag so the module gets fresh JIT
         // compilation instead of stale `.o` loading (I-1).
         state.cached_modules.remove(module);
-
-        // Reset ModuleState for re-processing. Keep waiters — other
-        // modules may still be waiting on this module's symbols. The watcher
-        // reload is **pool-driven but eval-synchronous** (S93, Invariant SW):
-        // this DOES reset the pool to TypecheckFirst + restores `sexps` + pushes
-        // the module onto `typecheck_first`, so a POOL worker re-typechecks it
-        // on this reload pass with the uniform block/requeue discipline — that
-        // is SAFE because the watcher reload runs synchronously on the eval
-        // thread (`poll_and_reload` / `reload_module`, which blocks on
-        // `wait_inmem_complete_blocking`), so the eval thread holds NO
-        // concurrent claim while the pool drives the reload. No `eval_owned`
-        // role-flag is preserved or needed: the entry funnels through the same
-        // exclusive claim as any other pool-driven module (B1 stays closed by
-        // construction, not by a per-role early-return).
         if let Some(ms) = state.modules.get_mut(module) {
             let waiters = std::mem::take(&mut ms.waiters);
             *ms = ModuleState {
@@ -1732,11 +2055,13 @@ impl CompileScheduler {
                 cached_object_load: CachedObjectLoad::Absent,
                 object_working: false,
                 object_done: false,
-                // S101 R18: bump the staleness generation so an in-flight
-                // nice-worker write (claimed pre-reload) cannot mark the
-                // reloaded module object-done with a pre-reload table.
-                object_gen: ms.object_gen + 1,
+                // S101 R18: a new generation, so an in-flight nice-worker
+                // write (claimed pre-reload) cannot mark the reloaded module
+                // object-done with a pre-reload table.
+                object_gen: next_object_generation(),
                 object_claimed_gen: ms.object_claimed_gen,
+                // Re-registration opens: the rebuild's publication closes.
+                object_closed_gen: ms.object_closed_gen,
                 object_held_on: None,
                 error: None,
                 // Source changed — the static closure must be re-walked.
@@ -1751,16 +2076,170 @@ impl CompileScheduler {
                 generation_published: false,
                 awaited_children: None,
                 load_claim_open: false,
+                registration,
+                pending_reregistration: None,
             };
         }
+    }
 
-        // Push to typecheck_first for immediate processing.
+    /// Whether a report of `module` under `registration` counts. A stale
+    /// report counts for nothing; if a re-registration is pending, it
+    /// dispatches the module afresh. Answers whether the caller must wake
+    /// the priority workers.
+    fn admit_report_locked(
+        state: &mut SchedulerState,
+        module: &ModuleFullPath,
+        registration: Registration,
+    ) -> ReportAdmission {
+        let Some(ms) = state.modules.get_mut(module) else {
+            return ReportAdmission::Current;
+        };
+        if ms.registration == registration {
+            return ReportAdmission::Current;
+        }
+        observability::record_module_event(SchedulerTraceTag::ReRegisterModule, module.as_ref());
+        match ms.pending_reregistration.take() {
+            Some(continuation) => {
+                let registration = ms.registration;
+                Self::start_registration_locked(state, module, continuation, registration);
+                ReportAdmission::StaleDispatched
+            }
+            None => ReportAdmission::Stale,
+        }
+    }
+
+    /// The admission of a stale report of `module` under `registration`, or
+    /// `None` when the report counts: it is current, or carries no
+    /// registration because no pool pass made it.
+    fn stale_report_locked(
+        state: &mut SchedulerState,
+        module: &ModuleFullPath,
+        registration: Option<Registration>,
+    ) -> Option<ReportAdmission> {
+        match Self::admit_report_locked(state, module, registration?) {
+            ReportAdmission::Current => None,
+            admission => Some(admission),
+        }
+    }
+
+    /// Wake the priority workers when a stale report dispatched a pending
+    /// re-registration.
+    fn after_stale_report(&self, admission: ReportAdmission) {
+        if admission == ReportAdmission::StaleDispatched {
+            self.priority_work_available.notify_all();
+        }
+    }
+
+    /// Take `module`'s registration for a rebuild (`design/int/int.md`
+    /// §7.1, rule 5): draw a new registration and hold the module under it
+    /// with no continuation, so no pass is dispatched for it and a drive
+    /// that meets it finds it registered. Every pass already running is
+    /// stale from here. [`Self::release_rebuild`] installs the source.
+    pub(crate) fn hold_for_rebuild(&self, module: &ModuleFullPath) -> Registration {
+        observability::record_module_event(SchedulerTraceTag::ReRegisterModule, module.as_ref());
+        let mut state = self.lock();
+        let registration = next_registration();
+        if !state.modules.contains_key(module) {
+            let mut ms = ModuleState::new(ModulePool::TypecheckFirst, None);
+            ms.registration = registration;
+            state.modules.insert(module.clone(), ms);
+            return registration;
+        }
+        state.typecheck_first.retain(|m| m != module);
+        state.typecheck_next.retain(|m| m != module);
+        state.typecheck_done.retain(|m| m != module);
+        Self::reset_registration_locked(&mut state, module, None, registration);
+        registration
+    }
+
+    /// Release a rebuild's hold: queue `module` with `continuation` under
+    /// `registration`, if that is still current. Answers whether it was.
+    pub(crate) fn release_rebuild(
+        &self,
+        module: &ModuleFullPath,
+        registration: Registration,
+        continuation: SourceContinuation,
+    ) -> bool {
+        let mut state = self.lock();
+        if !Self::is_current_locked(&state, module, registration) {
+            return false;
+        }
+        if let Some(ms) = state.modules.get_mut(module) {
+            ms.continuation = Some(continuation);
+        }
         state.typecheck_first.push_back(module.clone());
-
-        // Wake priority workers.
         drop(state);
         self.priority_work_available.notify_all();
         true
+    }
+
+    /// Fail a rebuild's held registration with `error`, if still current.
+    pub(crate) fn fail_rebuild(
+        &self,
+        module: &ModuleFullPath,
+        registration: Registration,
+        error: CranelispError,
+    ) {
+        if self.is_current_registration(module, registration) {
+            self.fail_generation(module, error);
+        }
+    }
+
+    /// End a rebuild's held registration with nothing registered, as a
+    /// refused rebuild leaves its module, if still current. A module waiting
+    /// on the held one is released to drive it afresh.
+    pub(crate) fn forget_rebuild(&self, module: &ModuleFullPath, registration: Registration) {
+        let mut state = self.lock();
+        if !Self::is_current_locked(&state, module, registration) {
+            return;
+        }
+        Self::release_declaration_waiters_locked(&mut state, module);
+        state.modules.remove(module);
+        drop(state);
+        self.priority_work_available.notify_all();
+    }
+
+    fn is_current_locked(
+        state: &SchedulerState,
+        module: &ModuleFullPath,
+        registration: Registration,
+    ) -> bool {
+        state
+            .modules
+            .get(module)
+            .is_some_and(|ms| ms.registration == registration)
+    }
+
+    /// How many times `module`'s object generation has closed so far.
+    #[cfg(test)]
+    pub(crate) fn object_closes(&self, module: &ModuleFullPath) -> usize {
+        self.lock().closes.get(module).copied().unwrap_or(0)
+    }
+
+    /// Whether `module` is queued for a typecheck pass.
+    #[cfg(test)]
+    pub(crate) fn is_queued(&self, module: &ModuleFullPath) -> bool {
+        let state = self.lock();
+        state.typecheck_first.contains(module) || state.typecheck_next.contains(module)
+    }
+
+    /// `module`'s current registration.
+    #[cfg(test)]
+    pub(crate) fn registration_of(&self, module: &ModuleFullPath) -> Option<Registration> {
+        self.lock().modules.get(module).map(|ms| ms.registration)
+    }
+
+    /// Whether `registration` is still `module`'s current one. An
+    /// unregistered module has none to be stale against.
+    pub(crate) fn is_current_registration(
+        &self,
+        module: &ModuleFullPath,
+        registration: Registration,
+    ) -> bool {
+        self.lock()
+            .modules
+            .get(module)
+            .is_none_or(|ms| ms.registration == registration)
     }
 
     // -----------------------------------------------------------------------
@@ -1846,10 +2325,15 @@ impl CompileScheduler {
             .modules
             .get(&module)
             .is_some_and(|ms| ms.generation_started);
+        let registration = state
+            .modules
+            .get(&module)
+            .map_or(Registration(0), |ms| ms.registration);
         PriorityWork::Typecheck {
             module,
             continuation,
             generation_started,
+            registration,
         }
     }
 
@@ -1861,7 +2345,24 @@ impl CompileScheduler {
         continuation: SourceContinuation,
         generation_started: bool,
     ) {
+        self.set_source_continuation_as(None, module, continuation, generation_started);
+    }
+
+    /// [`Self::set_source_continuation`], reported by the pass of
+    /// `registration`: a stale pass's continuation is discarded.
+    pub(crate) fn set_source_continuation_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        continuation: SourceContinuation,
+        generation_started: bool,
+    ) {
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return;
+        }
         if let Some(module_state) = state.modules.get_mut(module) {
             module_state.continuation = Some(continuation);
             module_state.generation_started = generation_started;
@@ -1933,7 +2434,22 @@ impl CompileScheduler {
     /// the same `try_unblock` sweep `notify_typecheck_done` performs, clearing
     /// the `blocked_on` edge and re-queuing the waiter.
     pub fn unblock_module(&self, module: &ModuleFullPath) {
+        self.unblock_module_as(None, module);
+    }
+
+    /// [`Self::unblock_module`], reported by the pass of `registration`: a
+    /// stale pass unblocks nothing.
+    pub(crate) fn unblock_module_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+    ) {
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return;
+        }
         if let Some(ms) = state.modules.get_mut(module) {
             ms.blocked_on = None;
         }
@@ -1951,7 +2467,28 @@ impl CompileScheduler {
         dependency: &ModuleFullPath,
         ref_span: Span,
     ) -> Result<(), CranelispError> {
-        Self::refuse_failed_dependency_locked(&mut self.lock(), module, dependency, ref_span)
+        self.refuse_failed_dependency_as(None, module, dependency, ref_span)
+    }
+
+    /// [`Self::refuse_failed_dependency`], made by the pass of
+    /// `registration`. A stale pass is still refused, so it stops, but
+    /// records nothing on the registration that superseded it
+    /// (`design/int/int.md` §7.1, rule 2).
+    pub(crate) fn refuse_failed_dependency_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        dependency: &ModuleFullPath,
+        ref_span: Span,
+    ) -> Result<(), CranelispError> {
+        let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            let refusal = Self::failed_dependency_error_locked(&state, dependency, ref_span);
+            drop(state);
+            self.after_stale_report(admission);
+            return refusal.map_or(Ok(()), Err);
+        }
+        Self::refuse_failed_dependency_locked(&mut state, module, dependency, ref_span)
     }
 
     fn refuse_failed_dependency_locked(
@@ -1960,27 +2497,35 @@ impl CompileScheduler {
         dependency: &ModuleFullPath,
         ref_span: Span,
     ) -> Result<(), CranelispError> {
-        let Some(ms) = state
-            .modules
-            .get(dependency)
-            .filter(|ms| ms.pool == ModulePool::Failed)
-        else {
+        let Some(error) = Self::failed_dependency_error_locked(state, dependency, ref_span) else {
             return Ok(());
         };
+        Self::record_refusal_locked(state, module, dependency);
+        Err(error)
+    }
+
+    /// The refusal `dependency` gives `module` if it stands `Failed`.
+    fn failed_dependency_error_locked(
+        state: &SchedulerState,
+        dependency: &ModuleFullPath,
+        ref_span: Span,
+    ) -> Option<CranelispError> {
+        let ms = state
+            .modules
+            .get(dependency)
+            .filter(|ms| ms.pool == ModulePool::Failed)?;
         // `CranelispError` is not `Clone`; rebuild it as the failed-module
         // report every wait gives, located at the dependency's own fault, its
         // file included (`design/int/int.md` §6.11, Diagnostic). `ref_span`
         // locates it only when the dependency recorded no error.
-        let error = if ms.error.is_some() {
+        Some(if ms.error.is_some() {
             CranelispError::from(module_failed_error(dependency, ms))
         } else {
             CranelispError::ModuleError {
                 message: format!("module '{dependency}' failed to load"),
                 location: ErrorLocation::from_span_file(ref_span, None),
             }
-        };
-        Self::record_refusal_locked(state, module, dependency);
-        Err(error)
+        })
     }
 
     pub fn block_for_typecheck(
@@ -1990,8 +2535,26 @@ impl CompileScheduler {
         needed_symbol: &Symbol,
         ref_span: Span,
     ) -> Result<(), CranelispError> {
+        self.block_for_typecheck_as(None, module, needed_module, needed_symbol, ref_span)
+    }
+
+    /// [`Self::block_for_typecheck`], reported by the pass of `registration`:
+    /// a stale pass's block counts for nothing (`design/int/int.md` §7.1).
+    pub(crate) fn block_for_typecheck_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        needed_module: &ModuleFullPath,
+        needed_symbol: &Symbol,
+        ref_span: Span,
+    ) -> Result<(), CranelispError> {
         observability::record_module_event(SchedulerTraceTag::ModuleStateBlocked, module.as_ref());
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return Ok(());
+        }
 
         // I3 fail-fast (0571.2): a `Failed` module never reaches a terminal
         // typecheck pool, so no future `notify_typecheck_done` sweep would wake
@@ -2102,11 +2665,27 @@ impl CompileScheduler {
     /// `TypecheckDone`. In-memory completion therefore implies a terminal
     /// pool.
     pub fn notify_source_pass_ready(&self, module: &ModuleFullPath, names: &[Symbol]) {
+        self.notify_source_pass_ready_as(None, module, names);
+    }
+
+    /// [`Self::notify_source_pass_ready`], reported by the pass of
+    /// `registration`: a stale pass completes nothing.
+    pub(crate) fn notify_source_pass_ready_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        names: &[Symbol],
+    ) {
         observability::record_module_event(
             SchedulerTraceTag::ModuleStateTypechecked,
             module.as_ref(),
         );
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return;
+        }
         let Some(ms) = state.modules.get_mut(module) else {
             return;
         };
@@ -2129,6 +2708,13 @@ impl CompileScheduler {
             return;
         }
         Self::set_pool_locked(state, module, ModulePool::TypecheckDone);
+        // The generation's typecheck has settled and everything it publishes
+        // is published, so it closes (`design/int/int.md` §7.7, step 2). A
+        // generation with no live publication, such as a module whose forms
+        // compile nothing, is closed here or never.
+        if let Some(ms) = state.modules.get_mut(module) {
+            ms.object_closed_gen = ms.object_gen;
+        }
         // Phase-A barrier (S93): the terminal pool transition IS the signature
         // publication edge. It runs post-`finalize_cluster` (the cluster's Defs
         // are already installed in `symbol_tables[module]`), so
@@ -2220,7 +2806,23 @@ impl CompileScheduler {
     /// Moves module to Failed. Stores the error. Cascades failure
     /// to any modules in TypecheckBlocked waiting on this module's symbols.
     pub fn notify_module_failed(&self, module: &ModuleFullPath, error: CranelispError) {
+        self.notify_module_failed_as(None, module, error);
+    }
+
+    /// [`Self::notify_module_failed`], reported by the pass of
+    /// `registration`: a stale pass's failure fails nothing.
+    pub(crate) fn notify_module_failed_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        error: CranelispError,
+    ) {
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return;
+        }
         Self::notify_module_failed_locked(&mut state, module, error);
 
         // Wake condvars — failed modules affect completion checks, and an
@@ -2318,11 +2920,62 @@ impl CompileScheduler {
     /// when no object work is pending (object codegen first, index in the slack
     /// — `design/int/agent.md §25.5` / R17). Returns `None` on shutdown.
     pub fn try_take_object_codegen(&self) -> Option<ModuleFullPath> {
+        self.try_claim_object_pass().map(|claim| claim.module)
+    }
+
+    /// Non-blocking object-pass claim, carrying the generation it was
+    /// claimed at (`design/int/int.md` §7.7). `None` on shutdown or when
+    /// nothing is claimable.
+    pub(crate) fn try_claim_object_pass(&self) -> Option<ObjectClaim> {
         let mut state = self.lock();
         if state.shutdown {
             return None;
         }
-        Self::claim_object_work_locked(&mut state)
+        let module = Self::claim_object_work_locked(&mut state)?;
+        let generation = state.modules.get(&module)?.object_gen;
+        Some(ObjectClaim { module, generation })
+    }
+
+    /// The module's current object generation, if it is registered.
+    pub(crate) fn object_generation(&self, module: &ModuleFullPath) -> Option<u64> {
+        self.lock().modules.get(module).map(|ms| ms.object_gen)
+    }
+
+    /// Open a new object generation for `module` before its table or source
+    /// hash changes (`design/int/int.md` §7.7, step 2): a pass claimed
+    /// earlier sees its snapshot superseded, and no claim is granted until
+    /// the generation closes. The token is the proof every mutation of the
+    /// table or hash requires, so a mutation cannot be written before its
+    /// open. An unregistered module has no generation to open; its token
+    /// opens nothing, and nothing can be claimed for it.
+    pub(crate) fn open_object_generation(&self, module: &ModuleFullPath) -> OpenGeneration {
+        let mut state = self.lock();
+        let Some(ms) = state.modules.get_mut(module) else {
+            return OpenGeneration {
+                module: module.clone(),
+                generation: None,
+                was_closed: false,
+            };
+        };
+        let was_closed = ms.object_closed_gen == ms.object_gen;
+        ms.object_gen = next_object_generation();
+        OpenGeneration {
+            module: module.clone(),
+            generation: Some(ms.object_gen),
+            was_closed,
+        }
+    }
+
+    /// Whether the generation of the module `open` names is open: the state
+    /// a mutation under it requires (`design/int/int.md` §7.7, *One writer
+    /// per module*). A later open that changed nothing may have superseded
+    /// the token itself, which is safe while the generation stays open. An
+    /// unregistered module has no generation to close.
+    pub(crate) fn holds(&self, open: &OpenGeneration) -> bool {
+        self.lock()
+            .modules
+            .get(&open.module)
+            .is_none_or(|ms| ms.object_closed_gen != ms.object_gen)
     }
 
     /// Park a nice worker until object-codegen work, index work, or shutdown may
@@ -2381,6 +3034,7 @@ impl CompileScheduler {
                 state.modules.get(*module).is_some_and(|ms| {
                     !ms.object_done
                         && !ms.object_working
+                        && ms.object_closed_gen == ms.object_gen
                         && ms
                             .object_held_on
                             .as_ref()
@@ -2416,20 +3070,54 @@ impl CompileScheduler {
     /// redefinition; formerly the rewrite depended on an incidental
     /// watcher-reload race and was abandoned at shutdown).
     ///
-    /// No-op for modules the scheduler doesn't know or whose typecheck has
-    /// not reached a terminal pool (nothing coherent to persist yet). A
-    /// module already claimed by a nice worker (`object_working`) is simply
-    /// marked not-done: when the in-flight write completes it becomes
-    /// claimable again and is rewritten with the newer table.
+    /// This is the close of `design/int/int.md` §7.7, step 2: the module's
+    /// current generation is settled and may be claimed. Every change to the
+    /// table or hash opened a newer generation first
+    /// ([`Self::open_object_generation`]), so a pass claimed before the
+    /// change is superseded and leaves the module not done.
+    ///
+    /// No-op for modules the scheduler doesn't know. A module whose typecheck
+    /// has not reached a terminal pool is closed but not queued: nothing
+    /// coherent to persist yet, and its typecheck's completion queues it.
     pub fn mark_object_stale(&self, module: &ModuleFullPath) {
+        let generation = self.lock().modules.get(module).map(|ms| ms.object_gen);
+        if let Some(generation) = generation {
+            self.close_object_generation(module, generation);
+        }
+    }
+
+    /// Whether `module`'s current object generation is closed.
+    #[cfg(test)]
+    pub(crate) fn is_object_generation_closed(&self, module: &ModuleFullPath) -> bool {
+        self.lock()
+            .modules
+            .get(module)
+            .is_some_and(|ms| ms.object_closed_gen == ms.object_gen)
+    }
+
+    /// Close `module`'s object generation if `generation` is still its
+    /// current one; otherwise do nothing (`design/int/int.md` §7.7, *A close
+    /// settles only its own generation*).
+    fn close_object_generation(&self, module: &ModuleFullPath, generation: u64) {
         let mut state = self.lock();
+        let Some(ms) = state
+            .modules
+            .get_mut(module)
+            .filter(|ms| ms.object_gen == generation)
+        else {
+            return;
+        };
+        ms.object_closed_gen = generation;
+        #[cfg(test)]
+        {
+            *state.closes.entry(module.clone()).or_default() += 1;
+        }
         let Some(ms) = state.modules.get_mut(module) else {
             return;
         };
         if !ms.pool.is_terminal_typecheck() {
             return;
         }
-        ms.object_gen += 1;
         ms.object_done = false;
         // A completed module left the object-claim scan's view; restore it.
         if ms.pool == ModulePool::Complete {
@@ -2560,16 +3248,37 @@ impl CompileScheduler {
     /// Clears `object_working`, sets `object_done`. If completion
     /// condition is met, moves to Complete.
     pub fn notify_object_codegen_complete(&self, module: &ModuleFullPath) {
+        let generation = self
+            .lock()
+            .modules
+            .get(module)
+            .map_or(0, |ms| ms.object_claimed_gen);
+        self.complete_object_claim(&ObjectClaim {
+            module: module.clone(),
+            generation,
+        });
+    }
+
+    /// An object pass ended. Its claim is the authority: the module is
+    /// object-done only if the claim's generation is still current, and the
+    /// claim releases the working flag only if it is still the module's
+    /// working claim, so an old pass can neither vouch for nor release a
+    /// newer one (`design/int/int.md` §7.7, step 1).
+    pub(crate) fn complete_object_claim(&self, claim: &ObjectClaim) {
+        let module = &claim.module;
         let mut state = self.lock();
         let mut still_stale = false;
         if let Some(ms) = state.modules.get_mut(module) {
+            if ms.object_claimed_gen != claim.generation {
+                return;
+            }
             ms.object_working = false;
             // S101 R18 lost-update fix: a `mark_object_stale` that landed
             // WHILE this write was in flight bumped `object_gen` past the
             // claim snapshot — the completed write observed an older table,
             // so the module must stay not-done (re-claimable) rather than
             // have the pending rewrite silently clobbered.
-            ms.object_done = ms.object_claimed_gen == ms.object_gen;
+            ms.object_done = claim.generation == ms.object_gen;
             still_stale = !ms.object_done;
         }
         Self::try_complete_locked(&mut state, module);
@@ -2766,6 +3475,7 @@ impl CompileScheduler {
     /// Record that `module`'s current generation failed with each of
     /// `dependencies` (`design/int/repl-lifecycle.md` §1.2.1). No-op for an
     /// unregistered module.
+    #[cfg(test)]
     pub(crate) fn record_failure_dependencies(
         &self,
         module: &ModuleFullPath,
@@ -2862,6 +3572,33 @@ impl CompileScheduler {
     }
 
     /// Record that `module`'s current generation failed on a module cycle.
+    /// Record the failure of `module`'s attempt by the pass of
+    /// `registration`: the modules it depended on and, if it failed on a
+    /// module cycle, the cycle. Both are written as one, and a stale pass
+    /// writes neither (`design/int/int.md` §7.1, rule 2).
+    pub(crate) fn record_attempt_failure(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        dependencies: impl IntoIterator<Item = ModuleFullPath>,
+        cycle: bool,
+    ) {
+        let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return;
+        }
+        if let Some(ms) = state.modules.get_mut(module) {
+            ms.failure_dependencies.extend(
+                dependencies
+                    .into_iter()
+                    .filter(|dependency| dependency != module),
+            );
+            ms.cycle_failure |= cycle;
+        }
+    }
+
     pub(crate) fn record_cycle_failure(&self, module: &ModuleFullPath) {
         if let Some(ms) = self.lock().modules.get_mut(module) {
             ms.cycle_failure = true;
@@ -2980,8 +3717,24 @@ impl CompileScheduler {
     /// (`design/int/int.md` §6.11, Declaration readiness). Called once a whole
     /// cluster's outcome is `Done` and published, before its declared children
     /// are driven; a released waiter retries from the top.
+    #[cfg(test)]
     pub(crate) fn mark_generation_published(&self, module: &ModuleFullPath) {
+        self.mark_generation_published_as(None, module);
+    }
+
+    /// [`Self::mark_generation_published`], reported by the pass of
+    /// `registration`: a stale pass's publication marks nothing.
+    pub(crate) fn mark_generation_published_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+    ) {
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return;
+        }
         let Some(ms) = state.modules.get_mut(module) else {
             return;
         };
@@ -3215,7 +3968,24 @@ impl CompileScheduler {
         module: &ModuleFullPath,
         closure: &ClosureOrder,
     ) -> Result<Option<ModuleFullPath>, CranelispError> {
+        self.block_on_first_unready_closure_member_as(None, module, closure)
+    }
+
+    /// [`Self::block_on_first_unready_closure_member`], reported by the pass
+    /// of `registration`. A stale pass is answered with the closure's first
+    /// member, so it stops, and its block counts for nothing.
+    pub(crate) fn block_on_first_unready_closure_member_as(
+        &self,
+        registration: Option<Registration>,
+        module: &ModuleFullPath,
+        closure: &ClosureOrder,
+    ) -> Result<Option<ModuleFullPath>, CranelispError> {
         let mut state = self.lock();
+        if let Some(admission) = Self::stale_report_locked(&mut state, module, registration) {
+            drop(state);
+            self.after_stale_report(admission);
+            return Ok(closure.order.first().cloned());
+        }
         if let Some(failed) = Self::failed_closure_member_locked(&state, closure) {
             if let SchedulerError::ModuleFailed { module: member, .. } = &failed {
                 Self::record_refusal_locked(&mut state, module, member);
@@ -3512,6 +4282,26 @@ impl CompileScheduler {
         self.completion.notify_all();
     }
 
+    /// Hold `module` `Failed` with `dependency` as its refusing and failure
+    /// dependency and `error` as its recorded error, as
+    /// [`Self::hold_waiting_generation`] does with a derived one: a rebuilt
+    /// module that an ancestor's failure refuses
+    /// (`design/int/s127-module-load-drive.md` §2.3, *The save route*).
+    pub(crate) fn hold_refused_generation(
+        &self,
+        module: &ModuleFullPath,
+        dependency: &ModuleFullPath,
+        error: CranelispError,
+    ) {
+        let mut state = self.lock();
+        Self::start_failed_generation_locked(&mut state, module);
+        Self::record_refusal_locked(&mut state, module, dependency);
+        Self::notify_module_failed_locked(&mut state, module, error);
+        drop(state);
+        self.priority_work_available.notify_all();
+        self.completion.notify_all();
+    }
+
     /// Replace `module`'s state with a fresh generation in the `Failed` pool,
     /// out of every queue, keeping its waiters and bumping its object
     /// generation so an in-flight object write cannot complete it.
@@ -3523,8 +4313,9 @@ impl CompileScheduler {
         let mut fresh = ModuleState::new(ModulePool::Failed, None);
         if let Some(prior) = state.modules.remove(module) {
             fresh.waiters = prior.waiters;
-            fresh.object_gen = prior.object_gen + 1;
+            fresh.object_gen = next_object_generation();
             fresh.object_claimed_gen = prior.object_claimed_gen;
+            fresh.object_closed_gen = prior.object_closed_gen;
         }
         state.modules.insert(module.clone(), fresh);
     }

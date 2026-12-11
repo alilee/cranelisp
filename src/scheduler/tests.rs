@@ -234,8 +234,10 @@ fn mark_object_stale_neg_mid_write_mark_is_not_lost() {
 
     // Nice worker claims (write in flight)…
     assert_eq!(sched.try_take_object_codegen(), Some(m.clone()));
-    // …a defining turn marks the module stale mid-write…
-    sched.mark_object_stale(&m);
+    // …a defining turn changes the module mid-write, inside its bracket
+    // (`design/int/int.md` §7.7, step 2: open, change, close)…
+    let open = sched.open_object_generation(&m);
+    open.close(&sched);
     // …and the in-flight write completes: the module must STAY not-done
     // (re-claimable), not be marked complete with the older table.
     sched.notify_object_codegen_complete(&m);
@@ -282,6 +284,8 @@ fn nice_worker_lifecycle_spawn_and_shutdown() {
     use std::sync::Arc;
 
     let shared = Arc::new(crate::session_v4::SharedState {
+        this: std::sync::Weak::new(),
+        pending_shell_rollbacks: Default::default(),
         scheduler: CompileScheduler::new(),
         project_root: std::path::PathBuf::new(),
         lib_dirs: Mutex::new(Vec::new()),
@@ -3840,4 +3844,272 @@ fn settle_wait_returns_at_once_for_a_fresh_module_or_an_ended_load() {
     let cached = mod_path("a");
     claimed_cached_module(&sched, &cached).complete_loaded(&[]);
     assert!(settle_wait_outcome(&sched, &cached, || {}));
+}
+
+// ---------------------------------------------------------------------------
+// A pass completes only its own registration (`design/int/int.md` §7.1)
+// ---------------------------------------------------------------------------
+
+/// A one-form source whose form is the integer `n`, so a continuation names
+/// which registration it came from.
+fn source_n(n: i64) -> SourceContinuation {
+    SourceContinuation::source(vec![Sexp::Int(n, Span::SYNTHETIC)])
+}
+
+/// Take `m`'s typecheck work, answering its continuation's first form and the
+/// registration it carries.
+fn take_typecheck(sched: &CompileScheduler, m: &ModuleFullPath) -> (Option<Sexp>, Registration) {
+    match sched.take_priority_work() {
+        Some(PriorityWork::Typecheck {
+            module,
+            continuation,
+            registration,
+            ..
+        }) => {
+            assert_eq!(&module, m);
+            (continuation.forms().first().cloned(), registration)
+        }
+        other => panic!("expected Typecheck({m}), got {other:?}"),
+    }
+}
+
+// spec: design/int/int.md §7.1 — a stale pass's report completes nothing; the
+// re-registration gets its own pass with its own continuation
+#[test]
+fn a_report_under_a_superseded_registration_dispatches_the_new_one() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    sched.notify_source_pass_ready_as(Some(r1), &m, &[]);
+    assert_ne!(
+        sched.module_pool(&m),
+        Some(ModulePool::TypecheckDone),
+        "the stale pass completed the re-registration"
+    );
+    let (form, r2) = take_typecheck(&sched, &m);
+    assert_eq!(
+        form,
+        Some(Sexp::Int(2, Span::SYNTHETIC)),
+        "C2 rides the work"
+    );
+    assert_ne!(r2, r1, "the new pass carries a new registration");
+    assert!(sched.is_current_registration(&m, r2));
+    assert!(!sched.is_current_registration(&m, r1));
+}
+
+// spec: design/int/int.md §7.1 — every report of a stale pass counts for
+// nothing: block, unblock, continuation, generation published, failure
+#[test]
+fn every_report_of_a_superseded_pass_counts_for_nothing() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    // The first stale report dispatches the re-registration.
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckFirst));
+    // The rest change nothing about it.
+    sched.unblock_module_as(Some(r1), &m);
+    sched.set_source_continuation_as(Some(r1), &m, source_n(9), true);
+    sched.mark_generation_published_as(Some(r1), &m);
+    sched.notify_module_failed_as(Some(r1), &m, dummy_error("stale"));
+    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckFirst));
+    assert!(!sched.is_failed(&m));
+    let (form, r2) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
+    assert_ne!(r2, r1);
+}
+
+// spec: design/int/int.md §7.1 — negative leg: a report under the current
+// registration proceeds as before
+#[test]
+fn a_report_under_the_current_registration_completes_it() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (form, r1) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(1, Span::SYNTHETIC)));
+    sched.notify_source_pass_ready_as(Some(r1), &m, &[]);
+    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckDone));
+    assert!(sched.take_priority_work().is_none(), "no second pass");
+}
+
+// spec: design/int/int.md §7.1 — a re-registration of a blocked module
+// replaces its continuation and requeues it
+#[test]
+fn a_re_registration_of_a_blocked_module_requeues_it_with_its_source() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    sched.set_source_continuation_as(Some(r1), &m, source_n(1), true);
+    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckBlocked));
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    let (form, r2) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
+    assert_ne!(r2, r1);
+}
+
+// spec: design/int/int.md §7.1 — negative leg: a re-registration of a queued
+// module behaves as before, one pass with the new source
+#[test]
+fn a_re_registration_of_a_queued_module_queues_one_pass_with_its_source() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module_continuation(m.clone(), source_n(1), false);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    let (form, _) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
+    assert!(sched.take_priority_work().is_none(), "one pass, not two");
+}
+
+// ---------------------------------------------------------------------------
+// A close settles only its own generation (`design/int/int.md` §7.7)
+// ---------------------------------------------------------------------------
+
+// spec: design/int/int.md §7.7 — a superseded token's close does nothing; the
+// later open stays open until its own close
+#[test]
+fn a_superseded_close_leaves_the_later_open_open() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module(m.clone(), no_sexps(), false);
+    let a = sched.open_object_generation(&m);
+    let b = sched.open_object_generation(&m);
+    a.close(&sched);
+    assert!(sched.holds(&b), "A's close closed B's generation");
+    b.close(&sched);
+    let c = sched.open_object_generation(&m);
+    c.restore(&sched);
+    assert!(
+        sched.is_object_generation_closed(&m),
+        "B's close settled the module, and C's restore kept it settled"
+    );
+}
+
+// spec: design/int/int.md §7.7 — a superseded token's restore does nothing
+#[test]
+fn a_superseded_restore_leaves_the_later_open_open() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module(m.clone(), no_sexps(), false);
+    let a = sched.open_object_generation(&m);
+    let b = sched.open_object_generation(&m);
+    a.restore(&sched);
+    assert!(sched.holds(&b), "A's restore closed B's generation");
+    b.close(&sched);
+}
+
+// spec: design/int/int.md §7.7 — negative leg: a token that is still current
+// closes its module
+#[test]
+fn a_current_close_settles_the_module() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module(m.clone(), no_sexps(), false);
+    let a = sched.open_object_generation(&m);
+    assert!(!sched.is_object_generation_closed(&m));
+    a.close(&sched);
+    assert!(sched.is_object_generation_closed(&m));
+}
+
+// spec: design/int/int.md §7.1 rule 2 — an attempt that failed on a cycle
+// and finishes unwinding after its module registered again writes neither
+// its dependencies nor its cycle onto the new registration
+#[test]
+fn a_stale_attempts_failure_records_nothing_on_the_new_registration() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    sched.record_attempt_failure(Some(r1), &m, [dep.clone()], true);
+    assert!(
+        sched.failure_dependencies(&m).is_empty(),
+        "R1's dependencies"
+    );
+    assert!(!sched.cycle_failure(&m), "R1's cycle");
+}
+
+// spec: design/int/int.md §7.1 rule 2 — a stale pass refused by a failed
+// dependency is still refused, and records no refusal on the new
+// registration
+#[test]
+fn a_stale_pass_refusal_records_nothing_on_the_new_registration() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.notify_module_failed(&dep, dummy_error("dep fails"));
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    assert!(
+        sched
+            .refuse_failed_dependency_as(Some(r1), &m, &dep, Span::SYNTHETIC)
+            .is_err(),
+        "the stale pass is still refused"
+    );
+    assert_eq!(sched.refusing_dependency(&m), None);
+    assert!(sched.failure_dependencies(&m).is_empty());
+}
+
+// spec: design/int/int.md §7.1 rule 2 — negative leg: the current
+// registration's attempt records both, and its refusal is recorded
+#[test]
+fn the_current_attempts_failure_and_refusal_are_recorded() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.notify_module_failed(&dep, dummy_error("dep fails"));
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    sched.record_attempt_failure(Some(r1), &m, [mod_path("other")], true);
+    assert!(sched.cycle_failure(&m));
+    assert!(
+        sched
+            .refuse_failed_dependency_as(Some(r1), &m, &dep, Span::SYNTHETIC)
+            .is_err()
+    );
+    assert_eq!(sched.refusing_dependency(&m), Some(dep.clone()));
+    assert_eq!(
+        sched.failure_dependencies(&m),
+        BTreeSet::from([mod_path("other"), dep])
+    );
+}
+
+// spec: design/int/int.md §7.1 rule 3 — a re-registration made while a
+// restore is claimed is dispatched when the claim publishes, and its source
+// wins over the restored contents
+#[test]
+fn a_restore_published_after_a_re_registration_dispatches_its_source() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let LoadClaimAnswer::Won(claim) = sched.claim_module_load(&m, LoadRoute::RestoreWithObject)
+    else {
+        panic!("the restore claims m");
+    };
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    let restored = claim.publish_restored(HashSet::from([Symbol::from("f")]), Vec::new());
+    drop(restored.end(&Ok(())));
+    let (form, _) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)), "the source wins");
+    assert!(
+        !sched.is_cached_module(&m),
+        "the restored contents were credited"
+    );
 }

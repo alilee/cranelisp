@@ -14,11 +14,13 @@ use std::sync::Arc;
 use cranelisp_types::ModuleFullPath;
 
 use super::SharedState;
+use crate::cache::MetaWrite;
 use crate::cache::dependency_record::{
     Covered, CoveredBatch, ModuleEdges, UnpublishedPrelude, record_manifest_entry,
 };
 use crate::cache::{PassStage, StoppedPass};
-use crate::scheduler::ObjectHold;
+use crate::code::SessionSymbolTable;
+use crate::scheduler::{ObjectClaim, ObjectHold};
 
 // ---------------------------------------------------------------------------
 // Nice worker spawning + loop (Step 10)
@@ -44,8 +46,7 @@ pub fn spawn_nice_workers<'scope, 'env>(
 ) {
     for i in 0..n {
         let worker_shared = Arc::clone(shared);
-        std::thread::Builder::new()
-            .name(format!("nice-worker-{}", i))
+        super::types::compile_thread(format!("nice-worker-{}", i))
             .spawn_scoped(scope, move || {
                 nice_worker_loop(&worker_shared);
             })
@@ -84,16 +85,18 @@ pub(crate) fn nice_worker_loop(shared: &SharedState) {
         // (S91 §25.5 / R17 — object codegen first, index warm-up yields to it).
         // Non-blocking claim so the loop can fall through to index work when no
         // object work is pending, rather than parking forever.
-        if let Some(module) = shared.scheduler.try_take_object_codegen() {
+        if let Some(claim) = shared.scheduler.try_claim_object_pass() {
             // Attempt .o compilation if caching is enabled. Sprint 67 Cluster B
             // sub-fire 3: cache dir via ObjectCache facade.
             let outcome = match shared.cache.cache_dir() {
-                Some(cache_dir) => compile_module_object(shared, &module, &cache_dir),
+                Some(cache_dir) => compile_module_object(shared, &claim, &cache_dir),
                 None => PassOutcome::Settled,
             };
             // A held pass reports no completion (`design/int/int.md` §7.6.4).
-            if outcome == PassOutcome::Settled {
-                shared.scheduler.notify_object_codegen_complete(&module);
+            // The claim completes the rest: a superseded one leaves its module
+            // not done (§7.7, step 1).
+            if outcome != PassOutcome::Held {
+                shared.scheduler.complete_object_claim(&claim);
             }
             continue;
         }
@@ -148,10 +151,10 @@ pub(crate) fn nice_worker_loop(shared: &SharedState) {
 /// for the module clears the record (`design/int/int.md` §7.7).
 fn compile_module_object(
     shared: &SharedState,
-    module: &ModuleFullPath,
+    claim: &ObjectClaim,
     cache_dir: &Path,
 ) -> PassOutcome {
-    run_object_pass(shared, module, cache_dir, crate::cache::publish_object)
+    run_object_pass(shared, claim, cache_dir, crate::cache::publish_object)
 }
 
 /// Writes a module's emitted object bytes to its object path.
@@ -163,6 +166,9 @@ type PublishObject = fn(&Path, &[u8]) -> std::io::Result<()>;
 enum PassOutcome {
     Settled,
     Held,
+    /// A newer generation of the module exists; the pass wrote nothing and
+    /// settles nothing (`design/int/int.md` §7.7).
+    Superseded,
 }
 
 /// How an object pass ended short of its object.
@@ -180,12 +186,14 @@ impl From<StoppedPass> for PassEnd {
 
 fn run_object_pass(
     shared: &SharedState,
-    module: &ModuleFullPath,
+    claim: &ObjectClaim,
     cache_dir: &Path,
     publish: PublishObject,
 ) -> PassOutcome {
-    let settled = match object_pass(shared, module, cache_dir, publish) {
-        Ok(()) => Ok(()),
+    let module = &claim.module;
+    let settled = match object_pass(shared, claim, cache_dir, publish) {
+        Ok(MetaWrite::Superseded) => return PassOutcome::Superseded,
+        Ok(_) => Ok(()),
         Err(PassEnd::Stopped(stop)) => Err(stop),
         Err(PassEnd::Held) => return PassOutcome::Held,
     };
@@ -204,14 +212,17 @@ pub(crate) fn unpublished_member_stop(member: &ModuleFullPath) -> StoppedPass {
 
 /// S87 §3.3: the pass's phases in their load-bearing order — the `.meta.json`
 /// is DECOUPLED from `.o` output and persists whenever the module
-/// type-checked.
+/// type-checked. Every artifact comes from the claim's generation, or the
+/// pass writes nothing and answers [`MetaWrite::Superseded`]
+/// (`design/int/int.md` §7.7, the object-pass generation rule).
 fn object_pass(
     shared: &SharedState,
-    module: &ModuleFullPath,
+    claim: &ObjectClaim,
     cache_dir: &Path,
     publish: PublishObject,
-) -> Result<(), PassEnd> {
+) -> Result<MetaWrite, PassEnd> {
     use cranelisp_backend::cache;
+    let module = &claim.module;
 
     // Resolve cache paths up front — `.meta.json` persistence is DECOUPLED from
     // `.o` output (S84 Phase 4B, FIXME 0387). A module that type-checked but
@@ -221,32 +232,83 @@ fn object_pass(
     // monomorphise it on a later cold-load.
     let (meta_path, o_path) = cache::module_cache_path(cache_dir, module);
 
-    // Phase 1: write `.meta.json` (typecheck-driven; ensures the parent dir;
-    // retires the earlier `.o`). A failure stops the whole pass. A module
-    // whose table is ahead of its file writes nothing: its files were
-    // retired, and no entry is recorded (`design/int/s125-binary-clean.md`
-    // §4.3).
-    if write_module_meta(shared, module, &meta_path)? == crate::cache::MetaWrite::Diverged {
-        return Ok(());
+    // Phase 1: snapshot the claim's generation, then write `.meta.json`
+    // (typecheck-driven; ensures the parent dir; retires the earlier `.o`). A
+    // failure stops the whole pass. A module whose table is ahead of its
+    // file writes nothing: its files were retired, and no entry is recorded
+    // (`design/int/s125-binary-clean.md` §4.3).
+    let snapshot = match take_snapshot(shared, claim) {
+        Ok(snapshot) => snapshot,
+        Err(ended) => return Ok(ended),
+    };
+    let written = write_module_meta(shared, claim, &snapshot.table, &meta_path)?;
+    if written != MetaWrite::Written {
+        return Ok(written);
     }
 
     // Phase 2: enumerate codegen-compilable symbols. A generic-only,
     // types-only or imports-only module emits no `.o` but is still recorded in
     // the manifest, so the next session restores it rather than rewriting its
     // `.meta.json` (FIXME 0387); the cache-hit loader tolerates the absent `.o`.
-    let targets = enumerate_codegen_targets(shared, module);
+    let targets: Vec<_> = snapshot
+        .table
+        .codegen_targets()
+        .map(|(target, _)| target)
+        .collect();
     if targets.is_empty() {
-        record_loaded_module(shared, module);
-        return Ok(());
+        record_loaded_module(shared, claim, &snapshot);
+        return Ok(MetaWrite::Written);
     }
 
-    // Phase 3: build + emit the `.o` bytes.
+    // Phase 3: build + emit the `.o` bytes. Codegen reads the live tables, so
+    // the generation is checked again after it, as a seqlock's reader does.
     let obj_bytes = emit_object(shared, module, targets)?;
+    if !is_current(shared, claim) {
+        return Ok(MetaWrite::Superseded);
+    }
 
     // Phase 4: write the `.o` + record in manifest + append for the linker.
     Ok(write_object_and_record(
-        shared, module, &o_path, &obj_bytes, publish,
+        shared, claim, &snapshot, &o_path, &obj_bytes, publish,
     )?)
+}
+
+/// One generation of a module: its table and the hash of the source that
+/// compiled it, read under the claim (`design/int/int.md` §7.7, step 3).
+struct Snapshot {
+    table: SessionSymbolTable,
+    source_hash: Option<String>,
+}
+
+/// Whether `claim`'s generation is still the module's current one.
+fn is_current(shared: &SharedState, claim: &ObjectClaim) -> bool {
+    shared.scheduler.object_generation(&claim.module) == Some(claim.generation)
+}
+
+/// Clone the module's table and read its source hash, then check the
+/// generation (`design/int/int.md` §7.7, step 3). Every change to the table
+/// or hash bumps the generation first, so a snapshot that passes is the
+/// claim's generation, never the placeholder a rebuild installs.
+///
+/// A module unloaded since its pass was queued has no table, and so no
+/// generation to persist: an empty table written with its current source
+/// hash would restore as a valid hit holding none of its definitions
+/// (ACT-1127).
+fn take_snapshot(shared: &SharedState, claim: &ObjectClaim) -> Result<Snapshot, MetaWrite> {
+    #[cfg(test)]
+    hooks::fire(&hooks::BEFORE_SNAPSHOT, claim);
+    let module = &claim.module;
+    let table = shared.symbol_tables.get(module).map(|guard| guard.clone());
+    let source_hash = shared.cache.source_hash(module);
+    if !is_current(shared, claim) {
+        return Err(MetaWrite::Superseded);
+    }
+    let Some(table) = table else {
+        return Err(MetaWrite::Unloaded);
+    };
+    #[cfg(test)]
+    hooks::fire(&hooks::SNAPSHOT_CHECKED, claim);
+    Ok(Snapshot { table, source_hash })
 }
 
 /// Phase 1 (S87 §3.3): write `.meta.json` for cache-hit restoration via the
@@ -265,9 +327,11 @@ fn object_pass(
 /// the failed write left (`design/int/int.md` §7.7).
 fn write_module_meta(
     shared: &SharedState,
-    module: &ModuleFullPath,
+    claim: &ObjectClaim,
+    table: &SessionSymbolTable,
     meta_path: &Path,
-) -> Result<crate::cache::MetaWrite, StoppedPass> {
+) -> Result<MetaWrite, StoppedPass> {
+    let module = &claim.module;
     // Ensure parent directory exists (used by both the `.meta.json` and `.o`
     // writes below).
     if let Some(parent) = meta_path.parent()
@@ -281,55 +345,34 @@ fn write_module_meta(
         });
     }
 
-    let symbol_table = shared
-        .symbol_tables
-        .get(module)
-        .map(|guard| guard.clone())
-        .unwrap_or_else(|| crate::code::SessionSymbolTable::new_with_params(module.clone()));
-
-    shared.cache.write_meta(module, &symbol_table).map_err(|e| {
-        eprintln!(
-            "nice-worker: .meta.json write failed for {}: {}",
-            module,
-            e.message()
-        );
-        StoppedPass {
-            stage: PassStage::Metadata,
-            cause: e.message().to_string(),
-        }
-    })
-}
-
-/// Phase 2 (S87 §3.3): enumerate codegen-compilable symbols via the shared
-/// predicate (Decision 22). Empty result → no compilable defns (types-only,
-/// imports-only, OR a generic-only `Polymorphic` module post-Phase-4B) → no
-/// `.o`, which is the correct new state (FIXME 0387). The `.meta.json` above
-/// has already persisted; we just emit no object.
-fn enumerate_codegen_targets(
-    shared: &SharedState,
-    module: &ModuleFullPath,
-) -> Vec<cranelisp_types::CallableTarget> {
     shared
-        .symbol_tables
-        .get(module)
-        .map(|t| t.codegen_targets().map(|(target, _)| target).collect())
-        .unwrap_or_default()
+        .cache
+        .commit_meta(module, table, claim.generation)
+        .map_err(|e| {
+            eprintln!(
+                "nice-worker: .meta.json write failed for {}: {}",
+                module,
+                e.message()
+            );
+            StoppedPass {
+                stage: PassStage::Metadata,
+                cause: e.message().to_string(),
+            }
+        })
 }
 
 /// Write the manifest entry of a module this session loaded, keyed by the
 /// source version it loaded and its live table's dependency closure
-/// (`design/int/int.md` §7.6). A module with no stashed source hash gets none.
-fn record_loaded_module(shared: &SharedState, module: &ModuleFullPath) {
-    let Some(source_hash) = shared.cache.source_hash(module) else {
+/// (`design/int/int.md` §7.6), both read in the claim's snapshot (§7.7). A
+/// module with no stashed source hash gets none.
+fn record_loaded_module(shared: &SharedState, claim: &ObjectClaim, snapshot: &Snapshot) {
+    let module = &claim.module;
+    let Some(source_hash) = snapshot.source_hash.clone() else {
         return;
     };
-    let Some(edges) = shared.symbol_tables.get(module).map(|table| {
-        let fallback = shared.prelude_fallback.get(module).is_some_and(|bit| *bit);
-        ModuleEdges::of_table(module, &table, fallback)
-    }) else {
-        return;
-    };
-    record_manifest_entry(shared, module, source_hash, edges);
+    let fallback = shared.prelude_fallback.get(module).is_some_and(|bit| *bit);
+    let edges = ModuleEdges::of_table(module, &snapshot.table, fallback);
+    record_manifest_entry(shared, module, claim.generation, source_hash, edges);
 }
 
 /// A stop in the object's codegen. Logged only under
@@ -427,15 +470,28 @@ fn object_batch(
 /// manifest for cache-hit detection on the next session and append the `.o`
 /// path for the linker. A failed publication is logged and stops the pass
 /// with no entry recorded.
+///
+/// The object is published under the lock its `.meta` was committed under,
+/// and only while no newer generation has committed (`design/int/int.md`
+/// §7.7, step 4).
 fn write_object_and_record(
     shared: &SharedState,
-    module: &ModuleFullPath,
+    claim: &ObjectClaim,
+    snapshot: &Snapshot,
     o_path: &Path,
     obj_bytes: &[u8],
     publish: PublishObject,
-) -> Result<(), StoppedPass> {
+) -> Result<MetaWrite, StoppedPass> {
     // The parent dir was ensured for the `.meta.json` write, which shares it.
-    if let Err(e) = publish(o_path, obj_bytes) {
+    let Some(published) = shared
+        .cache
+        .publish_admitted(&claim.module, claim.generation, || {
+            publish(o_path, obj_bytes)
+        })
+    else {
+        return Ok(MetaWrite::Superseded);
+    };
+    if let Err(e) = published {
         let cause = format!("cannot write '{}': {e}", o_path.display());
         eprintln!("nice-worker: {cause}");
         return Err(StoppedPass {
@@ -444,14 +500,89 @@ fn write_object_and_record(
         });
     }
 
-    record_loaded_module(shared, module);
+    record_loaded_module(shared, claim, snapshot);
     shared.cache.append_o_path(o_path.to_path_buf());
-    Ok(())
+    Ok(MetaWrite::Written)
+}
+
+/// Pause points in an object pass, for interleaving tests
+/// (`design/int/int.md` §7.7, *Seam for the interleaving test*). Each holds
+/// an action for one generation, run once by the pass claimed at it.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::sync::Mutex;
+
+    use cranelisp_types::ModuleFullPath;
+
+    use crate::scheduler::ObjectClaim;
+
+    type Action = Box<dyn FnOnce() + Send>;
+    pub(crate) type Hook = Mutex<Option<(u64, Action)>>;
+
+    /// Before the pass clones its module's table.
+    pub(crate) static BEFORE_SNAPSHOT: Hook = Mutex::new(None);
+
+    /// After the snapshot check (step 3) and before the commit (step 4).
+    pub(crate) static SNAPSHOT_CHECKED: Hook = Mutex::new(None);
+
+    type ModuleAction = Box<dyn FnOnce(&ModuleFullPath) + Send>;
+    pub(crate) type ModuleHook = Mutex<Option<ModuleAction>>;
+
+    /// In a live publication, after its open and before its write guard.
+    pub(crate) static PUBLICATION_OPENED: ModuleHook = Mutex::new(None);
+
+    /// In a rebuild, after its settle wait and before it takes the module's
+    /// registration (the window ACT-1127's carried row forces).
+    pub(crate) static REBUILD_SETTLED: ModuleHook = Mutex::new(None);
+
+    /// In a rebuild, after it takes the module's registration and before it
+    /// establishes the module's ancestors (§7.1, rule 5).
+    pub(crate) static REBUILD_REGISTERED: ModuleHook = Mutex::new(None);
+
+    /// In a rebuild, after `displace_table` opens the module's generation and
+    /// before re-registration (§7.7, the rebuild seam).
+    pub(crate) static REBUILD_OPENED: ModuleHook = Mutex::new(None);
+
+    /// In a live publication, after its write and before its close (§7.7,
+    /// the publication seam).
+    pub(crate) static PUBLICATION_OPEN: ModuleHook = Mutex::new(None);
+
+    pub(crate) fn arm(hook: &ModuleHook, action: impl FnOnce(&ModuleFullPath) + Send + 'static) {
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(action));
+    }
+
+    /// Run `hook`'s action once, on the thread that reaches it.
+    pub(crate) fn reach(hook: &ModuleHook, module: &ModuleFullPath) {
+        let action = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(action) = action {
+            action(module);
+        }
+    }
+
+    pub(crate) fn set(hook: &Hook, generation: u64, action: impl FnOnce() + Send + 'static) {
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, Box::new(action)));
+    }
+
+    pub(super) fn fire(hook: &Hook, claim: &ObjectClaim) {
+        let action = {
+            let mut held = hook.lock().unwrap_or_else(|e| e.into_inner());
+            match held.as_ref() {
+                Some((generation, _)) if *generation == claim.generation => held.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, action)) = action {
+            action();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::{Arc, mpsc};
+
+    use crate::scheduler::ObjectClaim;
 
     use cranelisp_types::{CodegenBehaviour, ModuleFullPath};
 
@@ -529,6 +660,838 @@ mod tests {
             .collect()
     }
 
+    /// The pass the scheduler would claim for `module` now.
+    fn claim(s: &CompilerSession, module: &ModuleFullPath) -> ObjectClaim {
+        ObjectClaim {
+            module: module.clone(),
+            generation: s
+                .shared
+                .scheduler
+                .object_generation(module)
+                .expect("registered"),
+        }
+    }
+
+    /// An object pass claimed for `lib` now, run on its own thread and
+    /// paused at `hook` until released.
+    struct PausedPass {
+        reached: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        pass: std::thread::JoinHandle<super::PassOutcome>,
+    }
+
+    impl PausedPass {
+        fn start(s: &CompilerSession, hook: &'static super::hooks::Hook) -> Self {
+            let lib = ModuleFullPath::from("lib");
+            let claim = claim(s, &lib);
+            let (reached_tx, reached) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel::<()>();
+            super::hooks::set(hook, claim.generation, move || {
+                reached_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            let shared = Arc::clone(&s.shared);
+            let cache_dir = shared.cache.cache_dir().expect("cache enabled");
+            let pass = std::thread::spawn(move || {
+                super::run_object_pass(&shared, &claim, &cache_dir, crate::cache::publish_object)
+            });
+            reached.recv().unwrap();
+            PausedPass {
+                reached,
+                release,
+                pass,
+            }
+        }
+
+        fn resume(self) -> super::PassOutcome {
+            drop(self.reached);
+            self.release.send(()).unwrap();
+            self.pass.join().unwrap()
+        }
+    }
+
+    fn meta_path(s: &CompilerSession) -> std::path::PathBuf {
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        cranelisp_backend::cache::module_cache_path(&cache_dir, &ModuleFullPath::from("lib")).0
+    }
+
+    /// The number of compiled definitions `lib`'s stored `.meta` holds.
+    fn stored_definitions(s: &CompilerSession) -> usize {
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        cranelisp_backend::cache::try_load_cached_module(&cache_dir, &ModuleFullPath::from("lib"))
+            .unwrap()
+            .expect("a stored `.meta`")
+            .symbol_table
+            .codegen_targets()
+            .count()
+    }
+
+    // spec: design/int/int.md §7.7 — the object-pass generation rule, step
+    // 4. A pass that checked its snapshot, then paused while the module was
+    // rebuilt and a newer pass committed, writes nothing when it resumes:
+    // the `.meta` keeps the newer generation.
+    #[test]
+    fn an_old_pass_resuming_after_a_newer_commit_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = compiled_session(root.path(), "(defn g [] 41)\n");
+        let lib = ModuleFullPath::from("lib");
+        let old = PausedPass::start(&s, &super::hooks::SNAPSHOT_CHECKED);
+
+        let file = root.path().join("lib.cl");
+        std::fs::write(&file, "(defn g [] 41)\n(defn h [] 2)\n").unwrap();
+        let rebuilt = s.reload_module(&lib, &file, Default::default(), &Default::default());
+        assert!(matches!(
+            rebuilt.attempt,
+            crate::session_v4::lifecycle::Attempt::Settled(
+                crate::session_v4::lifecycle::ReloadStatus::Rebuilt
+            )
+        ));
+        s.wait_object_complete().unwrap();
+        assert_eq!(stored_definitions(&s), 2, "the rebuild's pass committed");
+
+        assert_eq!(old.resume(), super::PassOutcome::Superseded);
+        assert_eq!(stored_definitions(&s), 2, "the old pass overwrote nothing");
+        s.shutdown();
+    }
+
+    /// A cached session over `entry` with no nice worker: the test runs
+    /// every object pass itself, so no claim races it.
+    fn manual_session(root: &Path, entry: &str, run_mode: RunMode) -> CompilerSession {
+        let mut s = CompilerSession::new(
+            SessionSettings {
+                no_color: true,
+                no_cache: false,
+                codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+                priority_workers: 1,
+                nice_workers: 0,
+                run_mode,
+            },
+            root.to_path_buf(),
+            entry,
+        )
+        .expect("test session bootstrap");
+        s.set_lib_dirs(Vec::new());
+        s
+    }
+
+    /// Claim and run one object pass as a nice worker would; `None` when no
+    /// module is claimable.
+    fn run_claimed(shared: &super::SharedState) -> Option<super::PassOutcome> {
+        let claim = shared.scheduler.try_claim_object_pass()?;
+        let cache_dir = shared.cache.cache_dir().expect("cache enabled");
+        let outcome =
+            super::run_object_pass(shared, &claim, &cache_dir, crate::cache::publish_object);
+        if outcome != super::PassOutcome::Held {
+            shared.scheduler.complete_object_claim(&claim);
+        }
+        Some(outcome)
+    }
+
+    /// Run every claimable object pass.
+    fn drain(s: &CompilerSession) {
+        while run_claimed(&s.shared).is_some() {}
+    }
+
+    fn artifacts(s: &CompilerSession, module: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        cranelisp_backend::cache::module_cache_path(&cache_dir, &ModuleFullPath::from(module))
+    }
+
+    /// The compiled definitions `module`'s stored `.meta` holds.
+    fn stored_count(s: &CompilerSession, module: &str) -> usize {
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        cranelisp_backend::cache::try_load_cached_module(&cache_dir, &ModuleFullPath::from(module))
+            .unwrap()
+            .expect("a stored `.meta`")
+            .symbol_table
+            .codegen_targets()
+            .count()
+    }
+
+    /// `lib` built from `source` with its object work drained and its files
+    /// then removed, so any later write shows.
+    fn rebuild_fixture(root: &Path, source: &str) -> CompilerSession {
+        std::fs::write(root.join("lib.cl"), source).unwrap();
+        let mut s = manual_session(root, "lib", RunMode::Run);
+        s.register_module("lib").unwrap();
+        s.wait_inmem_complete().unwrap();
+        drain(&s);
+        let (meta, object) = artifacts(&s, "lib");
+        std::fs::remove_file(meta).unwrap();
+        let _ = std::fs::remove_file(object);
+        s
+    }
+
+    // spec: design/int/int.md §7.7 — the remaining stale-token order: A opens,
+    // B opens, mutates and closes, then A mutates. A's token is not current,
+    // so the mutation's assert fires (detection proof of the measured check).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a table displaced under a closed generation")]
+    fn a_mutation_under_a_superseded_token_fires_its_assert() {
+        let root = tempfile::tempdir().unwrap();
+        let s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        let lib = ModuleFullPath::from("lib");
+        let a = s.shared.scheduler.open_object_generation(&lib);
+        let b = s.shared.scheduler.open_object_generation(&lib);
+        let _ = s.displace_table(&b);
+        b.close(&s.shared.scheduler);
+        let _ = s.displace_table(&a);
+        a.close(&s.shared.scheduler);
+    }
+
+    // spec: design/int/int.md §7.7 — negative leg: serial tokens, each
+    // mutating under its own open generation, are silent
+    #[test]
+    fn serial_tokens_each_mutating_under_their_own_open_are_silent() {
+        let root = tempfile::tempdir().unwrap();
+        let s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        let lib = ModuleFullPath::from("lib");
+        for _ in 0..2 {
+            let open = s.shared.scheduler.open_object_generation(&lib);
+            let _ = s.displace_table(&open);
+            open.close(&s.shared.scheduler);
+        }
+        assert!(s.shared.scheduler.is_object_generation_closed(&lib));
+    }
+
+    /// The stored `.meta` table of `module`, if one is written.
+    #[cfg(feature = "agent")]
+    fn stored_table(s: &CompilerSession, module: &str) -> Option<cranelisp_types::SymbolTable> {
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        cranelisp_backend::cache::try_load_cached_module(&cache_dir, &ModuleFullPath::from(module))
+            .unwrap()
+            .map(|stored| stored.symbol_table)
+    }
+
+    /// An edit of a persisted field, made while the session is locked so the
+    /// regeneration that follows it does not run, with an object pass claimed
+    /// before it and paused at its snapshot. The pass and every later one
+    /// must write nothing.
+    #[cfg(feature = "agent")]
+    fn edit_under_an_outstanding_claim(edit: impl FnOnce(&mut CompilerSession)) {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        s.stand_failed(
+            &ModuleFullPath::from("other"),
+            &root.path().join("other.cl"),
+            crate::session_v4::FailureCause::FailedSource,
+        );
+        assert!(s.is_locked(), "the regeneration must not run");
+        let old = PausedPass::start(&s, &super::hooks::BEFORE_SNAPSHOT);
+        edit(&mut s);
+        assert_eq!(old.resume(), super::PassOutcome::Superseded);
+        drain(&s);
+        assert!(
+            stored_table(&s, "lib").is_none(),
+            "the edited table was written under the file's old hash"
+        );
+    }
+
+    // spec: design/int/int.md §7.7 — a preamble edit takes the bracket: an
+    // outstanding claim writes nothing, and with no regeneration nothing is
+    // written at all
+    #[cfg(feature = "agent")]
+    #[test]
+    fn a_preamble_edit_without_its_regeneration_writes_nothing() {
+        edit_under_an_outstanding_claim(|s| s.apply_preamble_edit("lib", "edited"));
+    }
+
+    // spec: design/int/int.md §7.7 — a docstring edit takes the bracket
+    #[cfg(feature = "agent")]
+    #[test]
+    fn a_docstring_edit_without_its_regeneration_writes_nothing() {
+        edit_under_an_outstanding_claim(|s| s.apply_docstring_edit("f", "edited").unwrap());
+    }
+
+    // spec: design/int/int.md §7.7 — negative leg: with its regeneration, the
+    // edit is written with the file that holds it
+    #[cfg(feature = "agent")]
+    #[test]
+    fn an_edit_with_its_regeneration_writes_the_edited_table() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = publication_fixture(root.path());
+        s.apply_preamble_edit("user", "edited");
+        s.apply_docstring_edit("g", "doc").unwrap();
+        drain(&s);
+        let stored = stored_table(&s, "user").expect("the regenerated module is written");
+        assert_eq!(stored.module_preamble.as_deref(), Some("edited"));
+        let file = std::fs::read_to_string(root.path().join("user.cl")).unwrap();
+        assert!(
+            file.contains(";; edited"),
+            "the file holds the edit: {file}"
+        );
+        assert!(
+            file.contains("\"doc\""),
+            "the file holds the docstring: {file}"
+        );
+    }
+
+    /// A session whose entry `p` declares the child `p.c`, both loaded, then
+    /// left as a refused save of the child leaves it: no table and no
+    /// registration. Answers the session and the child's registration before.
+    fn refused_child_fixture(root: &Path) -> (CompilerSession, crate::scheduler::Registration) {
+        std::fs::write(root.join("p.cl"), "(mod c)\n").unwrap();
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(root.join("p/c.cl"), "(defn f [] 1)\n").unwrap();
+        let mut s = manual_session(root, "p", RunMode::Repl);
+        s.register_module("p").unwrap();
+        s.wait_inmem_complete().unwrap();
+        let child = ModuleFullPath::from("p.c");
+        let before = s
+            .shared
+            .scheduler
+            .registration_of(&child)
+            .expect("p.c loaded");
+        s.drop_table(&child).unwrap();
+        s.shared.scheduler.forget_module(&child);
+        (s, before)
+    }
+
+    fn rebuild_child(s: &mut CompilerSession, root: &Path) -> bool {
+        let child = ModuleFullPath::from("p.c");
+        let attempt = s.reload_module(
+            &child,
+            &root.join("p/c.cl"),
+            Default::default(),
+            &Default::default(),
+        );
+        matches!(
+            attempt.attempt,
+            crate::session_v4::lifecycle::Attempt::Settled(
+                crate::session_v4::lifecycle::ReloadStatus::Rebuilt
+            )
+        )
+    }
+
+    /// Publish `(defn stale [] 9)` into `p.c` as the pass of `registration`.
+    fn publish_stale(
+        shared: &super::SharedState,
+        registration: crate::scheduler::Registration,
+    ) -> Result<(), cranelisp_types::CranelispError> {
+        publish_stale_into(shared, &ModuleFullPath::from("p.c"), registration)
+    }
+
+    /// Publish `(defn stale [] 9)` into `module` as the pass of
+    /// `registration`.
+    fn publish_stale_into(
+        shared: &super::SharedState,
+        module: &ModuleFullPath,
+        registration: crate::scheduler::Registration,
+    ) -> Result<(), cranelisp_types::CranelispError> {
+        let child = module.clone();
+        let sexps = cranelisp_frontend::parse("(defn stale [] 9)").unwrap();
+        let program = crate::worker::build_program_compat(&sexps).unwrap();
+        let Some(Ok((prepared, _))) = crate::worker::prepare_cluster_commit(
+            &shared.symbol_tables,
+            &shared.module_aliases,
+            &shared.prelude_fallback,
+            &child,
+            &program,
+            shared,
+        )?
+        else {
+            panic!("the stale generation prepares");
+        };
+        let mut processed = crate::cluster::ProcessedCluster::empty();
+        processed.set_prepared(prepared);
+        crate::worker::compile_and_publish_processed_without_notify(
+            &mut processed,
+            shared,
+            Some(registration),
+        )
+    }
+
+    /// What the rebuild's two seams observed.
+    #[derive(Debug, Default)]
+    struct HeldRebuild {
+        held: Option<crate::scheduler::Registration>,
+        after_drive: Option<crate::scheduler::Registration>,
+        queued_after_drive: bool,
+        closes_at_registration: usize,
+        closes_at_displacement: usize,
+        stale_published: Option<bool>,
+    }
+
+    // spec: design/int/int.md §7.1 rule 5 — the rebuild takes the module's
+    // registration first: the parent's drive of the child at the seam admits
+    // nothing, a generation stamped with the earlier registration ends
+    // unpublished, and no close lands between the rebuild's open and its
+    // displacement
+    #[test]
+    fn a_rebuild_holds_its_registration_against_the_parents_drive() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, before) = refused_child_fixture(root.path());
+        let seen = Arc::new(std::sync::Mutex::new(HeldRebuild::default()));
+        let (shared, record) = (Arc::clone(&s.shared), Arc::clone(&seen));
+        let file = root.path().join("p/c.cl");
+        super::hooks::arm(&super::hooks::REBUILD_REGISTERED, move |child| {
+            let scheduler = &shared.scheduler;
+            let held = scheduler.registration_of(child);
+            let parent = ModuleFullPath::from("p");
+            let _ = crate::process_form::admit_declared_child(&shared, &parent, child, &file);
+            let mut seen = record.lock().unwrap();
+            seen.held = held;
+            seen.after_drive = scheduler.registration_of(child);
+            seen.queued_after_drive = scheduler.is_queued(child);
+            seen.closes_at_registration = scheduler.object_closes(child);
+        });
+        let (shared, record) = (Arc::clone(&s.shared), Arc::clone(&seen));
+        super::hooks::arm(&super::hooks::REBUILD_OPENED, move |child| {
+            let closes = shared.scheduler.object_closes(child);
+            let published = publish_stale(&shared, before).is_ok();
+            let mut seen = record.lock().unwrap();
+            seen.closes_at_displacement = closes;
+            seen.stale_published = Some(published);
+        });
+        assert!(rebuild_child(&mut s, root.path()), "the rebuild settles");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.held.is_some(),
+            "the rebuild held no registration: {seen:?}"
+        );
+        assert_eq!(
+            seen.after_drive, seen.held,
+            "the drive registered the child"
+        );
+        assert!(!seen.queued_after_drive, "the drive dispatched a pass");
+        assert_eq!(
+            seen.closes_at_displacement, seen.closes_at_registration,
+            "a close landed between the rebuild's open and its displacement"
+        );
+        assert_eq!(
+            seen.stale_published,
+            Some(false),
+            "the stale generation published"
+        );
+        let table = s
+            .shared
+            .symbol_tables
+            .get(&ModuleFullPath::from("p.c"))
+            .unwrap();
+        assert!(table.get("stale").is_none() && table.get("f").is_some());
+    }
+
+    // spec: design/int/int.md §7.1 rule 5 — negative leg: a rebuild with no
+    // concurrent drive proceeds as before
+    #[test]
+    fn a_rebuild_with_no_concurrent_drive_publishes_its_source() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, _) = refused_child_fixture(root.path());
+        assert!(rebuild_child(&mut s, root.path()));
+        let child = ModuleFullPath::from("p.c");
+        assert!(!s.shared.scheduler.is_failed(&child));
+        assert!(
+            s.shared
+                .symbol_tables
+                .get(&child)
+                .unwrap()
+                .get("f")
+                .is_some()
+        );
+    }
+
+    /// Make a docstring edit on `g` in `user` while an object claim taken
+    /// before it is outstanding, complete that claim, then wait for every
+    /// object with a bound, running passes as a nice worker would. Answers
+    /// whether the wait returned, and `user`'s `.meta.json` bytes before the
+    /// edit and after the wait.
+    #[cfg(feature = "agent")]
+    fn edit_then_wait(s: &mut CompilerSession) -> (bool, Vec<u8>, Vec<u8>) {
+        let user = ModuleFullPath::from("user");
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        let meta = cranelisp_backend::cache::module_cache_path(&cache_dir, &user).0;
+        let before = std::fs::read(&meta).expect("user's `.meta.json` written");
+        let old = claim(s, &user);
+        s.apply_docstring_edit("g", "doc").unwrap();
+        let _ = super::run_object_pass(&s.shared, &old, &cache_dir, crate::cache::publish_object);
+        s.shared.scheduler.complete_object_claim(&old);
+        let (done_tx, done) = mpsc::channel();
+        let shared = Arc::clone(&s.shared);
+        std::thread::spawn(move || {
+            let _ = done_tx.send(shared.scheduler.wait_object_complete());
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let returned = loop {
+            drain(s);
+            if done
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_ok()
+            {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+        };
+        (returned, before, std::fs::read(&meta).unwrap_or_default())
+    }
+
+    // spec: design/int/int.md §7.7 — an edit whose regeneration declines
+    // (the inline-module preservation guard) with a claim outstanding from
+    // before it: the object wait returns, and no `.meta.json` holds the edit
+    #[cfg(feature = "agent")]
+    #[test]
+    fn an_edit_whose_regeneration_declines_ends_the_object_wait_unwritten() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("user.cl"),
+            "(mod child (defn h [] 2))\n(defn g [] 41)\n",
+        )
+        .unwrap();
+        let mut s = manual_session(root.path(), "user", RunMode::Repl);
+        s.register_module("user").unwrap();
+        s.wait_inmem_complete().unwrap();
+        drain(&s);
+        let (returned, before, after) = edit_then_wait(&mut s);
+        assert!(returned, "the object wait stranded on the edited module");
+        // The divergence retires the stored entry rather than keep the bytes
+        // from before the edit: either way no `.meta.json` holds the edit.
+        assert!(
+            after.is_empty() || after == before,
+            "the edit was written while the file lacks it"
+        );
+        assert!(!String::from_utf8_lossy(&after).contains("\"doc\""));
+    }
+
+    // spec: design/int/int.md §7.7 — negative leg: with a regeneration that
+    // writes, the wait returns and the `.meta.json` holds the edit
+    #[cfg(feature = "agent")]
+    #[test]
+    fn an_edit_whose_regeneration_writes_ends_the_object_wait_written() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = publication_fixture(root.path());
+        let (returned, before, after) = edit_then_wait(&mut s);
+        assert!(returned);
+        assert_ne!(after, before);
+        assert!(String::from_utf8_lossy(&after).contains("\"doc\""));
+    }
+
+    /// A publication into `lib` stamped with `registration`, run on its own
+    /// thread and paused just after its open until released.
+    fn paused_publication(
+        s: &CompilerSession,
+        registration: crate::scheduler::Registration,
+    ) -> (
+        mpsc::Sender<()>,
+        std::thread::JoinHandle<Result<(), cranelisp_types::CranelispError>>,
+    ) {
+        let (reached_tx, reached) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        super::hooks::arm(&super::hooks::PUBLICATION_OPENED, move |_| {
+            reached_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let shared = Arc::clone(&s.shared);
+        let lib = ModuleFullPath::from("lib");
+        let publication =
+            std::thread::spawn(move || publish_stale_into(&shared, &lib, registration));
+        reached.recv().unwrap();
+        (release, publication)
+    }
+
+    // spec: design/int/int.md §7.1 rule 4 — a stale publication that resumes
+    // after a rebuild's fresh publication closed the generation is refused by
+    // its registration, never asserted on (debug builds carry the assert)
+    #[test]
+    fn a_stale_publication_resuming_after_a_fresh_close_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        let lib = ModuleFullPath::from("lib");
+        let stale = s.shared.scheduler.registration_of(&lib).unwrap();
+        let (release, publication) = paused_publication(&s, stale);
+        assert!(rebuild(&mut s, root.path(), "(defn f [] 2)\n"));
+        assert!(s.shared.scheduler.is_object_generation_closed(&lib));
+        release.send(()).unwrap();
+        let outcome = publication.join().expect("the stale publication asserted");
+        assert!(
+            outcome.is_err_and(|e| e.to_string().contains("re-registered")),
+            "the stale publication was not refused by its registration"
+        );
+        assert!(s.shared.symbol_tables.get(&lib).unwrap().get("stale").is_none());
+    }
+
+    // spec: design/int/int.md §7.1 rule 4 — negative leg: the same paused
+    // publication under the current registration publishes
+    #[test]
+    fn a_paused_publication_of_the_current_registration_publishes() {
+        let root = tempfile::tempdir().unwrap();
+        let s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        let lib = ModuleFullPath::from("lib");
+        let current = s.shared.scheduler.registration_of(&lib).unwrap();
+        let (release, publication) = paused_publication(&s, current);
+        release.send(()).unwrap();
+        publication.join().unwrap().unwrap();
+        assert!(s.shared.symbol_tables.get(&lib).unwrap().get("stale").is_some());
+    }
+
+    // defect: class=claim-before-hold locus=src/session_v4/lifecycle.rs::rebuild_from_file found=S127 owner=/dev ACT-1127
+    // spec: design/int/int.md §7.1 rule 5 — a load claim won between the
+    // rebuild's settle wait and its hold, whose prologue then fails, must not
+    // replace the rebuild's registration: the save rebuilds. Carried, failing
+    // (user ruling C, S127): the claimant's `fail_generation` replaces the
+    // held registration, `release_rebuild(false)` is ignored, and the rebuild
+    // reports the claimant's failure.
+    #[test]
+    fn a_load_claimed_before_the_rebuilds_hold_does_not_fail_the_rebuild() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, _) = refused_child_fixture(root.path());
+        let claimed = Arc::new(std::sync::Mutex::new(None));
+        let (shared, slot) = (Arc::clone(&s.shared), Arc::clone(&claimed));
+        super::hooks::arm(&super::hooks::REBUILD_SETTLED, move |child| {
+            // The claim is kept open, as a claimant mid-prologue holds it.
+            let won = match shared
+                .scheduler
+                .claim_module_load(child, crate::scheduler::LoadRoute::Fresh)
+            {
+                crate::scheduler::LoadClaimAnswer::Won(claim) => {
+                    std::mem::forget(claim);
+                    true
+                }
+                crate::scheduler::LoadClaimAnswer::Lost => false,
+            };
+            *slot.lock().unwrap() = Some(won);
+        });
+        let shared = Arc::clone(&s.shared);
+        super::hooks::arm(&super::hooks::REBUILD_REGISTERED, move |child| {
+            // The claimant's prologue fails as `fail_before_registration` does.
+            shared.scheduler.fail_generation(
+                child,
+                cranelisp_types::CranelispError::ModuleError {
+                    message: "the claimant's read failed".to_string(),
+                    location: cranelisp_types::ErrorLocation::from_span(
+                        cranelisp_types::Span::SYNTHETIC,
+                    ),
+                },
+            );
+        });
+        let rebuilt = rebuild_child(&mut s, root.path());
+        assert_eq!(*claimed.lock().unwrap(), Some(true), "the window was reached");
+        assert!(rebuilt, "the claimant's failure replaced the rebuild's outcome");
+        assert!(!s.shared.scheduler.is_failed(&ModuleFullPath::from("p.c")));
+    }
+
+    fn rebuild(s: &mut CompilerSession, root: &Path, source: &str) -> bool {
+        let file = root.join("lib.cl");
+        std::fs::write(&file, source).unwrap();
+        let lib = ModuleFullPath::from("lib");
+        let attempt = s.reload_module(&lib, &file, Default::default(), &Default::default());
+        matches!(
+            attempt.attempt,
+            crate::session_v4::lifecycle::Attempt::Settled(
+                crate::session_v4::lifecycle::ReloadStatus::Rebuilt
+            )
+        )
+    }
+
+    // spec: design/int/int.md §7.7, step 2 — the rebuild seam. With object
+    // work pending, a claim attempted inside the rebuild, after
+    // `displace_table` opens the generation and before re-registration, gets
+    // nothing; the saved source then fails, and nothing is written for the
+    // generation.
+    #[test]
+    fn a_claim_inside_a_rebuild_gets_nothing_and_a_failed_rebuild_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = rebuild_fixture(root.path(), "(defn g [] 41)\n");
+        s.shared
+            .scheduler
+            .mark_object_stale(&ModuleFullPath::from("lib"));
+        let shared = Arc::clone(&s.shared);
+        let (claimed_tx, claimed) = mpsc::channel();
+        super::hooks::arm(&super::hooks::REBUILD_OPENED, move |_| {
+            claimed_tx.send(run_claimed(&shared)).unwrap();
+        });
+
+        assert!(
+            !rebuild(&mut s, root.path(), "(defn g [] (\n"),
+            "the saved source fails"
+        );
+        drain(&s);
+
+        assert_eq!(
+            claimed.recv().unwrap(),
+            None,
+            "no claim while the generation is open"
+        );
+        let (meta, object) = artifacts(&s, "lib");
+        assert!(
+            !meta.exists() && !object.exists(),
+            "nothing written for the generation"
+        );
+        s.shutdown();
+    }
+
+    // Negative leg: the rebuild seam armed with no interleaving — the
+    // rebuild's own pass writes its generation.
+    #[test]
+    fn a_rebuild_with_its_seam_armed_and_idle_writes_its_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = rebuild_fixture(root.path(), "(defn g [] 41)\n");
+        super::hooks::arm(&super::hooks::REBUILD_OPENED, |_| {});
+
+        assert!(rebuild(
+            &mut s,
+            root.path(),
+            "(defn g [] 41)\n(defn h [] 2)\n"
+        ));
+        drain(&s);
+
+        assert_eq!(stored_count(&s, "lib"), 2);
+        s.shutdown();
+    }
+
+    /// A REPL session whose `user` holds `g`, its object work drained.
+    fn publication_fixture(root: &Path) -> CompilerSession {
+        std::fs::write(root.join("user.cl"), "").unwrap();
+        let mut s = manual_session(root, "user", RunMode::Repl);
+        s.register_module("user").unwrap();
+        s.wait_inmem_complete().unwrap();
+        s.eval("(defn g [] 41)").unwrap();
+        drain(&s);
+        s
+    }
+
+    // spec: design/int/int.md §7.7, step 2 — the publication seam. With
+    // object work pending, a claim attempted inside a live publication,
+    // between its open and its close, gets nothing; after the close a claim
+    // gets the published generation, and its pass writes it.
+    #[test]
+    fn a_claim_inside_a_live_publication_gets_nothing_until_it_closes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = publication_fixture(root.path());
+        let user = ModuleFullPath::from("user");
+        s.shared.scheduler.mark_object_stale(&user);
+        let shared = Arc::clone(&s.shared);
+        let (claimed_tx, claimed) = mpsc::channel();
+        super::hooks::arm(&super::hooks::PUBLICATION_OPEN, move |module| {
+            let claim = shared.scheduler.try_claim_object_pass();
+            if let Some(claim) = &claim {
+                shared.scheduler.complete_object_claim(claim);
+            }
+            claimed_tx.send((module.clone(), claim)).unwrap();
+        });
+
+        s.eval("(defn h [] 2)").unwrap();
+
+        assert_eq!(
+            claimed.recv().unwrap(),
+            (user.clone(), None),
+            "no claim while open"
+        );
+        let claim = s
+            .shared
+            .scheduler
+            .try_claim_object_pass()
+            .expect("claimable once closed");
+        assert_eq!(
+            Some(claim.generation),
+            s.shared.scheduler.object_generation(&user)
+        );
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        assert_eq!(
+            super::run_object_pass(&s.shared, &claim, &cache_dir, crate::cache::publish_object),
+            super::PassOutcome::Settled
+        );
+        assert_eq!(
+            stored_count(&s, "user"),
+            2,
+            "the published generation is written"
+        );
+        s.shutdown();
+    }
+
+    // Negative leg: the publication seam armed with no interleaving — the
+    // turn's generation is written as today.
+    #[test]
+    fn a_publication_with_its_seam_armed_and_idle_writes_its_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = publication_fixture(root.path());
+        super::hooks::arm(&super::hooks::PUBLICATION_OPEN, |_| {});
+
+        s.eval("(defn h [] 2)").unwrap();
+        s.regenerate_backing_file();
+        drain(&s);
+
+        assert_eq!(stored_count(&s, "user"), 2);
+        s.shutdown();
+    }
+
+    // Negative leg of the commit seam: armed with no interleaving, the pass
+    // writes its snapshot.
+    #[test]
+    fn a_pass_with_its_commit_seam_armed_and_idle_writes_its_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = compiled_session(root.path(), "(defn g [] 41)\n");
+        std::fs::remove_file(meta_path(&s)).unwrap();
+        let claim = claim(&s, &ModuleFullPath::from("lib"));
+        super::hooks::set(&super::hooks::SNAPSHOT_CHECKED, claim.generation, || {});
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+
+        let outcome =
+            super::run_object_pass(&s.shared, &claim, &cache_dir, crate::cache::publish_object);
+
+        assert_eq!(outcome, super::PassOutcome::Settled);
+        assert_eq!(stored_definitions(&s), 1);
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.7 — startup recovery. An entry that fails at
+    // startup is restarted empty; the empty table is not what its file
+    // establishes, so its object pass writes no `.meta.json` under the
+    // failing file's hash.
+    #[test]
+    fn an_entry_restarted_empty_after_a_failed_start_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("user.cl"), "(defn f [] (no-such-name))\n").unwrap();
+        let mut s = manual_session(root.path(), "user", RunMode::Repl);
+        let started = s.register_module("user").and_then(|_| {
+            s.wait_inmem_complete()
+                .map_err(cranelisp_types::CranelispError::from)
+        });
+        let error = started.expect_err("the entry fails at startup");
+        let recovery = s.recover_startup_failure("user", &error);
+        assert!(!recovery.entry_compiled, "the entry was restarted empty");
+        s.mark_entry_eval_owned();
+        drain(&s);
+
+        let (meta, object) = artifacts(&s, "user");
+        assert!(
+            !meta.exists() && !object.exists(),
+            "no artifact for the empty entry"
+        );
+        s.shutdown();
+    }
+
+    // ACT-1127 — the production unload. A pass claimed before `drop_table`
+    // and resumed after it writes nothing, and the unload keeps the dropped
+    // table's compiled owners. It resumes only after the unload returns, so
+    // it does not test the order of the open within `drop_table`; the
+    // removal is one step, so no reader sees an intermediate table.
+    #[test]
+    fn a_pass_paused_across_an_unload_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = compiled_session(root.path(), "(defn g [] 41)\n");
+        let lib = ModuleFullPath::from("lib");
+        std::fs::remove_file(meta_path(&s)).unwrap();
+        let retained = s.shared.retained_code.lock().unwrap().len();
+        let old = PausedPass::start(&s, &super::hooks::BEFORE_SNAPSHOT);
+
+        s.drop_table(&lib).unwrap();
+        assert!(
+            s.shared.retained_code.lock().unwrap().len() > retained,
+            "the dropped table's compiled owners are retained"
+        );
+
+        assert_eq!(old.resume(), super::PassOutcome::Superseded);
+        assert!(!meta_path(&s).exists(), "no `.meta` for an unloaded module");
+        assert_eq!(
+            stopped_stages(&s),
+            [],
+            "an unloaded module is not a stopped pass"
+        );
+        s.shutdown();
+    }
+
     // spec: design/int/int.md §7.7 — a pass stopped at the `.meta` write
     // records the module, and a later successful pass clears the record.
     #[test]
@@ -542,11 +1505,21 @@ mod tests {
         std::fs::remove_file(&object_path).unwrap();
         std::fs::create_dir(&object_path).unwrap();
 
-        super::run_object_pass(&s.shared, &lib, &cache_dir, crate::cache::publish_object);
+        super::run_object_pass(
+            &s.shared,
+            &claim(&s, &lib),
+            &cache_dir,
+            crate::cache::publish_object,
+        );
         assert_eq!(stopped_stages(&s), [(lib.clone(), PassStage::Metadata)]);
 
         std::fs::remove_dir(&object_path).unwrap();
-        super::run_object_pass(&s.shared, &lib, &cache_dir, crate::cache::publish_object);
+        super::run_object_pass(
+            &s.shared,
+            &claim(&s, &lib),
+            &cache_dir,
+            crate::cache::publish_object,
+        );
         assert_eq!(stopped_stages(&s), []);
         s.shutdown();
     }
@@ -561,12 +1534,17 @@ mod tests {
         let lib = ModuleFullPath::from("lib");
         let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
 
-        super::run_object_pass(&s.shared, &lib, &cache_dir, stopped_publication);
+        super::run_object_pass(&s.shared, &claim(&s, &lib), &cache_dir, stopped_publication);
         assert_eq!(stopped_stages(&s), [(lib.clone(), PassStage::Object)]);
         let stop = &s.shared.cache.stopped_passes()[&lib];
         assert!(stop.cause.contains("the write stops part-way"), "{stop}");
 
-        super::run_object_pass(&s.shared, &lib, &cache_dir, crate::cache::publish_object);
+        super::run_object_pass(
+            &s.shared,
+            &claim(&s, &lib),
+            &cache_dir,
+            crate::cache::publish_object,
+        );
         assert_eq!(stopped_stages(&s), []);
         s.shutdown();
     }
@@ -588,7 +1566,7 @@ mod tests {
         };
         assert_eq!(restored(), StoredObject::Load);
 
-        super::run_object_pass(&s.shared, &lib, &cache_dir, stopped_publication);
+        super::run_object_pass(&s.shared, &claim(&s, &lib), &cache_dir, stopped_publication);
 
         let leftovers: Vec<_> = std::fs::read_dir(&cache_dir)
             .unwrap()
@@ -663,7 +1641,13 @@ mod tests {
         let shared = &s.shared;
         let batch = super::object_batch(
             &main,
-            super::enumerate_codegen_targets(shared, &main),
+            shared
+                .symbol_tables
+                .get(&main)
+                .unwrap()
+                .codegen_targets()
+                .map(|(t, _)| t)
+                .collect(),
             &shared.symbol_tables,
             &shared.prelude_fallback,
             &shared.scheduler,

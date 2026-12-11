@@ -31,10 +31,23 @@ fn primitive_scheme() -> Scheme {
 
 /// Install a public primitive through the lifecycle funnel.
 fn install_primitive(table: &mut SessionSymbolTable, name: &str) {
+    install_primitive_typed(table, name, primitive_scheme());
+}
+
+/// A scheme that does not overlap [`primitive_scheme`]: one parameter.
+fn unary_scheme() -> Scheme {
+    Scheme {
+        type_vars: vec![],
+        constraints: StdHashMap::new(),
+        ty: Type::Fn(vec![Type::Int], Box::new(Type::Int)),
+    }
+}
+
+fn install_primitive_typed(table: &mut SessionSymbolTable, name: &str, scheme: Scheme) {
     table
         .install_extern(
             Symbol::from(name),
-            primitive_scheme(),
+            scheme,
             Vec::new(),
             None,
             0,
@@ -66,7 +79,7 @@ fn install_import_specs(
         .map(|spec| declared.resolve_import(spec))
         .collect();
     let mut routes = ModuleRoutes::declared(declared.clone(), &[], &[]);
-    install_imports(tables, &module, aliases, &mut routes, &resolved)
+    install_imports(tables, &module, aliases, &mut routes, &no_pf(), &resolved)
 }
 
 /// The re-export counterpart of [`install_import_specs`].
@@ -345,41 +358,48 @@ fn same_terminal_two_paths_dedup_no_ambiguity() {
     );
 }
 
-// spec: 08-modules.md §8.6.5 — distinct-terminal collision at the seam. `a`
-// and `b` each define their OWN, DIFFERENT `Bar`. Importing both bare MUST
-// error, and the diagnostic MUST name BOTH qualified alternatives (`a/Bar`,
-// `b/Bar`) so the user can disambiguate. The poison sentinel is also
-// installed (poison-on-reference model), but the eager error is what carries
-// the alternatives (the sentinel variant has no payload).
+// spec: 08-modules.md §8.6.5; design/arch/interfaces.md row OV-1 — two
+// distinct terminals under one spelling coexist for use-site selection when
+// their types do not overlap; when they do, the installer refuses the second
+// import, names both declarations and writes nothing.
 #[test]
-fn distinct_terminals_coexist_for_use_site_selection() {
-    let tables = tables();
-    ensure(&tables, "a");
-    ensure(&tables, "b");
-    ensure(&tables, "main");
-    let aliases = ModuleAliases::default();
-
-    install_primitive(
-        &mut tables.get_mut(&ModuleFullPath::from("a")).unwrap(),
-        "Bar",
-    );
-    install_primitive(
-        &mut tables.get_mut(&ModuleFullPath::from("b")).unwrap(),
-        "Bar",
-    );
-
-    // main imports a/Bar bare (no collision yet).
-    install_import_specs(&tables, "main", &aliases, &[specific_spec("a", "Bar")])
-        .expect("first bare import of Bar installs cleanly");
-
-    // main imports b/Bar bare: both canonical candidates remain until the
-    // type-directed use-site selector can choose or diagnose ambiguity.
-    install_import_specs(&tables, "main", &aliases, &[specific_spec("b", "Bar")])
-        .expect("distinct candidates may coexist until use-site selection");
-
-    // Both terminal candidates remain for use-site type-directed selection.
-    let main = tables.get(&ModuleFullPath::from("main")).unwrap();
-    assert_eq!(main.name_candidates(&Symbol::from("Bar")).len(), 2);
+fn import_of_an_overlapping_terminal_is_refused_at_the_installer() {
+    for (b_scheme, overlaps) in [(primitive_scheme(), true), (unary_scheme(), false)] {
+        let tables = tables();
+        ensure(&tables, "a");
+        ensure(&tables, "b");
+        ensure(&tables, "main");
+        let aliases = ModuleAliases::default();
+        install_primitive(
+            &mut tables.get_mut(&ModuleFullPath::from("a")).unwrap(),
+            "Bar",
+        );
+        install_primitive_typed(
+            &mut tables.get_mut(&ModuleFullPath::from("b")).unwrap(),
+            "Bar",
+            b_scheme,
+        );
+        install_import_specs(&tables, "main", &aliases, &[specific_spec("a", "Bar")])
+            .expect("the first import of Bar installs");
+        let second = install_import_specs(&tables, "main", &aliases, &[specific_spec("b", "Bar")]);
+        let main = tables.get(&ModuleFullPath::from("main")).unwrap();
+        let candidates = main.name_candidates(&Symbol::from("Bar")).len();
+        if overlaps {
+            let message = second
+                .expect_err("overlapping terminals refuse")
+                .to_string();
+            assert!(
+                message.contains("overlap")
+                    && message.contains("a/Bar")
+                    && message.contains("b/Bar"),
+                "{message}"
+            );
+            assert_eq!(candidates, 1, "the refused import writes nothing");
+        } else {
+            second.expect("non-overlapping terminals coexist");
+            assert_eq!(candidates, 2);
+        }
+    }
 }
 
 // spec: 08-modules.md §8.11.2 item 1, §8.11.2.1 — a bare module name inside `a`
@@ -451,6 +471,7 @@ fn import_installs_from_its_resolved_module() {
             &a,
             &aliases,
             &mut ModuleRoutes::declared(declared.clone(), &[], &[]),
+            &no_pf(),
             &[declared.resolve_import(&spec)],
         )
         .expect("the resolved module's table exists");
@@ -500,6 +521,7 @@ fn missing_resolved_module_is_an_error_naming_it() {
             &a,
             &ModuleAliases::default(),
             &mut ModuleRoutes::declared(declared.clone(), &[], &[]),
+            &no_pf(),
             &[declared.resolve_import(&import)],
         ),
         install_exports(
@@ -709,64 +731,108 @@ fn session_env_is_idempotent() {
     assert_eq!(fallback.get(&m).map(|b| *b), Some(true));
 }
 
-// The candidate model retains same-spelling local and imported bindings at
-// creation time. Type-directed selection or canonical qualification resolves
-// them at use sites; creation itself does not discard either candidate.
+// design/arch/interfaces.md row OV-1 — an import whose terminal overlaps the
+// module's own definition is refused at the installer; one that does not
+// overlap joins the definition's candidate set.
 #[test]
-fn import_over_local_def_retains_both_use_site_candidates() {
-    let tables = tables();
-    ensure(&tables, "base");
-    ensure(&tables, "user");
-    let aliases = ModuleAliases::default();
-    install_primitive(
-        &mut tables.get_mut(&ModuleFullPath::from("user")).unwrap(),
-        "measure",
-    );
-    install_primitive(
-        &mut tables.get_mut(&ModuleFullPath::from("base")).unwrap(),
-        "measure",
-    );
-
-    install_import_specs(
-        &tables,
-        "user",
-        &aliases,
-        &[specific_spec("base", "measure")],
-    )
-    .expect("local and imported callables coexist until use-site selection");
-    // The local def stays terminal and the imported terminal joins its
-    // candidate set; type-directed use or qualification resolves the choice.
-    let user = tables.get(&ModuleFullPath::from("user")).unwrap();
-    assert!(matches!(
-        user.get("measure").map(|binding| &binding.declaration),
-        Some(Decl::Callable(_))
-    ));
-    assert_eq!(user.name_candidates(&Symbol::from("measure")).len(), 2);
+fn import_over_local_def_coexists_only_without_overlap() {
+    for (base_scheme, overlaps) in [(primitive_scheme(), true), (unary_scheme(), false)] {
+        let tables = tables();
+        ensure(&tables, "base");
+        ensure(&tables, "user");
+        let aliases = ModuleAliases::default();
+        install_primitive(
+            &mut tables.get_mut(&ModuleFullPath::from("user")).unwrap(),
+            "measure",
+        );
+        install_primitive_typed(
+            &mut tables.get_mut(&ModuleFullPath::from("base")).unwrap(),
+            "measure",
+            base_scheme,
+        );
+        let outcome = install_import_specs(
+            &tables,
+            "user",
+            &aliases,
+            &[specific_spec("base", "measure")],
+        );
+        let user = tables.get(&ModuleFullPath::from("user")).unwrap();
+        let candidates = user.name_candidates(&Symbol::from("measure")).len();
+        assert!(matches!(
+            user.get("measure").map(|binding| &binding.declaration),
+            Some(Decl::Callable(_))
+        ));
+        if overlaps {
+            let message = outcome
+                .expect_err("an overlapping import refuses")
+                .to_string();
+            assert!(message.contains("overlap"), "{message}");
+            assert_eq!(candidates, 1, "the refused import writes nothing");
+        } else {
+            outcome.expect("a non-overlapping import coexists");
+            assert_eq!(candidates, 2);
+        }
+    }
 }
 
-// The same retention rule applies to a public re-export over a local binding.
+// spec: 08-modules.md §8.6.4 (condition 48) — a module that defines `measure`
+// may not also export another module's `measure` under that name, whatever
+// the types. The control exports a different name and installs.
 #[test]
-fn export_over_local_def_retains_both_use_site_candidates() {
-    let tables = tables();
-    ensure(&tables, "base");
-    ensure(&tables, "user");
-    install_primitive(
-        &mut tables.get_mut(&ModuleFullPath::from("user")).unwrap(),
-        "measure",
-    );
-    install_primitive(
-        &mut tables.get_mut(&ModuleFullPath::from("base")).unwrap(),
-        "measure",
-    );
+fn export_beside_a_local_definition_of_the_name_is_refused() {
+    for (exported, refused) in [("measure", true), ("other", false)] {
+        let tables = tables();
+        ensure(&tables, "base");
+        ensure(&tables, "user");
+        install_primitive_typed(
+            &mut tables.get_mut(&ModuleFullPath::from("user")).unwrap(),
+            "measure",
+            unary_scheme(),
+        );
+        install_primitive(
+            &mut tables.get_mut(&ModuleFullPath::from("base")).unwrap(),
+            exported,
+        );
+        let outcome = install_export_specs(&tables, "user", &[specific_export("base", exported)]);
+        let user = tables.get(&ModuleFullPath::from("user")).unwrap();
+        let candidates = user.name_candidates(&Symbol::from(exported)).len();
+        if refused {
+            let message = outcome
+                .expect_err("definition beside export refuses")
+                .to_string();
+            assert!(
+                message.contains("§8.6.4") && message.contains("base/measure"),
+                "{message}"
+            );
+            assert_eq!(candidates, 1, "the refused export writes nothing");
+        } else {
+            outcome.expect("an export of another name installs");
+            assert_eq!(candidates, 1);
+        }
+    }
+}
 
-    install_export_specs(&tables, "user", &[specific_export("base", "measure")])
-        .expect("local and exported callables coexist until use-site selection");
-    let user = tables.get(&ModuleFullPath::from("user")).unwrap();
-    assert!(matches!(
-        user.get("measure").map(|binding| &binding.declaration),
-        Some(Decl::Callable(_))
-    ));
-    assert_eq!(user.name_candidates(&Symbol::from("measure")).len(), 2);
+// spec: 08-modules.md §8.6.4 — the predicate itself: an own terminal or an
+// undefined name is never refused; a foreign terminal beside a definition is.
+#[test]
+fn definition_export_predicate_refuses_only_a_foreign_terminal_beside_a_definition() {
+    let m = ModuleFullPath::from("m");
+    let name = Symbol::from("f");
+    let own = FQSymbol {
+        module: m.clone(),
+        symbol: name.clone(),
+    };
+    let foreign = FQSymbol {
+        module: ModuleFullPath::from("n"),
+        symbol: name.clone(),
+    };
+    let check = |defined, terminals: &[FQSymbol]| {
+        check_definition_export(&m, &name, defined, terminals, Span::SYNTHETIC).is_err()
+    };
+    assert!(check(true, std::slice::from_ref(&foreign)));
+    assert!(check(true, &[own.clone(), foreign.clone()]));
+    assert!(!check(true, std::slice::from_ref(&own)));
+    assert!(!check(false, std::slice::from_ref(&foreign)));
 }
 
 fn trait_decl(name: &str) -> Binding<Code> {
@@ -1491,4 +1557,94 @@ fn second_import_alias_to_a_different_module_refuses() {
     .unwrap();
     assert_eq!(alias_entry(&aliases, "y").map(|e| e.0), Some("lib1".into()));
     assert_eq!(alias_entry(&aliases, "z").map(|e| e.0), Some("lib2".into()));
+}
+
+/// `host` declares `(mod- internal)` and `(mod open)`, and `host.internal`
+/// declares `(mod- deep)`. Each child defines `f`, except `deep`, which defines
+/// `g`, so it can import `f` from its parent.
+fn private_child_tables() -> SessionTables {
+    let tables = tables();
+    for path in [
+        "host",
+        "host.internal",
+        "host.internal.deep",
+        "host.open",
+        "peer",
+        "internal",
+    ] {
+        ensure(&tables, path);
+    }
+    {
+        let mut host = tables.get_mut(&ModuleFullPath::from("host")).unwrap();
+        host.submodules.push(mod_decl("internal"));
+        host.submodules.push(cranelisp_types::ModDecl {
+            visibility: Visibility::Public,
+            ..mod_decl("open")
+        });
+    }
+    tables
+        .get_mut(&ModuleFullPath::from("host.internal"))
+        .unwrap()
+        .submodules
+        .push(mod_decl("deep"));
+    for path in ["host.internal", "host.open", "internal"] {
+        install_primitive(
+            &mut tables.get_mut(&ModuleFullPath::from(path)).unwrap(),
+            "f",
+        );
+    }
+    install_primitive(
+        &mut tables
+            .get_mut(&ModuleFullPath::from("host.internal.deep"))
+            .unwrap(),
+        "g",
+    );
+    tables
+}
+
+// spec: 08-modules.md §8.2.3, §8.7.3 — a private submodule's subtree is
+// reachable by import from its parent's subtree only. Peer and root importers
+// are refused, by a named and a glob import alike; the parent, the private
+// child's own descendant and any importer of a public child are not; a
+// top-level module spelled like the private child is unaffected.
+#[test]
+fn installer_refuses_a_private_submodule_outside_its_parent_subtree() {
+    let cases: [(&str, ImportSpec, bool); 8] = [
+        ("peer", specific_spec("host.internal", "f"), false),
+        ("peer", glob_spec("host.internal"), false),
+        ("peer", specific_spec("host.internal.deep", "g"), false),
+        ("user", specific_spec("host.internal", "f"), false),
+        ("host", specific_spec("host.internal", "f"), true),
+        (
+            "host.internal.deep",
+            specific_spec("host.internal", "f"),
+            true,
+        ),
+        ("peer", specific_spec("host.open", "f"), true),
+        ("peer", specific_spec("internal", "f"), true),
+    ];
+    for (importer, spec, allowed) in cases {
+        let tables = private_child_tables();
+        ensure(&tables, "user");
+        let label = format!("{importer} <- {}", spec.module_path);
+        let name = Symbol::from(if spec.module_path.as_ref() == "host.internal.deep" {
+            "g"
+        } else {
+            "f"
+        });
+        let outcome = install_import_specs(&tables, importer, &ModuleAliases::default(), &[spec]);
+        let bound = !tables
+            .get(&ModuleFullPath::from(importer))
+            .unwrap()
+            .name_candidates(&name)
+            .is_empty();
+        if allowed {
+            outcome.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(bound, "{label}: f is bound");
+        } else {
+            let message = outcome.expect_err(&label).to_string();
+            assert!(message.contains("§8.2.3"), "{label}: {message}");
+            assert!(!bound, "{label}: the refused import binds nothing");
+        }
+    }
 }

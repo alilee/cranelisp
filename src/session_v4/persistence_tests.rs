@@ -476,7 +476,7 @@ fn attempt(reload: lifecycle::ReloadAttempt) -> Result<(), CranelispError> {
 fn restart_required_type(s: &CompilerSession, module: &str) -> Option<String> {
     match &s.failed_modules.get(&ModuleFullPath::from(module))?.cause {
         FailureCause::RestartRequired(type_name) => Some(type_name.to_string()),
-        FailureCause::FailedSource => None,
+        FailureCause::FailedSource | FailureCause::Undeclared(_) => None,
     }
 }
 
@@ -770,7 +770,9 @@ fn session_with_siblings(root: &Path, count: usize) -> (CompilerSession, PathBuf
     for i in 0..count {
         let file = root.join(format!("sib{i}.cl"));
         std::fs::write(&file, SIBLING_V1).unwrap();
-        entry.push_str(&format!("(import [sib{i} [sib]])\n"));
+        // Each sibling's `sib` is bound under its own spelling: two same-typed
+        // `sib` exposures in one module are refused (spec §8.6.4).
+        entry.push_str(&format!("(import [sib{i} [(sib sib{i})]])\n"));
         siblings.push(file);
     }
     std::fs::write(root.join("user.cl"), entry).unwrap();
@@ -2017,9 +2019,17 @@ impl HelperCycleLeg {
         let restored = save(&mut s, self.restoring);
         s.shutdown();
 
+        // The restart starts on an entry file that holds the imports, so one
+        // startup load decides the cycle (`design/int/int.md` §6.12), not two
+        // code turns whose refusal discards what the first loaded (§2.3).
         std::fs::write(&file, self.closing).unwrap();
+        std::fs::write(
+            root.path().join("user.cl"),
+            "(import [prelude [two]])\n(import [x [one]])\n",
+        )
+        .unwrap();
         let mut restart = repl_session(root.path());
-        load(&mut restart);
+        let _ = restart.register_module("user");
         let restart_standing = helper_and_prelude_standing(&restart);
         restart.shutdown();
 
@@ -2109,6 +2119,7 @@ fn cause_of(s: &CompilerSession, module: &str) -> Option<String> {
     match lock_of(s, module)? {
         FailureCause::RestartRequired(type_name) => Some(format!("restart: {type_name}")),
         FailureCause::FailedSource => Some("failed source".to_string()),
+        FailureCause::Undeclared(undeclared) => Some(format!("undeclared: {undeclared:?}")),
     }
 }
 
@@ -4314,7 +4325,9 @@ fn a_file_created_at_an_absent_entry_path_is_reloaded_at_the_next_poll() {
 // spec: repl/spec/00-cli-invocation.md §0.5.6; spec/08-modules.md §8.1;
 // design/int/repl-lifecycle.md §6 (The entry file follows the module mapping)
 // — an absent dotted entry `core.str` is backed by `core/str.cl`; `user` is
-// the undotted control.
+// the undotted control. The parent `core` has a source declaring `str`: a
+// dotted entry's ancestors load first and must declare it (spec §8.1.1,
+// `design/int/s127-module-load-drive.md` §2.2).
 #[test]
 fn an_absent_dotted_entry_is_backed_by_its_module_path() {
     for (entry, file, not) in [
@@ -4322,6 +4335,9 @@ fn an_absent_dotted_entry_is_backed_by_its_module_path() {
         ("user", "user.cl", None),
     ] {
         let root = tempfile::tempdir().unwrap();
+        if entry == "core.str" {
+            write_files(root.path(), &[("core.cl", "(mod str)\n")]);
+        }
         let mut s = absent_entry_session(root.path(), entry);
         s.eval("(defn answer [] 41)").unwrap();
         s.regenerate_backing_file();
@@ -4336,6 +4352,1580 @@ fn an_absent_dotted_entry_is_backed_by_its_module_path() {
                 "{entry}: no literal-dot file"
             );
         }
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*The requested module's own
+// failure*), §2.6 — a code turn refused because the module it imports fails
+// unloads every module the turn registered, the compiled dependency
+// included: no table and no watched file remain. The passing turn is the
+// control: the same dependency stays loaded.
+#[test]
+fn a_refused_import_turn_unloads_the_compiled_dependency_it_loaded() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("a.cl", "(import [b [one]])\n(defn bad [] no-such-name)\n"),
+            ("b.cl", "(defn one [] 1)\n"),
+            ("c.cl", "(import [b [one]])\n(defn good [] (one))\n"),
+        ],
+    );
+    let mut s = repl_session(root.path());
+    assert!(s.eval("(import [a [bad]])").is_err(), "a fails to compile");
+    let b = ModuleFullPath::from("b");
+    for module in ["a", "b"] {
+        assert!(
+            !has_table(&s, module),
+            "{module} has no table after the refusal"
+        );
+        assert!(
+            !s.loaded_modules().contains(&ModuleFullPath::from(module)),
+            "{module} is unloaded"
+        );
+    }
+    assert!(!session_locked(&s), "a refused code turn does not lock");
+    s.eval("(import [c [good]])").unwrap();
+    assert!(
+        has_table(&s, "b") && s.loaded_modules().contains(&b),
+        "control"
+    );
+    s.shutdown();
+}
+
+/// Start a REPL on the dotted entry `text.str` over `root`, recovering a
+/// failed start as `main.rs` does.
+fn start_on_text_str(root: &Path) -> CompilerSession {
+    let mut s = absent_entry_session_unregistered(root, "text.str");
+    let started = s
+        .register_module("text.str")
+        .and_then(|_| s.wait_inmem_complete().map_err(CranelispError::from));
+    if let Err(error) = started {
+        let _ = s.recover_startup_failure("text.str", &error);
+    }
+    s
+}
+
+fn absent_entry_session_unregistered(root: &Path, entry: &str) -> CompilerSession {
+    let mut s = CompilerSession::new(
+        SessionSettings {
+            no_color: true,
+            no_cache: true,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 0,
+            run_mode: RunMode::Repl,
+        },
+        root.to_path_buf(),
+        entry,
+    )
+    .expect("test session bootstrap");
+    s.set_lib_dirs(Vec::new());
+    s
+}
+
+// design/int/s127-module-load-drive.md §2.1 (*What a refusal that stands
+// failed reports*), repl-lifecycle.md §1.3.1 *State* and *Refusal* — a step-5
+// refusal stands failed with the undeclared cause: with no parent source the
+// record awaits the module's own file and asks for the parent's file; with a
+// parent that does not declare it, the record awaits the parent's file, whose
+// save adding the declaration releases the lock. Failed source is the control:
+// a declared entry that does not compile keeps its own file and remedy.
+#[test]
+fn a_step_five_refusal_stands_failed_as_undeclared_naming_the_file_to_save() {
+    let entry = ModuleFullPath::from("text.str");
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("text/str.cl", "(defn s [] 1)\n")]);
+    let s = start_on_text_str(root.path());
+    let record = s
+        .failed_modules
+        .get(&entry)
+        .cloned()
+        .expect("stands failed");
+    assert!(record.file.ends_with("text/str.cl"), "{record:?}");
+    assert!(
+        matches!(&record.cause, FailureCause::Undeclared(UndeclaredAncestor::NoSource { ancestor, .. }) if ancestor.as_ref() == "text"),
+        "{record:?}"
+    );
+    let refusal = s.session_lock_refusal().unwrap_or_default();
+    assert!(
+        refusal.contains("text.cl") && refusal.contains("(mod str)"),
+        "{refusal}"
+    );
+    drop(s);
+
+    write_files(root.path(), &[("text.cl", "(defn t [] 2)\n")]);
+    let mut s = start_on_text_str(root.path());
+    let record = s
+        .failed_modules
+        .get(&entry)
+        .cloned()
+        .expect("stands failed");
+    assert!(record.file.ends_with("text.cl"), "{record:?}");
+    assert!(
+        matches!(&record.cause, FailureCause::Undeclared(UndeclaredAncestor::NotDeclaring { segment, .. }) if segment == "str"),
+        "{record:?}"
+    );
+    let text_file = root.path().join("text.cl");
+    std::fs::write(&text_file, "(mod str)\n(defn t [] 2)\n").unwrap();
+    let _ = s.run_reload_plan(vec![(ModuleFullPath::from("text"), text_file)]);
+    assert!(
+        !s.is_locked(),
+        "the parent's save releases the lock: {:?}",
+        s.failed_modules
+    );
+    s.shutdown();
+
+    write_files(
+        root.path(),
+        &[
+            ("text.cl", "(mod str)\n"),
+            ("text/str.cl", "(defn s [] (undefined))\n"),
+        ],
+    );
+    let s = start_on_text_str(root.path());
+    let record = s
+        .failed_modules
+        .get(&entry)
+        .cloned()
+        .expect("stands failed");
+    assert!(
+        record.file.ends_with("text/str.cl") && record.cause == FailureCause::FailedSource,
+        "control: {record:?}"
+    );
+}
+
+/// A session holding `x` loaded from `x.cl`, beside `q`, whose source fails,
+/// and its declared child `q.c`, which compiles.
+fn ancestor_failure_session(root: &Path) -> (CompilerSession, PathBuf) {
+    write_files(
+        root,
+        &[
+            ("q.cl", "(mod c)\n(defn bad [] (no-such-q))\n"),
+            ("q/c.cl", "(defn f [] 1)\n"),
+            ("x.cl", "(defn y [] 1)\n"),
+        ],
+    );
+    let mut s = repl_session(root);
+    s.eval("(import [x [y]])").unwrap();
+    (s, root.join("x.cl"))
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*The save route: reported, not
+// locked*) — a save whose rebuild reaches `q.c` loads its ancestor `q`, which
+// fails. When `x` rebuilt, `x` is refused and `q` is held as an ancestor
+// failure, and the session stays unlocked. When `x` also fails for its own
+// cause, the session locks for `x` alone: `q` is still an ancestor failure,
+// never in the failed set.
+#[test]
+fn a_save_holds_an_ancestor_failure_apart_from_the_modules_own_failure() {
+    let x = ModuleFullPath::from("x");
+    let q = ModuleFullPath::from("q");
+    for (saved, x_fails) in [
+        ("(defn y [] (q.c/f))\n", false),
+        ("(defn y [] (q.c/f))\n(defn z [] (no-such-x))\n", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, file) = ancestor_failure_session(root.path());
+        std::fs::write(&file, saved).unwrap();
+        let _ = s.run_reload_plan(vec![(x.clone(), file)]);
+        assert!(
+            s.ancestor_held.failures.contains_key(&q),
+            "{saved:?}: q is an ancestor failure, {:?}",
+            s.ancestor_held.failures
+        );
+        assert!(
+            !s.failed_modules.contains_key(&q),
+            "{saved:?}: q never locks"
+        );
+        assert_eq!(s.failed_modules.contains_key(&x), x_fails, "{saved:?}");
+        assert_eq!(s.is_locked(), x_fails, "{saved:?}: {:?}", s.failed_modules);
+        assert!(!has_table(&s, "q"), "{saved:?}: q's table is purged");
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*What stays*), spec §5.13.2 — a
+// literal `begin` runs in three steps: its definitions publish as one
+// cluster, then each expression runs as its own unit. An expression refused
+// because `p` fails leaves the definition published and the session unlocked;
+// the control `begin` returns its last expression's value.
+#[test]
+fn a_begin_keeps_its_definitions_when_a_later_expression_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("p.cl", "(mod c)\n(defn bad [] (no-such-p))\n"),
+            ("p/c.cl", "(defn f [] 1)\n"),
+        ],
+    );
+    let mut s = repl_session(root.path());
+    let refused = s.eval("(begin (defn h [] 1) (p.c/f))");
+    assert!(refused.is_err(), "the expression is refused");
+    let h = s.eval("(h)").expect("h stays callable");
+    assert_eq!(h.map(|result| result.value()), Some(1));
+    assert!(!s.is_locked());
+    let control = s.eval("(begin (defn k [] 5) (k))").unwrap();
+    assert_eq!(control.map(|result| result.value()), Some(5));
+    s.shutdown();
+}
+
+// design/int/concurrency-architecture.md §2.11 (row NL-1) — a REPL turn's
+// compile walk runs on the compile thread's stack, not the caller's: a turn
+// nested 300 levels deep evaluates from a test thread whose own stack the
+// walk would exhaust.
+#[test]
+fn a_deep_repl_turn_compiles_on_the_compile_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    let depth = 300;
+    let source = format!(
+        "{}42{}",
+        "(primitives/add-i64 0 ".repeat(depth),
+        ")".repeat(depth)
+    );
+    let value = s.eval(&source).unwrap().map(|result| result.value());
+    assert_eq!(value, Some(42));
+    s.shutdown();
+}
+
+// design/int/concurrency-architecture.md §2.11 (row NL-1) — `/type` expands,
+// builds and typechecks on the compile thread's stack, as a code turn does:
+// a 300-level expression types from a test thread whose own stack the walk
+// would exhaust.
+#[test]
+fn a_deep_type_query_runs_on_the_compile_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    let depth = 300;
+    let source = format!(
+        "{}42{}",
+        "(primitives/add-i64 0 ".repeat(depth),
+        ")".repeat(depth)
+    );
+    let ty = s.typecheck_only(&source).unwrap();
+    assert_eq!(ty.to_string(), "Int");
+    s.shutdown();
+}
+
+// spec §8.1.1; design/int/s127-module-load-drive.md §2.1, §2.2 (every route
+// to a table takes the drive's step 5) — saving a refused dotted entry while
+// its parent is still invalid rebuilds nothing: the entry stays failed with
+// the undeclared cause, whether the parent has no source or does not declare
+// it.
+#[test]
+fn saving_a_refused_dotted_entry_still_needs_its_declaring_parent() {
+    let entry = ModuleFullPath::from("text.str");
+    for parent in [None, Some("(defn t [] 2)\n")] {
+        let root = tempfile::tempdir().unwrap();
+        write_files(root.path(), &[("text/str.cl", "(defn s [] 1)\n")]);
+        if let Some(parent) = parent {
+            write_files(root.path(), &[("text.cl", parent)]);
+        }
+        let mut s = start_on_text_str(root.path());
+        assert!(
+            s.failed_modules.contains_key(&entry),
+            "{parent:?}: refused at start"
+        );
+        let file = root.path().join("text/str.cl");
+        std::fs::write(&file, "(defn s [] 3)\n").unwrap();
+        let _ = s.run_reload_plan(vec![(entry.clone(), file)]);
+        let record = s.failed_modules.get(&entry).cloned();
+        assert!(
+            matches!(
+                &record,
+                Some(FailedModule {
+                    cause: FailureCause::Undeclared(_),
+                    ..
+                })
+            ),
+            "{parent:?}: the save leaves the entry refused, {record:?}"
+        );
+        assert!(
+            !s.shared.symbol_tables.contains_key(&entry),
+            "{parent:?}: the refused entry has no table"
+        );
+        s.shutdown();
+    }
+}
+
+// spec §9.3.4 (defmacro before use); design/int/s127-module-load-drive.md §2.3
+// — a `begin` whose expression uses, even nested, a macro the same `begin`
+// defines later expands in source order: the use precedes the definition, so
+// it does not expand with it, exactly as the one-cluster path.
+#[test]
+fn a_begin_expands_in_source_order_before_it_splits() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    let split = s.eval("(begin (primitives/add-i64 (m) 1) (defmacro m [] (macros/SexpInt 7)))");
+    assert!(
+        !matches!(&split, Ok(Some(result)) if result.value() == 8),
+        "a later defmacro does not expand an earlier use"
+    );
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*A `begin` is refused per form*)
+// — macro-call members are split by what they expand to: a call that writes
+// a definition publishes with the definitions, keeping the call as its entry;
+// a call that is an expression runs as its own unit. A later refused
+// expression leaves both definitions callable and stops the `begin`.
+#[test]
+fn a_begin_splits_its_macro_call_members_by_their_expansion() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("p.cl", "(mod c)\n(defn bad [] (no-such-p))\n"),
+            ("p/c.cl", "(defn f [] 1)\n"),
+        ],
+    );
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro make [n] `(defn ~n [] 10))").unwrap();
+    s.eval("(defmacro seven [] (macros/SexpInt 7))").unwrap();
+    let refused = s.eval("(begin (defn h [] 1) (make g) (seven) (p.c/f))");
+    assert!(refused.is_err(), "the last expression is refused");
+    for (call, value) in [("(h)", 1), ("(g)", 10)] {
+        let result = s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(result.map(|r| r.value()), Some(value), "{call}");
+    }
+    assert!(!s.is_locked());
+    let control = s.eval("(begin (make k) (seven))").unwrap();
+    assert_eq!(control.map(|r| r.value()), Some(7));
+    s.shutdown();
+}
+
+/// A root where `p` fails and declares `c`, whose `f` is reachable only by
+/// loading `p`.
+fn failing_parent_root() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("p.cl", "(mod c)\n(defn bad [] (no-such-p))\n"),
+            ("p/c.cl", "(defn f [] 1)\n"),
+        ],
+    );
+    root
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*A refusal at member k*, the
+// expression case) — a `begin` refused while it expands an expression
+// publishes what the members before it produced: the `defmacro` written in
+// the same `begin`, and the definition, which stays callable.
+#[test]
+fn a_begin_refused_at_an_expression_keeps_its_earlier_definitions() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    let refused =
+        s.eval("(begin (defmacro seven [] (macros/SexpInt 7)) (defn h [] 1) (seven) (p.c/f))");
+    assert!(refused.is_err(), "(p.c/f) is refused");
+    for (call, value) in [("(h)", 1), ("(seven)", 7)] {
+        let result = s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(result.map(|r| r.value()), Some(value), "{call}");
+    }
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*A refusal at member k*, the
+// definition case) — a `begin` refused at a definition publishes no
+// non-macro definition, while the `defmacro` checkpoint before it stays.
+#[test]
+fn a_begin_refused_at_a_definition_publishes_no_definition() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    let refused =
+        s.eval("(begin (defmacro seven [] (macros/SexpInt 7)) (defn h [] 1) (defn g [] (p.c/f)))");
+    assert!(refused.is_err(), "g is refused");
+    assert!(s.eval("(h)").is_err(), "h is not published");
+    assert!(s.eval("(g)").is_err(), "g is not published");
+    let seven = s.eval("(seven)").expect("the checkpoint stays");
+    assert_eq!(seven.map(|r| r.value()), Some(7));
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+// spec §9.3.4 (defmacro before use); design/int/s127-module-load-drive.md
+// §2.3 (*What this closes*) — a `defmacro` a call writes is checkpointed when
+// the call expands, in source order, so an earlier member's `(m)` is an
+// ordinary reference to a name that does not exist.
+#[test]
+fn a_generated_macro_is_not_visible_before_its_call() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro make-m [] '(defmacro m [] (macros/SexpInt 7)))")
+        .unwrap();
+    let Err(error) = s.eval("(begin (primitives/add-i64 (m) 1) (make-m))") else {
+        panic!("(m) does not expand through the later make-m");
+    };
+    assert!(
+        error.to_string().contains("undefined") && error.to_string().contains('m'),
+        "an unresolved reference to m: {error}"
+    );
+    let m = s.eval("(m)").expect("make-m's checkpoint published m");
+    assert_eq!(m.map(|r| r.value()), Some(7));
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*Each settle is a reference
+// point*) — a refused turn discards only the loads since its last passing
+// settle: the checkpoint of `m2`, which loaded `q` and published, keeps `q`
+// when the turn's later definition is refused because `r` fails.
+#[test]
+fn a_refused_turn_keeps_the_loads_a_published_checkpoint_needs() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("q.cl", "(defn seven [] 7)\n"),
+            ("r.cl", "(mod c)\n(defn bad [] (no-such-r))\n"),
+            ("r/c.cl", "(deftype T [:primitives/Int n])\n"),
+        ],
+    );
+    let mut s = repl_session(root.path());
+    s.eval(
+        "(defmacro both [] '(begin (defmacro m2 [] (macros/SexpInt (q/seven))) \
+         (defn g [:r.c/T x] x)))",
+    )
+    .unwrap();
+    assert!(s.eval("(both)").is_err(), "g is refused");
+    assert!(
+        has_table(&s, "q"),
+        "the checkpoint's dependency stays loaded"
+    );
+    let m2 = s.eval("(m2)").expect("the checkpoint stays");
+    assert_eq!(m2.map(|r| r.value()), Some(7));
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 item 2; int.md §7.6.2 — a
+// definition kept after a later member's refusal publishes with the
+// macro-head module its expansion used.
+#[test]
+fn a_kept_begin_prefix_publishes_its_macro_head_edges() {
+    let root = failing_parent_root();
+    write_files(
+        root.path(),
+        &[("q.cl", "(defmacro make [n] `(defn ~n [] 5))\n")],
+    );
+    let mut s = repl_session(root.path());
+    assert!(
+        s.eval("(begin (q/make h) (p.c/f))").is_err(),
+        "(p.c/f) is refused"
+    );
+    let h = s.eval("(h)").expect("h is kept");
+    assert_eq!(h.map(|r| r.value()), Some(5));
+    let edges: Vec<String> = s
+        .shared
+        .symbol_tables
+        .get(&ModuleFullPath::from("user"))
+        .map(|table| table.lookup_dependencies().map(|m| m.to_string()).collect())
+        .unwrap_or_default();
+    assert!(
+        edges.contains(&"q".to_string()),
+        "user's lookup edges: {edges:?}"
+    );
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*A refusal at member k*) — a
+// refusal inside a definition a call produced refuses the cluster: `h`, from
+// an earlier member, does not publish.
+#[test]
+fn a_refusal_inside_a_generated_definition_refuses_the_cluster() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro make-g [] '(defn g [] (p.c/f)))").unwrap();
+    assert!(
+        s.eval("(begin (defn h [] 1) (make-g))").is_err(),
+        "g is refused"
+    );
+    assert!(s.eval("(h)").is_err(), "h is not published");
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 item 2 — a gap inside a call's
+// output resumes that output: the call is expanded once.
+#[test]
+fn a_gap_inside_a_calls_output_resumes_the_output() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("q.cl", "(defn f [] 3)\n")]);
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro make-r [] '(defn r [] (q/f)))").unwrap();
+    let before = crate::expander::invocations::count("make-r");
+    let value = s.eval("(begin (make-r) (r))").unwrap();
+    assert_eq!(value.map(|r| r.value()), Some(3));
+    assert_eq!(crate::expander::invocations::count("make-r") - before, 1);
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 item 3 (load discovery) — a load
+// named only in an annotation's type is discovered before anything
+// publishes: the annotated expression is `k`, so `h` publishes and the later
+// `g` does not.
+#[test]
+fn load_discovery_refuses_a_type_only_reference_before_publication() {
+    let root = failing_parent_root();
+    write_files(
+        root.path(),
+        &[("p/c.cl", "(deftype T [:primitives/Int n])\n")],
+    );
+    let mut s = repl_session(root.path());
+    assert!(
+        s.eval("(begin (defn h [] 1) :p.c/T 1 (defn g [] 2))")
+            .is_err(),
+        "the annotated expression is refused"
+    );
+    let h = s.eval("(h)").expect("h publishes");
+    assert_eq!(h.map(|r| r.value()), Some(1));
+    assert!(s.eval("(g)").is_err(), "g, after k, does not publish");
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*A refusal*) — the refused
+// form decides the rule: a definition a call emitted refuses the cluster,
+// even when the refused reference came from the call's arguments, so `h`
+// does not publish.
+#[test]
+fn a_refused_definition_built_from_a_calls_arguments_refuses_the_cluster() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro wrap-def [n body] `(defn ~n [] ~body))")
+        .unwrap();
+    assert!(
+        s.eval("(begin (defn h [] 1) (wrap-def g (p.c/f)))")
+            .is_err()
+    );
+    assert!(s.eval("(h)").is_err(), "h is not published");
+    assert!(s.eval("(g)").is_err(), "g is refused");
+    s.shutdown();
+}
+
+// repl/spec §3.9; design/int/s127-module-load-drive.md §2.3 (*`/mod`: the
+// lock stays*) — a `/mod` whose target compiled but whose parent failed is a
+// failed load: it does not switch, it locks, and the target is unloaded with
+// its failed parent's subtree.
+#[test]
+fn a_mod_whose_parent_fails_does_not_switch_and_unloads_the_target() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    let report = s.handle_mod("p.c");
+    assert!(
+        matches!(report, Some(crate::repl::commands::ModReport::Refused(_))),
+        "{report:?}"
+    );
+    assert_eq!(s.current_module_path(), ModuleFullPath::from("user"));
+    assert!(s.is_locked(), "the failed parent locks");
+    assert!(s.failed_modules.contains_key(&ModuleFullPath::from("p")));
+    assert!(
+        !has_table(&s, "p.c"),
+        "the target is unloaded with its parent"
+    );
+    s.shutdown();
+}
+
+/// A root where `p` compiles and declares `c`, and `q` and `r` each define
+/// `f`, so every load a walk meets succeeds.
+fn loading_root() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("p.cl", "(mod c)\n"),
+            ("p/c.cl", "(defn f [] 1)\n"),
+            ("q.cl", "(defn f [] 2)\n"),
+            ("r.cl", "(defn f [] 3)\n"),
+        ],
+    );
+    root
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*The walk*) — a form's loads
+// are discovered before the next form is expanded: the annotation's refusal
+// comes before `later` is checkpointed, so `later` publishes nothing.
+#[test]
+fn a_later_checkpoint_waits_for_an_earlier_forms_discovery() {
+    let root = failing_parent_root();
+    write_files(
+        root.path(),
+        &[("p/c.cl", "(deftype T [:primitives/Int n])\n")],
+    );
+    let mut s = repl_session(root.path());
+    assert!(
+        s.eval("(begin :p.c/T 1 (defmacro later [] (macros/SexpInt 7)))")
+            .is_err(),
+        "the annotation is refused"
+    );
+    assert!(s.eval("(later)").is_err(), "later is not checkpointed");
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+const INNER: &str = "(defmacro inner [] '(defn g [] (p.c/f)))";
+const MAKE_G: &str = "(defmacro make-g [] '(inner))";
+
+// design/int/s127-module-load-drive.md §2.3 (*A refusal*) — a definition
+// emitted at any depth refuses the cluster: `make-g` emits `(inner)`, whose
+// `g` needs failing `p`, so `h` does not publish.
+#[test]
+fn a_refused_definition_emitted_at_depth_refuses_the_cluster() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    s.eval(INNER).unwrap();
+    s.eval(MAKE_G).unwrap();
+    assert!(
+        s.eval("(begin (defn h [] 1) (make-g))").is_err(),
+        "g is refused"
+    );
+    assert!(s.eval("(h)").is_err(), "h is not published");
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*Waiting is in place*) — when
+// `p` loads, the chain's calls are each invoked once and `g` publishes.
+#[test]
+fn a_gap_at_depth_invokes_each_held_call_once() {
+    let root = loading_root();
+    let mut s = repl_session(root.path());
+    s.eval(INNER).unwrap();
+    s.eval(MAKE_G).unwrap();
+    let before = (
+        crate::expander::invocations::count("make-g"),
+        crate::expander::invocations::count("inner"),
+    );
+    s.eval("(begin (defn h [] 1) (make-g))").unwrap();
+    let after = (
+        crate::expander::invocations::count("make-g"),
+        crate::expander::invocations::count("inner"),
+    );
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+    let g = s.eval("(g)").expect("g publishes");
+    assert_eq!(g.map(|r| r.value()), Some(1));
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*Waiting is in place*) — a
+// second gap resumes the latest state: `twice` emits `(inner2)`, whose two
+// definitions each wait on a load; both publish and no call is invoked
+// again.
+#[test]
+fn a_second_gap_keeps_the_output_produced_since_the_first() {
+    let root = loading_root();
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro inner2 [] '(begin (defn a [] (q/f)) (defn b [] (r/f))))")
+        .unwrap();
+    s.eval("(defmacro twice [] '(inner2))").unwrap();
+    let before = (
+        crate::expander::invocations::count("twice"),
+        crate::expander::invocations::count("inner2"),
+    );
+    s.eval("(begin (twice) (primitives/add-i64 (a) (b)))")
+        .unwrap();
+    let after = (
+        crate::expander::invocations::count("twice"),
+        crate::expander::invocations::count("inner2"),
+    );
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+    for (call, value) in [("(a)", 2), ("(b)", 3)] {
+        let result = s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(result.map(|r| r.value()), Some(value), "{call}");
+    }
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*A refusal*) — a refused
+// expression a call emitted refuses its member whole, the definition it
+// emitted included; the earlier member's `h` publishes.
+#[test]
+fn a_refused_emitted_expression_refuses_its_member_whole() {
+    let root = failing_parent_root();
+    let mut s = repl_session(root.path());
+    s.eval("(defmacro def-and-use [] '(begin (defn k [] 5) (p.c/f)))")
+        .unwrap();
+    assert!(s.eval("(begin (defn h [] 1) (def-and-use))").is_err());
+    let h = s.eval("(h)").expect("h publishes");
+    assert_eq!(h.map(|r| r.value()), Some(1));
+    assert!(
+        s.eval("(k)").is_err(),
+        "k, of the refused member, does not publish"
+    );
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+const FACTORY: &str = "(defmacro factory [] '(begin (defmacro a [] (macros/SexpInt 11)) \
+                       (defmacro b [] (macros/SexpInt 22))))";
+
+fn entry_key_names(s: &CompilerSession, name: &str) -> Vec<String> {
+    let record = record_of(s, "user", name).unwrap_or_else(|| panic!("no record for {name}"));
+    let mut keys: Vec<String> = record
+        .entry_keys
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+    keys.sort();
+    keys
+}
+
+// spec/09-macros.md §9.6.1; design/int/s125-binary-clean.md §4.4 — a member
+// that emits only `defmacro`s is one entry: every record it writes owns the
+// whole set its expansion defined, not the part walked before it.
+#[test]
+fn a_macro_only_member_gives_each_record_the_whole_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    s.eval(FACTORY).unwrap();
+    s.eval("(begin (factory))").unwrap();
+    for name in ["a", "b"] {
+        assert_eq!(
+            entry_key_names(&s, name),
+            vec!["a", "b"],
+            "{name}'s entry keys"
+        );
+    }
+    s.shutdown();
+}
+
+// spec/09-macros.md §9.6.1 — re-entering a macro-only member whose
+// expansion no longer defines `b` is refused before anything live changes.
+#[test]
+fn a_shrinking_macro_only_member_is_refused_before_it_publishes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    s.eval(FACTORY).unwrap();
+    s.eval("(begin (factory))").unwrap();
+    s.eval("(defmacro factory [] '(defmacro a [] (macros/SexpInt 33)))")
+        .unwrap();
+    let Err(refused) = s.eval("(begin (factory))") else {
+        panic!("the shrinking re-entry is refused");
+    };
+    assert!(refused.to_string().contains("`b`"), "{refused}");
+    for (call, value) in [("(a)", 11), ("(b)", 22)] {
+        let result = s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(result.map(|r| r.value()), Some(value), "{call}");
+    }
+    s.shutdown();
+}
+
+// design/int/s127-module-load-drive.md §2.3 (*The walk*, step 2) — discovery
+// that waits on a mount's owner retries the reference: `p` provides no
+// `ghost`, so the annotation is refused naming it before `later` is
+// checkpointed.
+#[test]
+fn discovery_retries_its_reference_after_the_mount_owner_loads() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("p.cl", "(defn marker [] 3)\n")]);
+    let mut s = repl_session(root.path());
+    let Err(refused) = s.eval("(begin :p.ghost/T 1 (defmacro later [] (macros/SexpInt 7)))") else {
+        panic!("the annotation is refused");
+    };
+    assert!(refused.to_string().contains("p.ghost"), "{refused}");
+    assert!(s.eval("(later)").is_err(), "later is not checkpointed");
+    assert!(!s.is_locked());
+    s.shutdown();
+}
+
+fn nested_applications(depth: usize, leaf: &str) -> String {
+    format!(
+        "{}{leaf}{}",
+        "(primitives/add-i64 0 ".repeat(depth),
+        ")".repeat(depth)
+    )
+}
+
+/// Evaluate each input in a fresh REPL session on a compile-sized stack,
+/// reporting whether it compiled and ran.
+fn evaluates_on_compile_stack(
+    setup: &'static [&'static str],
+    inputs: Vec<String>,
+) -> Vec<Result<(), String>> {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            inputs
+                .iter()
+                .map(|input| {
+                    let root = tempfile::tempdir().unwrap();
+                    let mut s = repl_session(root.path());
+                    for line in setup {
+                        s.eval(line).unwrap();
+                    }
+                    let result = s.eval(input).map(|_| ()).map_err(|e| e.to_string());
+                    s.shutdown();
+                    result
+                })
+                .collect()
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+// design/arch/interfaces.md row NL-1 — a bare REPL expression of 512 nested
+// applications is 512 levels: an atom takes none, so it compiles.
+#[test]
+fn a_bare_expression_at_the_nesting_limit_compiles() {
+    let results = evaluates_on_compile_stack(&[], vec![nested_applications(512, "42")]);
+    assert_eq!(results, vec![Ok(())]);
+}
+
+// design/arch/interfaces.md row NL-1 — a zero-argument macro's result stands
+// where its symbol stood, one level below the list holding it: under 511
+// applications it compiles; under 512 it passes the limit and is refused.
+#[test]
+fn a_symbol_macros_result_takes_the_level_below_its_holder() {
+    const Z: &[&str] = &["(defmacro z [] '(primitives/add-i64 0 42))"];
+    let results = evaluates_on_compile_stack(
+        Z,
+        vec![nested_applications(511, "z"), nested_applications(512, "z")],
+    );
+    assert_eq!(results[0], Ok(()));
+    let refused = results[1].as_ref().expect_err("513 levels are refused");
+    assert!(refused.contains("nesting limit of 512"), "{refused}");
+}
+
+/// The module the watcher maps `file` to, if any.
+fn watched_module(s: &CompilerSession, file: &Path) -> Option<ModuleFullPath> {
+    s.shared
+        .file_to_module
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&crate::watch::source_key(file))
+        .cloned()
+}
+
+/// Save the entry `text.str` with `source` and poll the watcher, comparing
+/// every recorded source, as the REPL does at its next prompt; the
+/// notifications it reports.
+fn save_text_str(s: &mut CompilerSession, root: &Path, source: &str) -> Vec<String> {
+    std::fs::write(root.join("text/str.cl"), source).unwrap();
+    s.compare_recorded_sources_at_next_poll();
+    s.poll_and_reload()
+}
+
+/// `text.str` started as the binary starts its REPL: entry owned by the
+/// eval thread, the watcher armed.
+fn start_watched_on_text_str(root: &Path) -> CompilerSession {
+    let mut s = start_on_text_str(root);
+    s.mark_entry_eval_owned();
+    s.init_watcher();
+    s
+}
+
+// design/int/s127-module-load-drive.md §2.1; design/int/repl-lifecycle.md
+// §1.3.1 — a refused save of a dotted entry leaves it held and watched, so
+// the entry's save after its parent is created is the remedy.
+#[test]
+fn a_refused_dotted_entry_save_stays_watched_and_its_later_save_recovers() {
+    let entry = ModuleFullPath::from("text.str");
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("text/str.cl", "(defn s [] 1)\n")]);
+    let mut s = start_watched_on_text_str(root.path());
+    let first = save_text_str(&mut s, root.path(), "(defn s [] 3)\n");
+    assert!(
+        first.iter().any(|notice| notice.contains("[errors:")),
+        "{first:?}"
+    );
+    assert_eq!(
+        watched_module(&s, &root.path().join("text/str.cl")),
+        Some(entry.clone()),
+        "the refused entry stays watched"
+    );
+    assert!(
+        matches!(
+            s.failed_modules.get(&entry),
+            Some(FailedModule {
+                cause: FailureCause::Undeclared(_),
+                ..
+            })
+        ),
+        "the refused entry stays held as undeclared: {:?}",
+        s.failed_modules
+    );
+    // A step-5 refusal registers nothing (load drive §2.1), so the parent's
+    // later `(mod str)` loads the entry afresh rather than waiting on a stale
+    // failed generation.
+    assert!(
+        !s.shared.scheduler.is_registered(&entry),
+        "the refused save registers nothing"
+    );
+    write_files(root.path(), &[("text.cl", "(mod str)\n")]);
+    let second = save_text_str(&mut s, root.path(), "; recovery save\n(defn s [] 3)\n");
+    assert!(
+        second.iter().any(|notice| notice.contains("[updated:")),
+        "{second:?}"
+    );
+    assert!(
+        !s.is_locked(),
+        "the entry's save recovers it: {:?}",
+        s.failed_modules
+    );
+    s.shutdown();
+}
+
+// Control for the above: with the parent created before any save, the
+// entry's one save recovers it, so the recovery route itself works.
+#[test]
+fn a_dotted_entry_saved_once_after_its_parent_is_created_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[("text/str.cl", "(defn s [] 1)\n")]);
+    let mut s = start_watched_on_text_str(root.path());
+    write_files(root.path(), &[("text.cl", "(mod str)\n")]);
+    let saved = save_text_str(&mut s, root.path(), "(defn s [] 3)\n");
+    assert!(
+        saved.iter().any(|notice| notice.contains("[updated:")),
+        "{saved:?}"
+    );
+    assert!(
+        !s.is_locked(),
+        "the entry's save recovers it: {:?}",
+        s.failed_modules
+    );
+    s.shutdown();
+}
+
+// spec/09-macros.md §9.3.4, §9.6 — a valid re-entry's generated checkpoint
+// is available at its own position: the re-entered `f` expands with the new
+// `a`, and the shrinking guard is decided from the call's output first.
+#[test]
+fn a_reentered_call_expands_its_later_forms_with_its_new_macro() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    let factory = |value: i64| {
+        format!(
+            "(defmacro factory [] '(begin (defmacro a [] (macros/SexpInt {value})) (defn f [] (a))))"
+        )
+    };
+    s.eval(&factory(11)).unwrap();
+    s.eval("(begin (factory))").unwrap();
+    s.eval(&factory(33)).unwrap();
+    s.eval("(begin (factory))").unwrap();
+    for call in ["(f)", "(a)"] {
+        let result = s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(result.map(|r| r.value()), Some(33), "{call}");
+    }
+    s.shutdown();
+}
+
+fn generated_user_factory(value: i64) -> String {
+    format!(
+        "(defmacro factory [] '(begin (defmacro a [] (macros/SexpInt {value})) (defn f [] (a))))"
+    )
+}
+
+// spec/09-macros.md §9.6, §9.3.4, §9.12.1 — a bare call's generated
+// `defmacro` is checkpointed before the later forms of its own output: on
+// first entry `f` expands with `a`.
+#[test]
+fn bare_call_generated_macro_visible_to_later_form_of_its_output() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    s.eval(&generated_user_factory(11)).unwrap();
+    s.eval("(factory)")
+        .unwrap_or_else(|e| panic!("first entry: {e}"));
+    let f = s.eval("(f)").unwrap_or_else(|e| panic!("(f): {e}"));
+    assert_eq!(f.map(|r| r.value()), Some(11));
+    s.shutdown();
+}
+
+// spec/09-macros.md §9.3.4, §9.6, §9.6.1 — a valid bare re-entry's later
+// forms expand with its new macro.
+#[test]
+fn a_reentered_bare_call_expands_its_later_forms_with_its_new_macro() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    s.eval(&generated_user_factory(11)).unwrap();
+    s.eval("(factory)")
+        .unwrap_or_else(|e| panic!("first entry: {e}"));
+    s.eval(&generated_user_factory(33)).unwrap();
+    s.eval("(factory)")
+        .unwrap_or_else(|e| panic!("re-entry: {e}"));
+    for call in ["(f)", "(a)"] {
+        let result = s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(result.map(|r| r.value()), Some(33), "{call}");
+    }
+    s.shutdown();
+}
+
+// spec/09-macros.md §9.6.1 — a bare re-entry that drops a generated
+// definition is refused before its new macro publishes.
+#[test]
+fn a_shrinking_bare_reentry_is_refused_before_its_macro_publishes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    s.eval(&generated_user_factory(11)).unwrap();
+    s.eval("(factory)")
+        .unwrap_or_else(|e| panic!("first entry: {e}"));
+    s.eval("(defmacro factory [] '(begin (defmacro a [] (macros/SexpInt 33)) (defn g [] (a))))")
+        .unwrap();
+    let Err(refused) = s.eval("(factory)") else {
+        panic!("the shrinking re-entry is refused");
+    };
+    assert!(refused.to_string().contains("`f`"), "{refused}");
+    let a = s.eval("(a)").unwrap_or_else(|e| panic!("(a): {e}"));
+    assert_eq!(a.map(|r| r.value()), Some(11), "a is unchanged");
+    s.shutdown();
+}
+
+/// The value `input` yields, or a panic naming it.
+fn int_of(s: &mut CompilerSession, input: &str) -> i64 {
+    let result = s.eval(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+    result
+        .map(|r| r.value())
+        .unwrap_or_else(|| panic!("{input} yields no value"))
+}
+
+/// A `factory` whose output checkpoints `a` at `value`, then `rest`.
+fn factory_then(value: i64, rest: &str) -> String {
+    format!("(defmacro factory [] '(begin (defmacro a [] (macros/SexpInt {value})) {rest}))")
+}
+
+const CALLS: [&str; 2] = ["(begin (factory))", "(factory)"];
+
+// design/int/s127-module-load-drive.md §2.7 (*Checkpoints are never held*);
+// spec/09-macros.md §9.3.4, §9.6, §9.6.1 — review finding 1's fixture: the
+// re-entered output checkpoints `a` at 33 and its nested `(mk-f)` restores
+// `f`, which expands against the new `a`, by `begin` and bare alike.
+#[test]
+fn a_reentered_calls_nested_definition_expands_with_its_new_macro() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval("(defmacro mk-f [] '(defn f [] (a)))").unwrap();
+        s.eval(&factory_then(11, "(defn f [] (a))")).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} first entry: {e}"));
+        s.eval(&factory_then(33, "(mk-f)")).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} re-entry: {e}"));
+        assert_eq!(
+            (int_of(&mut s, "(a)"), int_of(&mut s, "(f)")),
+            (33, 33),
+            "{call}"
+        );
+        for name in ["a", "f"] {
+            assert_eq!(
+                entry_key_names(&s, name),
+                vec!["a", "f"],
+                "{call}: {name}'s entry keys"
+            );
+        }
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7; spec/09-macros.md §9.3.4, §9.6
+// — `qa` §19.15 case (a): a bare call's expression after its generated
+// `defmacro` expands against it.
+#[test]
+fn a_bare_calls_generated_macro_reaches_its_later_expression() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval(&factory_then(11, "(a)")).unwrap();
+        assert_eq!(int_of(&mut s, call), 11, "{call}");
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7 step 4; spec/09-macros.md
+// §9.12.1 — a re-entry refused before its entry end keeps the checkpoint it
+// made, and its entry keeps every key it owned.
+#[test]
+fn a_reentry_refused_before_its_entry_end_keeps_its_checkpoints() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval("(defmacro needs-arg [x] x)").unwrap();
+        s.eval(&factory_then(11, "(defmacro b [] (macros/SexpInt 22))"))
+            .unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} first entry: {e}"));
+        s.eval(&factory_then(33, "(needs-arg)")).unwrap();
+        let Err(refused) = s.eval(call) else {
+            panic!("{call}: the failing re-entry is refused");
+        };
+        assert!(!refused.to_string().contains("9.6.1"), "{call}: {refused}");
+        assert_eq!(
+            (int_of(&mut s, "(a)"), int_of(&mut s, "(b)")),
+            (33, 22),
+            "{call}"
+        );
+        assert_eq!(entry_key_names(&s, "a"), vec!["a", "b"], "{call}");
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7 step 3, with the interim the
+// dispatch of 2026-12-08 states pending the user's ruling: a shrink found
+// only at the entry end is refused, keeps the macro it checkpointed and
+// publishes none of its other definitions; the entry's keys never shrink.
+#[test]
+fn a_shrink_found_at_the_entry_end_keeps_its_checkpoints_and_publishes_nothing_else() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval("(defmacro mk-none [] '(begin))").unwrap();
+        s.eval(&factory_then(11, "(defn f [] (a))")).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} first entry: {e}"));
+        s.eval(&factory_then(33, "(defn g [] 5) (mk-none)"))
+            .unwrap();
+        let Err(refused) = s.eval(call) else {
+            panic!("{call}: the shrinking re-entry is refused");
+        };
+        assert!(refused.to_string().contains("`f`"), "{call}: {refused}");
+        assert_eq!(
+            (int_of(&mut s, "(a)"), int_of(&mut s, "(f)")),
+            (33, 11),
+            "{call}"
+        );
+        assert!(s.eval("(g)").is_err(), "{call}: g does not publish");
+        assert_eq!(entry_key_names(&s, "a"), vec!["a", "f"], "{call}");
+        s.shutdown();
+    }
+}
+
+// spec/09-macros.md §9.6.1 (ruling 1 B) — a refused shrinking re-entry names
+// the definitions it drops and, apart from them, the macros it checkpointed,
+// which stay in effect. Control: a decided refusal checkpointed nothing and
+// claims nothing kept.
+#[test]
+fn a_refused_shrink_names_the_macros_it_keeps_in_effect() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval("(defmacro mk-none [] '(begin))").unwrap();
+        s.eval(&factory_then(11, "(defn f [] (a))")).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} first entry: {e}"));
+        s.eval(&factory_then(33, "(mk-none)")).unwrap();
+        let Err(refused) = s.eval(call) else {
+            panic!("{call}: the shrinking re-entry is refused");
+        };
+        let message = refused.to_string();
+        assert!(
+            message.contains("no longer defines `f`"),
+            "{call}: {message}"
+        );
+        assert!(
+            message.contains("macro `a` it defined first remains in effect"),
+            "{call}: names the kept macro apart from the dropped definition: {message}"
+        );
+
+        let pair = call.replace("factory", "pair");
+        s.eval("(defmacro pair [] '(begin (defn p [] 1) (defn q [] 2)))")
+            .unwrap();
+        s.eval(&pair)
+            .unwrap_or_else(|e| panic!("{pair} first entry: {e}"));
+        s.eval("(defmacro pair [] '(defn p [] 3))").unwrap();
+        let Err(decided) = s.eval(&pair) else {
+            panic!("{call}: the decided shrink is refused");
+        };
+        let message = decided.to_string();
+        assert!(message.contains("`q`"), "{call}: {message}");
+        assert!(
+            !message.contains("in effect"),
+            "{call}: nothing kept: {message}"
+        );
+
+        let twin = call.replace("factory", "twin");
+        let twin_then = |rest: &str| {
+            format!(
+                "(defmacro twin [] '(begin (defmacro b [] (macros/SexpInt 1)) \
+                 (defmacro c [] (macros/SexpInt 2)) {rest}))"
+            )
+        };
+        s.eval(&twin_then("(defn t [] (b))")).unwrap();
+        s.eval(&twin)
+            .unwrap_or_else(|e| panic!("{twin} first entry: {e}"));
+        s.eval(&twin_then("(mk-none)")).unwrap();
+        let Err(plural) = s.eval(&twin) else {
+            panic!("{twin}: the shrinking re-entry is refused");
+        };
+        let message = plural.to_string();
+        assert!(
+            message.contains("no longer defines `t`"),
+            "{twin}: {message}"
+        );
+        assert!(
+            message.contains("the macros `b`, `c` it defined first remain in effect"),
+            "{twin}: names every kept macro: {message}"
+        );
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7 (*One gap rule, two
+// policies*) — a load met inside an entry, after its checkpoint, resumes the
+// same entry: the call is invoked once, the later forms expand against `a`,
+// and every record owns the entry's whole key set.
+#[test]
+fn a_load_inside_an_entry_resumes_it_without_invoking_the_call_again() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        write_files(
+            root.path(),
+            &[("q.cl", "(defmacro mac [] '(defn g [] (a)))\n")],
+        );
+        let mut s = repl_session(root.path());
+        s.eval(&factory_then(11, "(q/mac) (defn f [] (a))"))
+            .unwrap();
+        let before = crate::expander::invocations::count("factory");
+        s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(
+            crate::expander::invocations::count("factory") - before,
+            1,
+            "{call}"
+        );
+        assert_eq!(
+            (int_of(&mut s, "(g)"), int_of(&mut s, "(f)")),
+            (11, 11),
+            "{call}"
+        );
+        for name in ["a", "f", "g"] {
+            assert_eq!(
+                entry_key_names(&s, name),
+                vec!["a", "f", "g"],
+                "{call}: {name}"
+            );
+        }
+        s.shutdown();
+    }
+}
+
+// design/int/s125-binary-clean.md §4.2; design/int/s127-module-load-drive.md
+// §2.7 — a load met inside an entry before its first ordinary definition
+// keeps the entry's position across the resumption: every record stands at
+// the call's position and the regenerated file holds the call once.
+#[test]
+fn a_load_inside_an_entry_keeps_the_entrys_position() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        write_files(
+            root.path(),
+            &[("q.cl", "(defmacro mac [] '(defn g [] (a)))\n")],
+        );
+        let mut s = repl_session(root.path());
+        s.eval(&factory_then(11, "(q/mac) (defn f [] (a))"))
+            .unwrap();
+        s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        let position = |name: &str| record_of(&s, "user", name).and_then(|record| record.position);
+        assert!(position("a").is_some(), "{call}");
+        assert_eq!(
+            (position("f"), position("g")),
+            (position("a"), position("a")),
+            "{call}"
+        );
+        s.regenerate_backing_file();
+        let saved = std::fs::read_to_string(root.path().join("user.cl")).unwrap();
+        // A `begin` dissolves: its member is written as its own form.
+        assert_eq!(
+            saved.matches("(factory)").count(),
+            1,
+            "{call}: user.cl:\n{saved}"
+        );
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7 step 4; spec/09-macros.md
+// §9.6.1 — after a re-entry refused before its end, every surviving record
+// of the entry owns the same key set, the name it checkpointed included, so
+// a later re-entry that drops that name is refused.
+#[test]
+fn a_refused_reentrys_new_checkpoint_is_owned_by_every_record_of_its_entry() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval("(defmacro needs-arg [x] x)").unwrap();
+        s.eval(&factory_then(11, "(defn f [] (a))")).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} first entry: {e}"));
+        s.eval(&factory_then(
+            33,
+            "(defmacro b [] (macros/SexpInt 22)) (needs-arg)",
+        ))
+        .unwrap();
+        assert!(
+            s.eval(call).is_err(),
+            "{call}: the failing re-entry is refused"
+        );
+        for name in ["a", "b", "f"] {
+            assert_eq!(
+                entry_key_names(&s, name),
+                vec!["a", "b", "f"],
+                "{call}: {name}'s entry keys"
+            );
+        }
+        s.eval(&factory_then(44, "(defn f [] (a))")).unwrap();
+        let Err(refused) = s.eval(call) else {
+            panic!("{call}: a re-entry dropping `b` is refused");
+        };
+        assert!(refused.to_string().contains("`b`"), "{call}: {refused}");
+        s.shutdown();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7 steps 3 and 4; spec/09-macros.md
+// §9.6.1 — a re-entry whose cluster fails to publish claims nothing it
+// discarded: `g` never publishes, so `f`'s entry keeps owning `{f}` and the
+// restored `factory`, which generates `f` alone, re-enters.
+#[test]
+fn a_reentry_whose_cluster_fails_claims_none_of_its_discarded_definitions() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        let only_f = "(defmacro factory [] '(defn f [] 1))";
+        s.eval(only_f).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call} first entry: {e}"));
+        s.eval(
+            "(defmacro factory [] '(begin (defn f [] 1) (defn g [] (primitives/add-i64 true 1))))",
+        )
+        .unwrap();
+        assert!(s.eval(call).is_err(), "{call}: g does not typecheck");
+        assert_eq!(
+            entry_key_names(&s, "f"),
+            vec!["f"],
+            "{call}: f's entry keys"
+        );
+        s.eval(only_f).unwrap();
+        s.eval(call)
+            .unwrap_or_else(|e| panic!("{call}: the restored factory re-enters: {e}"));
+        assert_eq!(int_of(&mut s, "(f)"), 1, "{call}");
+        s.shutdown();
+    }
+}
+
+// spec/02-grammar.md §2.1 — a top-level expression is admitted only at the
+// REPL: a module file holding one, written or emitted by a call, is refused
+// at the form, naming the rule and no internal symbol. Control: the same
+// expression entered at the REPL yields its value.
+#[test]
+fn a_files_top_level_expression_is_refused() {
+    for (text, span_start) in [
+        ("(defn x [] 1)\n2\n", 14),
+        ("(defmacro emit [] '(begin 2))\n(defn x [] 1)\n(emit)\n", 44),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        write_files(root.path(), &[("m.cl", text)]);
+        let mut s = repl_session(root.path());
+        let Err(refused) = s.eval("(m/x)") else {
+            panic!("{text:?}: m is refused");
+        };
+        let message = refused.to_string();
+        assert!(
+            message.contains("§2.1") && !message.contains("__expr"),
+            "{text:?}: {message}"
+        );
+        assert!(
+            message.contains(&format!("{span_start}..")),
+            "{text:?}: located at the form: {message}"
+        );
+        s.shutdown();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut s = repl_session(root.path());
+    assert_eq!(int_of(&mut s, "2"), 2);
+    s.shutdown();
+}
+
+/// A chain of `links` zero-argument macros, `c0` emitting `(c1)` and so on,
+/// the last emitting 7; with `gap`, the middle link also emits a call into
+/// the unloaded module `q` before the next link.
+fn expansion_chain(s: &mut CompilerSession, links: usize, gap: bool) {
+    for link in (0..links).rev() {
+        let next = if link + 1 == links {
+            "7".to_string()
+        } else if gap && link == links / 2 {
+            format!("(begin (q/noop) (c{}))", link + 1)
+        } else {
+            format!("(c{})", link + 1)
+        };
+        s.eval(&format!("(defmacro c{link} [] '{next})")).unwrap();
+    }
+}
+
+// design/int/s127-module-load-drive.md §2.7 (*One gap rule, two policies*);
+// spec/09-macros.md §9.3 — a chain of top-level splices deeper than the
+// expansion limit is refused whether or not a load interrupts it: the
+// depth survives the yield. Control: the same chain at the limit compiles.
+#[test]
+fn the_expansion_depth_limit_holds_across_a_yield() {
+    let limit = crate::expander::EXPANSION_DEPTH_LIMIT;
+    for gap in [false, true] {
+        for (links, refused) in [(limit, false), (limit + 2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            write_files(root.path(), &[("q.cl", "(defmacro noop [] '(begin))\n")]);
+            let mut s = repl_session(root.path());
+            expansion_chain(&mut s, links, gap);
+            let outcome = s.eval("(c0)");
+            match (refused, outcome) {
+                (true, Err(error)) => assert!(
+                    error.to_string().contains("depth limit"),
+                    "gap={gap}: {error}"
+                ),
+                (false, Ok(value)) => assert_eq!(value.map(|r| r.value()), Some(7), "gap={gap}"),
+                (refused, outcome) => panic!(
+                    "gap={gap} links={links} refused={refused}: {:?}",
+                    outcome.map(|r| r.map(|r| r.value()))
+                ),
+            }
+            s.shutdown();
+        }
+    }
+}
+
+/// Holds `module`'s typecheck on its priority worker until `release` is set
+/// or `bound` passes, recording which ended it; clears the hook on drop.
+struct HeldCompile {
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeldCompile {
+    fn install(module: &str, bound: std::time::Duration) -> Self {
+        use std::sync::atomic::Ordering;
+        let module = ModuleFullPath::from(module);
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hook_release, hook_timed_out) = (release.clone(), timed_out.clone());
+        *crate::worker::BEFORE_TYPECHECK_WORK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(std::sync::Arc::new(move |m: &ModuleFullPath| {
+                if *m != module {
+                    return;
+                }
+                let start = std::time::Instant::now();
+                while !hook_release.load(Ordering::SeqCst) {
+                    if start.elapsed() > bound {
+                        hook_timed_out.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }));
+        HeldCompile { release, timed_out }
+    }
+}
+
+impl Drop for HeldCompile {
+    fn drop(&mut self) {
+        self.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *crate::worker::BEFORE_TYPECHECK_WORK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+// spec §8.5.4 edge 7; design/int/s127-module-load-drive.md §2.3 (the
+// discard) — tests/plan/s127-evidence-delta.md §19.12. The hypothesis was a
+// child compile outliving the refused turn's discard. Holding the child's
+// compile on its worker shows the order cannot arise: the turn does not
+// finish, so its discard does not run, until the held compile is let go.
+// Nothing of the turn remains, and after the parent's repair the retry
+// yields 42.
+#[test]
+fn a_refused_turns_discard_follows_its_childs_compile_and_leaves_nothing() {
+    discard_follows_child_compile(false);
+}
+
+// As above, with the object cache on, as the e2e cell runs: `p.c` compiled
+// on the refused turn is restorable from the cache on the retry.
+#[test]
+fn a_refused_turns_discard_follows_its_childs_compile_and_leaves_nothing_cached() {
+    discard_follows_child_compile(true);
+}
+
+fn cached_repl_session(root: &Path) -> CompilerSession {
+    let mut s = CompilerSession::new(
+        SessionSettings {
+            no_color: true,
+            no_cache: false,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 0,
+            run_mode: RunMode::Repl,
+        },
+        root.to_path_buf(),
+        "user",
+    )
+    .expect("test session bootstrap");
+    s.set_lib_dirs(Vec::new());
+    s
+}
+
+fn discard_follows_child_compile(cached: bool) {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            (
+                "p.cl",
+                "(mod c)\n(defn broken [] (primitives/add-i64 true 1))\n",
+            ),
+            ("p/c.cl", "(defn f [] 42)\n"),
+        ],
+    );
+    let held = HeldCompile::install("p.c", std::time::Duration::from_secs(1));
+    let mut s = if cached {
+        cached_repl_session(root.path())
+    } else {
+        repl_session(root.path())
+    };
+    let refused =
+        std::thread::scope(|scope| scope.spawn(|| s.eval("(p.c/f)").is_err()).join().unwrap());
+    assert!(refused, "the reference through failing p is refused");
+    held.release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ordered = !held.timed_out.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        !ordered,
+        "the turn finished while its child's compile was held"
+    );
+    s.shared.scheduler.wait_no_load_in_flight();
+    for module in ["p", "p.c"] {
+        let module = ModuleFullPath::from(module);
+        s.shared.scheduler.wait_module_typecheck_settled(&module);
+        assert!(
+            !has_table(&s, module.as_ref()),
+            "{module}: no table of the turn remains (ordered: {ordered})"
+        );
+        assert!(
+            !s.shared.scheduler.is_registered(&module),
+            "{module}: no scheduler entry of the turn remains (ordered: {ordered})"
+        );
+    }
+    drop(held);
+    std::fs::write(root.path().join("p.cl"), "(mod c)\n(defn broken [] 1)\n").unwrap();
+    let retry = s.eval("(p.c/f)").unwrap_or_else(|e| panic!("retry: {e}"));
+    assert_eq!(retry.map(|r| r.value()), Some(42));
+    s.shutdown();
+}
+
+// design/int/s125-binary-clean.md §4.2; design/int/s127-module-load-drive.md
+// §2.7 — every record of one entry stands at the call's position, so the
+// call is saved once: a macro the entry itself checkpointed does not fence
+// the entry's later definitions after it.
+#[test]
+fn an_entrys_records_share_its_position() {
+    for call in CALLS {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        s.eval(&generated_user_factory(11)).unwrap();
+        s.eval(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+        let position = |name: &str| record_of(&s, "user", name).and_then(|record| record.position);
+        assert!(position("a").is_some(), "{call}");
+        assert_eq!(position("a"), position("f"), "{call}");
         s.shutdown();
     }
 }

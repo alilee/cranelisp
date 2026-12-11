@@ -680,9 +680,21 @@ impl CompilerSession {
     /// or a literal full path). The edit is on the named module's table; regen
     /// runs against the current module's backing file (the named module is the
     /// current module in the MVP shape — §17.1).
-    fn apply_preamble_edit(&mut self, module: &str, text: &str) {
+    ///
+    /// The edit takes the bracket and records the module as diverged from its
+    /// file before it closes, so no `.meta.json` holds the edit until a
+    /// regeneration writes the file that does (`design/int/int.md` §7.7,
+    /// *Edits of persisted fields take the bracket*).
+    pub(crate) fn apply_preamble_edit(&mut self, module: &str, text: &str) {
         let module_path = self.resolve_document_module(module);
-        crate::save::apply_preamble_edit(&self.shared.symbol_tables, &module_path, text);
+        let open = self.shared.scheduler.open_object_generation(&module_path);
+        debug_assert!(
+            self.shared.scheduler.holds(&open),
+            "a preamble edited under a closed generation"
+        );
+        crate::save::apply_preamble_edit(&self.shared.symbol_tables, &open, text);
+        self.shared.cache.record_divergence(&module_path);
+        open.close(&self.shared.scheduler);
         self.regenerate_backing_file();
     }
 
@@ -706,8 +718,40 @@ impl CompilerSession {
     ///     refused, because regeneration threads docstrings only for plain
     ///     function bodies, so the field would show via `/doc` in-session yet
     ///     VANISH on restart. On any refusal the backing file is NOT regenerated.
-    fn apply_docstring_edit(&mut self, symbol: &str, text: &str) -> Result<(), String> {
+    ///
+    /// A docstring is serialised, so the edit takes the bracket and records
+    /// the module as diverged before it closes; a refused edit restores it
+    /// (`design/int/int.md` §7.7).
+    pub(crate) fn apply_docstring_edit(&mut self, symbol: &str, text: &str) -> Result<(), String> {
         let module = self.current_module_path();
+        let open = self.shared.scheduler.open_object_generation(&module);
+        debug_assert!(
+            self.shared.scheduler.holds(&open),
+            "a docstring edited under a closed generation"
+        );
+        match self.edit_docstring(&open, symbol, text) {
+            Ok(()) => {
+                self.shared.cache.record_divergence(&module);
+                open.close(&self.shared.scheduler);
+                self.regenerate_backing_file();
+                Ok(())
+            }
+            Err(refusal) => {
+                open.restore(&self.shared.scheduler);
+                Err(refusal)
+            }
+        }
+    }
+
+    /// Set the docstring of the plain callable `symbol` spells in the module
+    /// `open` names, or refuse with the reason.
+    fn edit_docstring(
+        &self,
+        open: &crate::scheduler::OpenGeneration,
+        symbol: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let module = open.module().clone();
         let spelling = cranelisp_types::Symbol::from(symbol);
         {
             let Some(mut table) = self.shared.symbol_tables.get_mut(&module) else {
@@ -748,7 +792,6 @@ impl CompilerSession {
                 .set_plain_callable_docstring(&sym, text.to_string())
                 .map_err(|error| format!("cannot record docstring on '{symbol}': {error}"))?;
         }
-        self.regenerate_backing_file();
         Ok(())
     }
 

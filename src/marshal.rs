@@ -84,9 +84,16 @@ pub(crate) struct Expansion {
     pub(crate) caller_text: HashSet<Span>,
 }
 
-/// A clause returned a bare tag where a `Sexp` heap value is required.
+/// Why a clause's result is refused.
 #[derive(Debug)]
-pub(crate) struct InvalidClauseResult(pub(crate) i64);
+pub(crate) enum InvalidClauseResult {
+    /// A bare tag where a `Sexp` heap value is required.
+    BareTag(i64),
+    /// The result nests past `cranelisp_frontend::COMPILATION_NESTING_LIMIT`
+    /// (row NL-1), counted from its root at level 1. Refused before it
+    /// reaches any other walk.
+    TooDeep,
+}
 
 /// Adopt a clause's result word, copy it, and release the result and the held
 /// argument names exactly once, on both outcomes.
@@ -98,19 +105,28 @@ pub(crate) fn take_clause_result(
     // host. Bare nullary tags are valid `Owned` values and consume as a no-op.
     let result = unsafe { Owned::from_abi(result_word) };
     let outcome = if result.is_nullary_tag() {
-        Err(InvalidClauseResult(result_word))
+        Err(InvalidClauseResult::BareTag(result_word))
     } else {
         let mut reader = Unmarshal {
             caller_names: held.identities(),
             caller_text: HashSet::new(),
             span: cranelisp_frontend::next_synthetic_span,
+            level: 0,
+            too_deep: false,
         };
         let sexp = reader.read(result.as_borrowed());
-        Ok(Expansion {
-            sexp,
-            caller_text: reader.caller_text,
-        })
+        if reader.too_deep {
+            Err(InvalidClauseResult::TooDeep)
+        } else {
+            Ok(Expansion {
+                sexp,
+                caller_text: reader.caller_text,
+            })
+        }
     };
+    // The intrinsics release walks any depth in constant stack, so a result
+    // refused as too deep is released like any other (spec Appendix C §C.7,
+    // condition 53; `design/intrinsics/ownership-and-disposal.md` §5.1).
     cranelisp_intrinsics::drop::consume_sexp(result);
     held.release();
     outcome
@@ -175,6 +191,8 @@ pub fn runtime_to_sexp(val: Borrowed<'_>) -> Sexp {
         caller_names: HashSet::new(),
         caller_text: HashSet::new(),
         span: || Span::SYNTHETIC,
+        level: 0,
+        too_deep: false,
     }
     .read(val)
 }
@@ -186,12 +204,43 @@ struct Unmarshal {
     caller_names: HashSet<i64>,
     caller_text: HashSet<Span>,
     span: fn() -> Span,
+    /// The nesting level of the innermost list, vector or annotated form
+    /// being read; a root list is level 1.
+    level: usize,
+    /// Set when a node passes the compilation nesting limit; the read stops
+    /// descending there, so its stack stays bounded.
+    too_deep: bool,
 }
 
 impl Unmarshal {
     /// Copy the live runtime Sexp `val`, which must be a heap value allocated
     /// by the marshaller or by compiled macro code.
+    /// A list, a vector or an annotated form takes a level; an atom takes
+    /// none, as the frontend counts (`design/frontend/frontend.md` §4).
     fn read(&mut self, val: Borrowed<'_>) -> Sexp {
+        let raw = val.raw_for_read();
+        // SAFETY: as `read_node`'s: `val` is a heap Sexp cell, whose tag
+        // word is at `TAG_OFFSET`.
+        let tag = (raw >= NULLARY_THRESHOLD).then(|| unsafe { read_i64(raw, TAG_OFFSET) });
+        let takes_level = matches!(
+            tag,
+            Some(TAG_SEXP_LIST | TAG_SEXP_BRACKET | TAG_SEXP_ANNOTATED)
+        );
+        if !takes_level {
+            return self.read_node(val);
+        }
+        self.level += 1;
+        let sexp = if self.level > cranelisp_frontend::COMPILATION_NESTING_LIMIT {
+            self.too_deep = true;
+            Sexp::List(Vec::new(), (self.span)())
+        } else {
+            self.read_node(val)
+        };
+        self.level -= 1;
+        sexp
+    }
+
+    fn read_node(&mut self, val: Borrowed<'_>) -> Sexp {
         let raw = val.raw_for_read();
         debug_assert!(
             raw >= NULLARY_THRESHOLD,
@@ -401,6 +450,8 @@ mod tests {
             caller_names: HashSet::new(),
             caller_text: HashSet::new(),
             span: || Span::SYNTHETIC,
+            level: 0,
+            too_deep: false,
         }
         .read_slist(slist)
     }
@@ -906,11 +957,71 @@ mod tests {
 
         let outcome = take_clause_result(TAG_SNIL, call.held);
 
-        assert!(matches!(outcome, Err(InvalidClauseResult(TAG_SNIL))));
+        assert!(matches!(
+            outcome,
+            Err(InvalidClauseResult::BareTag(TAG_SNIL))
+        ));
         assert_eq!(
             names.iter().map(|&n| cell_rc(n)).collect::<Vec<_>>(),
             [1, 1]
         );
         release_probes(probes);
+    }
+
+    fn nested_list(depth: usize) -> Sexp {
+        (1..depth).fold(Sexp::List(Vec::new(), Span::SYNTHETIC), |inner, _| {
+            Sexp::List(vec![inner], Span::SYNTHETIC)
+        })
+    }
+
+    // spec: design/arch/interfaces.md row NL-1 — the macro-result conversion
+    // admits a result nested exactly at the limit and refuses one level more.
+    // spec: spec/appendix-c-nfr.md §C.7 (condition 53, a rejected expansion
+    // survives its release) — a clause result far past the limit is refused
+    // and released by the intrinsics release, without a stack frame per
+    // level: 200,000 levels on a test thread's stack would exhaust it if the
+    // release recursed.
+    #[test]
+    fn a_refused_clause_result_is_released_without_recursing_per_level() {
+        let mut word = alloc_sexp_cell(TAG_SEXP_INT, StoredField::Scalar(42));
+        for _ in 0..200_000 {
+            // SAFETY: `TAG_SNIL` is the canonical nullary list value.
+            let nil = unsafe { Owned::from_abi(TAG_SNIL) };
+            word = alloc_sexp_cell(TAG_SEXP_LIST, StoredField::Owned(alloc_scons(word, nil)));
+        }
+        let held = marshal_clause_call(&[]);
+        cranelisp_intrinsics::drop::consume_slist(held.args);
+        let outcome = take_clause_result(word.into_raw(), held.held);
+        assert!(matches!(outcome, Err(InvalidClauseResult::TooDeep)));
+    }
+
+    // spec: design/arch/interfaces.md row NL-1 — an atom takes no level: a
+    // result whose lists nest exactly at the limit is admitted with an atom
+    // in its innermost list.
+    #[test]
+    fn clause_result_conversion_counts_no_level_for_an_atom() {
+        let limit = cranelisp_frontend::COMPILATION_NESTING_LIMIT;
+        let leaf = Sexp::List(vec![Sexp::Int(42, Span::SYNTHETIC)], Span::SYNTHETIC);
+        let result = (1..limit).fold(leaf, |inner, _| Sexp::List(vec![inner], Span::SYNTHETIC));
+        let held = marshal_clause_call(&[]);
+        cranelisp_intrinsics::drop::consume_slist(held.args);
+        let outcome = take_clause_result(sexp_to_runtime(&result).into_raw(), held.held);
+        assert!(outcome.is_ok(), "an atom at the limit is admitted");
+    }
+
+    #[test]
+    fn clause_result_conversion_refuses_one_level_past_the_limit() {
+        let limit = cranelisp_frontend::COMPILATION_NESTING_LIMIT;
+        for (depth, refused) in [(limit, false), (limit + 1, true)] {
+            let held = marshal_clause_call(&[]);
+            cranelisp_intrinsics::drop::consume_slist(held.args);
+            let word = sexp_to_runtime(&nested_list(depth)).into_raw();
+            let outcome = take_clause_result(word, held.held);
+            assert_eq!(
+                matches!(outcome, Err(InvalidClauseResult::TooDeep)),
+                refused,
+                "depth {depth}"
+            );
+        }
     }
 }

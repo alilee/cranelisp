@@ -13,6 +13,8 @@ pub(super) struct MacroClauseEnv<'a> {
     pub module_aliases: &'a cranelisp_types::ModuleAliases,
     pub prelude_fallback: &'a cranelisp_typecheck::PreludeFallback,
     pub shared_state: Option<&'a crate::session_v4::SharedState>,
+    /// The registration of the pool pass checking the macro, if one is.
+    pub registration: Option<crate::scheduler::Registration>,
 }
 
 pub(super) enum MacroCheckpoint {
@@ -144,6 +146,7 @@ pub(super) fn compile_macro_checkpoint(
             lookup_dependencies: &lookup_dependencies,
             later_members: attempt.later_members(),
             working: &program,
+            registration: env.registration,
         },
     )?;
     let mut prepared = match planned {
@@ -157,7 +160,11 @@ pub(super) fn compile_macro_checkpoint(
     let mut processed =
         crate::cluster::ProcessedCluster::from_parts(Vec::new(), Vec::new(), Vec::new());
     processed.set_prepared(prepared);
-    crate::worker::compile_and_publish_processed_without_notify(&mut processed, shared)?;
+    crate::worker::compile_and_publish_processed_without_notify(
+        &mut processed,
+        shared,
+        env.registration,
+    )?;
     if let Some((published_module, names)) = processed.pending_codegen_notification.take() {
         for name in names {
             shared

@@ -168,6 +168,8 @@ impl Session {
             Some(CacheState::new(cache_dir.path().to_path_buf())),
         );
         let shared = crate::session_v4::SharedState {
+            this: std::sync::Weak::new(),
+            pending_shell_rollbacks: Default::default(),
             scheduler: crate::scheduler::CompileScheduler::new(),
             project_root: PathBuf::new(),
             lib_dirs: Mutex::new(Vec::new()),
@@ -214,9 +216,10 @@ impl Session {
                 .register_module_cached(m(module), HashSet::new(), Vec::new()),
         );
         self.shared.scheduler.end_restore(&m(module), &Ok(()));
-        self.shared
-            .cache
-            .record_source_hash(&m(module), hash.to_string());
+        self.shared.cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m(module)),
+            hash.to_string(),
+        );
     }
 
     /// A cache restore that validated under `record`; its table's imports
@@ -378,16 +381,17 @@ fn a_child_written_before_its_parent_settles_is_recorded_once_it_has() {
         Arc::from(Vec::<cranelisp_types::Sexp>::new()),
         true,
     );
-    session
-        .shared
-        .cache
-        .record_source_hash(&m("p"), "hash-p".to_string());
+    session.shared.cache.record_source_hash(
+        &crate::scheduler::OpenGeneration::detached(&m("p")),
+        "hash-p".to_string(),
+    );
     let child_edges =
         ModuleEdges::of_declarations(&m("p.test"), &[named_import("p")], &[], &[], false);
 
     record_manifest_entry(
         &session.shared,
         &m("p.test"),
+        0,
         "hash-t".to_string(),
         child_edges,
     );
@@ -424,10 +428,10 @@ fn unsettled_when_a_member_has_not_finished_typechecking() {
         Arc::from(Vec::<cranelisp_types::Sexp>::new()),
         true,
     );
-    session
-        .shared
-        .cache
-        .record_source_hash(&m("d"), "hash-d".to_string());
+    session.shared.cache.record_source_hash(
+        &crate::scheduler::OpenGeneration::detached(&m("d")),
+        "hash-d".to_string(),
+    );
     assert_eq!(
         session.build("m", &["d"]),
         RecordOutcome::Unsettled { member: m("d") }
@@ -735,6 +739,24 @@ mod lookup_dependencies {
         let ModuleEdges(edges) = ModuleEdges::of_table(&m("m"), &table, false);
         let edges: Vec<String> = edges.iter().map(ToString::to_string).collect();
         assert_eq!(edges, UNION);
+    }
+
+    // design/int/s127-module-load-drive.md §5 — a lookup dependency on `p.d`
+    // puts its derived ancestor `p` in the cache closure only: the recorded
+    // edges and the reload edges, which order and the cycle checks read, do not
+    // hold it.
+    #[test]
+    fn derived_ancestors_join_the_cache_closure_and_no_recorded_or_reload_edge() {
+        let mut table = SessionSymbolTable::new_with_params(m("m"));
+        table.record_lookup_dependency(m("p.d"));
+        table.record_lookup_dependency(m("m.c"));
+        let names = |edges: &BTreeSet<ModuleFullPath>| -> Vec<String> {
+            edges.iter().map(ToString::to_string).collect()
+        };
+        let ModuleEdges(closure) = ModuleEdges::of_table(&m("m"), &table, false);
+        assert_eq!(names(&closure), ["m.c", "p", "p.d"]);
+        assert_eq!(names(&recorded_edges(&m("m"), &table)), ["m.c", "p.d"]);
+        assert_eq!(names(&reload_edges(&m("m"), &table, false)), ["m.c", "p.d"]);
     }
 
     #[test]
@@ -1080,7 +1102,10 @@ mod slot_layout {
         project.store_object();
         assert!(cache.restorable_layout(&m("dep")).is_some());
 
-        cache.record_source_hash(&m("dep"), hash());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m("dep")),
+            hash(),
+        );
         std::fs::remove_file(&meta).unwrap();
         assert!(cache.take_restorable(&m("dep")).is_none());
     }
@@ -1523,6 +1548,39 @@ mod covered_set {
         tables.remove(&m("x"));
         let absent = covered_set(&m("e"), &tables, &Default::default(), PLANNING, |_| true);
         assert_eq!(absent, CoveredSet::Unpublished(m("x")));
+    }
+
+    // spec: spec/08-modules.md §8.4.4 — an import or export through a mount
+    // names a path with no table: the walk follows it to the module the
+    // owner's export mounts there, through a chain of mounts, and covers that
+    // module. Before the fix the path itself was the unpublished member, and
+    // the attempt waited on it forever.
+    #[test]
+    fn a_mounted_path_is_covered_as_the_module_it_mounts() {
+        let tables = chain();
+        let mount = |target: &str, alias: &str| ExportSpec {
+            alias: Some(ModuleName::from(alias)),
+            names: ImportNames::Specific(Vec::new()),
+            ..reexport(target)
+        };
+        let mut a = table("a");
+        a.exports = vec![mount("cs", "str")];
+        let mut cs = table("cs");
+        cs.exports = vec![mount("x", "deep")];
+        tables.insert(m("a"), a);
+        tables.insert(m("cs"), cs);
+        let mut u = table("u");
+        u.imports = vec![named_import("a.str")];
+        tables.insert(m("u"), u.clone());
+        let through_one = covered_set(&m("u"), &tables, &Default::default(), PLANNING, |_| true);
+        assert_eq!(through_one, covered(&["cs", "primitives"]));
+        u.imports = vec![named_import("a.str.deep")];
+        tables.insert(m("u"), u);
+        let through_two = covered_set(&m("u"), &tables, &Default::default(), PLANNING, |_| true);
+        assert_eq!(through_two, covered(&["primitives", "x"]));
+        tables.remove(&m("a"));
+        let no_owner = covered_set(&m("u"), &tables, &Default::default(), PLANNING, |_| true);
+        assert_eq!(no_owner, CoveredSet::Unpublished(m("a.str.deep")));
     }
 
     // spec: design/int/int.md §7.6.4 *Settled members* item 2 — an unpublished

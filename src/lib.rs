@@ -87,7 +87,7 @@ pub mod result_owner;
 pub(crate) mod session_setup;
 // process_form — the cluster / per-form gap-orchestration family extracted
 // from worker.rs (FIXME 0109 Wave C). `process_cluster_once` +
-// `process_regular_form` + their family-private helpers. The permanent home
+// the form walk (`form_walk`) + their family-private helpers. The permanent home
 // named in `design/int/int.md` §3.3 Wave-D target map.
 pub(crate) mod process_form;
 // redefine — the redefinition guard, the commit gate's slot classification,

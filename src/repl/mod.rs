@@ -476,6 +476,9 @@ impl CompilerSession {
         if let Some(refusal) = self.session_lock_refusal() {
             return CommandResult::Final(refusal);
         }
+        if let Some(refusal) = self.ancestor_held_refusal() {
+            return CommandResult::Final(refusal);
+        }
 
         // Source text to compile.
         CommandResult::Compile(trimmed.to_string())
@@ -501,6 +504,7 @@ impl CompilerSession {
                     "changes the structure of type {type_name}, which takes effect only after \
                      a restart; restart the REPL, or save the live structure"
                 ),
+                FailureCause::Undeclared(undeclared) => undeclared.remedy(),
             };
             refusal.push_str(&format!("\n  {file} — {remedy}"));
         }

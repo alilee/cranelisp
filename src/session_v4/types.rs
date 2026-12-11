@@ -1025,6 +1025,50 @@ pub(crate) enum FailureCause {
     /// The reload was refused because it changes this live type's structure,
     /// which only a restart can establish (`repl/spec/14-file-watching.md` §14.8).
     RestartRequired(cranelisp_types::FQTypeName),
+    /// The module's load was refused at the drive's step 5: an ancestor does
+    /// not declare it, or has no source (`design/int/s127-module-load-drive.md`
+    /// §2.1). The fix is never in the module's own file.
+    Undeclared(UndeclaredAncestor),
+}
+
+/// The ancestor that refused a module at the drive's step 5, and the segment
+/// it must declare (`design/int/repl-lifecycle.md` §1.3.1, *State*).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UndeclaredAncestor {
+    /// The ancestor has a source that does not declare `segment`; its save
+    /// can clear the refusal.
+    NotDeclaring {
+        ancestor: ModuleFullPath,
+        segment: String,
+    },
+    /// The ancestor has no source; `expected` is where it would be. Creating
+    /// a file triggers nothing, so the module's own save retries.
+    NoSource {
+        ancestor: ModuleFullPath,
+        segment: String,
+        expected: PathBuf,
+    },
+}
+
+impl UndeclaredAncestor {
+    /// The remedy the session-lock refusal states.
+    pub(crate) fn remedy(&self) -> String {
+        match self {
+            UndeclaredAncestor::NotDeclaring { ancestor, segment } => format!(
+                "does not declare the submodule '{ancestor}.{segment}'; declare `(mod {segment})` \
+                 in it and save"
+            ),
+            UndeclaredAncestor::NoSource {
+                ancestor,
+                segment,
+                expected,
+            } => format!(
+                "is refused because its ancestor '{ancestor}' has no source; create {} \
+                 declaring `(mod {segment})`, then save this file",
+                expected.display()
+            ),
+        }
+    }
 }
 
 /// A module standing failed: the file whose save the session awaits, and why.
@@ -1107,21 +1151,6 @@ pub(crate) fn resolve_priority_worker_count(requested: usize) -> usize {
     }
 }
 
-/// The outcome of `CompilerSession::introduce_module` (FIXME 0192 Residual
-/// Task 2 — 4-branch lifecycle).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModuleIntroductionOutcome {
-    /// The module was already present; no change.
-    AlreadyPresent,
-    /// The cached metadata + `.o` was decoded and installed atomically.
-    CachedLoad,
-    /// No cache entry but a source file is registered; caller should
-    /// schedule compilation (the orchestrator does not invoke the scheduler).
-    SourceLoad,
-    /// Neither cache nor source — an empty symbol table was created.
-    Blank,
-}
-
 /// Deduplicate platform names by identity, preserving first-seen order.
 ///
 /// `SharedState::kept_dlls` carries one `LoadedPlatform` per *processed*
@@ -1163,4 +1192,18 @@ pub(crate) fn intrinsic_type_from_name(name: &str) -> Option<Type> {
         "String" => Some(Type::String),
         _ => None,
     }
+}
+
+/// The stack of every thread that runs a compile walk: the reader, the expand
+/// loop, the AST build, typecheck and codegen (`design/int/concurrency-architecture.md`
+/// §2.11, row NL-1). Reserved address space; a page is committed only when a
+/// walk touches it.
+pub(crate) const COMPILE_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// A builder for a compile-walk thread named `name`, with
+/// [`COMPILE_STACK_BYTES`] in place of `RUST_MIN_STACK`.
+pub(crate) fn compile_thread(name: String) -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(COMPILE_STACK_BYTES)
 }

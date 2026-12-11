@@ -85,12 +85,17 @@ pub(super) fn record_platform_on_symbol_table(
     }
 }
 
+/// Record a `mod` form Pass 0 handled. A module's table already holds every
+/// declaration of the source it was loaded from (row SM-1 item 1), so this
+/// adds only a declaration the table lacks: a REPL turn's own.
 pub(crate) fn record_submodule_on_symbol_table(
     ctx: &ModuleCompiler,
     module: &ModuleFullPath,
     decl: &cranelisp_types::ModDecl,
 ) {
-    if let Some(mut st) = ctx.symbol_tables.get_mut(module) {
+    if let Some(mut st) = ctx.symbol_tables.get_mut(module)
+        && !st.submodules.iter().any(|held| held.name == decl.name)
+    {
         st.submodules.push(decl.clone());
     }
 }

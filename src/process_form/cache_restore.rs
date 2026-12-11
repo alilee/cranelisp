@@ -388,6 +388,26 @@ fn prepare_cached_trait_homes(
         else {
             return Ok(false);
         };
+        // The drive's step 5 (row SM-1; `design/int/s127-module-load-drive.md`
+        // §2.2): a dotted home's ancestors load first and must declare it. A
+        // refusal is a miss; the writer's rebuild from source reports it.
+        // A home in the writer's own subtree would load the writer again
+        // through that step, so it is a miss too: the writer's load from
+        // source publishes its declarations before it drives the home.
+        if home.is_in_subtree_of(writer) {
+            return Ok(false);
+        }
+        if super::dependency::establish_ancestors(
+            ctx,
+            writer,
+            home,
+            super::dependency::Asker::Import,
+            cranelisp_types::Span::SYNTHETIC,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
         match try_cache_hit_load(ctx, home, &home_file)? {
             CacheRestore::Satisfied => {}
             CacheRestore::InFlight => return Ok(false),
@@ -599,6 +619,8 @@ fn publish_restored_module<'a>(
 /// - Session-installed modules (`primitives`, `macros`, `platform.*`,
 ///   `prelude`) and already-installed modules are satisfied.
 /// - An unresolvable file is left for the regular handler to report.
+/// - A dotted dependency establishes its ancestors first, as the load drive
+///   does (`design/int/s127-module-load-drive.md` §2.2).
 /// - A cache miss registers the module with the scheduler without blocking:
 ///   restore runs inside the outer module's form processing, which cannot
 ///   also drive a fresh build.
@@ -624,6 +646,15 @@ fn register_cached_dependency(
     else {
         return Ok(());
     };
+    // A dotted dependency is a module only under declaring ancestors (row
+    // SM-1 item 2), as for any other route to a table.
+    super::dependency::establish_ancestors(
+        ctx,
+        restored,
+        dependency,
+        super::dependency::Asker::Reference,
+        Span::SYNTHETIC,
+    )?;
     match try_cache_hit_load(ctx, dependency, &dep_file)? {
         CacheRestore::Satisfied | CacheRestore::InFlight => {}
         CacheRestore::Miss(claim) => register_fresh_without_wait(ctx, dependency, &dep_file, claim),
@@ -697,7 +728,14 @@ fn register_cached_submodules(
     for decl in declarations {
         // The restored parent waits on every child from its restore's end, not
         // per enrolment, because it has no cluster to retry.
-        let _ = super::dependency::enrol_declared_submodule(ctx, parent, decl)?;
+        let child = crate::imports::declared_child_path(parent, decl.name.as_ref());
+        super::dependency::drive_load(
+            ctx,
+            parent,
+            &child,
+            super::dependency::Asker::RestoredChild,
+            decl.span,
+        )?;
     }
     Ok(())
 }
@@ -1168,6 +1206,7 @@ mod tests {
             project_root: ctx.project_root,
             shared_state: ctx.shared_state,
             eval_driven: true,
+            registration: None,
         }
     }
 
@@ -1745,5 +1784,98 @@ mod tests {
         let published = s.with_eval_compiler(&user, |ctx| writer_homes_prepared(ctx, &w_file));
         assert!(published, "once `h` publishes, `w`'s homes are prepared");
         s.shared.scheduler.shutdown();
+    }
+
+    // design/int/s127-module-load-drive.md §2.1, §2.2 (row SM-1: every route
+    // to a table takes the drive's step 5) — a cached writer whose foreign
+    // trait home is the dotted `p.traits` restores that home only after its
+    // ancestor `p` has a table declaring it. (A `p` that stops declaring the
+    // child changes `w`'s cache closure, so `w` no longer validates.)
+    #[test]
+    fn a_cached_trait_home_takes_its_ancestors_first() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("p.cl"), "(mod traits)\n").unwrap();
+        std::fs::create_dir(root.path().join("p")).unwrap();
+        std::fs::write(
+            root.path().join("p/traits.cl"),
+            "(import [primitives [Int]])\n(deftrait Show (show [self] Int))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("w.cl"),
+            "(import [primitives [Int]])\n(import [p.traits [Show]])\n(deftype W [:Int n])\n\
+             (impl Show W (defn show [w] (match w [(W n) n])))\n",
+        )
+        .unwrap();
+        let mut warm = session(root.path());
+        warm.eval("(import [w [W]])").unwrap();
+        warm.wait_object_complete().unwrap();
+        warm.shutdown();
+
+        let (w, p, home) = (
+            ModuleFullPath::from("w"),
+            ModuleFullPath::from("p"),
+            ModuleFullPath::from("p.traits"),
+        );
+        let w_file = root.path().join("w.cl");
+        {
+            let s = session(root.path());
+            s.with_eval_compiler(&ModuleFullPath::from("user"), |ctx| {
+                let entry = super::cache_validity_check(ctx, &w, &w_file)
+                    .expect("precondition: `w`'s cache entry is valid");
+                let specs = super::extract_cached_specs(&w, &entry.cached, ctx.symbol_tables);
+                let _ = super::prepare_cached_trait_homes(ctx, &w, &specs.written_trait_impls);
+            });
+            let _ = s.shared.scheduler.wait_no_load_in_flight();
+            let home_table = s.shared.symbol_tables.contains_key(&home);
+            let p_declares = s.shared.symbol_tables.get(&p).is_some_and(|table| {
+                table
+                    .submodules
+                    .iter()
+                    .any(|decl| decl.name.as_ref() == "traits")
+            });
+            assert!(home_table, "precondition: the writer's home was restored");
+            assert!(p_declares, "`p.traits` has a table without a declaring `p`");
+            s.shared.scheduler.shutdown();
+        }
+    }
+
+    // design/int/s127-module-load-drive.md §2.1 (row SM-1) — a cached writer
+    // whose trait home is its own declared child restores without loading
+    // itself again through the home's ancestor step: `p` declares `traits`,
+    // imports its trait and implements it, and a cold session's import of `p`
+    // completes with both tables.
+    #[test]
+    fn a_writer_whose_trait_home_is_its_own_child_restores_once() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("p")).unwrap();
+        std::fs::write(
+            root.path().join("p/traits.cl"),
+            "(import [primitives [Int]])\n(deftrait Show (show [self] Int))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("p.cl"),
+            "(mod traits)\n(import [primitives [Int]])\n(import [p.traits [Show]])\n\
+             (deftype P [:Int n])\n(impl Show P (defn show [x] (match x [(P n) n])))\n",
+        )
+        .unwrap();
+        let mut warm = session(root.path());
+        warm.eval("(import [p [P]])").unwrap();
+        warm.wait_object_complete().unwrap();
+        warm.shutdown();
+
+        let mut cold = session(root.path());
+        cold.eval("(import [p [P]])")
+            .expect("the cold import completes");
+        for module in ["p", "p.traits"] {
+            assert!(
+                cold.shared
+                    .symbol_tables
+                    .contains_key(&ModuleFullPath::from(module)),
+                "{module} has a table"
+            );
+        }
+        cold.shutdown();
     }
 }

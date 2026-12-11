@@ -394,7 +394,8 @@ fn instructions(disasm: &str) -> Vec<String> {
 // spec: repl/spec/03-slash-commands.md §3.10 — "the same resolution rules
 // above": an imported bare name resolves to the definition it names, so
 // `/clif` and `/disasm` of it, bare and type-qualified, show the body that
-// `m/f` shows; a bare name naming two definitions is refused, choosing none.
+// `m/f` shows; a bare name naming two definitions, at types that do not
+// overlap, is refused, choosing none.
 #[test]
 fn an_imported_bare_name_selects_the_body_it_names() {
     let root = tempfile::tempdir().unwrap();
@@ -424,8 +425,10 @@ fn an_imported_bare_name_selects_the_body_it_names() {
         assert_eq!(returns(&disasm), 1, "/disasm {arg}: {disasm}");
     }
 
+    // A second `f` at a type that does not overlap `m/f`'s, so the module
+    // may hold both under the one name and the bare name names two.
     session
-        .eval("(defn f [:primitives/Int n] (primitives/mul-i64 n 3))")
+        .eval("(defn f [:primitives/Int a :primitives/Int b] (primitives/mul-i64 a b))")
         .unwrap();
     for (command, response) in [
         ("/clif", session.handle_clif("f")),
@@ -655,38 +658,34 @@ fn an_ambiguous_name_lists_its_bodies_by_type() {
     session.shutdown();
 }
 
-// spec: repl/spec/03-slash-commands.md §3.10, S126 Phase 3 gate
-// "Introspection selection" — two definitions with bodies of the same type:
-// the type qualifier identifies no single body, so the name stays refused,
-// qualified or not, and each listed command adds the module qualification
-// that picks out its body.
+// spec: spec/08-modules.md §8.6.4; design/arch/interfaces.md row OV-1 — two
+// definitions with bodies of the same type cannot share a spelling in one
+// module: the second import is refused and writes nothing, so bare `f` keeps
+// naming the first definition's one body.
 #[test]
-fn same_typed_definitions_are_refused_and_listed_by_module() {
+fn same_typed_definitions_cannot_share_a_name() {
     let root = tempfile::tempdir().unwrap();
-    let mut session = two_definitions_session(
-        root.path(),
-        "(defn f [:primitives/Int n] (primitives/mul-i64 n 3))",
+    std::fs::write(
+        root.path().join("ints.cl"),
+        "(defn f [:primitives/Int n] (primitives/add-i64 n 1))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("strings.cl"),
+        "(defn f [:primitives/Int n] (primitives/mul-i64 n 3))\n",
+    )
+    .unwrap();
+    let mut session = repl_session(root.path());
+    session.eval("(import [ints [f]])").unwrap();
+    let Err(refused) = session.eval("(import [strings [f]])") else {
+        panic!("a second same-typed `f` is refused");
+    };
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("overlap") && refused.contains("ints/f") && refused.contains("strings/f"),
+        "{refused}"
     );
-    for arg in ["f".to_string(), format!(":{INT_TO_INT} f")] {
-        for (command, response) in [
-            ("/clif", session.handle_clif(&arg)),
-            ("/disasm", session.handle_disasm(&arg)),
-        ] {
-            assert!(
-                response.starts_with("Error:"),
-                "{command} {arg}: {response}"
-            );
-            for owner in ["ints/f", "strings/f"] {
-                assert!(
-                    response
-                        .lines()
-                        .any(|line| line.trim() == format!("{command} :{INT_TO_INT} {owner}")),
-                    "{command} {arg} lists {owner} by type: {response}"
-                );
-            }
-            assert_eq!(functions(&response), 0, "{command} {arg}: {response}");
-            assert_eq!(returns(&response), 0, "{command} {arg}: {response}");
-        }
-    }
+    let clif = session.handle_clif("f");
+    assert_eq!(functions(&clif), 1, "/clif f shows ints/f alone: {clif}");
     session.shutdown();
 }

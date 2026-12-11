@@ -42,6 +42,10 @@ pub struct CacheState {
     /// The modules whose live table holds definitions their source file lacks
     /// (`design/int/s125-binary-clean.md` §4.3). A module absent here agrees.
     diverged: HashSet<ModuleFullPath>,
+    /// The highest object generation whose `.meta` each module committed
+    /// (`design/int/int.md` §7.7, step 4). A pass whose generation is lower
+    /// writes nothing.
+    committed: HashMap<ModuleFullPath, u64>,
 }
 
 /// Whether a module's live table agrees with the source file its cache entry
@@ -103,6 +107,7 @@ impl CacheState {
             dirty: false,
             recompiled: HashSet::new(),
             diverged: HashSet::new(),
+            committed: HashMap::new(),
         }
     }
 
@@ -135,6 +140,24 @@ impl CacheState {
         module_path: &ModuleFullPath,
     ) -> Option<&cache_manifest::CachedModuleRef> {
         self.manifest.get_module(module_path)
+    }
+
+    /// Whether a pass of `generation` may write `module_path`'s artifacts: it
+    /// is no older than the newest generation committed for the module
+    /// (`design/int/int.md` §7.7, step 4).
+    pub(crate) fn admits(&self, module_path: &ModuleFullPath, generation: u64) -> bool {
+        self.committed
+            .get(module_path)
+            .is_none_or(|&newest| generation >= newest)
+    }
+
+    /// Record that a pass of `generation` committed `module_path`'s `.meta`.
+    pub(crate) fn commit(&mut self, module_path: &ModuleFullPath, generation: u64) {
+        let newest = self
+            .committed
+            .entry(module_path.clone())
+            .or_insert(generation);
+        *newest = (*newest).max(generation);
     }
 
     /// Whether `module_path`'s live table agrees with its source file.

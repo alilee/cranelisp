@@ -355,9 +355,8 @@ fn recognize_captures_unloaded_fq_macro_module() {
         shared_state: None,
         blocked_on_fq_module: None,
         macro_lookup_dependencies: Default::default(),
-        form_head: None,
-        form_call: None,
         recognised_macros: Default::default(),
+        waiter: None,
     };
 
     // `mac` is not loaded — recognising an FQ head `mac/twice` captures it.
@@ -397,9 +396,8 @@ fn recognize_bare_head_is_not_fq_block() {
         shared_state: None,
         blocked_on_fq_module: None,
         macro_lookup_dependencies: Default::default(),
-        form_head: None,
-        form_call: None,
         recognised_macros: Default::default(),
+        waiter: None,
     };
 
     let r = resolver
@@ -442,9 +440,8 @@ fn recognize_skips_colon_prefixed_type_annotation() {
         shared_state: None,
         blocked_on_fq_module: None,
         macro_lookup_dependencies: Default::default(),
-        form_head: None,
-        form_call: None,
         recognised_macros: Default::default(),
+        waiter: None,
     };
 
     // The FQ type annotation `:primitives/Int` must NOT be mis-split into a
@@ -580,9 +577,8 @@ mod clause_reach {
                 shared_state: None,
                 blocked_on_fq_module: None,
                 macro_lookup_dependencies: Default::default(),
-                form_head: None,
-                form_call: None,
                 recognised_macros: Default::default(),
+                waiter: None,
             };
             let answer = resolver
                 .recognize("c/tm", Span::SYNTHETIC)
@@ -1047,6 +1043,7 @@ fn mk_mod_test_ctx<'a>(
         project_root: Path::new("/"),
         shared_state: None,
         eval_driven: false,
+        registration: None,
     }
 }
 
@@ -1615,6 +1612,7 @@ fn reanchor_finalize_typecheck_error_relocates_to_single_origin_form() {
     let pair = OriginatedForm {
         form: Sexp::List(vec![], synth_expansion_span()),
         authored: origin.clone(),
+        expansion: None,
     };
     let out = reanchor_finalize_error(err, &[pair]);
     assert_eq!(
@@ -1656,6 +1654,7 @@ fn reanchor_finalize_leaves_native_error_untouched() {
         .map(|form| OriginatedForm {
             form: form.clone(),
             authored: form.clone(),
+            expansion: None,
         })
         .collect();
     let out = reanchor_finalize_error(err, &pairs);
@@ -1683,6 +1682,7 @@ fn unexpanded(src: &str) -> OriginatedForm {
     OriginatedForm {
         authored: form.clone(),
         form,
+        expansion: None,
     }
 }
 
@@ -1691,6 +1691,7 @@ fn unexpanded(src: &str) -> OriginatedForm {
 fn expanded(src: &str, name: &str, base: u32) -> OriginatedForm {
     let symbol = |text: &str, at: u32| Sexp::Symbol(text.to_string(), synthetic(at));
     OriginatedForm {
+        expansion: None,
         authored: cranelisp_frontend::parse(src).unwrap().remove(0),
         form: Sexp::List(
             vec![
@@ -1860,14 +1861,16 @@ mod lookup_dependencies {
         assert_eq!(project.lookup_dependencies("a"), ["b"]);
     }
 
-    // spec: design/int/int.md §7.6.2 — a bare macro head records nothing.
+    // spec: design/int/int.md §7.6.2 — a bare macro head records nothing; the
+    // import installer records the module it installs from
+    // (design/int/s127-module-load-drive.md §5).
     #[test]
     fn bare_macro_head_publishes_nothing() {
         let mut project = Project::new(&[MACRO_B]);
         project
             .compile("a", "(import [b [m]])\n(defn g [] (m))\n")
             .unwrap();
-        assert!(project.lookup_dependencies("a").is_empty());
+        assert_eq!(project.lookup_dependencies("a"), ["b"]);
     }
 
     // spec: design/int/int.md §7.6.2 — the carry: `g`'s head is expanded,
@@ -1969,7 +1972,11 @@ mod lookup_dependencies {
     fn bare_macro_head_with_empty_expansion_publishes_nothing() {
         let mut project = Project::new(&[EMPTY_MACRO_B]);
         project.compile("a", "(import [b [m]])\n(m)\n").unwrap();
-        assert!(project.lookup_dependencies("a").is_empty());
+        assert_eq!(
+            project.lookup_dependencies("a"),
+            ["b"],
+            "the import's record only"
+        );
     }
 
     // spec: design/int/int.md §7.6.2 — a failed cluster check drops the
@@ -1983,7 +1990,10 @@ mod lookup_dependencies {
         );
         let error = result.expect_err("the cluster must fail its check");
         assert!(error.contains("type mismatch"), "{error}");
-        assert!(project.lookup_dependencies("a").is_empty());
+        // The import installer's record of `primitives` is Pass 0's live
+        // write; the failed check publishes no macro head's module.
+        let recorded = project.lookup_dependencies("a");
+        assert!(!recorded.iter().any(|module| module == "b"), "{recorded:?}");
     }
 }
 

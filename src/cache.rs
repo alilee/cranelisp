@@ -281,6 +281,11 @@ pub(crate) enum MetaWrite {
     /// Nothing was written: the module's table is ahead of its file
     /// (`design/int/s125-binary-clean.md` §4.3).
     Diverged,
+    /// Nothing was written: the module was unloaded and has no table.
+    Unloaded,
+    /// Nothing was written: a newer generation of the module exists, so this
+    /// pass's snapshot is not the one to persist (`design/int/int.md` §7.7).
+    Superseded,
 }
 
 /// What a restore loads for a stored module that passes its `.meta`'s
@@ -429,22 +434,33 @@ impl ObjectCache {
     /// (`design/int/s125-binary-clean.md` §4.3). The agreement is read under
     /// the lock a divergence retires the module's files under, so a `.meta`
     /// is never written after its retirement.
-    pub(crate) fn write_meta(
+    ///
+    /// The commit is serialised and monotone (`design/int/int.md` §7.7, step
+    /// 4): a pass whose `generation` is older than one already committed for
+    /// the module writes nothing, and a write records its generation.
+    pub(crate) fn commit_meta(
         &self,
         module: &ModuleFullPath,
         table: &crate::code::SessionSymbolTable,
+        generation: u64,
     ) -> Result<MetaWrite, cranelisp_types::CranelispError> {
         let Some(dir) = self.dir.as_deref() else {
             return Err(cache_write_error(format!(
                 "cannot write cache metadata for {module}: caching is disabled"
             )));
         };
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .as_ref()
             .is_some_and(|cs| cs.agreement(module) == FileAgreement::Diverged)
         {
             return Ok(MetaWrite::Diverged);
+        }
+        if let Some(cs) = state.as_mut() {
+            if !cs.admits(module, generation) {
+                return Ok(MetaWrite::Superseded);
+            }
+            cs.commit(module, generation);
         }
         let (meta_path, object_path) = cranelisp_backend::cache::module_cache_path(dir, module);
         let held = self.stored.entry(module.clone());
@@ -468,6 +484,38 @@ impl ObjectCache {
         }
         drop(state);
         written.map(|()| MetaWrite::Written)
+    }
+
+    /// A test's `.meta` write, as a pass of a generation newer than any.
+    #[cfg(test)]
+    pub(crate) fn write_meta(
+        &self,
+        module: &ModuleFullPath,
+        table: &crate::code::SessionSymbolTable,
+    ) -> Result<MetaWrite, cranelisp_types::CranelispError> {
+        self.commit_meta(module, table, crate::scheduler::next_object_generation())
+    }
+
+    /// Publish `module`'s object with `publish` if a pass of `generation` is
+    /// still admitted, under the lock its `.meta` was committed under
+    /// (`design/int/int.md` §7.7, step 4). `None` when a newer generation
+    /// has committed: nothing is written.
+    pub(crate) fn publish_admitted<T>(
+        &self,
+        module: &ModuleFullPath,
+        generation: u64,
+        publish: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .as_ref()
+            .is_some_and(|cs| !cs.admits(module, generation))
+        {
+            return None;
+        }
+        let published = publish();
+        drop(state);
+        Some(published)
     }
 
     /// Record that `module`'s live table is ahead of its source file: a
@@ -535,7 +583,12 @@ impl ObjectCache {
     /// supersedes a restored version and ends any held decode, since the
     /// session now holds the module's table. Records nothing if caching is
     /// disabled.
-    pub fn record_source_hash(&self, module: &ModuleFullPath, hash: String) {
+    ///
+    /// The module is read from `open`, the proof that its object generation
+    /// was opened first (`design/int/int.md` §7.7, step 2). The caller
+    /// checks that the token still holds: the cache has no scheduler.
+    pub(crate) fn record_source_hash(&self, open: &crate::scheduler::OpenGeneration, hash: String) {
+        let module = open.module();
         self.end_stored_hold(module);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cs) = guard.as_mut() {
@@ -547,8 +600,12 @@ impl ObjectCache {
     /// The module's loaded source becomes [`regeneration_key`], which no
     /// file's hash matches, until a read records the plain hash again
     /// (`design/int/int.md` §7.6.5).
-    pub(crate) fn record_regenerated_source(&self, module: &ModuleFullPath, written_hash: &str) {
-        self.record_source_hash(module, regeneration_key(written_hash));
+    pub(crate) fn record_regenerated_source(
+        &self,
+        open: &crate::scheduler::OpenGeneration,
+        written_hash: &str,
+    ) {
+        self.record_source_hash(open, regeneration_key(written_hash));
     }
 
     /// Validate `module`'s manifest entry against the current sources.
@@ -599,14 +656,19 @@ impl ObjectCache {
 
     /// Write `module`'s manifest entry. Called by the cache writers once
     /// `record` has been built from settled state.
+    /// Nothing is written for a pass of a `generation` older than one
+    /// committed for the module (`design/int/int.md` §7.7, step 4).
     pub(crate) fn record_compiled(
         &self,
         module: &ModuleFullPath,
+        generation: u64,
         source_hash: String,
         record: DependencyRecord,
     ) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cs) = guard.as_mut() {
+        if let Some(cs) = guard.as_mut()
+            && cs.admits(module, generation)
+        {
             cs.record_module(module, source_hash, record);
         }
     }
@@ -763,7 +825,10 @@ mod tests {
         let cs = cache_state_for(tmp.path());
         let cache = ObjectCache::new(Some(tmp.path().to_path_buf()), Some(cs));
         let m = ModuleFullPath::from("user");
-        cache.record_source_hash(&m, "abc123".to_string());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m),
+            "abc123".to_string(),
+        );
         assert_eq!(cache.source_hash(&m).as_deref(), Some("abc123"));
     }
 
@@ -771,7 +836,10 @@ mod tests {
     fn source_hash_returns_none_when_disabled() {
         let cache = ObjectCache::new(None, None);
         let m = ModuleFullPath::from("user");
-        cache.record_source_hash(&m, "abc123".to_string());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m),
+            "abc123".to_string(),
+        );
         assert_eq!(
             cache.source_hash(&m),
             None,
@@ -816,7 +884,10 @@ mod tests {
     /// A cache over `dir` holding a written `.meta` and `.o` for `m`.
     fn cache_with_generation(dir: &Path, m: &ModuleFullPath) -> ObjectCache {
         let cache = ObjectCache::new(Some(dir.to_path_buf()), Some(cache_state_for(dir)));
-        cache.record_source_hash(m, "loaded".to_string());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(m),
+            "loaded".to_string(),
+        );
         let table = crate::code::SessionSymbolTable::new_with_params(m.clone());
         assert_eq!(cache.write_meta(m, &table).unwrap(), MetaWrite::Written);
         let (_, object) = cranelisp_backend::cache::module_cache_path(dir, m);
@@ -843,7 +914,7 @@ mod tests {
         let table = crate::code::SessionSymbolTable::new_with_params(m.clone());
         assert_eq!(cache.write_meta(&m, &table).unwrap(), MetaWrite::Diverged);
         assert!(!meta.exists(), "no `.meta` is written while diverged");
-        cache.record_compiled(&m, "loaded".to_string(), DependencyRecord::default());
+        cache.record_compiled(&m, 0, "loaded".to_string(), DependencyRecord::default());
         let guard = cache.state.lock().unwrap();
         let cs = guard.as_ref().unwrap();
         assert!(
@@ -863,7 +934,10 @@ mod tests {
         assert_eq!(cache.agreement(&m), FileAgreement::Agrees);
 
         cache.record_divergence(&m);
-        cache.record_source_hash(&m, "written".to_string());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m),
+            "written".to_string(),
+        );
         assert_eq!(cache.agreement(&m), FileAgreement::Agrees);
         let table = crate::code::SessionSymbolTable::new_with_params(m.clone());
         assert_eq!(cache.write_meta(&m, &table).unwrap(), MetaWrite::Written);
@@ -960,7 +1034,10 @@ mod tests {
         );
         let m = ModuleFullPath::from("dep");
         cache.record_cache_hit(&m, "restored".to_string(), DependencyRecord::default());
-        cache.record_source_hash(&m, "fresh".to_string());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m),
+            "fresh".to_string(),
+        );
         assert_eq!(
             cache.loaded_source(&m),
             Some(LoadedSource::Fresh {
@@ -981,9 +1058,9 @@ mod tests {
         );
         let m = ModuleFullPath::from("m");
         let plain = cranelisp_backend::cache::manifest::hash_source("(defn extra [] 1)\n");
-        cache.record_regenerated_source(&m, &plain);
+        cache.record_regenerated_source(&crate::scheduler::OpenGeneration::detached(&m), &plain);
         let key = cache.source_hash(&m).unwrap();
-        cache.record_compiled(&m, key.clone(), DependencyRecord::default());
+        cache.record_compiled(&m, 0, key.clone(), DependencyRecord::default());
 
         let tables = dashmap::DashMap::new();
         let sources = ModuleSources::new(tmp.path(), &[], &tables, &cache);
@@ -1003,10 +1080,13 @@ mod tests {
             Some(cache_state_for(tmp.path())),
         );
         let m = ModuleFullPath::from("m");
-        cache.record_regenerated_source(&m, "written");
+        cache.record_regenerated_source(&crate::scheduler::OpenGeneration::detached(&m), "written");
         assert_ne!(cache.source_hash(&m).as_deref(), Some("written"));
 
-        cache.record_source_hash(&m, "written".to_string());
+        cache.record_source_hash(
+            &crate::scheduler::OpenGeneration::detached(&m),
+            "written".to_string(),
+        );
         assert_eq!(
             cache.loaded_source(&m),
             Some(LoadedSource::Fresh {

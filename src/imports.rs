@@ -26,7 +26,8 @@ use std::collections::HashSet;
 use cranelisp_typecheck::PreludeFallback;
 use cranelisp_types::{
     CranelispError, ErrorLocation, ExportSpec, FQSymbol, ImportEntry, ImportNames, ImportSpec,
-    ModDecl, ModuleAliasEntry, ModuleAliases, ModuleFullPath, ModuleName, Span, Symbol, Visibility,
+    ModDecl, ModuleAliasEntry, ModuleAliases, ModuleFullPath, ModuleName, ResolveError, Span,
+    Symbol, Visibility,
 };
 
 /// The session-side declared-export closure map (FIXME 0604 §2.2): `M → D(M)`,
@@ -70,13 +71,22 @@ pub(crate) struct ResolvedSpec<'s, S> {
     module: ModuleFullPath,
 }
 
-impl<S> ResolvedSpec<'_, S> {
-    pub(crate) fn spec(&self) -> &S {
-        self.spec
-    }
-
+impl<'s, S> ResolvedSpec<'s, S> {
     pub(crate) fn module(&self) -> &ModuleFullPath {
         &self.module
+    }
+
+    /// The same spec, answered by `module`: the target the load drive reached
+    /// a path through an export mount as (spec §8.4.4), else the module the
+    /// spec names.
+    pub(crate) fn reached_as<'r>(&self, module: ModuleFullPath) -> ResolvedSpec<'r, S>
+    where
+        's: 'r,
+    {
+        ResolvedSpec {
+            spec: self.spec,
+            module,
+        }
     }
 }
 
@@ -148,18 +158,19 @@ pub(crate) fn declared_child_path(parent: &ModuleFullPath, name: &str) -> Module
 /// Install resolved import bindings for `specs` into `current_module`'s symbol
 /// table, and each spec's import alias through `routes`.
 ///
-/// Each spec's source is the module it was resolved to; a missing table for
-/// that module is an error naming it. A spec whose names list loads nothing
-/// installs only its alias.
-///
-/// `prelude_fallback` remains part of the orchestration call shape; the shared
-/// resolver owns union with implicit-prelude candidates. This installer records
-/// terminal candidates only and does not decide ambiguity eagerly.
+/// Each spec's names come from the module it was resolved to, through the
+/// access rule ([`cranelisp_types::exposed_terminals`]; spec §8.2.3, §8.7.3),
+/// and its batch is refused before any write when it would give a spelling
+/// two overlapping declarations ([`cranelisp_typecheck::check_exposure_overlap`];
+/// spec §8.6.4). The module installed from is recorded as a lookup
+/// dependency of the current module, in the same write as its exposures. A
+/// spec whose names list loads nothing installs only its alias.
 pub(crate) fn install_imports(
     symbol_tables: &SessionTables,
     current_module: &ModuleFullPath,
     module_aliases: &ModuleAliases,
     routes: &mut ModuleRoutes,
+    prelude_fallback: &PreludeFallback,
     specs: &[ResolvedSpec<'_, ImportSpec>],
 ) -> Result<(), CranelispError> {
     for resolved in specs {
@@ -168,50 +179,46 @@ pub(crate) fn install_imports(
         if !names_load(&spec.names) {
             continue;
         }
-
-        let to_add = {
-            let source_guard =
-                symbol_tables
-                    .get(&resolved.module)
-                    .ok_or_else(|| CranelispError::TypeError {
-                        message: format!("unknown module '{}' in import", resolved.module),
-                        location: ErrorLocation::from_span(spec.span),
-                    })?;
-            collect_bindings(
-                &source_guard,
-                current_module,
-                &resolved.module,
-                &spec.names,
-                spec.span,
-                Visibility::Private,
-            )?
-        };
-
-        // Verify the current module's table exists before installing (the
-        // per-name insertion re-acquires it; terminal-source dedup reads OTHER
-        // modules, so the mutable guard is not held across those reads).
-        if !symbol_tables.contains_key(current_module) {
-            return Err(missing_current_module(current_module, spec.span));
-        }
-        // FIXME 0604 chokepoint: route through the terminal-closure gate BEFORE
-        // delegating to the poison consumer, so a mis-targeted/materialized
-        // phantom public write is rejected at the seam and never reaches a live
-        // table. `import` edges are Private → the gate is a no-op here (census
-        // legal-skip: !is_public short-circuits, so `D(M)` is never consulted —
-        // pass `None`), but routing uniformly keeps the structural guard greppable.
+        let to_add = collect_bindings(
+            symbol_tables,
+            current_module,
+            &resolved.module,
+            &spec.names,
+            InstallSite::new(spec.span, Visibility::Private),
+        )?;
+        // FIXME 0604 chokepoint: `import` edges are Private, so the closure
+        // gate is a no-op here; routing uniformly keeps the guard greppable.
         for exposure in &to_add {
             check_candidate_closure(current_module, exposure, spec.span, None)?;
         }
-        install_candidates(symbol_tables, current_module, to_add, spec.span)?;
+        refuse_overlap(
+            symbol_tables,
+            current_module,
+            prelude_fallback,
+            &to_add,
+            spec.span,
+        )?;
+        install_candidates(
+            symbol_tables,
+            current_module,
+            &resolved.module,
+            to_add,
+            spec.span,
+        )?;
     }
     Ok(())
 }
 
 /// Install re-export bindings for `specs` into `current_module`'s symbol
-/// table. Each re-export installs `Public`-visible candidate exposures from the
-/// module its spec was resolved to; a missing table for that module is an
-/// error naming it. A spec whose names list loads nothing installs nothing
-/// here; its mount, if any, is [`ModuleRoutes::install_export_mount`]'s.
+/// table: `Public` exposures from the module each spec was resolved to, by
+/// the access rule, as one batch. A spec whose names list loads nothing
+/// installs nothing here; its mount, if any, is
+/// [`ModuleRoutes::install_export_mount`]'s.
+///
+/// The batch is refused before any write when an exposure overlaps another
+/// declaration under its spelling (spec §8.6.4, [`refuse_overlap`]) or would
+/// sit beside the module's own definition of that spelling
+/// ([`check_definition_export`]).
 ///
 /// `export` populates the inner scope identically to `import` (§8.4.0), so it
 /// runs through the same candidate-install path as `import`.
@@ -226,36 +233,43 @@ pub(crate) fn install_imports(
 pub(crate) fn install_exports(
     symbol_tables: &SessionTables,
     current_module: &ModuleFullPath,
-    _prelude_fallback: &PreludeFallback,
+    prelude_fallback: &PreludeFallback,
     declared_exports: Option<&DeclaredExports>,
     specs: &[ResolvedSpec<'_, ExportSpec>],
 ) -> Result<(), CranelispError> {
+    let mut batch = Vec::new();
     for resolved in specs {
         let spec = resolved.spec;
         if !names_load(&spec.names) {
             continue;
         }
-        let to_add = {
-            let source_guard =
-                symbol_tables
-                    .get(&resolved.module)
-                    .ok_or_else(|| CranelispError::TypeError {
-                        message: format!("unknown module '{}' in export", resolved.module),
-                        location: ErrorLocation::from_span(spec.span),
-                    })?;
-            collect_bindings(
-                &source_guard,
-                current_module,
-                &resolved.module,
-                &spec.names,
-                spec.span,
-                Visibility::Public,
-            )?
-        };
+        let to_add = collect_bindings(
+            symbol_tables,
+            current_module,
+            &resolved.module,
+            &spec.names,
+            InstallSite::new(spec.span, Visibility::Public),
+        )?;
+        refuse_definition_beside_exports(symbol_tables, current_module, &to_add, spec.span)?;
+        batch.push((resolved, to_add));
+    }
+    let all: Vec<CandidateExposure> = batch
+        .iter()
+        .flat_map(|(_, to_add)| to_add.iter().cloned())
+        .collect();
+    let batch_span = batch
+        .first()
+        .map_or(Span::SYNTHETIC, |(resolved, _)| resolved.spec.span);
+    refuse_overlap(
+        symbol_tables,
+        current_module,
+        prelude_fallback,
+        &all,
+        batch_span,
+    )?;
 
-        if !symbol_tables.contains_key(current_module) {
-            return Err(missing_current_module(current_module, spec.span));
-        }
+    for (resolved, to_add) in batch {
+        let span = resolved.spec.span;
         // FIXME 0604 §2.2: RECORD this module's declared exports `D(M)` from the
         // names its own `(export …)` specs bring in — the settled surface
         // `commit_staging_to_live` gates against. Recorded at install time (before
@@ -276,11 +290,102 @@ pub(crate) fn install_exports(
         // 18) — a phantom out-of-closure public write is caught at the LIVE commit
         // seam (`commit_staging_to_live`), where `D(M)` is already recorded.
         for exposure in &to_add {
-            check_candidate_closure(current_module, exposure, spec.span, Some(&spec_names))?;
+            check_candidate_closure(current_module, exposure, span, Some(&spec_names))?;
         }
-        install_candidates(symbol_tables, current_module, to_add, spec.span)?;
+        install_candidates(
+            symbol_tables,
+            current_module,
+            &resolved.module,
+            to_add,
+            span,
+        )?;
     }
     Ok(())
+}
+
+/// Ask the overlap rule (row OV-1) about a batch not yet written: each
+/// exposure against the spellings the module already holds, the prelude's
+/// public candidates when the module has the fallback, and the rest of the
+/// batch. No table guard is held across the call.
+fn refuse_overlap(
+    symbol_tables: &SessionTables,
+    module: &ModuleFullPath,
+    prelude_fallback: &PreludeFallback,
+    exposures: &[CandidateExposure],
+    span: Span,
+) -> Result<(), CranelispError> {
+    let pairs: Vec<(Symbol, FQSymbol)> = exposures
+        .iter()
+        .map(|exposure| (exposure.local_name.clone(), exposure.source.clone()))
+        .collect();
+    cranelisp_typecheck::check_exposure_overlap(
+        symbol_tables,
+        module,
+        prelude_fallback,
+        &pairs,
+        span,
+    )
+}
+
+/// The export writer's call of [`check_definition_export`]: each exposure
+/// against the definition `module`'s live table holds under its spelling.
+fn refuse_definition_beside_exports(
+    symbol_tables: &SessionTables,
+    module: &ModuleFullPath,
+    exposures: &[CandidateExposure],
+    span: Span,
+) -> Result<(), CranelispError> {
+    let Some(table) = symbol_tables.get(module) else {
+        return Err(missing_current_module(module, span));
+    };
+    for exposure in exposures {
+        let defined = table.get(exposure.local_name.as_ref()).is_some();
+        check_definition_export(
+            module,
+            &exposure.local_name,
+            defined,
+            std::iter::once(&exposure.source),
+            span,
+        )?;
+    }
+    Ok(())
+}
+
+/// Spec §8.6.4's definition/export restriction (condition 48;
+/// `design/int/s127-module-load-drive.md` §3.1): a module that defines `name`,
+/// under any visibility, may not also expose under `name` publicly a terminal
+/// declared in another module. A public exposure of the module's own
+/// declaration, such as a constructor's bare spelling, is not refused. Unlike
+/// the overlap rule, the types are not compared.
+///
+/// The two writers that can complete the pair call it before any write: the
+/// export installer, against the module's live definitions, and publication,
+/// for each staged definition against the module's live and staged public
+/// exposures. Whichever form comes second is refused, at `span`.
+pub(crate) fn check_definition_export<'t>(
+    module: &ModuleFullPath,
+    name: &Symbol,
+    defined: bool,
+    public_terminals: impl IntoIterator<Item = &'t FQSymbol>,
+    span: Span,
+) -> Result<(), CranelispError> {
+    if !defined {
+        return Ok(());
+    }
+    let Some(other) = public_terminals
+        .into_iter()
+        .find(|terminal| terminal.module != *module)
+    else {
+        return Ok(());
+    };
+    Err(CranelispError::ModuleError {
+        message: format!(
+            "module '{module}' defines `{name}` and also exports `{other}` under `{name}`; \
+             a module may not hold its own definition and an export of another \
+             declaration under one name (spec §8.6.4)"
+        ),
+        location: ErrorLocation::from_span_file(span, None),
+    })
 }
 
 // ===========================================================================
@@ -716,28 +821,52 @@ fn missing_current_module(current_module: &ModuleFullPath, span: Span) -> Cranel
     }
 }
 
-/// Collect the per-symbol bindings a single import/export spec produces.
-/// `visibility` is `Private` for imports, `Public` for re-exports.
-fn collect_bindings(
-    source_table: &SessionSymbolTable,
-    current_module: &ModuleFullPath,
-    module_path: &ModuleFullPath,
-    names: &ImportNames,
+/// Where one spec's exposures install: the span they are attributed to and the
+/// visibility they install with, `Private` for an import and `Public` for a
+/// re-export.
+#[derive(Debug, Clone, Copy)]
+struct InstallSite {
     span: Span,
     visibility: Visibility,
+}
+
+impl InstallSite {
+    fn new(span: Span, visibility: Visibility) -> Self {
+        InstallSite { span, visibility }
+    }
+
+    fn noun(self) -> &'static str {
+        match self.visibility {
+            Visibility::Private => "import",
+            Visibility::Public => "export",
+        }
+    }
+}
+
+/// Collect the exposures a single import/export spec produces from `module`
+/// for `current_module`, by the access rule. No table guard is held across a
+/// call of the rule.
+fn collect_bindings(
+    symbol_tables: &SessionTables,
+    current_module: &ModuleFullPath,
+    module: &ModuleFullPath,
+    names: &ImportNames,
+    site: InstallSite,
 ) -> Result<Vec<CandidateExposure>, CranelispError> {
     match names {
-        ImportNames::Glob => Ok(collect_glob(source_table, visibility)),
+        ImportNames::Glob => {
+            check_reachable(symbol_tables, current_module, module, site)?;
+            public_exposures(symbol_tables, module, site, |_| true)
+        }
         ImportNames::Specific(entries) => {
             let mut exposures = Vec::new();
             for entry in entries {
                 exposures.extend(collect_entry(
-                    source_table,
+                    symbol_tables,
                     current_module,
-                    module_path,
+                    module,
                     entry,
-                    span,
-                    visibility,
+                    site,
                 )?);
             }
             Ok(exposures)
@@ -746,122 +875,139 @@ fn collect_bindings(
     }
 }
 
-/// All public symbols from the source module → Import bindings.
-fn collect_glob(
-    source_table: &SessionSymbolTable,
-    visibility: Visibility,
-) -> Vec<CandidateExposure> {
-    source_table
+/// Rule 1 of the access rule alone, for a glob, which has no spelling to ask
+/// about (spec §8.2.3, §8.7.3).
+fn check_reachable(
+    symbol_tables: &SessionTables,
+    current_module: &ModuleFullPath,
+    module: &ModuleFullPath,
+    site: InstallSite,
+) -> Result<(), CranelispError> {
+    cranelisp_types::check_module_reachable(symbol_tables, module, current_module, site.span)
+        .map_err(|error| access_refusal(error, module, site, None))
+}
+
+/// Every public exposure of `module` whose terminal `keep` admits, each bound
+/// under its own spelling (spec §8.7.3: a glob takes the public exposures
+/// only).
+fn public_exposures(
+    symbol_tables: &SessionTables,
+    module: &ModuleFullPath,
+    site: InstallSite,
+    keep: impl Fn(&FQSymbol) -> bool,
+) -> Result<Vec<CandidateExposure>, CranelispError> {
+    let table = symbol_tables
+        .get(module)
+        .ok_or_else(|| unknown_module(module, site))?;
+    Ok(table
         .public_name_candidates()
+        .filter(|(_, candidate)| keep(&candidate.source))
         .map(|(name, candidate)| CandidateExposure {
             local_name: name.clone(),
             source: candidate.source,
-            visibility,
+            visibility: site.visibility,
         })
-        .collect()
+        .collect())
 }
 
 /// The exposures of one names-list entry, each bound under the name the
 /// frontend derived for it (`design/int/int.md` §6.13). The written `source`
 /// is only looked up, never bound.
 fn collect_entry(
-    source_table: &SessionSymbolTable,
+    symbol_tables: &SessionTables,
     current_module: &ModuleFullPath,
-    module_path: &ModuleFullPath,
+    module: &ModuleFullPath,
     entry: &ImportEntry,
-    span: Span,
-    visibility: Visibility,
+    site: InstallSite,
 ) -> Result<Vec<CandidateExposure>, CranelispError> {
     match entry {
-        ImportEntry::Name { source, local } => collect_name(
-            source_table,
-            current_module,
-            module_path,
-            NamedEntry { source, local },
-            span,
-            visibility,
-        ),
+        ImportEntry::Name { source, local } => {
+            let terminals = cranelisp_types::exposed_terminals(
+                symbol_tables,
+                module,
+                source,
+                current_module,
+                site.span,
+            )
+            .map_err(|error| access_refusal(error, module, site, Some(source)))?;
+            Ok(terminals
+                .into_iter()
+                .map(|terminal| CandidateExposure {
+                    local_name: local.clone(),
+                    source: terminal,
+                    visibility: site.visibility,
+                })
+                .collect())
+        }
         ImportEntry::MemberGlob(parent) => {
-            Ok(collect_member_glob(source_table, parent, visibility))
+            check_reachable(symbol_tables, current_module, module, site)?;
+            let prefix = format!("{}.", parent.as_ref());
+            let members = public_exposures(symbol_tables, module, site, |terminal| {
+                terminal.symbol.as_ref().starts_with(&prefix)
+            })?;
+            Ok(members
+                .into_iter()
+                .map(|member| CandidateExposure {
+                    local_name: Symbol::from(cranelisp_types::bare_member_name(
+                        member.source.symbol.as_ref(),
+                    )),
+                    ..member
+                })
+                .collect())
         }
         other => Err(CranelispError::ModuleError {
-            message: format!(
-                "names-list entry {other:?} from module '{module_path}' has no installer"
-            ),
-            location: ErrorLocation::from_span_file(span, None),
+            message: format!("names-list entry {other:?} from module '{module}' has no installer"),
+            location: ErrorLocation::from_span_file(site.span, None),
         }),
     }
 }
 
-/// A `Name` entry's two symbols: the name looked up in the source module and
-/// the name it is bound under.
-struct NamedEntry<'e> {
-    source: &'e Symbol,
-    local: &'e Symbol,
-}
-
-/// One named entry — visibility + existence checks (spec §8.3), bound under
-/// its `local` name.
-fn collect_name(
-    source_table: &SessionSymbolTable,
-    current_module: &ModuleFullPath,
-    module_path: &ModuleFullPath,
-    entry: NamedEntry<'_>,
-    span: Span,
-    visibility: Visibility,
-) -> Result<Vec<CandidateExposure>, CranelispError> {
-    let name = entry.source;
-    let candidates = source_table.name_candidates(name);
-    if candidates.is_empty() {
-        return Err(CranelispError::TypeError {
-            message: format!("'{name}' not found in module '{module_path}'"),
-            location: ErrorLocation::from_span(span),
-        });
+/// The installer's wording of an access-rule refusal of a name from `module`.
+/// The installer's refusal for an access-rule error; `subject` is the name a
+/// named entry asked for, which a private-submodule refusal names.
+fn access_refusal(
+    error: ResolveError,
+    module: &ModuleFullPath,
+    site: InstallSite,
+    subject: Option<&Symbol>,
+) -> CranelispError {
+    let message = match &error {
+        ResolveError::QualifiedModuleUnknown { .. } => {
+            return unknown_module(module, site);
+        }
+        ResolveError::PrivateSubmodule { .. } => {
+            let subject = subject
+                .map(|name| format!("; cannot {} `{name}`", site.noun()))
+                .unwrap_or_default();
+            return CranelispError::ModuleError {
+                message: format!("{}{subject} (spec §8.2.3)", error.message()),
+                location: ErrorLocation::from_span_file(site.span, None),
+            };
+        }
+        ResolveError::PrivateInaccessible { name, .. } => {
+            format!("'{name}' is not public in '{module}'")
+        }
+        ResolveError::TypeNotFound { name, .. } => {
+            format!("'{name}' not found in module '{module}'")
+        }
+        _ => error.message(),
+    };
+    CranelispError::TypeError {
+        message,
+        location: ErrorLocation::from_span(site.span),
     }
-    let accessible: Vec<_> = candidates
-        .into_iter()
-        .filter(|candidate| {
-            candidate.visibility == Visibility::Public || is_in_subtree(current_module, module_path)
-        })
-        .collect();
-    if accessible.is_empty() {
-        return Err(CranelispError::TypeError {
-            message: format!("'{name}' is not public in '{module_path}'"),
-            location: ErrorLocation::from_span(span),
-        });
+}
+
+fn unknown_module(module: &ModuleFullPath, site: InstallSite) -> CranelispError {
+    CranelispError::TypeError {
+        message: format!("unknown module '{module}' in {}", site.noun()),
+        location: ErrorLocation::from_span(site.span),
     }
-    Ok(accessible
-        .into_iter()
-        .map(|candidate| CandidateExposure {
-            local_name: entry.local.clone(),
-            source: candidate.source,
-            visibility,
-        })
-        .collect())
 }
 
-/// All constructors of a type or all methods of a trait (member glob), each
-/// bound under its bare member name.
-fn collect_member_glob(
-    source_table: &SessionSymbolTable,
-    parent: &Symbol,
-    visibility: Visibility,
-) -> Vec<CandidateExposure> {
-    let prefix = format!("{}.", parent.as_ref());
-    source_table
-        .public_name_candidates()
-        .filter(|(_, candidate)| candidate.source.symbol.as_ref().starts_with(&prefix))
-        .map(|(_, candidate)| CandidateExposure {
-            local_name: Symbol::from(cranelisp_types::bare_member_name(
-                candidate.source.symbol.as_ref(),
-            )),
-            source: candidate.source,
-            visibility,
-        })
-        .collect()
-}
-
-/// Install every terminal exposure produced by an import or export.
+/// Install every terminal exposure produced by an import or export, and
+/// record `source_module` as a lookup dependency of `current_module` in the
+/// same write (`design/int/s127-module-load-drive.md` §5, *Who records*).
 ///
 /// Candidate coexistence is deliberate: duplicate sources deduplicate inside
 /// `SymbolTable::expose_candidate`, while distinct sources remain available to
@@ -870,6 +1016,7 @@ fn collect_member_glob(
 fn install_candidates(
     symbol_tables: &SessionTables,
     current_module: &ModuleFullPath,
+    source_module: &ModuleFullPath,
     exposures: Vec<CandidateExposure>,
     span: Span,
 ) -> Result<(), CranelispError> {
@@ -884,19 +1031,8 @@ fn install_candidates(
                 location: ErrorLocation::from_span(span),
             })?;
     }
+    table.record_lookup_dependency(source_module.clone());
     Ok(())
-}
-
-/// Whether `module` is in the subtree rooted at `ancestor` (dotted-path
-/// prefix relationship; equal counts). Used for the private-visibility
-/// exception: a module may import non-public names from its ancestors.
-fn is_in_subtree(module: &ModuleFullPath, ancestor: &ModuleFullPath) -> bool {
-    let m: &str = module.as_ref();
-    let a: &str = ancestor.as_ref();
-    if a.is_empty() {
-        return true;
-    }
-    m == a || m.starts_with(&format!("{a}."))
 }
 
 /// A plain names-list entry: `name`, bound under itself.

@@ -189,6 +189,24 @@ impl CompilerSession {
         FailedLoad { error, reset }
     }
 
+    /// A code turn's failed attempt: run the failed load's reset, and when the
+    /// attempt left a module newly failed, discard every module the turn
+    /// registered (`design/int/s127-module-load-drive.md` §2.3). A failure
+    /// that loaded nothing failing keeps what earlier forms installed.
+    fn refuse_turn_load(
+        &mut self,
+        held: &BTreeSet<ModuleFullPath>,
+        loaded_before: &std::collections::HashSet<ModuleFullPath>,
+        error: CranelispError,
+    ) -> CranelispError {
+        let load_failed = !self.shared.scheduler.failed_modules().is_subset(held);
+        let failed = self.reset_failed_load(held, error);
+        if load_failed {
+            self.discard_turn_loads(loaded_before);
+        }
+        failed.into()
+    }
+
     /// Run `drive` with the eval thread's [`ModuleCompiler`] for `module`, the
     /// one construction the REPL eval path and `/mod`'s load share
     /// (`design/int/int.md` §8.5.1). The REPL check state is lent to the
@@ -198,44 +216,18 @@ impl CompilerSession {
         module: &ModuleFullPath,
         drive: impl FnOnce(&mut ModuleCompiler<'_>) -> R,
     ) -> R {
-        let repl_cs = self
-            .repl_check_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_else(|| CheckState::new(module.clone()));
-        let lib_dirs_snap = self.lib_dirs();
-        let platform_dirs_snap = self.platform_dirs();
-        let mut wctx = ModuleCompiler {
-            symbol_tables: &self.shared.symbol_tables,
-            next_type_id: &self.shared.next_type_id,
-            module_aliases: &self.shared.module_aliases,
-            prelude_fallback: &self.shared.prelude_fallback,
-            check_state: repl_cs,
-            current_module: module.clone(),
-            scheduler: &self.shared.scheduler,
-            typecheck_products: &self.shared.typecheck_products,
-            // D1/D1b: introspection is REPL-only. The store is `Some` only
-            // under `RunMode::Repl` (D1b ctor gate), so `.as_ref()` is the
-            // single adaptor — `None` in batch, no second discriminator to
-            // drift.
-            introspection: self.shared.introspection.as_ref(),
-            lib_dirs: &lib_dirs_snap,
-            platform_dirs: &platform_dirs_snap,
-            project_root: &self.shared.project_root,
-            shared_state: Some(&self.shared),
-            // S93 Invariant SW: the REPL eval thread is the sole orchestrator
-            // of its entry module — a dependency gap must NOT move the entry to
-            // TypecheckBlocked (the eval thread waits on the dep itself and
-            // re-runs from the top).
-            eval_driven: true,
-        };
-        let result = drive(&mut wctx);
-        *self
-            .repl_check_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(wctx.check_state);
-        result
+        self.eval_compiler_parts().drive(module, drive)
+    }
+
+    /// What the eval thread's [`ModuleCompiler`] borrows, without the session:
+    /// every part is shareable, so a compile thread can build the compiler.
+    pub(crate) fn eval_compiler_parts(&self) -> EvalCompilerParts<'_> {
+        EvalCompilerParts {
+            shared: &self.shared,
+            repl_check_state: &self.repl_check_state,
+            lib_dirs: self.lib_dirs(),
+            platform_dirs: self.platform_dirs(),
+        }
     }
 
     /// Evaluate source text in the current REPL module.
@@ -244,6 +236,15 @@ impl CompilerSession {
     /// path with Additive strategy, and returns the result for display.
     /// On error, the TypeChecker is restored to its pre-input snapshot.
     pub fn eval(&mut self, source: &str) -> Result<Option<EvalResult>, CranelispError> {
+        let answer = self.eval_turn(source);
+        // The turn has published or been refused, and this thread holds no
+        // table guard: a rollback deferred during it, or before it, takes
+        // its table now (row SH-1; s117 §2.4.1, drain site 3).
+        crate::worker::drain_pending_rollbacks(&self.shared);
+        answer
+    }
+
+    fn eval_turn(&mut self, source: &str) -> Result<Option<EvalResult>, CranelispError> {
         let trimmed = source.trim();
         if trimmed.is_empty() || is_comment_only(trimmed) {
             return Ok(None);
@@ -380,6 +381,129 @@ impl CompilerSession {
         &mut self,
         cluster: &[Sexp],
     ) -> Result<Option<EvalResult>, CranelispError> {
+        if let [sexp] = cluster
+            && cranelisp_frontend::is_begin(sexp)
+        {
+            let members = crate::process_form::begin_members(&self.current_module_path(), sexp)?;
+            if !members.is_empty() {
+                return self.process_begin(members);
+            }
+        }
+        self.process_cluster_unit(
+            crate::scheduler::SourceContinuation::source(cluster.to_vec()),
+            crate::session_v4::TurnDefinitions::default(),
+        )
+    }
+
+    /// A literal `begin` (`design/int/s127-module-load-drive.md` §2.3): one
+    /// expansion pass over its members in source order, then its definitions
+    /// as one cluster, then each expression as its own unit. A member refused
+    /// while it expands ends the `begin`: when it is an expression or a call,
+    /// what the members before it produced publishes and runs first; when it
+    /// is a definition, no non-macro definition publishes and no expression
+    /// runs. The answer is the last expression's.
+    fn process_begin(&mut self, members: Vec<Sexp>) -> Result<Option<EvalResult>, CranelispError> {
+        let mut definitions = crate::session_v4::TurnDefinitions::default();
+        let expansion = self.walk_begin(&members, &mut definitions)?;
+        let refusal = match expansion.refused {
+            Some((crate::process_form::RefusalKind::Cluster, error)) => return Err(error),
+            Some((crate::process_form::RefusalKind::Member, error)) => Some(error),
+            None => None,
+        };
+        let partition = crate::process_form::partition_expanded(expansion.forms);
+        let unit = |forms: Vec<crate::scheduler::OriginatedForm>| {
+            // Each form carries its own macro-head modules (§2.3 item 2).
+            crate::scheduler::SourceContinuation::resumed(
+                forms,
+                Vec::new(),
+                None,
+                BTreeSet::new(),
+                crate::scheduler::SourceProvenance::Increment,
+            )
+        };
+        let mut last = if partition.definitions.is_empty() {
+            let symbols = definitions.published_symbols();
+            (!symbols.is_empty()).then_some(EvalResult::Definitions {
+                symbols,
+                warnings: Vec::new(),
+            })
+        } else {
+            self.process_cluster_unit(unit(partition.definitions), definitions)?
+        };
+        for expression in partition.expressions {
+            last = self.process_cluster_unit(
+                unit(vec![expression]),
+                crate::session_v4::TurnDefinitions::default(),
+            )?;
+        }
+        match refusal {
+            Some(error) => Err(error),
+            None => Ok(last),
+        }
+    }
+
+    /// A `begin`'s walk (`design/int/s127-module-load-drive.md` §2.3, *The
+    /// walk*) on the compile thread, which waits in place for each load; a
+    /// refusal is recorded here, as a failed wait is, and discards what was
+    /// registered since the walk's last passing settle.
+    fn walk_begin(
+        &mut self,
+        members: &[Sexp],
+        definitions: &mut crate::session_v4::TurnDefinitions,
+    ) -> Result<ExpandedBegin, CranelispError> {
+        let held = self.shared.scheduler.failed_modules();
+        let module = self.current_module_path();
+        cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
+        let loaded_before = self.loaded_modules();
+        let parts = self.eval_compiler_parts();
+        let outcome = on_compile_thread(|| {
+            parts.drive(&module, |ctx| {
+                crate::process_form::walk_begin(
+                    ctx,
+                    &module,
+                    members,
+                    (&held, loaded_before),
+                    &mut *definitions,
+                )
+            })
+        })?;
+        let refused = outcome.refused.map(|refused| {
+            let error = match refused.stop {
+                crate::process_form::WalkStop::Load(dep) => {
+                    match self
+                        .register_dep_for_eval(&dep, &held, DependencyReadiness::Declaration)
+                        .and_then(|()| self.settle_loads(&held))
+                    {
+                        Err(failed) => {
+                            self.discard_turn_loads(&outcome.loaded_before);
+                            failed.into()
+                        }
+                        Ok(()) => CranelispError::ModuleError {
+                            message: format!("the load of '{dep}' was refused"),
+                            location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+                        },
+                    }
+                }
+                crate::process_form::WalkStop::Error(error) => {
+                    self.refuse_turn_load(&held, &outcome.loaded_before, error)
+                }
+            };
+            (refused.kind, error)
+        });
+        Ok(ExpandedBegin {
+            forms: outcome.forms,
+            refused,
+        })
+    }
+
+    /// One unit of a REPL turn: `pending` processed as one additive cluster,
+    /// then compiled and run. `turn_definitions` carries what an earlier pass
+    /// of the same turn recorded.
+    fn process_cluster_unit(
+        &mut self,
+        mut pending: crate::scheduler::SourceContinuation,
+        mut turn_definitions: crate::session_v4::TurnDefinitions,
+    ) -> Result<Option<EvalResult>, CranelispError> {
         use crate::process_form;
         use crate::worker::ClusterOnce;
 
@@ -389,14 +513,17 @@ impl CompilerSession {
         // not the leading `:Type`. It is used only for the display-only
         // polymorphic-value check below; definition identities come from the
         // stack-owned emitted-definition receipt.
-        let head_sexp = match cluster.last() {
-            Some(s) => s,
-            None => return Ok(None),
+        let Some(last) = pending.forms().len().checked_sub(1) else {
+            return Ok(None);
         };
-        let mut pending = crate::scheduler::SourceContinuation::source(cluster.to_vec());
+        let head_sexp = pending.authored_origin(last).clone();
+        let head_sexp = &head_sexp;
         let mut generation_started = false;
-        let mut turn_definitions = crate::session_v4::TurnDefinitions::default();
         let held = self.shared.scheduler.failed_modules();
+        // The turn's start is its first reference point, and each passing
+        // settle the next (`design/int/s127-module-load-drive.md` §2.3): a
+        // refusal discards every module registered since the last.
+        let mut loaded_before = self.loaded_modules();
 
         for retry in 0..MAX_DEP_RETRIES {
             // 0571 D2: a bare QUALIFIED symbol (`mathx/gcount`) is introspectable
@@ -414,8 +541,9 @@ impl CompilerSession {
             let module = self.current_module_path();
 
             cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
-            let result = self
-                .with_eval_compiler(&module, |wctx| {
+            let parts = self.eval_compiler_parts();
+            let result = on_compile_thread(|| {
+                parts.drive(&module, |wctx| {
                     process_form::process_cluster_once(
                         wctx,
                         &module,
@@ -425,14 +553,19 @@ impl CompilerSession {
                         Some(&mut turn_definitions),
                     )
                 })
-                .map_err(|error| self.reset_failed_load(&held, error))?;
+            })
+            .and_then(|result| result)
+            .map_err(|error| self.refuse_turn_load(&held, &loaded_before, error))?;
 
             match result {
                 ClusterOnce::Done {
                     mut processed,
                     program,
                 } => {
-                    crate::worker::compile_and_publish_processed(&mut processed, &self.shared)?;
+                    let shared = &self.shared;
+                    on_compile_thread(|| {
+                        crate::worker::compile_and_publish_processed(&mut processed, shared)
+                    })??;
                     // S83 W2 (FIXME 0363): carry the cluster's accumulated
                     // typecheck warnings out to the `EvalResult`. They are
                     // committed onto `ProcessedCluster.warnings` by the
@@ -495,7 +628,17 @@ impl CompilerSession {
                     // The dep has already been registered + blocked on inside
                     // `process_cluster_once`; block on the persistent worker
                     // pool driving it to completion, then retry from the top.
-                    self.register_dep_for_eval(&dep, &held, DependencyReadiness::Declaration)?;
+                    // The settle at the turn's dependency wait (§2.3): a
+                    // module the wait or an ancestor load left failed refuses
+                    // the turn as that input only.
+                    if let Err(failed) = self
+                        .register_dep_for_eval(&dep, &held, DependencyReadiness::Declaration)
+                        .and_then(|()| self.settle_loads(&held))
+                    {
+                        self.discard_turn_loads(&loaded_before);
+                        return Err(failed.into());
+                    }
+                    loaded_before = self.loaded_modules();
                     pending = continuation;
                     generation_started = started;
                     if retry == MAX_DEP_RETRIES - 1 {
@@ -614,7 +757,8 @@ impl CompilerSession {
             // worker runs a macro clause during the driver call; a failed
             // cached load refuses it (`design/int/int.md` §7.1, *No load in
             // flight*).
-            crate::trace_recompile::drain(&self.shared)?;
+            let shared = &self.shared;
+            on_compile_thread(|| crate::trace_recompile::drain(shared))??;
             let ready = self.shared.scheduler.wait_execution_ready()?;
             let result = crate::pipeline::execute_compiled_expr(
                 check.display.as_ref(),
@@ -1184,5 +1328,99 @@ mod tests {
             s.eval("1 2 3").is_ok(),
             "an all-green multi-form line `1 2 3` MUST evaluate without error"
         );
+    }
+}
+
+/// What a `begin`'s expansion pass produced: its expanded forms, each with
+/// its member, and the member it was refused at, if any.
+struct ExpandedBegin {
+    forms: Vec<crate::scheduler::OriginatedForm>,
+    refused: Option<(crate::process_form::RefusalKind, CranelispError)>,
+}
+
+/// Run `work`, a REPL turn's compile walk, on a scoped compile thread of
+/// 64 MiB (`COMPILE_STACK_BYTES`) and wait for it
+/// (`design/int/concurrency-architecture.md` §2.11, row NL-1). The main thread
+/// keeps the session and every program-driver call; only the compile work up
+/// to the point the turn is ready to execute moves, so the program's stack is
+/// the same in every mode.
+pub(crate) fn on_compile_thread<R: Send>(
+    work: impl FnOnce() -> R + Send,
+) -> Result<R, CranelispError> {
+    let failed = |what: String| CranelispError::ModuleError {
+        message: what,
+        location: ErrorLocation::from_span(Span::SYNTHETIC),
+    };
+    std::thread::scope(|scope| {
+        crate::session_v4::compile_thread("repl-turn-compile".to_string())
+            .spawn_scoped(scope, work)
+            .map_err(|error| failed(format!("cannot start the turn's compile thread: {error}")))?
+            .join()
+            .map_err(|panic| {
+                failed(format!(
+                    "the turn's compile thread panicked: {}",
+                    crate::worker::panic_message(&panic)
+                ))
+            })
+    })
+}
+
+/// The session state the eval thread's [`ModuleCompiler`] is built from
+/// ([`CompilerSession::with_eval_compiler`]).
+pub(crate) struct EvalCompilerParts<'s> {
+    shared: &'s crate::session_v4::SharedState,
+    repl_check_state: &'s std::sync::Mutex<Option<CheckState>>,
+    lib_dirs: Vec<std::path::PathBuf>,
+    platform_dirs: Vec<std::path::PathBuf>,
+}
+
+impl EvalCompilerParts<'_> {
+    /// Run `drive` with the eval compiler for `module`, the one construction
+    /// the REPL eval path and `/mod`'s load share (`design/int/int.md`
+    /// §8.5.1). The REPL check state is lent to the compiler and restored
+    /// afterwards.
+    pub(crate) fn drive<R>(
+        &self,
+        module: &ModuleFullPath,
+        drive: impl FnOnce(&mut ModuleCompiler<'_>) -> R,
+    ) -> R {
+        let shared = self.shared;
+        let repl_cs = self
+            .repl_check_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| CheckState::new(module.clone()));
+        let mut wctx = ModuleCompiler {
+            symbol_tables: &shared.symbol_tables,
+            next_type_id: &shared.next_type_id,
+            module_aliases: &shared.module_aliases,
+            prelude_fallback: &shared.prelude_fallback,
+            check_state: repl_cs,
+            current_module: module.clone(),
+            scheduler: &shared.scheduler,
+            typecheck_products: &shared.typecheck_products,
+            // D1/D1b: introspection is REPL-only. The store is `Some` only
+            // under `RunMode::Repl` (D1b ctor gate), so `.as_ref()` is the
+            // single adaptor — `None` in batch, no second discriminator to
+            // drift.
+            introspection: shared.introspection.as_ref(),
+            lib_dirs: &self.lib_dirs,
+            platform_dirs: &self.platform_dirs,
+            project_root: &shared.project_root,
+            shared_state: Some(shared),
+            // S93 Invariant SW: the REPL eval thread is the sole orchestrator
+            // of its entry module — a dependency gap must NOT move the entry to
+            // TypecheckBlocked (the eval thread waits on the dep itself and
+            // re-runs from the top).
+            eval_driven: true,
+            registration: None,
+        };
+        let result = drive(&mut wctx);
+        *self
+            .repl_check_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(wctx.check_state);
+        result
     }
 }

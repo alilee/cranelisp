@@ -82,6 +82,16 @@ pub struct ProcessedCluster {
     /// ([`Self::install_published_records`]).
     pub(crate) introspection_records: Vec<(FQSymbol, Introspection)>,
 
+    /// The key set each settled macro-call entry of the cluster owns once it
+    /// publishes, applied to every live record of the entry after the staged
+    /// records install (`design/int/s127-module-load-drive.md` §2.7). A
+    /// cluster that fails to publish claims nothing it discarded.
+    pub(crate) entry_ownership: Vec<(
+        ModuleFullPath,
+        crate::session_v4::MacroCall,
+        Vec<crate::session_v4::EntryKey>,
+    )>,
+
     /// The 0611 carrier — return-poly dispatch sites still UNRESOLVED at
     /// finalize (`design/typecheck/return-poly-dispatch-signal.md`). EMPTY for
     /// every valid program. The eval driver consults these at the `__expr`
@@ -148,6 +158,29 @@ impl ProcessedCluster {
                 .or_default()
                 .install_authored(staged, latest_macro_used);
         }
+        for (module, call, keys) in std::mem::take(&mut self.entry_ownership) {
+            for mut record in introspection.iter_mut() {
+                if record.key().module == module && record.origin.is_generated_by(&call) {
+                    record.entry_keys = keys.clone();
+                }
+            }
+        }
+    }
+
+    /// The key sets the cluster's settled entries in `module` own once it
+    /// publishes.
+    pub(crate) fn set_entry_ownership(
+        &mut self,
+        module: &ModuleFullPath,
+        owned: Vec<(
+            crate::session_v4::MacroCall,
+            Vec<crate::session_v4::EntryKey>,
+        )>,
+    ) {
+        self.entry_ownership = owned
+            .into_iter()
+            .map(|(call, keys)| (module.clone(), call, keys))
+            .collect();
     }
 
     /// Read-only access to the 0611 unresolved-return-poly-dispatch carrier —
@@ -178,6 +211,7 @@ impl ProcessedCluster {
             warnings,
             resolved_imports,
             introspection_records,
+            entry_ownership: Vec::new(),
             unresolved_dispatch: Vec::new(),
             prepared: None,
             pending_codegen_notification: None,
@@ -193,6 +227,7 @@ impl ProcessedCluster {
             warnings: Vec::new(),
             resolved_imports: Vec::new(),
             introspection_records: Vec::new(),
+            entry_ownership: Vec::new(),
             unresolved_dispatch: Vec::new(),
             prepared: None,
             pending_codegen_notification: None,
@@ -248,11 +283,17 @@ pub fn process_cluster(
     continuation: &crate::scheduler::SourceContinuation,
     scope: &ModuleFullPath,
     generation_started: bool,
+    registration: crate::scheduler::Registration,
 ) -> Result<ClusterOutcome, CranelispError> {
     use crate::process_form;
     use crate::worker::{ClusterOnce, ModuleCompiler};
     use cranelisp_typecheck::CheckState;
 
+    // A compile worker starting a cluster pass holds no table guard: a
+    // rollback deferred earlier, a gap retry's own included, takes its table
+    // before this pass stages the same key again (row SH-1; s117 §2.4.1,
+    // drain site 4).
+    crate::worker::drain_pending_rollbacks(shared);
     cranelisp_types::ensure_module_exists(&shared.symbol_tables, scope);
 
     let lib_dirs = shared
@@ -288,6 +329,7 @@ pub fn process_cluster(
         // Pool-orchestrated (worker): a dependency gap moves the module to
         // TypecheckBlocked and the scheduler requeues it — NOT eval-driven.
         eval_driven: false,
+        registration: Some(registration),
     };
 
     match process_form::process_cluster_once(

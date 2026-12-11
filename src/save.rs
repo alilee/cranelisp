@@ -381,9 +381,12 @@ pub(crate) fn apply_module_preamble(
 #[cfg(feature = "agent")]
 pub(crate) fn apply_preamble_edit(
     symbol_tables: &DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    module: &ModuleFullPath,
+    open: &crate::scheduler::OpenGeneration,
     new_preamble_text: &str,
 ) {
+    // `module_preamble` is serialised, so the edit runs under the module's
+    // open generation (`design/int/int.md` §7.7).
+    let module = open.module();
     cranelisp_types::ensure_module_exists(symbol_tables, module);
     if let Some(mut st) = symbol_tables.get_mut(module) {
         st.module_preamble = Some(new_preamble_text.to_string());
@@ -974,21 +977,28 @@ pub(crate) fn entry_keys(form: &Sexp, module_path: &ModuleFullPath) -> Vec<(Sexp
                 let [top] = built.as_slice() else {
                     return None;
                 };
-                match top {
-                    cranelisp_types::TopLevel::TraitImpl(trait_impl) => {
-                        EntryKey::Impl(trait_impl.authored_label())
-                    }
-                    _ => match crate::session_v4::definition_identity(module_path, top)? {
-                        crate::session_v4::BuiltIdentity::Keyed(symbol) => {
-                            EntryKey::Name(symbol.symbol)
-                        }
-                        crate::session_v4::BuiltIdentity::Impl(_) => return None,
-                    },
-                }
+                entry_key_of(top, module_path)?
             };
             Some((member, key))
         })
         .collect()
+}
+
+/// The key one built top-level definition records under before `impl`
+/// identities settle; none for an expression.
+pub(crate) fn entry_key_of(
+    top: &cranelisp_types::TopLevel,
+    module_path: &ModuleFullPath,
+) -> Option<EntryKey> {
+    match top {
+        cranelisp_types::TopLevel::TraitImpl(trait_impl) => {
+            Some(EntryKey::Impl(trait_impl.authored_label()))
+        }
+        _ => match crate::session_v4::definition_identity(module_path, top)? {
+            crate::session_v4::BuiltIdentity::Keyed(symbol) => Some(EntryKey::Name(symbol.symbol)),
+            crate::session_v4::BuiltIdentity::Impl(_) => None,
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------

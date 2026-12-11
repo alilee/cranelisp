@@ -3,8 +3,8 @@
 //! Extracted from `worker.rs` (FIXME 0109 Wave C). This module hosts the
 //! shared form-processing family: `process_cluster_once` (the structural
 //! prologue, source-ordered macro checkpoints, and ordinary HM-cluster core
-//! that `cluster::process_cluster` and the eval path drive) and
-//! `process_regular_form` (per-form expand→build accumulation), plus their
+//! that `cluster::process_cluster` and the eval path drive) and the one walk
+//! of a form and its calls' output (`form_walk`, with `entry`), plus their
 //! family-private helpers — structural-form classification + handlers
 //! (`classify_form`, `handle_import`/`handle_export`/`handle_mod`/
 //! `handle_platform`), macro recognition + checkpoint compilation
@@ -16,7 +16,7 @@
 //! This is the sole crate-crossing where a `ResolutionGap` value becomes a
 //! scheduler call (Principle 1, Principle 7). The codegen/cache subsystem and
 //! the worker loops stay in `worker.rs` and call into this module across the
-//! module boundary via `process_cluster_once` / `process_regular_form`.
+//! module boundary via `process_cluster_once`.
 //!
 //! Shared infrastructure types (`ModuleCompiler`, `ClusterOnce`) and the
 //! typecheck/commit helpers (`build_program_compat`, `check_program_compat*`,
@@ -33,26 +33,33 @@ use std::collections::BTreeSet;
 
 use crate::scheduler::{OriginatedForm, SourceContinuation, SourceProvenance};
 use crate::session_v4::{BuiltIdentity, ImplIdentities, definition_identity};
-use crate::worker::{
-    ClusterOnce, ModuleCompiler, build_program_compat, check_program_compat, leading_annotation_len,
-};
+use crate::worker::{ClusterOnce, ModuleCompiler, check_program_compat};
 
 // ---------------------------------------------------------------------------
 // Submodules (S87 §1 decomposition). The parent file holds the cluster spine
-// (`process_cluster_once` / `finalize_cluster` / `pass2_*` / `process_regular_form`)
+// (`process_cluster_once` / `finalize_cluster` / `pass2_*`; the form walk is `form_walk`)
 // + re-exports of the externally-cited public items so `crate::process_form::X`
 // paths stay stable (the compatibility membrane, S87 §5).
 // ---------------------------------------------------------------------------
 
+mod begin_split;
 mod cache_restore;
 mod dependency;
+#[cfg(test)]
+pub(crate) use dependency::admit_declared_child;
+mod entry;
 pub(crate) mod form_dispatch;
+mod form_walk;
 mod macro_clause;
 mod macro_resolution;
 mod platform;
 mod type_query;
 
-pub(crate) use self::dependency::drive_module_dep;
+pub(crate) use self::begin_split::{RefusalKind, WalkStop, partition_expanded, walk_begin};
+pub(crate) use self::dependency::{
+    Asker, ancestor_steps, drive_module_dep, establish_ancestors, mod_declarations,
+    publish_module_head, record_declared_children,
+};
 use self::dependency::{
     BlockAction, GapVerdict, drive_submodules, ensure_prelude_bit, fq_module_is_loaded,
     gap_verdict, handle_export, handle_import, handle_mod, inject_prelude_if_needed,
@@ -66,7 +73,7 @@ use self::form_dispatch::{
     AuthoredFacts, FormKind, classify_form, record_exports_on_symbol_table,
     record_macro_introspection, record_platform_on_symbol_table, wrap_exprs_as_defns,
 };
-use self::macro_resolution::{ExpandOutcome, compile_macro_if_needed, try_expand_sexp};
+use self::macro_resolution::compile_macro_if_needed;
 
 // Re-export externally-cited items so `crate::process_form::X` paths stay stable
 // (the compatibility membrane, S87 §1.2 / §5).
@@ -75,13 +82,11 @@ pub(crate) use self::dependency::{gap_target_module, unresolved_reference_messag
 pub(crate) use self::form_dispatch::{
     record_imports_on_symbol_table, record_submodule_on_symbol_table,
 };
-// `check_private_submodule_import`/`splice_inline_mod_to_bare` are `pub(crate)` in
+// `splice_inline_mod_to_bare`/`write_inline_mod_to_disk` are `pub(crate)` in
 // `dependency`; their only callers are the sibling/worker test modules — re-export
 // on the parent path (test-only, gated to avoid a lib-build unused-import warning).
 #[cfg(test)]
-pub(crate) use self::dependency::{
-    check_private_submodule_import, splice_inline_mod_to_bare, write_inline_mod_to_disk,
-};
+pub(crate) use self::dependency::{splice_inline_mod_to_bare, write_inline_mod_to_disk};
 // `LayoutHashGate`/`layout_hash_gate` are `pub(crate)` in `platform`; their only
 // caller is the sibling `tests` module via `use super::*` — re-export on the
 // parent path (test-only, gated to avoid a lib-build unused-import warning).
@@ -194,19 +199,21 @@ fn fail_whole_source_attempt(
         &prefix.expanded_forms(),
         &prefix.attempt.macro_lookup_dependencies,
     );
+    let cycle = ctx
+        .prelude_fallback
+        .get(module)
+        .is_some_and(|bit| *bit)
+        .then(|| dependency::prelude_reach_cycle(ctx, module))
+        .flatten();
+    // The attempt's dependencies and its cycle are recorded as one, and only
+    // for its own registration (`design/int/int.md` §7.1, rule 2).
     ctx.scheduler
-        .record_failure_dependencies(module, dependencies);
-    if !ctx.prelude_fallback.get(module).is_some_and(|bit| *bit) {
-        return error;
-    }
-    match dependency::prelude_reach_cycle(ctx, module) {
-        Some(cycle) => {
-            ctx.scheduler.record_cycle_failure(module);
-            CranelispError::ModuleError {
-                message: format!("circular dependency detected: {}", cycle.render()),
-                location: error.location().clone(),
-            }
-        }
+        .record_attempt_failure(ctx.registration, module, dependencies, cycle.is_some());
+    match cycle {
+        Some(cycle) => CranelispError::ModuleError {
+            message: format!("circular dependency detected: {}", cycle.render()),
+            location: error.location().clone(),
+        },
         None => error,
     }
 }
@@ -291,9 +298,27 @@ struct BuiltProgram {
     /// The position each authored form of this attempt was given, by span, so
     /// every definition one form produces shares it.
     positions: Vec<(Span, crate::session_v4::AuthoredPosition)>,
+    /// The key set each settled macro-call entry of this attempt owns once
+    /// the cluster publishes; until then its live records keep what they own
+    /// (`design/int/s127-module-load-drive.md` §2.7 steps 3 and 4).
+    owned: Vec<(
+        crate::session_v4::MacroCall,
+        Vec<crate::session_v4::EntryKey>,
+    )>,
 }
 
 impl BuiltProgram {
+    /// The entry of `call` owns `keys` when this attempt's cluster publishes.
+    fn own_at_publication(
+        &mut self,
+        call: &crate::session_v4::MacroCall,
+        keys: &[crate::session_v4::EntryKey],
+    ) {
+        if !self.owned.iter().any(|(owner, _)| owner == call) {
+            self.owned.push((call.clone(), keys.to_vec()));
+        }
+    }
+
     /// The authorship position of `authored` (`design/int/s125-binary-clean.md`
     /// §4.2): a form the REPL entered takes the session's next entry
     /// sequence, after every file position; a form read from the module's
@@ -433,6 +458,10 @@ fn record_written_origins(
 struct StagedRecords {
     records: Vec<(BuiltIdentity, crate::session_v4::Introspection)>,
     origins: Vec<(BuiltIdentity, Span)>,
+    owned: Vec<(
+        crate::session_v4::MacroCall,
+        Vec<crate::session_v4::EntryKey>,
+    )>,
 }
 
 /// One authored form's build: its top-level definitions, the expansion
@@ -508,27 +537,21 @@ impl ExpandedPrefix {
             .collect()
     }
 
-    /// The continuation of a gap: this prefix, then `rest`, not yet expanded.
+    /// The continuation of a gap: this prefix, built as it stands, then
+    /// `rest`, still to walk, with the entry the walk left open.
     fn continuation_with(
         &self,
-        rest: impl IntoIterator<Item = OriginatedForm>,
+        rest: Vec<(OriginatedForm, usize)>,
+        open_entry: Option<(usize, std::sync::Arc<crate::scheduler::OpenEntry>)>,
     ) -> SourceContinuation {
-        let mut forms = self.forms.clone();
-        forms.extend(rest);
         SourceContinuation::resumed(
-            forms,
+            self.forms.clone(),
+            rest,
+            open_entry,
             self.attempt.macro_lookup_dependencies.clone(),
             self.attempt.provenance.clone(),
         )
     }
-}
-
-/// `forms`, all produced from the written form `origin`.
-fn originated(forms: Vec<Sexp>, origin: &Sexp) -> impl Iterator<Item = OriginatedForm> + '_ {
-    forms.into_iter().map(|form| OriginatedForm {
-        form,
-        authored: origin.clone(),
-    })
 }
 
 /// Cluster prologue: strategy-specific setup (active module, static import
@@ -553,6 +576,12 @@ fn run_cluster_prologue(
     // The children this cluster's bare `import`/`export` names may reach,
     // settled once for the closure and Pass 0 (`design/int/int.md` §6.9).
     let declared = dependency::cluster_declared_children(ctx, module, sexps);
+    // Complete on sight (row SM-1 item 1): the cluster's own `mod` forms are on
+    // the table before any of its forms can block, so a child the cluster
+    // reaches before its `(mod …)` form finds its parent declaring it.
+    for decl in dependency::mod_declarations(sexps, module) {
+        record_submodule_on_symbol_table(ctx, module, &decl);
+    }
 
     if strategy == ModuleStrategy::Replace {
         ctx.set_current_module(module.clone());
@@ -689,6 +718,7 @@ fn finish_pass2(
         records,
         origins,
         positions: _,
+        owned,
     } = built;
     let expanded_program = expanded_program.as_slice();
     match pass2_result {
@@ -705,13 +735,21 @@ fn finish_pass2(
                 origin_sexps,
                 expanded_program,
                 prefix,
-                StagedRecords { records, origins },
+                StagedRecords {
+                    records,
+                    origins,
+                    owned,
+                },
                 &program,
             )?;
             if let ClusterOnce::Done { processed, .. } = &mut outcome
                 && let Some(shared) = ctx.shared_state
             {
-                crate::worker::compile_and_publish_processed_without_notify(processed, shared)?;
+                crate::worker::compile_and_publish_processed_without_notify(
+                    processed,
+                    shared,
+                    ctx.registration,
+                )?;
             }
             if matches!(outcome, ClusterOnce::Done { .. })
                 && let Some(definitions) = turn_definitions.as_deref_mut()
@@ -743,7 +781,8 @@ fn finish_pass2(
                 // only drives the declared submodules, so it is an increment.
                 let published = SourceContinuation::source(Vec::new());
                 store_pool_continuation(ctx, module, &published, true);
-                ctx.scheduler.mark_generation_published(module);
+                ctx.scheduler
+                    .mark_generation_published_as(ctx.registration, module);
                 if let Some(dep) = drive_submodules(ctx, module)? {
                     return Ok(ClusterOnce::Gap {
                         dep,
@@ -765,17 +804,7 @@ fn finish_pass2(
             // top once it is live (FIXME 0268). 0571 AL-3: attribute a
             // missing-module failure to the REFERENCE SITE (`dep_module/...` in
             // the cluster's forms), not the bogus module-head `0..0` span.
-            let ref_span = expanded_program
-                .iter()
-                .find_map(|tl| match tl {
-                    TopLevel::Expr(e) => find_module_qualified_ref_span(e, dep_module.as_ref()),
-                    TopLevel::Defn(d) => d
-                        .variants
-                        .iter()
-                        .find_map(|v| find_module_qualified_ref_span(&v.body, dep_module.as_ref())),
-                    _ => None,
-                })
-                .unwrap_or(checkpoint_span);
+            let ref_span = blocked_reference_span(expanded_program, &dep_module, checkpoint_span);
             store_pool_continuation(ctx, module, &continuation, true);
             let driven = drive_module_dep(ctx, module, &dep_module, ref_span)?;
             Ok(ClusterOnce::Gap {
@@ -785,6 +814,26 @@ fn finish_pass2(
             })
         }
     }
+}
+
+/// Where a gap on `dep_module` met during expansion is reported: its first
+/// qualified reference in the forms built so far, else the checkpoint.
+fn blocked_reference_span(
+    expanded_program: &[TopLevel],
+    dep_module: &ModuleFullPath,
+    checkpoint_span: Span,
+) -> Span {
+    expanded_program
+        .iter()
+        .find_map(|tl| match tl {
+            TopLevel::Expr(e) => find_module_qualified_ref_span(e, dep_module.as_ref()),
+            TopLevel::Defn(d) => d
+                .variants
+                .iter()
+                .find_map(|v| find_module_qualified_ref_span(&v.body, dep_module.as_ref())),
+            _ => None,
+        })
+        .unwrap_or(checkpoint_span)
 }
 
 /// Wait on a covered-set member that has not yet published, through the one
@@ -801,7 +850,7 @@ fn await_unpublished_member(
     let head = origin_sexps
         .first()
         .map_or(Span::SYNTHETIC, |sexp| sexp.span());
-    let continuation = prefix.continuation_with([]);
+    let continuation = prefix.continuation_with(Vec::new(), None);
     store_pool_continuation(ctx, module, &continuation, true);
     let driven = drive_module_dep(ctx, module, &member, head)?;
     Ok(Finalized::unpublished(ClusterOnce::Gap {
@@ -880,6 +929,7 @@ fn finalize_cluster(
             &final_working,
             crate::worker::OwedFacts {
                 lookup_dependencies: &prefix.attempt.macro_lookup_dependencies,
+                registration: ctx.registration,
             },
             program,
             shared,
@@ -965,7 +1015,7 @@ fn finalize_cluster(
             // converts a genuine FQ cycle into the honest circular-dependency
             // error (B4/B5). A missing-module file surfaces `drive_module_dep`'s
             // "module not found" at the reference span (AL-3).
-            let continuation = prefix.continuation_with([]);
+            let continuation = prefix.continuation_with(Vec::new(), None);
             store_pool_continuation(ctx, module, &continuation, true);
             let driven = drive_module_dep(ctx, module, &dep, ref_span)?;
             return Ok(Finalized::unpublished(ClusterOnce::Gap {
@@ -1031,6 +1081,7 @@ fn finalize_cluster(
     // `(zed)` reaching the eval path dies with the §3.11 ambiguity instead of
     // leaking the backend `__expr`-has-no-GOT-slot error.
     processed.set_unresolved_dispatch(unresolved_dispatch);
+    processed.set_entry_ownership(module, staged.owned);
     if let Some(prepared) = prepared {
         processed.set_prepared(prepared);
     } else if ctx.shared_state.is_some() {
@@ -1369,23 +1420,6 @@ enum Pass2Result {
     },
 }
 
-/// What processing one regular form left: the forms it expanded, or, when it
-/// waits on a dependency, the forms to resume from. Each form carries the
-/// authored entry it came from.
-enum RegularFormResult {
-    Complete(Vec<OriginatedForm>),
-    Blocked {
-        dep_module: ModuleFullPath,
-        continuation: Vec<OriginatedForm>,
-        ref_span: Span,
-    },
-}
-
-enum DefinitionEmissionMarker {
-    Ordinary,
-    PublishedMacro(FQSymbol),
-}
-
 fn record_turn_definition(
     turn_definitions: &mut Option<&mut crate::session_v4::TurnDefinitions>,
     identity: BuiltIdentity,
@@ -1396,59 +1430,35 @@ fn record_turn_definition(
     }
 }
 
-/// Merge the typed ordinary forms and the already-published macro checkpoints
-/// in their actual emitted order. `ordinary` markers correspond one-for-one
-/// with the frontend-built top levels; macro markers already carry their
-/// canonical identity from the checkpoint that published them.
-fn record_definition_emissions(
+/// Record for the turn the definition one walked form built. A walked form
+/// is one top-level form; any other count would leave a definition
+/// unrecorded, so it is an internal error.
+fn record_built_definition(
     module: &ModuleFullPath,
-    markers: &[DefinitionEmissionMarker],
     built: &[TopLevel],
     turn_definitions: &mut Option<&mut crate::session_v4::TurnDefinitions>,
 ) -> Result<(), CranelispError> {
-    let mut ordinary = built.iter();
-    for marker in markers {
-        match marker {
-            DefinitionEmissionMarker::Ordinary => {
-                let Some(top) = ordinary.next() else {
-                    return Err(CranelispError::CodegenError {
-                        message: "definition emission order did not match the built program"
-                            .to_string(),
-                        location: ErrorLocation::from_span(Span::SYNTHETIC),
-                    });
-                };
-                if let Some(identity) = definition_identity(module, top) {
-                    record_turn_definition(turn_definitions, identity, false);
-                }
-            }
-            DefinitionEmissionMarker::PublishedMacro(symbol) => {
-                record_turn_definition(
-                    turn_definitions,
-                    BuiltIdentity::Keyed(symbol.clone()),
-                    true,
-                );
-            }
-        }
-    }
-    if ordinary.next().is_some() {
+    let [top] = built else {
         return Err(CranelispError::CodegenError {
-            message: "built program contained an untracked definition emission".to_string(),
+            message: format!(
+                "internal: a walked form built {} top-level forms, not one",
+                built.len()
+            ),
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         });
+    };
+    if let Some(identity) = definition_identity(module, top) {
+        record_turn_definition(turn_definitions, identity, false);
     }
     Ok(())
 }
 
-/// Pass 2: per-sexp expand-then-check, with inline macro compilation
-/// and lazy dependency discovery (Step 5).
-///
-/// Iterates sexps from `start_form_index`. For each:
-/// - Import: discover dep, register with scheduler, block if needed.
-/// - Export: register export metadata.
-/// - Mod: register submodule (write inline body to disk if present).
-/// - Platform: load DLL and register type signatures.
-/// - Defmacro: skip (already registered in Pass 1).
-/// - Regular: try expand, build AST, typecheck body.
+/// Pass 2: the continuation's forms take the one walk of a form and its
+/// calls' output (`design/int/s127-module-load-drive.md` §2.7) under the
+/// yield policy. Structural forms were handled in Pass 0; each `defmacro`,
+/// written or emitted, is checkpointed when reached; every other form is
+/// expanded, built and staged. A gap yields what remains of the walk as the
+/// attempt's continuation.
 fn pass2_check_bodies_with_expansion(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
@@ -1457,92 +1467,26 @@ fn pass2_check_bodies_with_expansion(
     prefix: &mut ExpandedPrefix,
     turn_definitions: &mut Option<&mut crate::session_v4::TurnDefinitions>,
 ) -> Result<Pass2Result, CranelispError> {
-    let sexps = continuation.forms();
-    let mut idx = 0;
-    while idx < sexps.len() {
-        let sexp = &sexps[idx];
-
-        match classify_form(sexp, module)? {
-            // Import/export/mod/platform forms are processed in Pass 0
-            // (before Pass 1). By the time Pass 2 runs, these have already
-            // been handled. Skip them here — they are no-ops in Pass 2.
-            FormKind::Import(_)
-            | FormKind::Export(_)
-            | FormKind::Mod(_)
-            | FormKind::Platform(_) => {
-                idx += 1;
-            }
-            FormKind::Defmacro => {
-                let info = cranelisp_frontend::parse_defmacro(sexp)?;
-                let origin = continuation.authored_origin(idx);
-                let facts = AuthoredFacts::written(expanded_program.position_of(ctx, origin));
-                if let Some(dep_module) =
-                    publish_defmacro(ctx, module, &info, sexp, origin, facts, &prefix.attempt)?
-                {
-                    return Ok(Pass2Result::BlockedOnFqModule {
-                        dep_module,
-                        continuation: prefix.continuation_with(continuation.originated_from(idx)),
-                        ref_span: sexp.span(),
-                    });
-                }
-                record_turn_definition(
-                    turn_definitions,
-                    BuiltIdentity::Keyed(FQSymbol {
-                        module: module.clone(),
-                        symbol: info.name,
-                    }),
-                    true,
-                );
-                idx += 1;
-            }
-            FormKind::Regular => {
-                // A leading `:Type` annotation binds the FOLLOWING form (BC §1
-                // invariant 9). int groups the annotation prefix sexp(s) with
-                // the bound form so the frontend's `build_forms` pairing fires;
-                // only the bound form is macro-expanded (an annotation is never
-                // a macro head). int decides the group boundary; the frontend
-                // builds the `Expr::Annotate`. A trailing annotation with no
-                // following form passes through as a one-sexp group so the
-                // frontend surfaces `annotation missing expression`.
-                let ann_len = leading_annotation_len(&sexps[idx..]);
-                let (annotation_prefix, form_idx) = if ann_len > 0 && idx + ann_len < sexps.len() {
-                    (&sexps[idx..idx + ann_len], idx + ann_len)
-                } else {
-                    (&sexps[idx..idx], idx)
-                };
-                let next = idx.max(form_idx) + 1;
-                let origin = continuation.authored_origin(form_idx);
-                match process_regular_form(
-                    ctx,
-                    module,
-                    annotation_prefix,
-                    &sexps[form_idx],
-                    origin,
-                    expanded_program,
-                    &mut prefix.attempt,
-                    turn_definitions,
-                )? {
-                    RegularFormResult::Complete(forms) => {
-                        prefix.forms.extend(forms);
-                    }
-                    RegularFormResult::Blocked {
-                        dep_module,
-                        continuation: local,
-                        ref_span,
-                    } => {
-                        let rest = local.into_iter().chain(continuation.originated_from(next));
-                        return Ok(Pass2Result::BlockedOnFqModule {
-                            dep_module,
-                            continuation: prefix.continuation_with(rest),
-                            ref_span,
-                        });
-                    }
-                }
-                idx = next;
-            }
+    let mut walk = form_walk::FormWalk::of_continuation(continuation);
+    let mut target = form_walk::WalkTarget {
+        module,
+        built: expanded_program,
+        attempt: &mut prefix.attempt,
+        definitions: turn_definitions,
+        kept: &mut prefix.forms,
+    };
+    match walk.run(ctx, &mut target, &mut form_walk::Yielding) {
+        Ok(()) => Ok(Pass2Result::Complete),
+        Err(form_walk::Halt::Refused(_, error)) => Err(error),
+        Err(form_walk::Halt::Yield { dep, span }) => {
+            let (rest, open_entry) = walk.remaining();
+            Ok(Pass2Result::BlockedOnFqModule {
+                dep_module: dep,
+                continuation: prefix.continuation_with(rest, open_entry),
+                ref_span: span,
+            })
         }
     }
-    Ok(Pass2Result::Complete)
 }
 
 pub(super) fn macro_checkpoint_gap_target(
@@ -1592,8 +1536,12 @@ fn store_pool_continuation(
     generation_started: bool,
 ) {
     if !ctx.eval_driven {
-        ctx.scheduler
-            .set_source_continuation(module, continuation.clone(), generation_started);
+        ctx.scheduler.set_source_continuation_as(
+            ctx.registration,
+            module,
+            continuation.clone(),
+            generation_started,
+        );
     }
 }
 
@@ -1744,287 +1692,32 @@ fn rebuild_error_with(
     }
 }
 
-/// Process a regular (non-module-declaration) form in Pass 2.
-///
-/// Tries macro expansion via the SymbolTableMacroResolver, builds AST,
-/// registers any new signatures (for begin-spliced defns), then typechecks
-/// the body. New macros from expansion (e.g. const/def) are registered in
-/// the symbol table and become visible to the resolver for subsequent forms.
-///
-/// `authored_origin` is the authored entry `sexp` came from, which every
-/// definition it builds is attributed to. Returns `Blocked` when expansion
-/// encountered an FQ macro head whose module is not loaded — the caller loads
-/// `dep_module` and resumes this form (FIXME 0268).
-#[allow(clippy::too_many_arguments)] // within the src/ eight-parameter budget
-fn process_regular_form(
-    ctx: &mut ModuleCompiler,
-    module: &ModuleFullPath,
-    annotation_prefix: &[Sexp],
-    sexp: &Sexp,
-    authored_origin: &Sexp,
-    expanded_program: &mut BuiltProgram,
-    attempt: &mut AttemptFacts,
-    turn_definitions: &mut Option<&mut crate::session_v4::TurnDefinitions>,
-) -> Result<RegularFormResult, CranelispError> {
-    if annotation_prefix.is_empty() && cranelisp_frontend::is_begin(sexp) {
-        return process_literal_begin(
-            ctx,
-            module,
-            sexp,
-            expanded_program,
-            attempt,
-            turn_definitions,
-        );
-    }
-
-    // `deftype` and `deftrait` contain declaration binders and type syntax,
-    // neither of which is an expression reference. Validate their raw shape
-    // through the frontend before the recursive macro resolver sees any child.
-    // This keeps the frontend's single qualified-binder diagnostic authority
-    // while still allowing the ordinary expansion pass to visit genuine
-    // expression positions in a valid declaration (for example, a default
-    // trait-method body).
-    if is_binder_rich_declaration(sexp) {
-        build_program_compat(std::slice::from_ref(sexp))?;
-    }
-
-    // Try macro expansion on the bound form (the annotation prefix is never a
-    // macro head — it is the `:Type` token that binds this form per BC §1
-    // invariant 9, and is prepended below so the frontend's `build_forms`
-    // performs the `Expr::Annotate` pairing).
-    let (effective_sexp, call, macros_used) = match try_expand_sexp(ctx, module, sexp)? {
-        ExpandOutcome::Expanded {
-            sexp: expanded,
-            macro_lookup_dependencies: recognised,
-            call,
-            same_module_macros,
-        } => {
-            attempt.macro_lookup_dependencies.extend(recognised);
-            (expanded, call, same_module_macros)
-        }
-        ExpandOutcome::BlockedOnFqModule(dep) => {
-            // Nothing has been appended to `expanded_program` for this form —
-            // the caller will resume it after loading `dep`.
-            return Ok(RegularFormResult::Blocked {
-                dep_module: dep,
-                continuation: originated(
-                    annotation_prefix
-                        .iter()
-                        .cloned()
-                        .chain(std::iter::once(sexp.clone()))
-                        .collect(),
-                    authored_origin,
-                )
-                .collect(),
-                ref_span: sexp.span(),
-            });
-        }
-    };
-
-    let sexp_to_build = match &effective_sexp {
-        Some(expanded) => expanded,
-        None => sexp,
-    };
-    let entry_keys = match &call {
-        Some(call) if ctx.introspection.is_some() => {
-            let keys: Vec<crate::session_v4::EntryKey> =
-                crate::save::entry_keys(sexp_to_build, module)
-                    .into_iter()
-                    .map(|(_, key)| key)
-                    .collect();
-            enter_macro_call(
-                ctx,
-                module,
-                call,
-                &keys,
-                authored_origin,
-                expanded_program,
-                attempt,
-            )?;
-            keys
-        }
-        _ => Vec::new(),
-    };
-    let origin = match &call {
-        Some(call) => crate::session_v4::DefinitionOrigin::Generated(call.clone()),
-        None => crate::session_v4::DefinitionOrigin::Written,
-    };
-
-    let flattened = cranelisp_frontend::flatten_begin(sexp_to_build.clone());
-
-    // Partition flattened forms: macro expansion (e.g. const, def) can produce
-    // defmacro forms that must be routed through the macro pipeline, not the
-    // AST builder which rejects them. A leading `:Type` annotation prefix is
-    // carried through verbatim ahead of the (single) bound form so `build_forms`
-    // pairs them; a prefix only ever accompanies a single non-`begin`,
-    // non-`defmacro` bound form.
-    let mut regular_sexps: Vec<Sexp> = annotation_prefix.to_vec();
-    let mut emission_markers = Vec::new();
-    for (form_index, form) in flattened.iter().enumerate() {
-        if cranelisp_frontend::is_defmacro(form) {
-            let info = cranelisp_frontend::parse_defmacro(form)?;
-            // A defmacro reaching this loop is an expansion product, never
-            // the whole top-level form (direct defmacros route through Pass
-            // 2's `Defmacro` arm): it belongs to the macro-call entry, so its
-            // record takes the authored call, as the sibling definitions do.
-            let facts = AuthoredFacts {
-                position: expanded_program.position_of(ctx, authored_origin),
-                origin: origin.clone(),
-                entry_keys: entry_keys.clone(),
-            };
-            if let Some(dep_module) =
-                publish_defmacro(ctx, module, &info, form, authored_origin, facts, attempt)?
-            {
-                let built_prefix = if emission_markers
-                    .iter()
-                    .any(|marker| matches!(marker, DefinitionEmissionMarker::Ordinary))
-                {
-                    build_program_compat(&regular_sexps)?
-                } else {
-                    Vec::new()
-                };
-                record_definition_emissions(
-                    module,
-                    &emission_markers,
-                    &built_prefix,
-                    turn_definitions,
-                )?;
-                let mut continuation = regular_sexps.clone();
-                continuation.extend_from_slice(&flattened[form_index..]);
-                return Ok(RegularFormResult::Blocked {
-                    dep_module,
-                    continuation: originated(continuation, authored_origin).collect(),
-                    ref_span: form.span(),
-                });
-            }
-            emission_markers.push(DefinitionEmissionMarker::PublishedMacro(FQSymbol {
-                module: module.clone(),
-                symbol: info.name,
-            }));
-        } else {
-            regular_sexps.push(form.clone());
-            emission_markers.push(DefinitionEmissionMarker::Ordinary);
-        }
-    }
-
-    // If only the annotation prefix remains (the bound form expanded entirely
-    // into defmacros), there is nothing to build — but that is a degenerate
-    // shape that cannot arise (an annotation binds an expression form, not a
-    // defmacro). Guard against an orphan prefix reaching `build_forms`.
-    if regular_sexps.len() == annotation_prefix.len() {
-        return Ok(RegularFormResult::Complete(Vec::new()));
-    }
-
-    // FIXME 0650 (macro-diagnostic-reanchoring.md) — the int-side re-anchoring
-    // seam. When this build is over MACRO-EXPANSION OUTPUT (`effective_sexp` is
-    // `Some`), every sexp carries a SYNTHETIC span (marshal `Span::SYNTHETIC` +
-    // the macro result copy's ≥1M band), so a frontend fold reject (e.g. the W3
-    // qualified-binder-head reject on `(defn fmt/x-def …)`) surfaces a diagnostic
-    // whose `location` maps to no source byte. Re-anchor it to the ORIGIN form's
-    // real span (`sexp`, the pre-expansion form int holds) and APPEND expansion
-    // context — never re-phrase the frontend message (Principle 7/19). Keyed on
-    // the SYNTHETIC-LOCATION predicate ("outside the origin form's real source
-    // extent"), NEVER on error class/message sniffing (a `/review` REJECT). A
-    // native form (`effective_sexp == None`) keeps its real span untouched.
-    let built = match build_program_compat(&regular_sexps) {
-        Ok(built) => built,
-        Err(e) if effective_sexp.is_some() => {
-            return Err(reanchor_expansion_diagnostic(e, sexp.span(), sexp));
-        }
-        Err(e) => return Err(e),
-    };
-    record_definition_emissions(module, &emission_markers, &built, turn_definitions)?;
-    expanded_program.extend(
-        ctx,
-        module,
-        Built {
-            authored_origin,
-            expanded: effective_sexp.as_ref(),
-            origin,
-            entry_keys: &entry_keys,
-            macros_used: &macros_used,
-            forms: built,
-        },
-    );
-    Ok(RegularFormResult::Complete(
-        originated(regular_sexps, authored_origin).collect(),
-    ))
-}
-
-/// Walk a literal top-level `begin` member by member. It is not an entry: it
-/// dissolves into its members, recursively, and each member is its own
-/// authored entry at its own position (`design/int/s125-binary-clean.md`
-/// §4.2). The turn still compiles and publishes as one cluster. Each member is
-/// also its own source-order checkpoint position: expanding the whole list
-/// first would resolve later calls against the pre-`begin` table and miss a
-/// `defmacro` an earlier member committed.
-fn process_literal_begin(
-    ctx: &mut ModuleCompiler,
+/// The members of the literal `begin` `sexp`, flattened. Spec §5.13.2: a
+/// `begin` holds no module-phase declaration. Checked over every member
+/// before any is processed, so a member that blocks on a load cannot carry a
+/// later declaration past the check as a resumed top-level form.
+pub(crate) fn begin_members(
     module: &ModuleFullPath,
     sexp: &Sexp,
-    expanded_program: &mut BuiltProgram,
-    attempt: &mut AttemptFacts,
-    turn_definitions: &mut Option<&mut crate::session_v4::TurnDefinitions>,
-) -> Result<RegularFormResult, CranelispError> {
+) -> Result<Vec<Sexp>, CranelispError> {
     let members = cranelisp_frontend::flatten_begin(sexp.clone());
-    let own_origins = |from: usize| {
-        members[from..].iter().map(|member| OriginatedForm {
-            form: member.clone(),
-            authored: member.clone(),
-        })
-    };
-    let mut done = Vec::new();
-    for (index, member) in members.iter().enumerate() {
-        if cranelisp_frontend::is_defmacro(member) {
-            let info = cranelisp_frontend::parse_defmacro(member)?;
-            let facts = AuthoredFacts::written(expanded_program.position_of(ctx, member));
-            if let Some(dep_module) =
-                publish_defmacro(ctx, module, &info, member, member, facts, attempt)?
-            {
-                done.extend(own_origins(index));
-                return Ok(RegularFormResult::Blocked {
-                    dep_module,
-                    continuation: done,
-                    ref_span: member.span(),
-                });
-            }
-            record_turn_definition(
-                turn_definitions,
-                BuiltIdentity::Keyed(FQSymbol {
-                    module: module.clone(),
-                    symbol: info.name,
-                }),
-                true,
-            );
-            continue;
-        }
-        match process_regular_form(
-            ctx,
-            module,
-            &[],
-            member,
-            member,
-            expanded_program,
-            attempt,
-            turn_definitions,
-        )? {
-            RegularFormResult::Complete(forms) => done.extend(forms),
-            RegularFormResult::Blocked {
-                dep_module,
-                continuation,
-                ref_span,
-            } => {
-                done.extend(continuation);
-                done.extend(own_origins(index + 1));
-                return Ok(RegularFormResult::Blocked {
-                    dep_module,
-                    continuation: done,
-                    ref_span,
-                });
-            }
-        }
+    if let Some(declaration) = members.iter().find(|member| {
+        matches!(
+            classify_form(member, module),
+            Ok(FormKind::Import(_)
+                | FormKind::Export(_)
+                | FormKind::Mod(_)
+                | FormKind::Platform(_))
+        )
+    }) {
+        return Err(CranelispError::ModuleError {
+            message: "a module-phase declaration (`import`, `export`, `mod` or `platform`) \
+                      may not appear inside `begin` (spec §5.13.2)"
+                .to_string(),
+            location: ErrorLocation::from_span(declaration.span()),
+        });
     }
-    Ok(RegularFormResult::Complete(done))
+    Ok(members)
 }
 
 /// Publish one `defmacro` checkpoint of the turn, refused first when it would
@@ -2041,8 +1734,13 @@ fn publish_defmacro(
     attempt: &AttemptFacts,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
     let origin = written_origin(ctx, authored);
+    // A `defmacro` a macro wrote holds no written span: its clauses' build
+    // and check errors are re-anchored to the authored call
+    // (`design/int/s127-module-load-drive.md` §6.1; macro-diagnostic
+    // re-anchoring §2). A written `defmacro`'s errors pass unchanged.
     if let Some(dep_module) =
-        compile_macro_if_needed(ctx, module, info, form, origin, &facts, attempt)?
+        compile_macro_if_needed(ctx, module, info, form, origin, &facts, attempt)
+            .map_err(|error| reanchor_expansion_diagnostic(error, authored.span(), authored))?
     {
         return Ok(Some(dep_module));
     }
@@ -2057,74 +1755,6 @@ fn publish_defmacro(
         facts,
     );
     Ok(None)
-}
-
-/// Enter one macro call: when the call re-enters a live entry of the same
-/// call, refuse it if its expansion no longer defines a key the entry owns,
-/// and otherwise give it the entry's position, so the entry is replaced in
-/// place (`design/int/s125-binary-clean.md` §4.2, §4.4). Runs once per entry,
-/// before any of its definitions reaches a publication point. A whole-file
-/// rebuild replaces the module's records, so it re-enters nothing.
-fn enter_macro_call(
-    ctx: &ModuleCompiler,
-    module: &ModuleFullPath,
-    call: &crate::session_v4::MacroCall,
-    keys: &[crate::session_v4::EntryKey],
-    authored: &Sexp,
-    expanded_program: &mut BuiltProgram,
-    attempt: &AttemptFacts,
-) -> Result<(), CranelispError> {
-    if attempt.replaces_module_records() {
-        return Ok(());
-    }
-    let Some(entry) = live_macro_call_entry(ctx.introspection, module, call) else {
-        return Ok(());
-    };
-    let dropped: Vec<String> = entry
-        .keys
-        .iter()
-        .filter(|key| !keys.contains(key))
-        .map(|key| format!("`{key}`"))
-        .collect();
-    if !dropped.is_empty() {
-        return Err(CranelispError::TypeError {
-            message: format!(
-                "cannot re-enter this call of `{}`: its expansion no longer defines {}, \
-                 which the call generated; only an expansion that keeps every generated \
-                 definition may replace them (spec §9.6.1)",
-                call.macro_name(),
-                dropped.join(", ")
-            ),
-            location: ErrorLocation::from_span(authored.span()),
-        });
-    }
-    if let Some(position) = entry.position {
-        expanded_program.inherit_position(authored, position);
-    }
-    Ok(())
-}
-
-/// A live macro-call entry: where it stands and the keys it owns.
-struct MacroCallEntry {
-    position: Option<crate::session_v4::AuthoredPosition>,
-    keys: Vec<crate::session_v4::EntryKey>,
-}
-
-/// The live entry `call` generated in `module`, if any. Every record of one
-/// entry carries its call, its position and its keys.
-fn live_macro_call_entry(
-    introspection: Option<&dashmap::DashMap<FQSymbol, crate::session_v4::Introspection>>,
-    module: &ModuleFullPath,
-    call: &crate::session_v4::MacroCall,
-) -> Option<MacroCallEntry> {
-    introspection?.iter().find_map(|record| {
-        (record.key().module == *module && record.origin.is_generated_by(call)).then(|| {
-            MacroCallEntry {
-                position: record.position,
-                keys: record.entry_keys.clone(),
-            }
-        })
-    })
 }
 
 /// Declaration forms whose binder/type slots must be validated before the

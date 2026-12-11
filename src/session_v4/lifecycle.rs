@@ -11,6 +11,7 @@
 // `eval.rs`/`repl.rs`). Moved verbatim from `session_v4.rs` (S87 §2.1), with
 // `new` decomposed into phase-helpers (S87 §3.2).
 
+use crate::scheduler::OpenGeneration;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -27,8 +28,8 @@ use crate::code::{Code, SessionSymbolTable};
 use crate::scheduler::CompileScheduler;
 
 use super::{
-    CompilerSession, FailedModule, FailureCause, ModuleIntroductionOutcome, SessionSettings,
-    SharedState, StartupRecovery, SymbolCategory, SymbolInfo, TestRunnerState,
+    CompilerSession, FailedModule, FailureCause, SessionSettings, SharedState, StartupRecovery,
+    SymbolCategory, SymbolInfo, TestRunnerState, UndeclaredAncestor,
     dedup_platform_names_preserving_order, file_display_name, nice_worker_loop,
     resolve_priority_worker_count,
 };
@@ -146,6 +147,7 @@ impl CompilerSession {
             failed_modules: BTreeMap::new(),
             reload_references: HashMap::new(),
             failure_dependencies: HashMap::new(),
+            ancestor_held: Default::default(),
             watcher: None,
             worker_pool: crate::worker_pool::WorkerPool::new(
                 priority_worker_handles,
@@ -331,7 +333,9 @@ impl CompilerSession {
         // (via the `set_tc_modules` setter — S87 §2.2).
         let test_runner_state = Box::new(TestRunnerState::new(entry_module.clone()));
 
-        let shared = Arc::new(SharedState {
+        let shared = Arc::new_cyclic(|this| SharedState {
+            this: this.clone(),
+            pending_shell_rollbacks: Default::default(),
             scheduler: CompileScheduler::new(),
             project_root,
             lib_dirs: Mutex::new(lib_dirs),
@@ -415,8 +419,7 @@ impl CompilerSession {
         let mut priority_worker_handles = Vec::with_capacity(priority_workers);
         for i in 0..priority_workers {
             let worker_shared = Arc::clone(shared);
-            let handle = std::thread::Builder::new()
-                .name(format!("priority-worker-{}", i))
+            let handle = super::types::compile_thread(format!("priority-worker-{}", i))
                 .spawn(move || {
                     crate::worker::priority_worker_loop_shared(&worker_shared);
                 })
@@ -431,8 +434,7 @@ impl CompilerSession {
         let mut nice_worker_handles = Vec::with_capacity(nice_workers);
         for i in 0..nice_workers {
             let worker_shared = Arc::clone(shared);
-            let handle = std::thread::Builder::new()
-                .name(format!("nice-worker-{}", i))
+            let handle = super::types::compile_thread(format!("nice-worker-{}", i))
                 .spawn(move || {
                     nice_worker_loop(&worker_shared);
                 })
@@ -594,101 +596,8 @@ impl CompilerSession {
         self.shared.symbol_tables.get(path)
     }
 
-    /// Introduce a module into the session — the 4-branch lifecycle gate.
-    ///
-    /// Sprint 67 hack-back (FIXME 0192 Residual Task 2): the single
-    /// orchestration entry point for module introduction. Routes to one of
-    /// four outcomes:
-    ///   1. **AlreadyPresent** — `path` already has a symbol table; no change.
-    ///   2. **CachedLoad** — cache reports a valid metadata + `.o` for `path`;
-    ///      decode the cached `SymbolTable`, advance the typecheck `next_id`
-    ///      past any cached TypeId vars (the consistency invariant from the
-    ///      old `restore_cached_module`), and atomically install the table
-    ///      via `cranelisp_types::install_module`.
-    ///   3. **SourceLoad** — no cache hit but a source file is registered for
-    ///      `path`; signal the caller (scheduler) to enqueue compilation.
-    ///   4. **Blank** — neither cache nor source is available; create an empty
-    ///      symbol table at `path` via `cranelisp_types::ensure_module_exists`.
-    ///
-    /// The cache-hit branch shares its install primitive with `worker.rs`'s
-    /// `try_cache_hit_load` (which retains the surrounding logic for transitive
-    /// dep walking + platform re-resolution that the worker context owns).
-    /// The source-load branch returns the outcome variant so the caller can
-    /// decide whether/how to schedule — the orchestrator does not directly
-    /// drive the scheduler (which has tighter shared-state contracts the
-    /// session does not own).
-    pub fn introduce_module(
-        &self,
-        path: &ModuleFullPath,
-    ) -> Result<ModuleIntroductionOutcome, CranelispError> {
-        // Branch 1 — already present.
-        if self.shared.symbol_tables.contains_key(path) {
-            return Ok(ModuleIntroductionOutcome::AlreadyPresent);
-        }
-
-        // Branch 2 — cache hit. Probe the backend cache for a valid entry;
-        // if present, decode and install atomically.
-        if let Some(decoded) = self.try_load_cached_for_introduction(path)? {
-            cranelisp_typecheck::advance_next_id_past_table(&self.shared.next_type_id, &decoded);
-            cranelisp_types::install_module(&self.shared.symbol_tables, path.clone(), decoded);
-            // S102 CS-D3a (§6.2): uniformly with the worker's `try_cache_hit_load`
-            // route, establish the session-env companions (prelude-fallback bit +
-            // aliases) and the `file_path` authority from the restored table.
-            crate::imports::install_module_session_env(
-                &self.shared.symbol_tables,
-                path,
-                &self.shared.module_aliases,
-                &self.shared.prelude_fallback,
-            )?;
-            if let Some(src_file) = self.find_module_source(path) {
-                crate::worker::ensure_typecheck_product(&self.shared.typecheck_products, path);
-                if let Some(mut tp) = self.shared.typecheck_products.get_mut(path) {
-                    tp.file_path = Some(src_file);
-                }
-            }
-            return Ok(ModuleIntroductionOutcome::CachedLoad);
-        }
-
-        // Branch 3 — source hit. The session has no scheduler in hand here;
-        // signal the caller. Source presence is determined by inspecting the
-        // worker's `file_to_module` reverse-mapping or by attempting source
-        // lookup via cache_state's known paths.
-        if self.find_module_source(path).is_some() {
-            return Ok(ModuleIntroductionOutcome::SourceLoad);
-        }
-
-        // Branch 4 — blank create-if-absent.
-        let _ = cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, path);
-        Ok(ModuleIntroductionOutcome::Blank)
-    }
-
-    /// Cache probe for `introduce_module`'s branch 2. Returns
-    /// `Some(decoded_table)` iff cache reports a valid entry with an `.o`
-    /// file present. Errors (cache read failures) bubble up as
-    /// `CranelispError::Internal` strings; absent entries return `Ok(None)`.
-    pub(crate) fn try_load_cached_for_introduction(
-        &self,
-        path: &ModuleFullPath,
-    ) -> Result<Option<cranelisp_types::SymbolTable<Code, ()>>, CranelispError> {
-        use cranelisp_backend::cache;
-        // Sprint 67 Cluster B sub-fire 3: read cache directory via the
-        // ObjectCache facade method (was: locking `shared.cache_state`).
-        let cache_dir = match self.shared.cache.cache_dir() {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-        let cached = match cache::try_load_cached_module(&cache_dir, path) {
-            Ok(Some(c)) => c,
-            _ => return Ok(None),
-        };
-        if !cached.has_object {
-            return Ok(None);
-        }
-        Ok(Some(cached.symbol_table.into_concrete::<Code, ()>()))
-    }
-
-    /// Branch-3 probe: returns the source file path for `module` if one is
-    /// known to the session (registered in `file_to_module`'s reverse map).
+    /// The source file the session has mapped to `module`, if any (the
+    /// watcher's `file_to_module` reverse map).
     pub(crate) fn find_module_source(&self, module: &ModuleFullPath) -> Option<std::path::PathBuf> {
         let guard = self
             .shared
@@ -1056,8 +965,9 @@ impl CompilerSession {
         }
         let mut reached: HashSet<ModuleFullPath> =
             plan.iter().map(|(module, _)| module.clone()).collect();
+        let selection = with_derived_ancestors(&graph);
         loop {
-            let mut layer = graph
+            let mut layer = selection
                 .iter()
                 .filter(|(dependent, edges)| {
                     !reached.contains(*dependent) && edges.iter().any(|edge| reached.contains(edge))
@@ -1170,6 +1080,10 @@ impl CompilerSession {
                 break;
             }
         }
+        self.release_unreached_ancestor_failures();
+        // The plan has ended: no rebuild is in flight, so the deferred
+        // impl-shell rollbacks take their tables (row SH-1).
+        crate::worker::drain_pending_rollbacks(&self.shared);
         // A module the pass newly loaded that came to stand failed is reported
         // after the plan's own outcomes, unless a later plan already settled it
         // (§1.2, Three outcomes).
@@ -1248,14 +1162,19 @@ impl CompilerSession {
     /// decide it as a restart does (`design/int/int.md` §6.12, Refusal by a
     /// failed prelude).
     fn failed_module_reached(&self, module: &ModuleFullPath) -> Option<ModuleFullPath> {
-        if self.failed_modules.keys().all(|failed| failed == module) {
+        if self
+            .failed_modules
+            .keys()
+            .chain(&self.ancestor_held.refused)
+            .all(|failed| failed == module)
+        {
             return None;
         }
         let graph = self.reload_edge_graph();
         let prelude = ModuleFullPath::from(crate::expander::PRELUDE_MODULE);
         reachable_from(&graph, module)
             .into_iter()
-            .filter(|reached| self.failed_modules.contains_key(reached))
+            .filter(|reached| self.stands_failed(reached))
             .find(|failed| *failed != prelude || !reachable_from(&graph, failed).contains(module))
     }
 
@@ -1395,10 +1314,51 @@ impl CompilerSession {
         };
 
         let roots = self.watcher_roots(&changed_paths);
-        self.run_reload_plan(roots)
+        let retired = self.retire_undeclared_children(&roots);
+        let mut notices: Vec<String> = self
+            .run_reload_plan(roots)
             .into_iter()
             .filter_map(|outcome| outcome.notice())
-            .collect()
+            .collect();
+        notices.extend(self.leave_retired_module(&retired));
+        notices
+    }
+
+    /// Whether `module` stands failed: in the failed set, or held by an
+    /// ancestor failure without a lock (`design/int/s127-module-load-drive.md`
+    /// §2.3). Either refuses what reaches it, and a dependent waits on it.
+    fn stands_failed(&self, module: &ModuleFullPath) -> bool {
+        self.failed_modules.contains_key(module) || self.ancestor_held.refused.contains(module)
+    }
+
+    /// Turn admission beside a held refusal (`design/int/s127-module-load-drive.md`
+    /// §2.3, *No lock*): a code turn in a module that reaches, or is, a module
+    /// an ancestor failure refused is refused naming the refused modules'
+    /// files. Every other turn is admitted. `None` when nothing refuses it.
+    pub(crate) fn ancestor_held_refusal(&self) -> Option<String> {
+        if self.ancestor_held.refused.is_empty() {
+            return None;
+        }
+        let current = self.current_module_path();
+        let mut reached = reachable_from(&self.reload_edge_graph(), &current);
+        reached.push(current.clone());
+        let files: Vec<String> = self
+            .ancestor_held
+            .refused
+            .iter()
+            .filter(|refused| reached.contains(*refused))
+            .map(|refused| {
+                let file = self.source_file_of(refused);
+                file_display_name(&file, refused).to_string()
+            })
+            .collect();
+        (!files.is_empty()).then(|| {
+            format!(
+                "Cannot evaluate in '{current}': it reaches {}, refused until a module it is \
+                 declared under compiles; fix and save that module",
+                files.join(", ")
+            )
+        })
     }
 
     /// Whether the session is locked: some module stands failed
@@ -1414,13 +1374,63 @@ impl CompilerSession {
         file: &Path,
         cause: FailureCause,
     ) {
-        self.failed_modules.insert(
-            module.clone(),
-            FailedModule {
-                file: file.to_path_buf(),
-                cause,
+        self.ancestor_held.failures.remove(module);
+        self.ancestor_held.refused.remove(module);
+        let (file, cause) = match (&cause, self.undeclared_cause(module)) {
+            (FailureCause::FailedSource, Some(undeclared)) => {
+                self.watch_refused_module(module, file);
+                let file = match &undeclared {
+                    UndeclaredAncestor::NotDeclaring { ancestor, .. } => {
+                        // The ancestor's save selects the refused module
+                        // (`design/int/s127-module-load-drive.md` §2.1, §5).
+                        self.record_failure_dependencies(module, [ancestor.clone()]);
+                        self.source_file_of(ancestor)
+                    }
+                    UndeclaredAncestor::NoSource { .. } => file.to_path_buf(),
+                };
+                (file, FailureCause::Undeclared(undeclared))
+            }
+            _ => (file.to_path_buf(), cause),
+        };
+        self.failed_modules
+            .insert(module.clone(), FailedModule { file, cause });
+    }
+
+    /// Map a module the drive refused before registering it to its own file,
+    /// so the save that retries it selects it.
+    fn watch_refused_module(&self, module: &ModuleFullPath, file: &Path) {
+        if let Ok(canonical) = file.canonicalize() {
+            self.shared
+                .file_to_module
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(canonical)
+                .or_insert_with(|| module.clone());
+        }
+    }
+
+    /// The ancestor that refuses `module` at the drive's step 5, read from
+    /// settled state (`design/int/s127-module-load-drive.md` §2.1): the
+    /// record names the file whose save can clear it.
+    fn undeclared_cause(&self, module: &ModuleFullPath) -> Option<UndeclaredAncestor> {
+        let lib_dirs = self.lib_dirs();
+        let root = &self.shared.project_root;
+        super::settle::undeclared_ancestor(
+            module,
+            |ancestor| {
+                crate::pipeline::resolve_module_file(ancestor, root, &lib_dirs)
+                    .map(|_| ())
+                    .ok_or_else(|| crate::pipeline::expected_module_file(ancestor, root, &lib_dirs))
             },
-        );
+            |ancestor, segment| {
+                self.shared.symbol_tables.get(ancestor).map(|table| {
+                    table
+                        .submodules
+                        .iter()
+                        .any(|decl| decl.name.as_ref() == segment)
+                })
+            },
+        )
     }
 
     /// Add `dependencies` to `module`'s failure dependencies since it last
@@ -1442,7 +1452,7 @@ impl CompilerSession {
     /// The source file `module` is loaded from: the typecheck product's
     /// recorded path, else the watcher's mapping, else the default backing
     /// path.
-    fn source_file_of(&self, module: &ModuleFullPath) -> PathBuf {
+    pub(super) fn source_file_of(&self, module: &ModuleFullPath) -> PathBuf {
         self.shared
             .typecheck_products
             .get(module)
@@ -1466,7 +1476,7 @@ impl CompilerSession {
         let chain = refusal_chain(
             module,
             |refused| self.shared.scheduler.refusing_dependency(refused),
-            |dependency| self.failed_modules.contains_key(dependency),
+            |dependency| self.stands_failed(dependency),
         );
         match chain {
             RefusalChain::EndsAtFailure => {
@@ -1719,6 +1729,30 @@ fn retain_compiled_owners(
             ));
         }
     }
+}
+
+/// Reload selection's graph: each module's reload edges together with the
+/// derived ancestors of each module they name
+/// (`design/int/s127-module-load-drive.md` §5), so a save of an ancestor that
+/// changes a declaration selects the module that asked through it. Over-
+/// selection costs a recompile. Order and the cycle checks read the reload
+/// edges alone.
+fn with_derived_ancestors(
+    graph: &HashMap<ModuleFullPath, BTreeSet<ModuleFullPath>>,
+) -> HashMap<ModuleFullPath, BTreeSet<ModuleFullPath>> {
+    use crate::cache::dependency_record::derived_ancestors;
+    graph
+        .iter()
+        .map(|(module, edges)| {
+            let mut selected = edges.clone();
+            selected.extend(
+                edges
+                    .iter()
+                    .flat_map(|edge| derived_ancestors(module, edge)),
+            );
+            (module.clone(), selected)
+        })
+        .collect()
 }
 
 /// Topologically order a complete reload plan after condensing its strongly
@@ -2163,8 +2197,15 @@ impl CompilerSession {
         // (`design/int/int.md` §7.6.5). The `.o`/`.meta` pair is still
         // rewritten from the live table, and `/quit`'s `wait_object_complete`
         // drains it (session-transaction.md §8.2).
-        self.shared.cache.record_regenerated_source(module, &hash);
-        self.shared.scheduler.mark_object_stale(module);
+        // Opened before the hash changes (`design/int/int.md` §7.7, step 2);
+        // the close then queues the rewrite.
+        let open = self.shared.scheduler.open_object_generation(module);
+        debug_assert!(
+            self.shared.scheduler.holds(&open),
+            "a hash recorded under a closed generation"
+        );
+        self.shared.cache.record_regenerated_source(&open, &hash);
+        open.close(&self.shared.scheduler);
 
         // S78: the former `module_sexps[module]` republish is gone — there is
         // no shared sexps map to keep current. A persistent worker only
@@ -2200,8 +2241,16 @@ impl CompilerSession {
         unsettled: &BTreeSet<ModuleFullPath>,
     ) -> ReloadAttempt {
         let failed_before = self.shared.scheduler.failed_modules();
+        let loaded_before = self.loaded_modules();
         let error = match self.rebuild_from_file(module_path, file_path, later_members) {
             Ok(()) => {
+                if let Some(refused) =
+                    self.settle_rebuild(module_path, &failed_before, &loaded_before)
+                {
+                    return ReloadAttempt::settled(refused);
+                }
+                self.ancestor_held.failures.remove(module_path);
+                self.ancestor_held.refused.remove(module_path);
                 self.failed_modules.remove(module_path);
                 self.reload_references.remove(module_path);
                 self.failure_dependencies.remove(module_path);
@@ -2211,6 +2260,12 @@ impl CompilerSession {
         };
         let dependencies = self.shared.scheduler.failure_dependencies(module_path);
         self.record_failure_dependencies(module_path, dependencies);
+        if let Err(hold_error) =
+            self.hold_failed_attempt_ancestors(module_path, &failed_before, &loaded_before)
+        {
+            self.stand_failed(module_path, file_path, FailureCause::FailedSource);
+            return ReloadAttempt::settled(ReloadStatus::Failed(Box::new(hold_error)));
+        }
         let newly_failed = match self.record_newly_failed(module_path, &failed_before) {
             Ok(newly_failed) => newly_failed,
             Err(purge_error) => {
@@ -2238,6 +2293,168 @@ impl CompilerSession {
         ReloadAttempt {
             attempt,
             newly_failed,
+        }
+    }
+
+    /// The save route's settle (`design/int/s127-module-load-drive.md` §2.3,
+    /// *The save route*), after `module` rebuilt: wait until no load is in
+    /// flight; a module newly `Failed` then is an ancestor failure, since every
+    /// module `module` waited on had passed. `module` is refused without a
+    /// lock: its generation is displaced so its definitions stop resolving,
+    /// it is held `Failed` with the ancestor as its refusing dependency, and
+    /// each ancestor failure is purged, keeping its watcher mapping, with what
+    /// the attempt registered in its subtree unloaded. `None` when nothing
+    /// newly failed.
+    fn settle_rebuild(
+        &mut self,
+        module: &ModuleFullPath,
+        failed_before: &BTreeSet<ModuleFullPath>,
+        loaded_before: &HashSet<ModuleFullPath>,
+    ) -> Option<ReloadStatus> {
+        self.shared.scheduler.wait_no_load_in_flight();
+        let mut held = failed_before.clone();
+        held.insert(module.clone());
+        let newly: Vec<ModuleFullPath> = self
+            .shared
+            .scheduler
+            .failed_modules()
+            .difference(&held)
+            .cloned()
+            .collect();
+        let ancestor = newly
+            .iter()
+            .find(|failed| self.shared.scheduler.refusing_dependency(failed).is_none())
+            .or_else(|| newly.first())?
+            .clone();
+        if let Err(error) = self.install_fresh_generation(module) {
+            return Some(ReloadStatus::Failed(Box::new(error)));
+        }
+        let reset = match self.hold_ancestor_failures(&newly, &held, loaded_before) {
+            Ok(reset) => reset,
+            Err(error) => return Some(ReloadStatus::Failed(Box::new(error))),
+        };
+        let error = reset
+            .iter()
+            .find(|failed| failed.module == ancestor)
+            .and_then(|failed| failed.error.as_ref())
+            .map(|error| super::settle::chained_failure(&ancestor, error))
+            .unwrap_or_else(|| CranelispError::ModuleError {
+                message: format!("module '{ancestor}' failed"),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            });
+        // The held error names `module`'s file, so a turn it refuses, and a
+        // dependent's chained refusal, name the file to repair or save.
+        let file = self.source_file_of(module);
+        self.shared.scheduler.hold_refused_generation(
+            module,
+            &ancestor,
+            CranelispError::ModuleError {
+                message: format!(
+                    "{} is refused until its ancestor '{ancestor}' compiles: {error}",
+                    file.display()
+                ),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            },
+        );
+        self.ancestor_held.refused.insert(module.clone());
+        self.record_failure_dependencies(module, [ancestor]);
+        Some(ReloadStatus::Failed(Box::new(error)))
+    }
+
+    /// Hold `failures`, a reload's ancestor failures, outside the failed set
+    /// (`design/int/s127-module-load-drive.md` §2.3, *The ancestor
+    /// failures*): reset every `Failed` module outside `keep`, purge each
+    /// never-compiled table while keeping its watcher mapping, and unload
+    /// what the attempt registered in an ancestor failure's subtree. Returns
+    /// the reset modules, whose errors the refusal chains.
+    fn hold_ancestor_failures(
+        &mut self,
+        failures: &[ModuleFullPath],
+        keep: &BTreeSet<ModuleFullPath>,
+        loaded_before: &HashSet<ModuleFullPath>,
+    ) -> Result<Vec<crate::scheduler::ResetModule>, CranelispError> {
+        let files: Vec<(ModuleFullPath, PathBuf)> = failures
+            .iter()
+            .map(|failed| (failed.clone(), self.source_file_of(failed)))
+            .collect();
+        let reset = self.shared.scheduler.reset_failed_modules(keep);
+        self.purge_never_compiled(&reset, None)?;
+        let in_failed_subtree: Vec<ModuleFullPath> =
+            super::settle::registered_since(loaded_before, self.loaded_modules())
+                .into_iter()
+                .filter(|loaded| {
+                    failures
+                        .iter()
+                        .any(|failed| loaded != failed && loaded.is_in_subtree_of(failed))
+                })
+                .collect();
+        self.unload_modules(in_failed_subtree)?;
+        self.ancestor_held.failures.extend(files);
+        Ok(reset)
+    }
+
+    /// The failed attempt's ancestor failures, held apart before the failed
+    /// load's record runs over the rest (`design/int/s127-module-load-drive.md`
+    /// §2.3, *`X` failed for another cause*): the session locks for what
+    /// `module` failed against, never for an ancestor failure beside it.
+    fn hold_failed_attempt_ancestors(
+        &mut self,
+        module: &ModuleFullPath,
+        failed_before: &BTreeSet<ModuleFullPath>,
+        loaded_before: &HashSet<ModuleFullPath>,
+    ) -> Result<(), CranelispError> {
+        self.shared.scheduler.wait_no_load_in_flight();
+        let newly: BTreeSet<ModuleFullPath> = self
+            .shared
+            .scheduler
+            .failed_modules()
+            .into_iter()
+            .filter(|failed| failed != module && !failed_before.contains(failed))
+            .collect();
+        let scheduler = &self.shared.scheduler;
+        let failures = super::settle::ancestor_failures(module, &newly, |reader| {
+            let mut edges = scheduler.failure_dependencies(reader);
+            edges.extend(scheduler.refusing_dependency(reader));
+            edges
+        });
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let keep: BTreeSet<ModuleFullPath> = scheduler
+            .failed_modules()
+            .into_iter()
+            .filter(|failed| !failures.contains(failed))
+            .collect();
+        let failures: Vec<ModuleFullPath> = failures.into_iter().collect();
+        self.hold_ancestor_failures(&failures, &keep, loaded_before)
+            .map(|_| ())
+    }
+
+    /// Unload each ancestor failure that no module's reload edges, or their
+    /// derived ancestors, reach any longer: the save that dropped the last
+    /// reference releases it (`design/int/s127-module-load-drive.md` §2.3,
+    /// *Release*).
+    fn release_unreached_ancestor_failures(&mut self) {
+        if self.ancestor_held.failures.is_empty() {
+            return;
+        }
+        let selection = with_derived_ancestors(&self.reload_edge_graph());
+        let unreached: Vec<ModuleFullPath> = self
+            .ancestor_held
+            .failures
+            .keys()
+            .filter(|failure| {
+                !selection
+                    .iter()
+                    .any(|(reader, edges)| reader != *failure && edges.contains(*failure))
+            })
+            .cloned()
+            .collect();
+        if let Err(error) = self.unload_modules(unreached) {
+            crate::observability::record_module_event(
+                crate::observability::SchedulerTraceTag::ClearModuleState,
+                &format!("release failed: {error}"),
+            );
         }
     }
 
@@ -2280,6 +2497,25 @@ impl CompilerSession {
             .collect())
     }
 
+    /// The drive's step 5 for a dotted module this session loads or rebuilds
+    /// itself (row SM-1; `design/int/s127-module-load-drive.md` §2.2): its
+    /// ancestors load, with no wait, and must declare it. An undotted module
+    /// has none.
+    fn establish_dotted_ancestors(&self, module: &ModuleFullPath) -> Result<(), CranelispError> {
+        if !module.as_ref().contains('.') {
+            return Ok(());
+        }
+        self.with_eval_compiler(module, |ctx| {
+            crate::process_form::establish_ancestors(
+                ctx,
+                module,
+                module,
+                crate::process_form::Asker::Reference,
+                Span::SYNTHETIC,
+            )
+        })
+    }
+
     fn rebuild_from_file(
         &mut self,
         module_path: &ModuleFullPath,
@@ -2304,43 +2540,63 @@ impl CompilerSession {
             crate::observability::SchedulerTraceTag::ClearModuleState,
             module_path.as_ref(),
         );
+        // The rebuild's first act is to take the module's registration
+        // (`design/int/int.md` §7.1, rule 5): from here a drive that meets
+        // the module finds it registered and starts nothing, and a pass
+        // already running is stale, so it publishes nothing.
+        #[cfg(test)]
+        super::nice_worker::hooks::reach(&super::nice_worker::hooks::REBUILD_SETTLED, module_path);
+        let registration = self.shared.scheduler.hold_for_rebuild(module_path);
+        #[cfg(test)]
+        super::nice_worker::hooks::reach(
+            &super::nice_worker::hooks::REBUILD_REGISTERED,
+            module_path,
+        );
+        // The drive's step 5 gates the rebuild before any table is installed
+        // (row SM-1).
+        if let Err(error) = self.establish_dotted_ancestors(module_path) {
+            return Err(self.refuse_undeclared_rebuild(
+                module_path,
+                file_path,
+                registration,
+                error,
+            ));
+        }
         let prepared = self
             .install_fresh_generation(module_path)
             .and_then(|reference| {
                 self.read_saved_source(module_path, file_path)
                     .map(|(source, sexps)| (reference, source, sexps))
             });
-        // A failure before registration registers nothing, so the scheduler
-        // records the module `Failed` as a failed registration would have.
+        // A failure before the source is installed fails the registration.
         let (reference, source, sexps) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.shared
-                    .scheduler
-                    .fail_generation(module_path, scheduler_copy(&error));
+                self.shared.scheduler.fail_rebuild(
+                    module_path,
+                    registration,
+                    scheduler_copy(&error),
+                );
                 return Err(error);
             }
         };
 
         // Module-preamble wiring (§8.16.5; design/frontend/module-preamble.md
         // §5): the leading `;;` block of the saved source, onto the fresh table.
-        crate::save::apply_module_preamble(&self.shared.symbol_tables, module_path, &source);
+        crate::process_form::publish_module_head(
+            &self.shared.symbol_tables,
+            module_path,
+            &source,
+            &sexps,
+        );
 
-        // Only this registration carries whole-source provenance, including
-        // the first-seed fallback for a module the scheduler no longer tracks.
+        // Only this registration carries whole-source provenance. Releasing
+        // the hold queues the module's pass under it.
         let reloaded =
             crate::scheduler::SourceContinuation::whole_source(sexps, reference, later_members);
-        if !self
-            .shared
+        self.shared
             .scheduler
-            .re_register_module_continuation(module_path, reloaded.clone())
-        {
-            self.shared.scheduler.register_module_continuation(
-                module_path.clone(),
-                reloaded,
-                false,
-            );
-        }
+            .release_rebuild(module_path, registration, reloaded);
 
         // The outcome is this module's own terminal state, never another
         // module still standing `Failed` (`repl-lifecycle.md` §1.3 Outcome).
@@ -2358,6 +2614,33 @@ impl CompilerSession {
             }
             Ok(()) => Ok(()),
         }
+    }
+
+    /// A rebuild the drive's step 5 refused: the module keeps no table, and
+    /// one it held is dropped, so nothing of it is visible past the refusal;
+    /// the refusal registers nothing, so the parent's later `mod` loads it
+    /// afresh. It stays held and watched, with this save recorded as seen,
+    /// so its save after the parent declares it is the remedy
+    /// (`design/int/s127-module-load-drive.md` §2.1; repl-lifecycle §1.3.1).
+    fn refuse_undeclared_rebuild(
+        &mut self,
+        module_path: &ModuleFullPath,
+        file_path: &Path,
+        registration: crate::scheduler::Registration,
+        error: CranelispError,
+    ) -> CranelispError {
+        if let Some(state) = crate::watch::FileState::of_read(&std::fs::read_to_string(file_path)) {
+            self.shared.record_source(file_path, state);
+        }
+        let dropped = self.drop_table(module_path);
+        // The rebuild's held registration ends with nothing registered.
+        self.shared
+            .scheduler
+            .forget_rebuild(module_path, registration);
+        if let Err(drop_error) = dropped {
+            return drop_error;
+        }
+        error
     }
 
     /// Read and parse `module_path`'s saved file. The fresh typecheck product
@@ -2395,11 +2678,14 @@ impl CompilerSession {
     /// then reset the session state keyed by the module from the displaced
     /// table, so the reset's early return can neither drop an unpooled owner
     /// nor lose the reference.
-    fn install_fresh_generation(
+    pub(super) fn install_fresh_generation(
         &mut self,
         module: &ModuleFullPath,
     ) -> Result<Arc<SessionSymbolTable>, CranelispError> {
-        let displaced = self.displace_table(module);
+        let open = self.shared.scheduler.open_object_generation(module);
+        let displaced = self.displace_table(&open);
+        #[cfg(test)]
+        super::nice_worker::hooks::reach(&super::nice_worker::hooks::REBUILD_OPENED, module);
         let reference = Arc::clone(
             self.reload_references
                 .entry(module.clone())
@@ -2409,9 +2695,23 @@ impl CompilerSession {
         Ok(reference)
     }
 
+    /// Retain the compiled owners of a table removed from the session.
+    pub(super) fn retire_dropped_table(&self, module: &ModuleFullPath, table: &SessionSymbolTable) {
+        retain_compiled_owners(&self.shared.retained_code, module, table);
+    }
+
     /// Replace `module`'s table with a fresh one that keeps its GOT, and pool
     /// every compiled owner the displaced table holds before it can drop.
-    fn displace_table(&self, module: &ModuleFullPath) -> Arc<SessionSymbolTable> {
+    ///
+    /// The module is read from `open`, the proof that its object generation
+    /// was opened first, so no object pass can be claimed against the
+    /// placeholder (`design/int/int.md` §7.7, step 2).
+    pub(super) fn displace_table(&self, open: &OpenGeneration) -> Arc<SessionSymbolTable> {
+        debug_assert!(
+            self.shared.scheduler.holds(open),
+            "a table displaced under a closed generation"
+        );
+        let module = open.module();
         let displaced = {
             let mut live = self
                 .shared
@@ -2430,7 +2730,7 @@ impl CompilerSession {
     /// established outside its own table (§7.3.1), each under its own guard.
     /// The rebuild's Pass 0 and publication re-establish what the saved source
     /// keeps.
-    fn reset_module_session_state(
+    pub(super) fn reset_module_session_state(
         &self,
         module: &ModuleFullPath,
         displaced: &SessionSymbolTable,
@@ -2459,6 +2759,10 @@ impl CompilerSession {
             .iter()
             .filter(|record| record.trait_name.module != *module)
         {
+            // A shell is not persisted (IS-1), so the removal changes no
+            // content a snapshot writes and opens no generation
+            // (`design/int/int.md` §7.7, *Writes into a foreign trait home's
+            // table*).
             let Some(mut home) = self.shared.symbol_tables.get_mut(&record.trait_name.module)
             else {
                 continue;
@@ -2516,6 +2820,7 @@ impl CompilerSession {
         // capture the leading `;;` block from the SAME source and write it onto
         // this (entry) module's live `SymbolTable.module_preamble`.
         crate::save::apply_module_preamble(&self.shared.symbol_tables, &module, source);
+        crate::process_form::record_declared_children(&self.shared.symbol_tables, &module, &sexps);
 
         // S102 CS-D2 (§15.4 rule 1, §15.1 authorship fidelity): record the
         // module's source text for verbatim introspection capture — REPL only,
@@ -2544,7 +2849,13 @@ impl CompilerSession {
         // sub-fire 3: dispatch via the `ObjectCache` facade method.
         {
             let hash = cranelisp_backend::cache::manifest::hash_source(source);
-            self.shared.cache.record_source_hash(&module, hash);
+            // Opened before the hash changes (`design/int/int.md` §7.7).
+            let open = self.shared.scheduler.open_object_generation(&module);
+            debug_assert!(
+                self.shared.scheduler.holds(&open),
+                "a hash recorded under a closed generation"
+            );
+            self.shared.cache.record_source_hash(&open, hash);
         }
 
         // Register module with scheduler (entry module, not delaying others).
@@ -2552,6 +2863,11 @@ impl CompilerSession {
         // a worker that wakes on the scheduler notify reads them off the
         // packet. Wakes parked priority workers via
         // `priority_work_available.notify_all()`.
+        // A dotted entry takes the drive's step 5 first: its ancestors load,
+        // with no wait, and must declare it (row SM-1;
+        // `design/int/s127-module-load-drive.md` §2.2). The whole-world wait
+        // below reports an ancestor's failure.
+        self.establish_dotted_ancestors(&module)?;
         self.shared
             .scheduler
             .register_module(module.clone(), sexps, false);
@@ -2734,8 +3050,14 @@ impl CompilerSession {
     /// Wait until all registered modules have object codegen complete.
     ///
     /// Block until all in-memory codegen (JIT) is complete.
+    /// The batch wait before `main` runs: every load has compiled in
+    /// memory. On its return no compile is in flight and this thread holds
+    /// no table guard, so a deferred rollback takes its table before the
+    /// program runs (row SH-1; s117 §2.4.1, drain site 5).
     pub fn wait_inmem_complete(&self) -> Result<(), crate::scheduler::SchedulerError> {
-        self.shared.scheduler.wait_inmem_complete()
+        let ready = self.shared.scheduler.wait_inmem_complete();
+        crate::worker::drain_pending_rollbacks(&self.shared);
+        ready
     }
 
     /// Hand the ENTRY module over to the eval thread (S93, Invariant SW —
@@ -2770,6 +3092,7 @@ impl CompilerSession {
         // forever. Sprint 67 Cluster B sub-fire 2a/2b: nice-worker count
         // read via the `WorkerPool` facade method.
         if self.worker_pool.nice_worker_count() == 0 {
+            crate::worker::drain_pending_rollbacks(&self.shared);
             return Ok(());
         }
 
@@ -2797,6 +3120,8 @@ impl CompilerSession {
         // module was written.
         crate::cache::dependency_record::record_deferred_entries(&self.shared);
         self.shared.cache.flush_manifest();
+        // The `--link` batch wait (s117 §2.4.1, drain site 5).
+        crate::worker::drain_pending_rollbacks(&self.shared);
 
         result
     }
@@ -2968,7 +3293,12 @@ impl CompilerSession {
     /// empty as an increment. The entry never compiled, so it holds no
     /// established reference to compare a later rebuild against.
     fn restart_entry_empty(&mut self, entry: &ModuleFullPath) -> Result<(), CranelispError> {
-        let displaced = self.displace_table(entry);
+        let open = self.shared.scheduler.open_object_generation(entry);
+        let displaced = self.displace_table(&open);
+        // The empty table is not what the entry's file establishes, so no
+        // cache artifact is written from it under the file's hash until the
+        // file and the table agree again (`design/int/int.md` §7.7).
+        self.shared.cache.record_divergence(entry);
         self.reload_references.remove(entry);
         self.reset_module_session_state(entry, &displaced)?;
         let empty: Arc<[Sexp]> = Arc::from(Vec::<Sexp>::new());
@@ -3476,6 +3806,10 @@ impl Drop for CompilerSession {
         // `shutdown()` is idempotent; calling it in Drop is safe even if
         // the caller already called it.
         self.shutdown();
+        // The workers are joined, so no compile exists: the last drain, and
+        // the check that no impl-shell rollback outlives the session (row
+        // SH-1; s117 §2.4.1).
+        crate::worker::drain_at_teardown(&self.shared);
     }
 }
 

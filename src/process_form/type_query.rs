@@ -38,7 +38,7 @@ pub(crate) fn type_of_expression(
             ..
         } => (expanded, true),
         ExpandOutcome::Expanded { sexp: None, .. } => (sexp.clone(), false),
-        ExpandOutcome::BlockedOnFqModule(dep) => {
+        ExpandOutcome::BlockedOnFqModule { dep, .. } => {
             return Err(module_not_loaded_error(&dep, sexp.span()));
         }
     };
@@ -47,7 +47,7 @@ pub(crate) fn type_of_expression(
         refuse_definition_head(&form).map_err(|_| definition_error(sexp.span()))?;
     }
     // Build and check errors are re-anchored exactly as the evaluated turn
-    // re-anchors them (`process_regular_form`, `finalize_cluster`).
+    // re-anchors them (`form_walk`'s build, `finalize_cluster`).
     let program = match build_program_compat(std::slice::from_ref(&expanded)) {
         Ok(program) => program,
         Err(error) if is_expansion => {
@@ -65,11 +65,13 @@ pub(crate) fn type_of_expression(
         ctx.prelude_fallback,
         module,
         &working,
+        ctx.shared_state,
     )
     .map_err(|error| {
         let pair = OriginatedForm {
             form: expanded.clone(),
             authored: sexp.clone(),
+            expansion: None,
         };
         reanchor_finalize_error(error, &[pair])
     })? {

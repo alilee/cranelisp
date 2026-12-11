@@ -18,7 +18,6 @@ use cranelisp_types::{
 use crate::cache::dependency_record::{PreludeEdge, reference_edges};
 use crate::expander::{self, MacroResolver};
 use crate::scheduler::{CachedLoadAnswer, CompileScheduler, SchedulerError};
-use crate::session_v4::MacroCall;
 use crate::worker::{ModuleCompiler, handle_cached_codegen};
 
 use super::macro_clause::{MacroCheckpoint, MacroClauseEnv, compile_macro_checkpoint};
@@ -66,14 +65,14 @@ pub(super) struct SymbolTableMacroResolver<'a> {
     /// macro (`design/int/int.md` §7.6.2): the expansion leaves no reference
     /// to it, so typecheck cannot record it.
     pub(super) macro_lookup_dependencies: BTreeSet<ModuleFullPath>,
-    /// The span of the walked form's own head: a recognition there makes the
-    /// form a macro call (`design/int/s125-binary-clean.md` §4.4).
-    pub(super) form_head: Option<Span>,
-    /// The macro the walked form's own head resolved to, recorded at
-    /// recognition.
-    pub(super) form_call: Option<FQSymbol>,
     /// Every macro recognised during the walk, by canonical identity.
     pub(super) recognised_macros: BTreeSet<FQSymbol>,
+    /// Waits in place for a qualified head's unloaded module: drives it,
+    /// waits and settles, so the walk goes on where it stands
+    /// (`design/int/s127-module-load-drive.md` §2.3, *Waiting is in place*).
+    /// `None` records the module in `blocked_on_fq_module` instead.
+    pub(super) waiter:
+        Option<&'a mut dyn FnMut(&ModuleFullPath, Span) -> Result<(), CranelispError>>,
 }
 
 impl MacroResolver for SymbolTableMacroResolver<'_> {
@@ -120,8 +119,13 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
                 &ModuleFullPath::from(mod_part),
             );
             if !self.symbol_tables.contains_key(&dep) {
-                self.blocked_on_fq_module = Some(dep);
-                return Ok(None);
+                match self.waiter.as_mut() {
+                    Some(wait) => wait(&dep, span)?,
+                    None => {
+                        self.blocked_on_fq_module = Some(dep);
+                        return Ok(None);
+                    }
+                }
             }
             qualifier = Some(dep);
         }
@@ -147,9 +151,6 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
             return Ok(None);
         }
         self.macro_lookup_dependencies.extend(qualifier);
-        if self.form_call.is_none() && self.form_head == Some(span) {
-            self.form_call = Some(fq.clone());
-        }
         self.recognised_macros.insert(fq.clone());
 
         // Step 2: a clause runs compiled code from its home's GOT and from
@@ -259,20 +260,11 @@ fn is_macro_entry(
 pub(super) enum ExpandOutcome {
     /// Expansion ran to fixpoint. `sexp` is `Some` when the result differs
     /// from the input and `None` when the input was not a macro call.
-    /// `macro_lookup_dependencies` are the qualified heads' modules.
-    Expanded {
-        sexp: Option<Sexp>,
-        macro_lookup_dependencies: BTreeSet<ModuleFullPath>,
-        /// The macro call the form itself is, when its head was recognised.
-        call: Option<MacroCall>,
-        /// The macros of the form's own module recognised in the walk.
-        same_module_macros: Vec<FQSymbol>,
-    },
+    Expanded { sexp: Option<Sexp> },
     /// Expansion encountered an FQ macro head `mod/macro` whose module is not
-    /// yet loaded (FIXME 0268). The caller loads `dep_module` and resumes the
-    /// referencing form. No partial expansion is committed, and the modules
-    /// recognised by the aborted walk are discarded with it.
-    BlockedOnFqModule(ModuleFullPath),
+    /// yet loaded (FIXME 0268). The caller loads `dep` and expands the form
+    /// again; the aborted walk's recognitions are discarded with it.
+    BlockedOnFqModule { dep: ModuleFullPath },
 }
 
 /// Expand one form with a resolver whose borrows end before this returns.
@@ -287,7 +279,7 @@ pub(super) fn try_expand_sexp(
 ) -> Result<ExpandOutcome, CranelispError> {
     // The resolver borrows only the symbol tables + resolution scope (macro
     // recognition/drive); it does not touch `CheckState` or the accumulator.
-    let (result, blocked_on, macro_lookup_dependencies, recognition) = {
+    let (result, blocked_on) = {
         let mut resolver = SymbolTableMacroResolver {
             symbol_tables: ctx.symbol_tables,
             current_module: module.clone(),
@@ -297,19 +289,12 @@ pub(super) fn try_expand_sexp(
             shared_state: ctx.shared_state,
             blocked_on_fq_module: None,
             macro_lookup_dependencies: BTreeSet::new(),
-            form_head: form_head_span(sexp),
-            form_call: None,
             recognised_macros: BTreeSet::new(),
+            waiter: None,
         };
 
         let r = expander::expand_sexp_recursive(sexp.clone(), &mut resolver, 0, None);
-        let blocked = resolver.blocked_on_fq_module.take();
-        let recognised = std::mem::take(&mut resolver.macro_lookup_dependencies);
-        let recognition = (
-            resolver.form_call.take(),
-            std::mem::take(&mut resolver.recognised_macros),
-        );
-        (r, blocked, recognised, recognition)
+        (r, resolver.blocked_on_fq_module.take())
         // resolver dropped here, releasing its borrows of `ctx`
     };
 
@@ -318,7 +303,7 @@ pub(super) fn try_expand_sexp(
     // expansion error, since the aborted walk may itself have errored on the
     // unrecognised FQ head.
     if let Some(dep) = blocked_on {
-        return Ok(ExpandOutcome::BlockedOnFqModule(dep));
+        return Ok(ExpandOutcome::BlockedOnFqModule { dep });
     }
 
     let expanded = result?;
@@ -326,28 +311,7 @@ pub(super) fn try_expand_sexp(
     // Each expansion was qualified at its own macro inside the walk
     // (`expander::expand_recognized_macro`).
     let expanded = (expanded != *sexp).then_some(expanded);
-    let (form_call, recognised_macros) = recognition;
-    Ok(ExpandOutcome::Expanded {
-        sexp: expanded,
-        macro_lookup_dependencies,
-        call: form_call.map(|macro_name| MacroCall::of(macro_name, sexp)),
-        same_module_macros: recognised_macros
-            .into_iter()
-            .filter(|fq| fq.module == *module)
-            .collect(),
-    })
-}
-
-/// The span of `form`'s own head: its first element, or the form itself when
-/// it is a bare symbol (a zero-argument call). A synthetic span identifies no
-/// written head.
-fn form_head_span(form: &Sexp) -> Option<Span> {
-    let head = match form {
-        Sexp::List(children, _) => children.first()?,
-        Sexp::Symbol(..) => form,
-        _ => return None,
-    };
-    Some(head.span()).filter(|span| *span != Span::SYNTHETIC)
+    Ok(ExpandOutcome::Expanded { sexp: expanded })
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +363,7 @@ pub(super) fn compile_macro_if_needed(
         module_aliases: ctx.module_aliases,
         prelude_fallback: ctx.prelude_fallback,
         shared_state: ctx.shared_state,
+        registration: ctx.registration,
     };
     match compile_macro_checkpoint(&env, module, info, macro_sexp, written_origin, attempt)? {
         MacroCheckpoint::Published => Ok(None),

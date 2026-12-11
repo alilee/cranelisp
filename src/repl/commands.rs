@@ -515,10 +515,21 @@ impl CompilerSession {
         } else {
             self.resolve_mod_target(name)
         };
-        if !self.shared.symbol_tables.contains_key(&target)
-            && let Err(refusal) = self.load_mod_target(&target)
-        {
-            return Some(ModReport::Refused(refusal));
+        if !self.shared.symbol_tables.contains_key(&target) {
+            let loaded_before = self.loaded_modules();
+            if let Err(refusal) = self.load_mod_target(&target) {
+                // A failed load does not switch, even when only an ancestor
+                // failed and the target compiled; what it registered in a
+                // failed module's subtree, the target included, is unloaded
+                // with it (`design/int/s127-module-load-drive.md` §2.3,
+                // *`/mod`: the lock stays*).
+                return Some(ModReport::Refused(
+                    match self.unload_failed_subtrees(&loaded_before) {
+                        Ok(()) => refusal,
+                        Err(error) => format!("{refusal}\n{error}"),
+                    },
+                ));
+            }
         }
         let failure = self.recompile_cache_installed_module(&target);
         self.set_current_module(target);
@@ -579,11 +590,12 @@ impl CompilerSession {
             crate::process_form::drive_module_dep(ctx, &current, target, Span::SYNTHETIC)
         }) {
             Err(error) => Err(self.reset_failed_load(&held, error)),
-            Ok(driven) => self.register_dep_for_eval(
-                &driven,
-                &held,
-                crate::eval::DependencyReadiness::InMemory,
-            ),
+            Ok(driven) => self
+                .register_dep_for_eval(&driven, &held, crate::eval::DependencyReadiness::InMemory)
+                // The settle after the target wait: an ancestor's failure is
+                // the failed load's record, which locks
+                // (`design/int/s127-module-load-drive.md` §2.3, `/mod`).
+                .and_then(|()| self.settle_loads(&held)),
         }
     }
 
@@ -1004,9 +1016,14 @@ impl CompilerSession {
         };
         let module = self.current_module_path();
         cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
-        self.with_eval_compiler(&module, |ctx| {
-            crate::process_form::type_of_expression(ctx, &module, sexp)
-        })
+        // The compile walk runs on the compile thread, as a code turn's does
+        // (`design/int/concurrency-architecture.md` §2.11).
+        let parts = self.eval_compiler_parts();
+        crate::eval::on_compile_thread(|| {
+            parts.drive(&module, |ctx| {
+                crate::process_form::type_of_expression(ctx, &module, sexp)
+            })
+        })?
     }
 
     /// S78 §2.6 — prelude's own public symbol names, for the `/imports`

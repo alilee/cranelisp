@@ -569,3 +569,29 @@ fn a_macro_call_over_a_written_definition_owns_it_at_the_calls_position() {
         "user.cl:\n{saved}"
     );
 }
+
+// spec/09-macros.md §9.6.1; design/int/s127-module-load-drive.md §2.3 item 2
+// — a definition a call generated in a `begin` stays generated across the
+// expansion pass's wait on `q` and the partition: a later written definition
+// of it is refused, and the save writes the call.
+#[test]
+fn a_generated_definition_in_a_split_begin_stays_generated() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("q.cl"), "(defn f [] 3)\n").unwrap();
+    let mut s = repl_session(root.path());
+    s.eval(MAKE).unwrap();
+    let value = s.eval("(begin (make k) (q/f))").unwrap();
+    assert_eq!(value.map(|r| r.value()), Some(3));
+    s.regenerate_backing_file();
+    let Err(error) = s.eval("(defn k [] 2)") else {
+        panic!("a written definition of the generated k is refused");
+    };
+    assert!(error.to_string().contains("macro-generated"), "{error}");
+    s.regenerate_backing_file();
+    s.shutdown();
+    let saved = std::fs::read_to_string(root.path().join("user.cl")).unwrap_or_default();
+    assert!(
+        saved.matches("(make k)").count() == 1 && !saved.contains("(defn k"),
+        "user.cl:\n{saved}"
+    );
+}

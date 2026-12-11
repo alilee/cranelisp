@@ -249,8 +249,9 @@ impl ImportableIndices {
     /// a private-submodule subtree (`home` within some `private_roots` entry) is
     /// visible ONLY when `searcher` is also inside that SAME subtree; every other
     /// symbol is unconditionally visible. The declared-`mod-`-bit filter, NOT a
-    /// name probe (Principle 19) — mirrors the load-time import filter
-    /// (`imports::is_in_subtree`), applied here to the assembled index so no feed
+    /// name probe (Principle 19) — the index's half of the access rule's reach
+    /// (`cranelisp_types::check_module_reachable`), applied to the assembled index
+    /// because the index holds modules the session has not loaded, so no feed
     /// can leak a private submodule to an outside-subtree searcher (0570 residual).
     pub(crate) fn search_visible_from(
         &self,
@@ -260,7 +261,7 @@ impl ImportableIndices {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.private_roots
             .iter()
-            .all(|p| !path_in_subtree(home, p) || path_in_subtree(searcher, p))
+            .all(|p| !home.is_in_subtree_of(p) || searcher.is_in_subtree_of(p))
     }
 
     /// Enumerate the reachable set onto the `IndexModule` worklist (R17 — armed
@@ -570,8 +571,9 @@ pub(crate) fn arm_burndown(shared: &SharedState) {
     // bit (Principle 19 — a declared module attribute, read here via a cheap
     // syntactic scan of each enumerated file), NEVER a `.test`/name heuristic.
     // Drop every enumerated module that IS a private submodule or a DESCENDANT of
-    // one. The import path enforces the same rule at load time
-    // (`check_private_submodule_import`); this is the index-surface half.
+    // one. Import, export and qualified reference enforce the same rule through
+    // the access rule (`cranelisp_types::exposed_terminals`); this is the
+    // index-surface half.
     let private_roots = private_submodule_paths(&modules, &shared.project_root, &lib_dirs);
     // Record the roots so the SEARCH-time §8.2.3 subtree-visibility filter
     // (`search_visible_from`) can enforce privacy over the ASSEMBLED index — the
@@ -582,7 +584,7 @@ pub(crate) fn arm_burndown(shared: &SharedState) {
         .importable_indices
         .record_private_roots(private_roots.clone());
     if !private_roots.is_empty() {
-        modules.retain(|m| !private_roots.iter().any(|p| path_in_subtree(m, p)));
+        modules.retain(|m| !private_roots.iter().any(|p| m.is_in_subtree_of(p)));
     }
 
     // The built-in SEEDED modules (spec §17.19 R10, S108) are indexed below by a
@@ -741,14 +743,6 @@ fn is_terminal(shared: &SharedState, module: &ModuleFullPath) -> bool {
 /// subtrees from the `/search` index. Parse/read errors on a file are skipped
 /// (the module is simply not treated as declaring privacy — the branch-b/c index
 /// pass surfaces any real error). Never typechecks — purely syntactic.
-/// Whether `module` lies within the subtree rooted at `ancestor` — itself, or a
-/// dotted descendant (`{ancestor}.…`). The §8.2.3 subtree predicate, shared by
-/// `search_visible_from` (sibling of `imports::is_in_subtree`, kept local so the
-/// index surface owns its own copy without widening the import module's API).
-fn path_in_subtree(module: &ModuleFullPath, ancestor: &ModuleFullPath) -> bool {
-    module == ancestor || module.as_ref().starts_with(&format!("{ancestor}."))
-}
-
 fn private_submodule_paths(
     modules: &[ModuleFullPath],
     project_root: &std::path::Path,
@@ -1369,8 +1363,15 @@ fn index_typecheck_into_private(
     // The index path writes import aliases into its private map and no export
     // mount (`design/int/int.md` §6.13).
     let mut routes = crate::imports::ModuleRoutes::declared(declared.clone(), &[], &[]);
-    crate::imports::install_imports(priv_tables, module, priv_aliases, &mut routes, &imports)
-        .map_err(|e| format!("import install error: {e}"))?;
+    crate::imports::install_imports(
+        priv_tables,
+        module,
+        priv_aliases,
+        &mut routes,
+        prelude_fallback,
+        &imports,
+    )
+    .map_err(|e| format!("import install error: {e}"))?;
     // FIXME 0604 §2.2: the BACKGROUND index typecheck is isolated (R13 — never
     // writes live session state), so it passes `None` for `declared_exports` — it
     // records no `D(M)` into the live map. (Its private tables are discarded; the
@@ -1411,6 +1412,11 @@ fn index_typecheck_into_private(
     drop(ctx);
     match res {
         Ok(_check) => {
+            // The cluster's impl shells live in the private tables, which are
+            // this worker's own: they publish with it (row SH-1).
+            for shell in staging.take_staged_impl_shells() {
+                shell.commit();
+            }
             // Commit the staged typed entries into the private module table so
             // the caller reads them out (the private table is discarded after).
             let Some(mut private) = priv_tables.get_mut(module) else {
@@ -2219,6 +2225,8 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, AtomicU32};
         SharedState {
+            this: std::sync::Weak::new(),
+            pending_shell_rollbacks: Default::default(),
             scheduler: crate::scheduler::CompileScheduler::new(),
             project_root: std::path::PathBuf::new(),
             lib_dirs: Mutex::new(Vec::new()),
@@ -2554,6 +2562,8 @@ mod tests {
         std::fs::write(&object, "the earlier generation's object").unwrap();
 
         let shared = SharedState {
+            this: std::sync::Weak::new(),
+            pending_shell_rollbacks: Default::default(),
             project_root: project.path().to_path_buf(),
             cache: std::sync::Arc::new(crate::cache::ObjectCache::new(
                 Some(cache_dir.clone()),

@@ -532,7 +532,8 @@ fn register_builtin_type_names(
             })?;
     }
 
-    // Vec stays as TypeDef — no Type::Vec variant (vec is Type::ADT(Vec, [elem])).
+    // Vec stays as TypeDef — no Type::Vec variant (vec is Type::ADT(Vec, [elem])),
+    // so it declares its one element parameter (ACT-1104).
     // It has no surface constructor, so it is not a product (no type facet).
     primitives
         .install_binding(
@@ -541,7 +542,7 @@ fn register_builtin_type_names(
                 Decl::Type(TypeRecord::Defined {
                     info: TypeDefInfo {
                         name: primitives_fqtn("Vec"),
-                        type_params: vec![],
+                        type_params: vec![Symbol::from("a")],
                         constructors: vec![],
                     },
                     docstring: Some("builtin vector type".to_string()),
@@ -1192,6 +1193,21 @@ mod tests {
             SessionSymbolTable::new_with_params(ModuleFullPath::from("primitives")),
         );
         (tables, AtomicU32::new(0))
+    }
+
+    // spec: spec/07-traits.md — `primitives/Vec` is seeded with its one
+    // element parameter, so an applied `Vec` names a well-kinded type
+    // (ACT-1104). A scalar seeded beside it declares none.
+    #[test]
+    fn vec_is_seeded_with_one_type_parameter() {
+        let (tables, _) = fresh_tables();
+        register_builtin_type_names(&tables).unwrap();
+        let primitives = tables.get(&ModuleFullPath::from("primitives")).unwrap();
+        let params = |name: &str| match primitives.get(name).map(|b| &b.declaration) {
+            Some(Decl::Type(TypeRecord::Defined { info, .. })) => info.type_params.len(),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(params("Vec"), 1);
     }
 
     // spec: design/int/int.md "S121 correction" — session

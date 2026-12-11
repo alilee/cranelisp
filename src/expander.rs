@@ -514,12 +514,102 @@ pub(crate) fn invoke_clause(
         };
         func(call.args.into_raw())
     };
-    marshal::take_clause_result(result_i64, call.held).map_err(
-        |marshal::InvalidClauseResult(word)| CranelispError::MacroError {
+    marshal::take_clause_result(result_i64, call.held).map_err(|invalid| match invalid {
+        marshal::InvalidClauseResult::BareTag(word) => CranelispError::MacroError {
             message: format!("macro returned invalid value {word} (expected heap pointer)"),
             location: ErrorLocation::from_span(span),
         },
-    )
+        marshal::InvalidClauseResult::TooDeep => nesting_refusal("macro result", span),
+    })
+}
+
+thread_local! {
+    /// The expand loop's nesting level on this thread (row NL-1): one per
+    /// node `expand_scoped` or the quasiquote shield enters. It is a different
+    /// quantity from the expansion `depth`, which counts expansions against
+    /// spec §9.3.3's limit.
+    static EXPAND_LEVEL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of the expand loop, released when the node's walk returns.
+struct NestingLevel;
+
+impl NestingLevel {
+    /// Enter a node; refuse it when its level passes the limit, at the
+    /// innermost written node on the path, else at the user's call.
+    fn enter(span: Span, origin_span: Option<Span>) -> Result<NestingLevel, CranelispError> {
+        let level = EXPAND_LEVEL.with(|level| {
+            level.set(level.get() + 1);
+            level.get()
+        });
+        let entered = NestingLevel;
+        if level > cranelisp_frontend::COMPILATION_NESTING_LIMIT {
+            let written = span.start < span.end;
+            let at = if written {
+                span
+            } else {
+                origin_span.unwrap_or(span)
+            };
+            return Err(nesting_refusal("form", at));
+        }
+        Ok(entered)
+    }
+
+    /// Enter `node` when it takes a level: a list, a vector or an annotated
+    /// form does, and an atom takes none, as the frontend counts
+    /// (`design/frontend/frontend.md` §4).
+    fn enter_node(
+        node: &Sexp,
+        origin_span: Option<Span>,
+    ) -> Result<Option<NestingLevel>, CranelispError> {
+        if takes_level(node) {
+            NestingLevel::enter(node.span(), origin_span).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Walk a re-expanded result at the level of the call it replaces, not
+    /// one deeper: it stands in the call's place.
+    fn at_call_level<R>(walk: impl FnOnce() -> R) -> R {
+        EXPAND_LEVEL.with(|level| level.set(level.get().saturating_sub(1)));
+        let result = walk();
+        EXPAND_LEVEL.with(|level| level.set(level.get() + 1));
+        result
+    }
+}
+
+/// Whether a node takes a level of the compilation nesting count.
+fn takes_level(node: &Sexp) -> bool {
+    match node {
+        Sexp::List(..) | Sexp::Bracket(..) | Sexp::Annotated { .. } => true,
+        Sexp::Symbol(..)
+        | Sexp::Int(..)
+        | Sexp::Float(..)
+        | Sexp::Bool(..)
+        | Sexp::Str(..)
+        | Sexp::Comment(..) => false,
+    }
+}
+
+impl Drop for NestingLevel {
+    fn drop(&mut self) {
+        EXPAND_LEVEL.with(|level| level.set(level.get().saturating_sub(1)));
+    }
+}
+
+/// The binary's refusal of a form that nests past
+/// [`cranelisp_frontend::COMPILATION_NESTING_LIMIT`] (row NL-1): `what` names
+/// the walk's subject; the text names the limit and its value, as the
+/// frontend's does, and reads apart from the expansion depth limit.
+pub(crate) fn nesting_refusal(what: &str, at: Span) -> CranelispError {
+    CranelispError::ParseError {
+        message: format!(
+            "{what} nests too deeply: it passes the compilation nesting limit of {} levels",
+            cranelisp_frontend::COMPILATION_NESTING_LIMIT
+        ),
+        location: ErrorLocation::from_span(at),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +676,7 @@ fn shield_qq(
     shadows: &HashSet<String>,
     qq_depth: usize,
 ) -> Result<Sexp, CranelispError> {
+    let _level = NestingLevel::enter_node(&node, origin_span)?;
     match node {
         Sexp::List(children, span) if !children.is_empty() => {
             {
@@ -668,6 +759,7 @@ fn expand_scoped(
             location: ErrorLocation::from_span(sexp.span()),
         });
     }
+    let _level = NestingLevel::enter_node(&sexp, origin_span)?;
 
     match sexp {
         Sexp::List(children, span) if !children.is_empty() => {
@@ -683,7 +775,9 @@ fn expand_scoped(
             {
                 match quote_head(&children) {
                     // Rule Q — quoted data is pure structural quotation; never
-                    // expanded, no descent (mirrors `expand_quote_template`).
+                    // expanded, no descent; the quasiquote fold lowers the whole
+                    // form to data after expansion
+                    // (`cranelisp_frontend::expand_quasiquotes`).
                     Some(QuoteHead::Quote) => return Ok(Sexp::List(children, span)),
                     // Rule QQ — the body is walked at qq_depth 0; only the body of
                     // a LIVE unquote/unquote-splicing is re-entered for expansion.
@@ -726,7 +820,17 @@ fn expand_scoped(
                     // Anchor errors at the original user call when we are inside
                     // an expansion; otherwise this form IS the user call.
                     let call_span = origin_span.unwrap_or(span);
-                    return expand_recognized_macro(fq, args, call_span, resolver, depth, shadows);
+                    return expand_recognized_macro(
+                        RecognizedCall {
+                            fq,
+                            args,
+                            call_span,
+                            took_level: true,
+                        },
+                        resolver,
+                        depth,
+                        shadows,
+                    );
                 }
             }
             // 3. Not a macro call — recurse into children.
@@ -766,7 +870,17 @@ fn expand_scoped(
                 && let Some(fq) = resolver.recognize(name, span)?
             {
                 let call_span = origin_span.unwrap_or(span);
-                return expand_recognized_macro(fq, &[], call_span, resolver, depth, shadows);
+                return expand_recognized_macro(
+                    RecognizedCall {
+                        fq,
+                        args: &[],
+                        call_span,
+                        took_level: false,
+                    },
+                    resolver,
+                    depth,
+                    shadows,
+                );
             }
             Ok(sexp)
         }
@@ -1160,20 +1274,23 @@ fn expand_match(
 /// original top-level call, not the synthetic offset of a recursive-expansion
 /// self-call (FIXME 0485). The result's nested calls inherit it via
 /// `origin_span = Some(call_span)`.
-fn expand_recognized_macro(
-    fq: FQSymbol,
+/// Invoke the recognised macro `fq` once on `args` and return its output,
+/// qualified for the using module, not yet expanded itself.
+fn invoke_recognized(
+    fq: &FQSymbol,
     args: &[Sexp],
     call_span: Span,
     resolver: &mut dyn MacroResolver,
-    depth: usize,
     shadows: &HashSet<String>,
 ) -> Result<Sexp, CranelispError> {
+    #[cfg(test)]
+    invocations::record(fq.symbol.as_ref());
     let expansion = {
         let expander = JitMacroExpander {
             symbol_tables: resolver.symbol_tables(),
         };
         expander
-            .invoke_expansion(&fq, args, call_span)
+            .invoke_expansion(fq, args, call_span)
             .map_err(|e| CranelispError::MacroError {
                 message: e.to_string(),
                 location: ErrorLocation::from_span(call_span),
@@ -1185,7 +1302,7 @@ fn expand_recognized_macro(
     // (spec §9.3.4, `design/int/s125-binary-clean.md` §5.2). The caller's own
     // text in the output stays bare (spec §8.6.1). This is the one
     // qualification site; `/expand` walks it too.
-    let result = if fq.module == *resolver.current_module() {
+    Ok(if fq.module == *resolver.current_module() {
         expansion.sexp
     } else {
         qualify::qualify_expansion(
@@ -1198,12 +1315,111 @@ fn expand_recognized_macro(
             expansion.sexp,
             shadows,
         )
+    })
+}
+
+/// One step of a top-level form's expansion (`design/int/s127-module-load-drive.md`
+/// §2.3, *The walk*): a macro call is invoked once and its output returned
+/// unexpanded, for the walk to enter; any other form expands fully.
+pub(crate) enum OneStep {
+    Call { fq: FQSymbol, output: Sexp },
+    Expanded(Sexp),
+}
+
+/// Expand `sexp` one step; `origin_span` anchors errors met inside a call's
+/// output to the written member.
+pub(crate) fn expand_one_step(
+    sexp: Sexp,
+    resolver: &mut dyn MacroResolver,
+    origin_span: Option<Span>,
+) -> Result<OneStep, CranelispError> {
+    let shadows = HashSet::new();
+    let call = match &sexp {
+        Sexp::List(children, span) if !children.is_empty() => match &children[0] {
+            Sexp::Symbol(head, head_span)
+                if quote_head(children).is_none() && !is_binding_form(head) =>
+            {
+                resolver
+                    .recognize(head, *head_span)?
+                    .map(|fq| (fq, &children[1..], *span))
+            }
+            _ => None,
+        },
+        Sexp::Symbol(name, span) => resolver
+            .recognize(name, *span)?
+            .map(|fq| (fq, &[][..], *span)),
+        _ => None,
     };
+    match call {
+        Some((fq, args, span)) => {
+            let call_span = origin_span.unwrap_or(span);
+            let output = invoke_recognized(&fq, args, call_span, resolver, &shadows)?;
+            Ok(OneStep::Call { fq, output })
+        }
+        None => expand_sexp_recursive(sexp, resolver, 0, origin_span).map(OneStep::Expanded),
+    }
+}
+
+/// How many times each macro, by name, has been invoked, so a module test can
+/// show a call expands once.
+#[cfg(test)]
+pub(crate) mod invocations {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static COUNTS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+    pub(crate) fn record(name: &str) {
+        let mut counts = COUNTS.lock().unwrap_or_else(|poison| poison.into_inner());
+        *counts
+            .get_or_insert_with(HashMap::new)
+            .entry(name.to_string())
+            .or_default() += 1;
+    }
+
+    pub(crate) fn count(name: &str) -> usize {
+        let counts = COUNTS.lock().unwrap_or_else(|poison| poison.into_inner());
+        counts
+            .as_ref()
+            .and_then(|map| map.get(name))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// A recognised macro call: the macro, its unexpanded arguments, the span
+/// errors anchor to, and whether the call is a list, which
+/// took the nesting level its result stands in; a bare symbol took none.
+struct RecognizedCall<'a> {
+    fq: FQSymbol,
+    args: &'a [Sexp],
+    call_span: Span,
+    took_level: bool,
+}
+
+fn expand_recognized_macro(
+    call: RecognizedCall<'_>,
+    resolver: &mut dyn MacroResolver,
+    depth: usize,
+    shadows: &HashSet<String>,
+) -> Result<Sexp, CranelispError> {
+    let RecognizedCall {
+        fq,
+        args,
+        call_span,
+        took_level,
+    } = call;
+    let result = invoke_recognized(&fq, args, call_span, resolver, shadows)?;
     // Re-expand the result (may contain further macro calls); nested calls in
     // the expansion inherit the user-call span as their error-attribution origin.
     // The expansion is spliced into the current position, so it stays under the
     // enclosing lexical scope (`shadows`).
-    expand_scoped(result, resolver, depth + 1, Some(call_span), shadows)
+    let walk = || expand_scoped(result, resolver, depth + 1, Some(call_span), shadows);
+    if took_level {
+        NestingLevel::at_call_level(walk)
+    } else {
+        walk()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,5 +2217,44 @@ mod tests {
         } else {
             panic!("expected List");
         }
+    }
+}
+
+#[cfg(test)]
+mod nesting_level_tests {
+    use super::*;
+
+    fn enter_nested(levels: usize) -> Result<Vec<NestingLevel>, CranelispError> {
+        (0..levels)
+            .map(|_| NestingLevel::enter(Span::new(4, 9), None))
+            .collect()
+    }
+
+    // spec: design/arch/interfaces.md row NL-1 — the expand loop admits a node
+    // at the limit and refuses one level more, naming the limit, at the
+    // innermost written node; the walk's levels are released on return.
+    #[test]
+    fn expand_loop_refuses_one_level_past_the_limit() {
+        let limit = cranelisp_frontend::COMPILATION_NESTING_LIMIT;
+        let held = enter_nested(limit).expect("the limit itself is admitted");
+        let refusal = NestingLevel::enter(Span::new(4, 9), None)
+            .err()
+            .expect("one level more is refused");
+        assert!(
+            refusal.to_string().contains(&limit.to_string()),
+            "{refusal}"
+        );
+        assert_eq!(refusal.location().span, Span::new(4, 9));
+        drop(held);
+        assert_eq!(EXPAND_LEVEL.with(|level| level.get()), 0);
+    }
+
+    // row NL-1 — a re-expanded result stands at its call's level.
+    #[test]
+    fn a_re_expanded_result_takes_its_calls_level() {
+        let _call = NestingLevel::enter(Span::new(0, 1), None).unwrap();
+        let inside = NestingLevel::at_call_level(|| EXPAND_LEVEL.with(|level| level.get()));
+        assert_eq!(inside, 0);
+        assert_eq!(EXPAND_LEVEL.with(|level| level.get()), 1);
     }
 }

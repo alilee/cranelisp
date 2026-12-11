@@ -5,13 +5,9 @@ use cranelisp_types::{
     Scheme, Sexp, Symbol, TemplateBody, TemplateKind, Type, Visibility,
 };
 use std::collections::HashMap;
-// FIXME 0109 Wave C: these helpers moved to `process_form.rs`; a handful of
-// worker-side tests (introspection + private-submodule enforcement) still
-// exercise them (the latter share `mk_writer_test_ctx`, which stays here).
-use crate::process_form::{
-    check_private_submodule_import, record_imports_on_symbol_table,
-    record_submodule_on_symbol_table,
-};
+// FIXME 0109 Wave C: these helpers moved to `process_form.rs`; worker-side
+// introspection tests still exercise them.
+use crate::process_form::{record_imports_on_symbol_table, record_submodule_on_symbol_table};
 
 // spec: repl/spec/18-redefinition.md §18.1.2 — persisted-source restart
 // reconstructs ownership independently of the live replacement gate.
@@ -98,6 +94,7 @@ fn cache_preloaded_sum_projection_recheck_preserves_ownership() {
             &session.shared.prelude_fallback,
             &module,
             &program,
+            None,
         )
         .unwrap()
         .unwrap()
@@ -473,6 +470,7 @@ fn prepare_uncheckable_cluster(
         &ModuleFullPath::from("user"),
         &[],
         OwedFacts {
+            registration: None,
             lookup_dependencies,
         },
         &crate::scheduler::SourceProvenance::Increment,
@@ -799,6 +797,7 @@ fn same_type_backflow_concrete_arm_replacement_uses_staged_arm() {
         &session.shared.prelude_fallback,
         &module,
         &replacement,
+        None,
     )
     .unwrap()
     .unwrap()
@@ -2362,6 +2361,7 @@ fn mk_writer_test_ctx<'a>(
         project_root: Path::new("/"),
         shared_state: None,
         eval_driven: false,
+        registration: None,
     }
 }
 
@@ -2598,8 +2598,9 @@ fn save_generate_module_source_reads_structural_decls_from_symbol_table() {
 }
 
 // §G.10 (5) — submodule writer records `(mod- internal …)` with
-// `is_private: true`. Confirms the writer preserves the source-of-truth
-// for the privacy check (Step 5d (i) — `private-submodule-import.md` §2).
+// `is_private: true`. Confirms the writer preserves the declaration the
+// access rule reads for a private submodule's reach (spec §8.2.3;
+// `cranelisp_types::check_module_reachable`).
 #[test]
 fn writer_records_private_submodule_with_is_private_true() {
     use cranelisp_types::ModDecl;
@@ -2957,222 +2958,6 @@ fn leading_annotation_len_is_zero_for_reader_folded_annotations() {
     let defn = cranelisp_frontend::parse("(defn id [x] x)").unwrap();
     assert_eq!(leading_annotation_len(&defn), 0);
 }
-// ──────────────────────────────────────────────────────────────────────
-// Sprint 58 Wave 4 Step 5d (i): private-submodule import enforcement.
-// spec: 08-modules §8.2.3 — private submodules MUST NOT be importable
-// by peers outside the declaring parent's subtree.
-// ──────────────────────────────────────────────────────────────────────
-
-/// Helper: build an empty SymbolTable with one private-submodule decl.
-fn st_with_private_submodule(path: &str, sub_name: &str) -> crate::code::SessionSymbolTable {
-    use cranelisp_types::ModDecl;
-    let mut st = crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from(path));
-    st.submodules.push(ModDecl {
-        name: sub_name.into(),
-        visibility: Visibility::Private,
-        inline_body: None,
-        span: Span::SYNTHETIC,
-    });
-    st
-}
-
-/// Helper: build an empty SymbolTable with one public-submodule decl.
-fn st_with_public_submodule(path: &str, sub_name: &str) -> crate::code::SessionSymbolTable {
-    use cranelisp_types::ModDecl;
-    let mut st = crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from(path));
-    st.submodules.push(ModDecl {
-        name: sub_name.into(),
-        visibility: Visibility::Public,
-        inline_body: None,
-        span: Span::SYNTHETIC,
-    });
-    st
-}
-
-// spec: 08-modules §8.2.3 — peer module MUST NOT import a private submodule.
-#[test]
-fn private_submodule_import_rejected_from_peer() {
-    // Parent: main.host. Private submodule: main.host.internal.
-    // Peer: main.consumer (sibling of host, NOT in host's subtree).
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    symbol_tables.insert(
-        ModuleFullPath::from("main.host"),
-        st_with_private_submodule("main.host", "internal"),
-    );
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let module = ModuleFullPath::from("main.consumer");
-    let ctx = mk_writer_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    let dep = ModuleFullPath::from("main.host.internal");
-    let result = check_private_submodule_import(&ctx, &module, &dep, Span::SYNTHETIC);
-    assert!(
-        result.is_err(),
-        "peer 'main.consumer' MUST NOT import private 'main.host.internal'"
-    );
-    if let Err(CranelispError::ModuleError { message, .. }) = result {
-        assert!(
-            message.contains("private submodule"),
-            "error must self-identify as private-submodule rejection: {message}"
-        );
-        assert!(
-            message.contains("§8.2.3"),
-            "error must cite spec §8.2.3: {message}"
-        );
-    }
-}
-
-// spec: 08-modules §8.2.3 — parent itself MAY import its own private submodule.
-#[test]
-fn private_submodule_import_allowed_from_parent() {
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    symbol_tables.insert(
-        ModuleFullPath::from("main.host"),
-        st_with_private_submodule("main.host", "internal"),
-    );
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let module = ModuleFullPath::from("main.host"); // parent itself
-    let ctx = mk_writer_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    let dep = ModuleFullPath::from("main.host.internal");
-    let result = check_private_submodule_import(&ctx, &module, &dep, Span::SYNTHETIC);
-    assert!(
-        result.is_ok(),
-        "parent 'main.host' MUST be allowed to import its own private submodule"
-    );
-}
-
-// spec: 08-modules §8.2.3 — descendant of parent MAY import a private submodule.
-#[test]
-fn private_submodule_import_allowed_from_descendant() {
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    symbol_tables.insert(
-        ModuleFullPath::from("main.host"),
-        st_with_private_submodule("main.host", "internal"),
-    );
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let module = ModuleFullPath::from("main.host.other"); // descendant
-    let ctx = mk_writer_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    let dep = ModuleFullPath::from("main.host.internal");
-    let result = check_private_submodule_import(&ctx, &module, &dep, Span::SYNTHETIC);
-    assert!(
-        result.is_ok(),
-        "descendant 'main.host.other' MUST be allowed to import sibling private submodule"
-    );
-}
-
-// spec: 08-modules §8.2.3 — public submodule (no `mod-`) is importable everywhere.
-#[test]
-fn public_submodule_import_allowed_from_peer() {
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    symbol_tables.insert(
-        ModuleFullPath::from("main.host"),
-        st_with_public_submodule("main.host", "shared"),
-    );
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let module = ModuleFullPath::from("main.consumer"); // peer
-    let ctx = mk_writer_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    let dep = ModuleFullPath::from("main.host.shared");
-    let result = check_private_submodule_import(&ctx, &module, &dep, Span::SYNTHETIC);
-    assert!(
-        result.is_ok(),
-        "public submodule (mod, not mod-) MUST be importable from peers"
-    );
-}
-
-// spec: 08-modules §8.2.3 — root-level peer MUST NOT import a private submodule.
-#[test]
-fn private_submodule_import_rejected_from_root() {
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    symbol_tables.insert(
-        ModuleFullPath::from("main.host"),
-        st_with_private_submodule("main.host", "internal"),
-    );
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let module = ModuleFullPath::from("main"); // root, peer of host
-    let ctx = mk_writer_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    let dep = ModuleFullPath::from("main.host.internal");
-    let result = check_private_submodule_import(&ctx, &module, &dep, Span::SYNTHETIC);
-    assert!(
-        result.is_err(),
-        "root 'main' MUST NOT be able to import 'main.host.internal' — \
-             root is peer of host, not within host's subtree"
-    );
-}
-
-// spec: 08-modules §8.2.3 — top-level (parent-less) module is never private.
-#[test]
-fn top_level_module_import_unaffected_by_private_check() {
-    // No `.` in dep → no parent → check is a no-op (returns Ok).
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let module = ModuleFullPath::from("main");
-    let ctx = mk_writer_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    let dep = ModuleFullPath::from("toplevel");
-    let result = check_private_submodule_import(&ctx, &module, &dep, Span::SYNTHETIC);
-    assert!(
-        result.is_ok(),
-        "top-level module 'toplevel' has no parent — privacy check is a no-op"
-    );
-}
-
 // FIXME 0348 — got_slot stability across the staging→live commit. The
 // staging table stores symbols in a `HashMap` whose `into_iter()` order is
 // non-deterministic (randomised seed). `commit_staging_to_live` re-allocates
@@ -3263,6 +3048,8 @@ fn test_shared_state() -> crate::session_v4::SharedState {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32};
     crate::session_v4::SharedState {
+        this: std::sync::Weak::new(),
+        pending_shell_rollbacks: Default::default(),
         scheduler: crate::scheduler::CompileScheduler::new(),
         project_root: std::path::PathBuf::new(),
         lib_dirs: Mutex::new(Vec::new()),
@@ -3485,7 +3272,7 @@ fn prepared_codegen_failure_strategy_matrix_leaves_live_state_unchanged() {
         let mut processed = crate::cluster::ProcessedCluster::empty();
         processed.set_prepared(prepared);
         assert!(
-            compile_and_publish_processed_without_notify(&mut processed, &shared).is_err(),
+            compile_and_publish_processed_without_notify(&mut processed, &shared, None).is_err(),
             "{label} fixture must fail in production prepared publication"
         );
 
@@ -3538,7 +3325,7 @@ fn prepared_multi_member_codegen_failure_is_all_or_nothing() {
 
     let mut processed = crate::cluster::ProcessedCluster::empty();
     processed.set_prepared(prepared);
-    assert!(compile_and_publish_processed_without_notify(&mut processed, &shared).is_err());
+    assert!(compile_and_publish_processed_without_notify(&mut processed, &shared, None).is_err());
     let live = shared.symbol_tables.get(&module).unwrap();
     assert!(live.get("good").is_none());
     assert!(live.get("bad").is_none());
@@ -3590,7 +3377,7 @@ fn prepared_publish_installs_entry_drop_glue_and_planned_retention_only() {
     .expect("every covered member has published");
     let mut processed = crate::cluster::ProcessedCluster::empty();
     processed.set_prepared(prepared);
-    compile_and_publish_processed_without_notify(&mut processed, &shared)
+    compile_and_publish_processed_without_notify(&mut processed, &shared, None)
         .expect("successful fixture compiles and publishes through production helper");
 
     let live = shared.symbol_tables.get(&module).unwrap();
@@ -3616,10 +3403,13 @@ fn prepared_empty_batch_emits_terminal_inmem_signal() {
     shared
         .scheduler
         .register_module(module.clone(), Arc::from([]), false);
-    let _ = shared.scheduler.take_priority_work();
+    let Some(PriorityWork::Typecheck { registration, .. }) = shared.scheduler.take_priority_work()
+    else {
+        panic!("expected the module's typecheck work");
+    };
     let mut processed = crate::cluster::ProcessedCluster::empty();
     processed.pending_codegen_notification = Some((module.clone(), Vec::new()));
-    notify_processed_ready(&mut processed, &shared, &module);
+    notify_processed_ready(&mut processed, &shared, &module, registration);
     assert!(shared.scheduler.wait_inmem_complete().is_ok());
     assert!(
         shared.scheduler.is_typechecked(&module),
@@ -4287,6 +4077,7 @@ fn no_cycle_check() -> PublicationCheck<'static> {
     static NONE: std::sync::LazyLock<std::collections::BTreeSet<ModuleFullPath>> =
         std::sync::LazyLock::new(std::collections::BTreeSet::new);
     PublicationCheck {
+        registration: None,
         lookup_dependencies: &NONE,
         later_members: None,
         working: &[],
@@ -4553,6 +4344,7 @@ mod failed_dependency_refusal {
             &ModuleFullPath::from("m"),
             staging,
             &PublicationCheck {
+                registration: None,
                 lookup_dependencies: &lookups,
                 later_members,
                 working: &[],
@@ -4638,6 +4430,7 @@ mod failed_dependency_refusal {
                 &x,
                 &staging,
                 &PublicationCheck {
+                    registration: None,
                     lookup_dependencies: &lookups,
                     later_members: Some(&BTreeSet::new()),
                     working: &[],
@@ -4946,6 +4739,70 @@ mod covered_set_at_planning {
         processed.set_prepared(prepared);
         let capture_clif = session.shared.introspection.is_some();
         compile_and_publish_prepared(&mut processed, &session.shared, capture_clif).unwrap();
+    }
+
+    /// Publish `source` into `main` as the pass of `registration` would.
+    fn publish_as(
+        session: &crate::session_v4::CompilerSession,
+        source: &str,
+        registration: crate::scheduler::Registration,
+    ) -> Result<(), CranelispError> {
+        let mut processed = crate::cluster::ProcessedCluster::empty();
+        processed.set_prepared(prepare_source(session, "main", source));
+        compile_and_publish_processed_without_notify(
+            &mut processed,
+            &session.shared,
+            Some(registration),
+        )
+    }
+
+    fn defines_g(session: &crate::session_v4::CompilerSession) -> bool {
+        session
+            .shared
+            .symbol_tables
+            .get(&m("main"))
+            .is_some_and(|table| table.get("g").is_some())
+    }
+
+    // spec: design/int/int.md §7.1 rule 4 — a prepared generation stamped with
+    // a superseded registration ends unpublished, as a refused target does
+    #[test]
+    fn a_generation_of_a_superseded_registration_is_not_published() {
+        let root = tempfile::tempdir().unwrap();
+        let session = trace_session(root.path(), &["main"]);
+        let scheduler = &session.shared.scheduler;
+        let r1 = scheduler.registration_of(&m("main")).unwrap();
+        let source = cranelisp_frontend::parse("(defn seed [] 0)\n").unwrap();
+        assert!(scheduler.re_register_module_continuation(
+            &m("main"),
+            crate::scheduler::SourceContinuation::source(source),
+        ));
+        scheduler
+            .wait_module_inmem_complete_blocking(&m("main"))
+            .unwrap();
+        assert!(!scheduler.is_current_registration(&m("main"), r1));
+
+        let refused = publish_as(&session, "(defn g [] 1)", r1);
+        assert!(
+            refused.is_err_and(|e| e.to_string().contains("re-registered")),
+            "the stale generation ends with the superseded error"
+        );
+        assert!(!defines_g(&session), "the stale generation published g");
+    }
+
+    // spec: design/int/int.md §7.1 rule 4 — negative leg: the current
+    // registration's generation publishes
+    #[test]
+    fn a_generation_of_the_current_registration_is_published() {
+        let root = tempfile::tempdir().unwrap();
+        let session = trace_session(root.path(), &["main"]);
+        let current = session
+            .shared
+            .scheduler
+            .registration_of(&m("main"))
+            .unwrap();
+        publish_as(&session, "(defn g [] 1)", current).unwrap();
+        assert!(defines_g(&session));
     }
 
     fn slot_word(
@@ -6038,4 +5895,49 @@ fn publish_linker_owners_share_one_linker() {
         std::sync::Arc::ptr_eq(&owners[0], &owners[1]),
         "one shared Arc"
     );
+}
+
+// spec: spec/08-modules.md §8.6.4 (condition 48) — publication refuses a staged
+// definition of `f` beside a live public exposure of another module's `f`, and
+// publishes nothing; the control exposes `n/g` under `g` and publishes.
+#[test]
+fn publication_refuses_a_definition_beside_a_foreign_export_of_its_name() {
+    let module = ModuleFullPath::from("m");
+    for (exposed, refused) in [("f", true), ("g", false)] {
+        let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
+            dashmap::DashMap::new();
+        let mut live = crate::code::SessionSymbolTable::new_with_params(module.clone());
+        live.expose_candidate(
+            exposed.into(),
+            cranelisp_types::FQSymbol {
+                module: ModuleFullPath::from("n"),
+                symbol: exposed.into(),
+            },
+            Visibility::Public,
+        )
+        .expect("a foreign exposure installs");
+        symbol_tables.insert(module.clone(), live);
+        let mut staging = crate::code::SessionSymbolTable::new_with_params(module.clone());
+        install_body_fixture(
+            &mut staging,
+            "f",
+            CallableOrigin::Plain,
+            Some(trivial_variant()),
+            0,
+        );
+
+        let outcome = commit_staging_to_live(&symbol_tables, &module, staging, None);
+        let published = symbol_tables.get(&module).unwrap().get("f").is_some();
+        if refused {
+            let message = outcome.expect_err("definition beside export").to_string();
+            assert!(
+                message.contains("§8.6.4") && message.contains("n/f"),
+                "{message}"
+            );
+            assert!(!published, "the refused batch publishes nothing");
+        } else {
+            outcome.expect("no export under `f`");
+            assert!(published);
+        }
+    }
 }

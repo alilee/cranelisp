@@ -29,9 +29,22 @@ pub(crate) struct PreparedCommit {
     /// origin, derived from `tables` (`design/int/int.md` §7.6.4).
     batch: CoveredBatch,
     pub(crate) unresolved_dispatch: Vec<cranelisp_typecheck::UnresolvedDispatchSite>,
+    /// The cluster's uncommitted impl shells: committed when this generation
+    /// publishes, rolled back on every other end (row SH-1).
+    shells: impl_shells::ImplShells,
+    /// The registration of the pass that prepared this generation, if a pool
+    /// pass did: it publishes only while that registration is current
+    /// (`design/int/int.md` §7.1, *A pass completes only its own
+    /// registration*, rule 4).
+    registration: Option<crate::scheduler::Registration>,
 }
 
 impl PreparedCommit {
+    /// Make this generation the owner of `shells`, after any it holds.
+    pub(crate) fn adopt_shells(&mut self, shells: impl_shells::ImplShells) {
+        self.shells.absorb(shells);
+    }
+
     /// The implementation records this cluster's check wrote to its staging
     /// table: the records its `impl` forms are keyed from at publication.
     pub(crate) fn written_trait_impls(&self) -> &[cranelisp_types::WrittenTraitImpl] {
@@ -85,12 +98,16 @@ pub(crate) enum PlanningGap {
 /// publication decision cannot compile without accounting for the new fact.
 pub(crate) struct OwedFacts<'a> {
     pub(crate) lookup_dependencies: &'a std::collections::BTreeSet<ModuleFullPath>,
+    /// The registration of the pool pass that owes them, if one does: the
+    /// publication's refusals record only for it (`design/int/int.md` §7.1).
+    pub(crate) registration: Option<crate::scheduler::Registration>,
 }
 
 impl OwedFacts<'_> {
     fn is_empty(&self) -> bool {
         let Self {
             lookup_dependencies,
+            registration: _,
         } = self;
         lookup_dependencies.is_empty()
     }
@@ -115,6 +132,8 @@ pub(crate) struct FreshJitDropGlue {
 pub(crate) struct PreparedCheck {
     pub(crate) staging: crate::code::SessionSymbolTable,
     result: cranelisp_typecheck::CheckResult,
+    /// The check's uncommitted impl shells, taken from `staging` (row SH-1).
+    shells: impl_shells::ImplShells,
 }
 
 fn binding_first_slot(binding: &Binding<crate::code::Code>) -> Option<usize> {
@@ -352,7 +371,12 @@ pub(crate) fn process_cluster_with_staging(
         // so int can thread them onto `ProcessedCluster.warnings` and the
         // REPL can render them as `; warning: <message>` lines.
         Ok(check_result) => {
-            commit_staging_to_live(symbol_tables, module, staging, shared)?;
+            let shells = impl_shells::ImplShells::take(&mut staging, shared);
+            if let Err(error) = commit_staging_to_live(symbol_tables, module, staging, shared) {
+                shells.discard_in(symbol_tables);
+                return Err(error);
+            }
+            shells.commit();
             // 0611: persist THIS module's unresolved-return-poly-dispatch
             // carrier so `src/exe.rs::validate_main` can reject a `main` whose
             // body carries one (the `--run`/`--link` class-(b) leg, Principle
@@ -392,6 +416,7 @@ pub(crate) fn check_cluster_to_staging(
     prelude_fallback: &cranelisp_typecheck::PreludeFallback,
     module: &ModuleFullPath,
     working_program: &[TopLevel],
+    session: Option<&crate::session_v4::SharedState>,
 ) -> Result<Option<Result<PreparedCheck, cranelisp_types::ResolutionGap>>, CranelispError> {
     use cranelisp_typecheck::{CheckError, SymbolTableAccess, check_forms};
 
@@ -411,7 +436,14 @@ pub(crate) fn check_cluster_to_staging(
     );
     drop(access);
     match result {
-        Ok(result) => Ok(Some(Ok(PreparedCheck { staging, result }))),
+        Ok(result) => {
+            let shells = impl_shells::ImplShells::take(&mut staging, session);
+            Ok(Some(Ok(PreparedCheck {
+                staging,
+                result,
+                shells,
+            })))
+        }
         Err(CheckError::Gap(gap)) => Ok(Some(Err(gap))),
         Err(error) => Err(check_error_to_cranelisp_error(error)),
     }
@@ -438,6 +470,7 @@ pub(crate) fn prepare_cluster_commit(
         working_program,
         OwedFacts {
             lookup_dependencies: &std::collections::BTreeSet::new(),
+            registration: None,
         },
         &crate::scheduler::SourceProvenance::Increment,
         shared,
@@ -471,6 +504,7 @@ pub(crate) fn prepare_cluster_commit_with_demands(
         prelude_fallback,
         module,
         working_program,
+        Some(shared),
     )?;
     let checked = match checked {
         Some(checked) => checked,
@@ -484,6 +518,7 @@ pub(crate) fn prepare_cluster_commit_with_demands(
                 display: None,
                 unresolved_dispatch: Vec::new(),
             },
+            shells: impl_shells::ImplShells::none(),
         }),
     };
     let checked = match checked {
@@ -514,6 +549,7 @@ pub(crate) fn prepare_cluster_commit_with_demands(
             lookup_dependencies: owed.lookup_dependencies,
             later_members,
             working: working_program,
+            registration: owed.registration,
         },
         shared,
     )?;
@@ -533,6 +569,8 @@ pub(crate) struct PublicationCheck<'a> {
     pub(crate) lookup_dependencies: &'a std::collections::BTreeSet<ModuleFullPath>,
     pub(crate) later_members: Option<&'a std::collections::BTreeSet<ModuleFullPath>>,
     pub(crate) working: &'a [TopLevel],
+    /// The registration of the pool pass whose generation this checks.
+    pub(crate) registration: Option<crate::scheduler::Registration>,
 }
 
 /// Refuse a whole-source generation of `module` that has an edge to a module
@@ -565,7 +603,7 @@ fn refuse_failed_dependency_target(
         let span = first_reference_span(shared, module, staging, check.working, target);
         shared
             .scheduler
-            .refuse_failed_dependency(module, target, span)?;
+            .refuse_failed_dependency_as(check.registration, module, target, span)?;
     }
     Ok(())
 }
@@ -633,8 +671,7 @@ fn refuse_publication_cycle(
     let reached = &cycle.cycle[1];
     shared
         .scheduler
-        .record_failure_dependencies(module, [reached.clone()]);
-    shared.scheduler.record_cycle_failure(module);
+        .record_attempt_failure(check.registration, module, [reached.clone()], true);
     let span = first_reference_span(shared, module, staging, check.working, reached);
     Err(CranelispError::ModuleError {
         message: format!("circular dependency detected: {}", cycle.render()),
@@ -740,17 +777,26 @@ fn finish_prepared_commit(
         decisions,
         guard_exempt_symbols,
     } = plan_demand_publication(symbol_tables, module, &checked.staging, demands)?;
+    checked.shells.take_more(&mut checked.staging);
+    let PreparedCheck {
+        staging,
+        result,
+        shells,
+    } = checked;
     let prepared = plan_staging_commit_inner(
         symbol_tables,
         module,
-        checked.staging,
+        staging,
         shared,
         &decisions,
         &guard_exempt_symbols,
         &cycle_check,
     )?;
     Ok(Some(match prepared {
-        Ok(prepared) => Ok((prepared, checked.result)),
+        Ok(mut prepared) => {
+            prepared.adopt_shells(shells);
+            Ok((prepared, result))
+        }
         Err(member) => Err(PlanningGap::Member(member)),
     }))
 }
@@ -1356,6 +1402,7 @@ fn plan_staging_commit_inner(
             declared.as_ref(),
         )?;
     }
+    refuse_staged_definitions_beside_exports(module, &candidate, &staging)?;
     for (name, binding) in staging.all_symbols() {
         let prior = candidate.get(name.as_ref());
         let prior_slot = prior.and_then(binding_first_slot);
@@ -1399,6 +1446,8 @@ fn plan_staging_commit_inner(
         tables,
         batch,
         unresolved_dispatch: Vec::new(),
+        shells: impl_shells::ImplShells::none(),
+        registration: None,
     }))
 }
 
@@ -1516,7 +1565,10 @@ pub(crate) fn validate_forms_dry_run(
     // *clean* validation also discards (it is a dry run — the real commit
     // happens later through `process_commands`→`eval`, §15.3).
     match result {
-        Ok(_check) => Ok(()),
+        Ok(_check) => {
+            impl_shells::ImplShells::take(&mut staging, None).discard_in(symbol_tables);
+            Ok(())
+        }
         // A resolution gap is a not-yet-clean form for the validator's purpose;
         // surface it as an error so the repair loop re-prompts (U5 — no
         // error-classification; any non-Ok triggers repair).
@@ -1526,6 +1578,33 @@ pub(crate) fn validate_forms_dry_run(
         }),
         Err(e) => Err(check_error_to_cranelisp_error(e)),
     }
+}
+
+/// Spec §8.6.4's definition/export restriction at publication (condition 48;
+/// `design/int/s127-module-load-drive.md` §3.1): each staged definition
+/// against `module`'s live and staged public exposures under its name. The
+/// export installer asks the same predicate, so whichever form comes second
+/// is refused, at the definition's written form when the file holds one.
+fn refuse_staged_definitions_beside_exports(
+    module: &ModuleFullPath,
+    live: &crate::code::SessionSymbolTable,
+    staging: &crate::code::SessionSymbolTable,
+) -> Result<(), CranelispError> {
+    for (name, _) in staging.all_symbols() {
+        let exposed: Vec<cranelisp_types::FQSymbol> = live
+            .name_candidates(name)
+            .into_iter()
+            .chain(staging.name_candidates(name))
+            .filter(|candidate| candidate.visibility == cranelisp_types::Visibility::Public)
+            .map(|candidate| candidate.source)
+            .collect();
+        let span = staging
+            .written_origin(name)
+            .or_else(|| live.written_origin(name))
+            .unwrap_or(Span::SYNTHETIC);
+        crate::imports::check_definition_export(module, name, true, &exposed, span)?;
+    }
+    Ok(())
 }
 
 /// Drain `staging.symbols` into the live `SymbolTable` for `module` under a
@@ -1582,6 +1661,7 @@ fn commit_staging_to_live(
     let Some(mut live) = symbol_tables.get_mut(module) else {
         return Ok(());
     };
+    refuse_staged_definitions_beside_exports(module, &live, &staging)?;
     let decisions = publication_decisions(&live, &staging);
     let records =
         live.publish_staged(staging, &decisions)
@@ -1786,6 +1866,11 @@ pub struct ModuleCompiler<'a> {
     /// modules, watcher reload), where `block_for_typecheck` + scheduler requeue
     /// is the correct discipline.
     pub eval_driven: bool,
+    /// The registration a pool pass completes (`design/int/int.md` §7.1, *A
+    /// pass completes only its own registration*): every scheduler report
+    /// the pass makes about its own module carries it. `None` for a context
+    /// that is not a pool pass of its module.
+    pub registration: Option<crate::scheduler::Registration>,
 }
 
 impl<'a> ModuleCompiler<'a> {
@@ -2142,7 +2227,11 @@ where
     let Some(prepared) = processed.prepared.take() else {
         return Ok(());
     };
-    let prepared = *prepared;
+    let mut prepared = *prepared;
+    // Taken before the target's write guard, so every exit below that drops
+    // it unpublished does so with no guard held; the guarded exits release
+    // the guard and discard explicitly (row SH-1).
+    let shells = std::mem::replace(&mut prepared.shells, impl_shells::ImplShells::none());
     refuse_unstaged_codegen_targets(&prepared.staging, prepared.batch.targets())?;
 
     // Construct the JIT from the live tables before taking the target write
@@ -2155,7 +2244,58 @@ where
         Some(build_session_jit(&shared.symbol_tables)?)
     };
 
-    let Some(mut live) = shared.symbol_tables.get_mut(&prepared.module) else {
+    // The publication's bracket (`design/int/int.md` §7.7, step 2): its
+    // generation opens before the write guard and closes after it is
+    // released, so no object pass is claimed against a table mid-change. A
+    // publication that ends unpublished leaves the table as it found it, and
+    // restores the bracket it found.
+    let open = shared.scheduler.open_object_generation(&prepared.module);
+    #[cfg(test)]
+    crate::session_v4::nice_worker::hooks::reach(
+        &crate::session_v4::nice_worker::hooks::PUBLICATION_OPENED,
+        &prepared.module,
+    );
+    let published = publish_under_guard(
+        processed,
+        shared,
+        &open,
+        prepared,
+        shells,
+        jit,
+        capture_clif,
+        compile,
+    );
+    if published.is_ok() {
+        open.close(&shared.scheduler);
+    } else {
+        open.restore(&shared.scheduler);
+    }
+    published
+}
+
+/// Steps 1 to 4 of [`publish_prepared_generation_with`], from the target's
+/// write guard on.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+#[allow(clippy::too_many_arguments)] // the prepared generation's parts, by value
+fn publish_under_guard<Compile>(
+    processed: &mut crate::cluster::ProcessedCluster,
+    shared: &crate::session_v4::SharedState,
+    open: &crate::scheduler::OpenGeneration,
+    prepared: PreparedCommit,
+    shells: impl_shells::ImplShells,
+    jit: Option<cranelisp_backend::jit::Jit>,
+    capture_clif: bool,
+    compile: Compile,
+) -> Result<(), CranelispError>
+where
+    Compile: FnOnce(
+        &PreparedCommit,
+        &mut cranelisp_backend::jit::Jit,
+        bool,
+    ) -> Result<cranelisp_backend::CompilationArtifacts, CranelispError>,
+{
+    debug_assert_eq!(open.module(), &prepared.module);
+    let Some(mut live) = shared.symbol_tables.get_mut(open.module()) else {
         return Err(CranelispError::ModuleError {
             message: format!(
                 "prepared module '{}' disappeared before publication",
@@ -2164,9 +2304,33 @@ where
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         });
     };
-    let snapshots = snapshot_prepared_slots(&prepared, &live)?;
-    let compiled =
-        compile_under_swapped_slab(&prepared, &mut live, &snapshots, jit, capture_clif, compile)?;
+    // A stale pass publishes nothing (`design/int/int.md` §7.1, rule 4):
+    // checked under the target's write guard.
+    if let Some(error) = superseded_registration(shared, open.module(), prepared.registration) {
+        return discard_unpublished(live, shells, error);
+    }
+    // Only the current registration's publication mutates, so the assert
+    // follows the rejection: a stale arrival after a fresh publication closed
+    // the generation is refused, not asserted.
+    debug_assert!(
+        shared.scheduler.holds(open),
+        "a publication under a closed generation"
+    );
+    let snapshots = match snapshot_prepared_slots(&prepared, &live) {
+        Ok(snapshots) => snapshots,
+        Err(error) => return discard_unpublished(live, shells, error),
+    };
+    let compiled = match compile_under_swapped_slab(
+        &prepared,
+        &mut live,
+        &snapshots,
+        jit,
+        capture_clif,
+        compile,
+    ) {
+        Ok(compiled) => compiled,
+        Err(error) => return discard_unpublished(live, shells, error),
+    };
     let PreparedCommit {
         module,
         staging,
@@ -2174,8 +2338,10 @@ where
         tables,
         batch,
         unresolved_dispatch,
+        shells: _,
+        registration: _,
     } = prepared;
-    let slot_words = publish_and_retain(
+    let slot_words = match publish_and_retain(
         shared,
         &mut live,
         PublicationInputs {
@@ -2186,9 +2352,15 @@ where
         },
         &snapshots,
         compiled.as_ref(),
-    )?;
+    ) {
+        Ok(slot_words) => slot_words,
+        Err(error) => return discard_unpublished(live, shells, error),
+    };
     drop(live);
+    shells.commit();
 
+    #[cfg(test)]
+    let published_module = module.clone();
     record_publication(
         shared,
         processed,
@@ -2201,7 +2373,50 @@ where
             slot_words,
         },
     );
+    #[cfg(test)]
+    crate::session_v4::nice_worker::hooks::reach(
+        &crate::session_v4::nice_worker::hooks::PUBLICATION_OPEN,
+        &published_module,
+    );
     Ok(())
+}
+
+/// End a generation that did not publish: release the target's write guard,
+/// then roll its impl shells back (row SH-1). The publication error leads.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+/// The error a stale pass's publication ends with, if `registration` is not
+/// `module`'s current one: a re-registration either precedes the check,
+/// made under the target's write guard, or follows the whole publication.
+/// The pass's failure report is stale too, so the scheduler discards it.
+fn superseded_registration(
+    shared: &crate::session_v4::SharedState,
+    module: &ModuleFullPath,
+    registration: Option<crate::scheduler::Registration>,
+) -> Option<CranelispError> {
+    let registration = registration?;
+    if shared
+        .scheduler
+        .is_current_registration(module, registration)
+    {
+        return None;
+    }
+    Some(CranelispError::ModuleError {
+        message: format!(
+            "module '{module}' was re-registered while this pass ran; \
+             its prepared generation is not published"
+        ),
+        location: ErrorLocation::from_span(Span::SYNTHETIC),
+    })
+}
+
+fn discard_unpublished(
+    live: dashmap::mapref::one::RefMut<'_, ModuleFullPath, crate::code::SessionSymbolTable>,
+    shells: impl_shells::ImplShells,
+    error: CranelispError,
+) -> Result<(), CranelispError> {
+    drop(live);
+    drop(shells);
+    Err(error)
 }
 
 /// Step 1's snapshots: the compensation set for a failed or refused
@@ -2606,10 +2821,17 @@ fn retain_and_restore_rejected_compilation(
     }
 }
 
+/// Publish the cluster's prepared generation, stamped with the
+/// `registration` of the pool pass that prepared it (`None` outside a pool
+/// pass), without the scheduler's readiness report.
 pub(crate) fn compile_and_publish_processed_without_notify(
     processed: &mut crate::cluster::ProcessedCluster,
     shared: &crate::session_v4::SharedState,
+    registration: Option<crate::scheduler::Registration>,
 ) -> Result<(), CranelispError> {
+    if let Some(prepared) = processed.prepared.as_mut() {
+        prepared.registration = registration;
+    }
     compile_and_publish_prepared(processed, shared, shared.introspection.is_some())
 }
 
@@ -2617,7 +2839,7 @@ pub(crate) fn compile_and_publish_processed(
     processed: &mut crate::cluster::ProcessedCluster,
     shared: &crate::session_v4::SharedState,
 ) -> Result<(), CranelispError> {
-    compile_and_publish_processed_without_notify(processed, shared)?;
+    compile_and_publish_processed_without_notify(processed, shared, None)?;
     notify_processed_codegen(processed, shared);
     Ok(())
 }
@@ -2642,13 +2864,16 @@ fn notify_processed_ready(
     processed: &mut crate::cluster::ProcessedCluster,
     shared: &crate::session_v4::SharedState,
     module: &ModuleFullPath,
+    registration: crate::scheduler::Registration,
 ) {
     let names = processed
         .pending_codegen_notification
         .take()
         .map(|(_, names)| names)
         .unwrap_or_default();
-    shared.scheduler.notify_source_pass_ready(module, &names);
+    shared
+        .scheduler
+        .notify_source_pass_ready_as(Some(registration), module, &names);
 }
 
 /// The ABI names of the `DefKind::PrimitiveExtern` symbols whose bodies are
@@ -3195,6 +3420,7 @@ pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
                 module,
                 continuation,
                 generation_started,
+                registration,
             }) => {
                 // FIXME 0285 defect 2 — worker-panic→park robustness. A panic
                 // inside the work handler (e.g. an unresolved-symbol panic from
@@ -3207,13 +3433,21 @@ pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
                 #[cfg(test)]
                 run_before_typecheck_work(&module);
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    handle_typecheck_work_shared(shared, &module, &continuation, generation_started)
+                    handle_typecheck_work_shared(
+                        shared,
+                        &module,
+                        &continuation,
+                        generation_started,
+                        registration,
+                    )
                 }));
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         let e = locate_in_own_file(shared, &module, e);
-                        shared.scheduler.notify_module_failed(&module, e);
+                        shared
+                            .scheduler
+                            .notify_module_failed_as(Some(registration), &module, e);
                         // E3 failure-edge hook (FIXME 0562): the symmetric peer of
                         // the `on_module_published` Done-arm call — a module popped
                         // in-flight and left pending by index branch (a) that then
@@ -3223,7 +3457,8 @@ pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
                     }
                     Err(panic) => {
                         let msg = panic_message(&panic);
-                        shared.scheduler.notify_module_failed(
+                        shared.scheduler.notify_module_failed_as(
+                            Some(registration),
                             &module,
                             CranelispError::CodegenError {
                                 message: format!(
@@ -3403,7 +3638,7 @@ fn checked_check_forms(
 /// Extract a human-readable message from a caught panic payload (FIXME 0285
 /// defect 2). `catch_unwind` yields `Box<dyn Any>`; the common payloads are
 /// `&str` (from `panic!("…")`) and `String` (from formatted panics).
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = panic.downcast_ref::<String>() {
@@ -3434,8 +3669,15 @@ fn handle_typecheck_work_shared(
     module: &ModuleFullPath,
     continuation: &crate::scheduler::SourceContinuation,
     generation_started: bool,
+    registration: crate::scheduler::Registration,
 ) -> Result<(), CranelispError> {
-    match crate::cluster::process_cluster(shared, continuation, module, generation_started)? {
+    match crate::cluster::process_cluster(
+        shared,
+        continuation,
+        module,
+        generation_started,
+        registration,
+    )? {
         crate::cluster::ClusterOutcome::Done {
             mut processed,
             program: _,
@@ -3446,7 +3688,11 @@ fn handle_typecheck_work_shared(
             // guard (`inline_jit_codegen_for_names`); in batch the sink is
             // `None`, so no `Introspection` record is allocated and no CLIF is
             // retained — this is the core batch-leak fix.
-            compile_and_publish_processed_without_notify(&mut processed, shared)?;
+            compile_and_publish_processed_without_notify(
+                &mut processed,
+                shared,
+                Some(registration),
+            )?;
 
             // Sprint 58 Step 5b: nice workers walk
             // `symbol_tables[module].defined_symbols()` directly. The
@@ -3454,7 +3700,7 @@ fn handle_typecheck_work_shared(
             // A dependency may invoke an imported helper immediately after the
             // TypecheckDone transition. The shared helper makes the required
             // post-publish InMemDone → TypecheckDone order one cadence.
-            notify_processed_ready(&mut processed, shared, module);
+            notify_processed_ready(&mut processed, shared, module, registration);
 
             // Release the cluster; its entries and records were committed by
             // the prepared publication above, so this installs nothing.
@@ -3476,9 +3722,12 @@ fn handle_typecheck_work_shared(
             // The dependency was registered + blocked on inside the cluster
             // pass; this worker frees back to the pool. The scheduler requeues
             // `module` (sexps persist on its ModuleState) when `dep` completes.
-            shared
-                .scheduler
-                .set_source_continuation(module, continuation, generation_started);
+            shared.scheduler.set_source_continuation_as(
+                Some(registration),
+                module,
+                continuation,
+                generation_started,
+            );
             let _ = dep;
         }
     }
@@ -3492,3 +3741,8 @@ fn handle_typecheck_work_shared(
 
 #[cfg(test)]
 mod tests;
+
+mod impl_shells;
+pub(crate) use impl_shells::{drain_at_teardown, drain_pending_rollbacks};
+#[cfg(test)]
+mod impl_shell_tests;

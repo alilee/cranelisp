@@ -165,8 +165,40 @@ impl ModuleEdges {
 
     fn with_recorded_edges(mut self, module: &ModuleFullPath, table: &SessionSymbolTable) -> Self {
         self.0.extend(recorded_edges(module, table));
+        let ancestors: Vec<ModuleFullPath> = table
+            .lookup_dependencies()
+            .flat_map(|asked| derived_ancestors(module, asked))
+            .collect();
+        self.0.extend(ancestors);
         self
     }
+}
+
+/// The proper ancestors of `asked`, the module a lookup dependency or failure
+/// dependency of `reader` names, when `asked` is itself an edge; other than
+/// `reader` itself and filtered as every other edge is (`design/int/s127-module-load-drive.md` §5). Each is an
+/// input to `reader`'s acceptance: it decides whether `asked` is a module at
+/// all, and one outside `reader`'s line decides its reach (spec §8.1.1,
+/// §8.2.3). They are a function of the path, so nothing stores them.
+///
+/// Reload selection and the cache closure read them. Reload order, the
+/// publication cycle check and the completion graph must not: an ancestor is
+/// no dependency (spec §8.10.1), and an edge to one would make an acyclic
+/// program circular.
+pub(crate) fn derived_ancestors(
+    reader: &ModuleFullPath,
+    asked: &ModuleFullPath,
+) -> impl Iterator<Item = ModuleFullPath> {
+    let path: &str = if is_edge(reader, asked) {
+        asked.as_ref()
+    } else {
+        ""
+    };
+    path.match_indices('.')
+        .map(|(end, _)| ModuleFullPath::from(&path[..end]))
+        .filter(|ancestor| is_edge(reader, ancestor))
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// The edges `table` records from its compile: callee modules and lookup
@@ -462,6 +494,7 @@ pub(crate) fn covered_set(
             continue;
         };
         for edge in edges {
+            let edge = through_mounts(tables, edge);
             if seen.insert(edge.clone()) {
                 walk.push_back(edge);
             }
@@ -469,6 +502,50 @@ pub(crate) fn covered_set(
     }
     covered.insert(ModuleFullPath::from(PRIMITIVES));
     CoveredSet::Covered(covered)
+}
+
+/// The module a spec's path names: the path itself when it has a table, else
+/// the module an export mount places there (spec §8.4.4). The longest prefix
+/// with a table is the owner; its export whose alias is the next segment
+/// names the target, resolved through the owner's declared children, and the
+/// rest of the path follows from there. A path no mount reaches is returned
+/// unchanged, so the walk answers it as an absent member.
+fn through_mounts(
+    tables: &dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
+    path: ModuleFullPath,
+) -> ModuleFullPath {
+    let mut current = path.clone();
+    for _ in 0..cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT {
+        if tables.contains_key(&current) {
+            return current;
+        }
+        let segments: Vec<&str> = current.as_ref().split('.').collect();
+        let mounted = (1..segments.len()).rev().find_map(|owned| {
+            let owner = ModuleFullPath::from(segments[..owned].join(".").as_str());
+            let table = tables.get(&owner)?;
+            let declared = DeclaredChildren::of(&owner, &table.submodules);
+            let target = table
+                .exports
+                .iter()
+                .find(|spec| {
+                    spec.alias
+                        .as_ref()
+                        .is_some_and(|a| a.as_ref() == segments[owned])
+                })
+                .map(|spec| declared.resolve(&spec.module_path))?;
+            let rest = &segments[owned + 1..];
+            Some(if rest.is_empty() {
+                target
+            } else {
+                ModuleFullPath::from(format!("{target}.{}", rest.join(".")).as_str())
+            })
+        });
+        match mounted {
+            Some(next) => current = next,
+            None => return path,
+        }
+    }
+    path
 }
 
 /// A module's reload edges as `table` records them: each `import` and `export`
@@ -607,6 +684,8 @@ pub(crate) fn build_dependency_record(
 #[derive(Debug, Clone)]
 pub(crate) struct DeferredEntry {
     pub(crate) module: ModuleFullPath,
+    /// The object generation of the pass that wrote the entry.
+    pub(crate) generation: u64,
     pub(crate) source_hash: String,
     pub(crate) edges: ModuleEdges,
 }
@@ -618,17 +697,23 @@ pub(crate) struct DeferredEntry {
 pub(crate) fn record_manifest_entry(
     shared: &SharedState,
     module: &ModuleFullPath,
+    generation: u64,
     source_hash: String,
     edges: ModuleEdges,
 ) {
     match build_dependency_record(shared, module, edges.clone()) {
-        RecordOutcome::Settled(record) => shared.cache.record_compiled(module, source_hash, record),
+        RecordOutcome::Settled(record) => {
+            shared
+                .cache
+                .record_compiled(module, generation, source_hash, record)
+        }
         RecordOutcome::Unsettled { member } => {
             if std::env::var("CRANELISP_MODULE_TRACE").is_ok() {
                 eprintln!("module-trace: manifest entry for {module} deferred: {member} unsettled");
             }
             shared.cache.defer_entry(DeferredEntry {
                 module: module.clone(),
+                generation,
                 source_hash,
                 edges,
             });
@@ -641,7 +726,13 @@ pub(crate) fn record_manifest_entry(
 /// it. Runs before the manifest flush, once object codegen has drained.
 pub(crate) fn record_deferred_entries(shared: &SharedState) {
     for entry in shared.cache.take_deferred_entries() {
-        record_manifest_entry(shared, &entry.module, entry.source_hash, entry.edges);
+        record_manifest_entry(
+            shared,
+            &entry.module,
+            entry.generation,
+            entry.source_hash,
+            entry.edges,
+        );
     }
 }
 

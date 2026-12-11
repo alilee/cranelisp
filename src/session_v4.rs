@@ -61,14 +61,14 @@ impl From<cranelisp_types::CranelispError> for BatchError {
 // cluster.rs / platform.rs.
 pub(crate) use self::types::{
     AuthoredPosition, BuiltIdentity, DefinitionOrigin, EntryKey, FailedModule, FailureCause,
-    ImplIdentities, ImplRecordMatch, MacroCall, TurnDefinitions,
-    dedup_platform_names_preserving_order, definition_identity, file_display_name, impl_identity,
-    intrinsic_type_from_name, is_comment_only, match_impl_record, parens_balanced,
+    ImplIdentities, ImplRecordMatch, MacroCall, TurnDefinitions, UndeclaredAncestor,
+    compile_thread, dedup_platform_names_preserving_order, definition_identity, file_display_name,
+    impl_identity, intrinsic_type_from_name, is_comment_only, match_impl_record, parens_balanced,
     resolve_priority_worker_count,
 };
 pub use self::types::{
-    CommandResult, EvalResult, Introspection, ModuleIntroductionOutcome, RunMode, SessionSettings,
-    StartupRecovery, SymbolCategory, SymbolInfo, TypecheckProduct, parens_balanced_pub,
+    CommandResult, EvalResult, Introspection, RunMode, SessionSettings, StartupRecovery,
+    SymbolCategory, SymbolInfo, TypecheckProduct, parens_balanced_pub,
 };
 
 // test_runner — the shared test runner behind `--test`, `/run-tests` and
@@ -84,7 +84,7 @@ pub use self::test_runner::{TestRunReport, TestRunnerState, supervise_tests};
 // `nice_worker_loop` is called by `CompilerSession::new`; `spawn_nice_workers`
 // is a test-only helper referenced from `scheduler/tests.rs` as
 // `session_v4::spawn_nice_workers` — re-exported to preserve that path.
-mod nice_worker;
+pub(crate) mod nice_worker;
 pub(crate) use self::nice_worker::nice_worker_loop;
 #[cfg(test)]
 pub use self::nice_worker::spawn_nice_workers;
@@ -111,6 +111,15 @@ pub(crate) use self::shared_state::ReadOnlyMacroResolver;
 // is module-internal to `lifecycle` (only `new` calls it), so no re-export.
 mod lifecycle;
 pub(crate) use self::lifecycle::ReloadStatus;
+
+// settle.rs — the settle after a load and the one unload operation
+// (`design/int/s127-module-load-drive.md` §2.3, §2.6).
+mod settle;
+pub(crate) use self::settle::loaded_snapshot;
+
+// retire.rs — a save that removes a loaded child's declaration retires it, and
+// the prompt leaves a retired module (`design/int/s127-module-load-drive.md` §2.5).
+mod retire;
 
 // ---------------------------------------------------------------------------
 // CompilerSession (pipeline-v4.md §5)
@@ -396,6 +405,17 @@ pub struct SharedState {
     /// The state is session-wide, not per-compilation, so the extern is
     /// promised unconditionally at JIT setup.
     pub test_runner_state: Box<TestRunnerState>,
+    /// This state's own `Arc`, weakly: what an owner of uncommitted
+    /// impl-shell tokens rolls them back through when it is dropped
+    /// unpublished (`design/int/s117-conformance-recovery.md` §2.4.1). Empty
+    /// for a state not held behind an `Arc`.
+    pub(crate) this: std::sync::Weak<SharedState>,
+    /// Impl-shell rollbacks deferred because the trait home's table was held
+    /// when their owner dropped, in the order to roll back. Drained where no
+    /// compile is in flight (`design/int/s117-conformance-recovery.md`
+    /// §2.4.1).
+    pub(crate) pending_shell_rollbacks:
+        Mutex<Vec<cranelisp_types::StagedImplShell<crate::code::Code>>>,
     // Sprint 58 Step 5a (Decision 33): `module_structures` was a parallel
     // store for `(import …)`/`(export …)`/`(platform …)`/`(mod …)` decls in
     // source order. Those are now fields on `SymbolTable` itself
@@ -415,6 +435,19 @@ pub struct SharedState {
 /// One session per process. Owns the TypeChecker, codegen state, and
 /// scheduler. Persistent priority + nice worker threads are spawned in
 /// `new()` and joined in `shutdown()` / `Drop` (Sprint 57 Wave 4 G9).
+/// What a save's rebuild left failed without locking the session
+/// (`design/int/s127-module-load-drive.md` §2.3, *The save route*).
+#[derive(Debug, Default)]
+pub(crate) struct AncestorHeld {
+    /// Each ancestor the rebuild loaded that failed, with the file whose save
+    /// attempts it again. Its table is purged; its watcher mapping stays.
+    pub(crate) failures: BTreeMap<ModuleFullPath, std::path::PathBuf>,
+    /// Each rebuilt module refused by an ancestor failure: held `Failed` in the
+    /// scheduler, outside the failed set, so it refuses what reaches it and
+    /// its dependents wait on it.
+    pub(crate) refused: BTreeSet<ModuleFullPath>,
+}
+
 pub struct CompilerSession {
     /// Thread-safe state shared with nice + priority worker threads. Wrapped
     /// in Arc so workers get an independent clone. Sprint 57 Wave 4 G9
@@ -443,6 +476,10 @@ pub struct CompilerSession {
     /// (`design/int/repl-lifecycle.md` §1.2.1). Reload selection reads them;
     /// only a successful reload of the module clears them.
     pub(crate) failure_dependencies: HashMap<ModuleFullPath, BTreeSet<ModuleFullPath>>,
+
+    /// The save route's failures that do not lock
+    /// (`design/int/s127-module-load-drive.md` §2.3, *The save route*).
+    pub(crate) ancestor_held: AncestorHeld,
 
     /// File watcher for REPL mode. Initialized via `init_watcher()` after
     /// construction. None in batch/link modes or if OS watcher unavailable.
