@@ -15,7 +15,7 @@ owns technical contracts, and the [test plan](../tests/plan/PLAN.md) owns assura
 | E | Ring 2 — Abstraction: traits, modules, constrained polymorphism | COMPLETE |
 | F | Ring 3 — Meta: macros, derive, standard library | COMPLETE |
 | G | Ring 4 — Effects: IO, platforms, parallelism, REPL, caching | COMPLETE (S80 closeout; pre-H mainline cleared through S83; **full IO auto-parallelism wired + witnessed S85** — FIXME 0367 resolved, the deferral closed) |
-| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S127 closed 2026-12-11, S128 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
+| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S128 closed 2026-12-12, S129 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
 
 ## Sprints
 
@@ -32,28 +32,23 @@ roadmap.
 
 ## Forward Plan
 
-### Next sprint — S128
+### Next sprint — S129
 
-S127 closed on 2026-12-11 ([record](archive/sprint-127.md)). Its focus module,
-`cranelisp-typecheck`, closed with one resolution path for import and
-qualified reference, and defect 1018 fixed. 22 tests fail, each carried with an
-owner ([S127 evidence delta §19.70 and §19.73](../tests/plan/s127-evidence-delta.md)).
-Phase 1 of S128 chooses the focus module and the scope. Candidates:
+S128 closed on 2026-12-12 ([record](archive/sprint-128.md)). Its focus module,
+`cranelisp-platform`, closed with ABI 13: a typed tag-or-block view, release
+through the host, and versions matched before any exchange. The final run had
+23 failing tests, each carried with an owner
+([S128 evidence delta §20](../tests/plan/s128-evidence-delta.md)). Phase 1 of
+S129 chooses the focus module and the scope. Candidates:
 
-1. **The platform ADT boundary**, with both directions approved by the user
-   for S128 Phase 1 (2026-12-11, "approve both for S128 phase 1. do parametric
-   types matter? only concrete types should have code generated."), per
-   [`design/arch/platform-interface.md` §2.1](../design/arch/platform-interface.md):
-   - R1: a typed tag-or-block view in `cranelisp-platform`, so a field-less
-     variant crossing the boundary is not dereferenced. It changes every
-     platform that reads a field.
-   - R2: the platform calls a host release entry when it takes a value's
-     count to zero. Three points are open: naming the concrete type, entering
-     release after the decrement, and the wording of bounded contexts §5
-     invariant 3.
-   - Five failing tests in `tests/s127_platform_adt_boundary.rs` record both.
-2. **Disposition of the [S127 platform audit](../audits/cranelisp-platform-s127.md)**
-   with the user.
+1. **"The type decides" tag or block**
+   ([ACT-1141](actions/ACT-1141-the-type-decides-tag-or-block.md)), ruled by the
+   user on 2026-12-12, with no interim limit. Six failing cells hold R25. It
+   spans types, backend, intrinsics, the binary and platform, in two
+   tranches. It is the precondition for stack-placed values in `--release`.
+2. **Disposition of the [S128 types audit](../audits/cranelisp-types-s128.md)**
+   with the user: R2, the dormant linker parameter; R3, stale contract text;
+   R4, the `unwrap_io` contract.
 3. **Typecheck's carries:**
    - [ACT-1134](actions/ACT-1134-build-the-impl-fixed-trait-variable.md), the
      impl-fixed trait variable (ten cells);
@@ -68,13 +63,13 @@ Phase 1 of S128 chooses the focus module and the scope. Candidates:
    - [ACT-1133](actions/ACT-1133-repl-only-refusal-does-not-name-the-importing-module.md);
    - [ACT-1128](actions/ACT-1128-generated-definition-chain-compile-cost.md);
    - [ACT-1126](actions/ACT-1126-chunked-quote-lowering.md).
-5. **Clean-up step:**
-   - [ACT-1136](actions/ACT-1136-stdlib-compile-test-dominates-suite-time.md),
-     one test setting the suite's wall time;
-   - [ACT-1137](actions/ACT-1137-io-trampoline-design-reduction.md).
-6. **For the user:** whether a hook should refuse a background full-suite run.
-   `dev` ran the suite in the background three times in S127 against the
-   testing rule ([S127 lessons](archive/sprint-127.md#lessons)).
+5. **Platform carries:**
+   - [ACT-1139](actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md),
+     a platform rebuild does not invalidate the cache;
+   - [ACT-1140](actions/ACT-1140-link-a-platform-built-outside-the-workspace.md),
+     packaging and linking a platform built outside the workspace. The user
+     ruled on 2026-12-12 that this is required; it is due by Phase H release
+     scoping.
 
 Carried without a date:
 - [ACT-0995](actions/ACT-0995-repl-later-submodule-declaration-resolution.md)

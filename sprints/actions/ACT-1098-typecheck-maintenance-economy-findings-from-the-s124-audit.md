@@ -9,7 +9,6 @@ sprint: 124
 filed_at: 2026-11-20
 refers_to:
   - design/arch/principles/27-dev-tier-optimises-only-against-blow-up.md
-  - sprints/s127-architecture-review.md
 ---
 
 ## Request
@@ -18,7 +17,7 @@ Carry three findings of the [S124 typecheck audit](https://github.com/alilee/cra
 through S127, the typecheck sprint. The audit states each finding, its
 evidence and its cost class; this action does not restate them.
 `arch` scoped them in the
-[S127 architecture review](../s127-architecture-review.md) §6 item 6.
+[S127 architecture review](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s127-architecture-review.md) §6 item 6 (retired from `sprints/` at the S128 close).
 
 - **R2** — monomorphisation discards an identity it has already selected and
   resolves it again. It rides defect 1075; `design`(typecheck) and `dev` close

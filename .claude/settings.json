@@ -35,6 +35,10 @@
           {
             "type": "command",
             "command": "python3 $CLAUDE_PROJECT_DIR/.agents/tools/guard_shared_tree.py"
+          },
+          {
+            "type": "command",
+            "command": "python3 $CLAUDE_PROJECT_DIR/.claude/hooks/refuse_background_tests.py"
           }
         ]
       }
