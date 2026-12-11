@@ -32,8 +32,8 @@ Route:
    the seeded surface is a baselined item.
 3. `dev`: `src/` (`register_result_type` and its bootstrap consumers), and the
    stdlib, where `fn/result.cl` defines `Result` instead of re-exporting it. <!-- doc-check: literal reason="Untracked working path recorded as history" -->
-4. `training`: `examples/20-adt-traits.cl`, `22-io-hello.cl` and
-   `31-bitwise.cl`, which must stay free of the stdlib.
+4. `training`: `examples/22-adt-traits.cl`, `30-io-hello.cl` and
+   `07-bitwise.cl`, which must stay free of the stdlib.
 
 ## Current state (verified 2026-11-29)
 

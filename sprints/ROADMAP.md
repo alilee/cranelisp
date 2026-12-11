@@ -15,7 +15,7 @@ owns technical contracts, and the [test plan](../tests/plan/PLAN.md) owns assura
 | E | Ring 2 — Abstraction: traits, modules, constrained polymorphism | COMPLETE |
 | F | Ring 3 — Meta: macros, derive, standard library | COMPLETE |
 | G | Ring 4 — Effects: IO, platforms, parallelism, REPL, caching | COMPLETE (S80 closeout; pre-H mainline cleared through S83; **full IO auto-parallelism wired + witnessed S85** — FIXME 0367 resolved, the deferral closed) |
-| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S126 closed 2026-12-04, S127 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
+| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S127 closed 2026-12-11, S128 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
 
 ## Sprints
 
@@ -32,59 +32,57 @@ roadmap.
 
 ## Forward Plan
 
-### Next sprint — S127
+### Next sprint — S128
 
-S126 closed on 2026-12-04 ([record](archive/sprint-126.md)). Its focus module,
-`cranelisp-primitives` with `cranelisp-intrinsics`, closed clean and green:
-primitives report failure through their types and no runtime panic source
-remains. 83 tests fail, each a reproduction of a carried defect; the register
-is [the S126 evidence delta §34.5 and §35](../tests/plan/s126-evidence-delta.md).
-Phase 1 of S127 chooses the focus module and the scope. Candidates:
+S127 closed on 2026-12-11 ([record](archive/sprint-127.md)). Its focus module,
+`cranelisp-typecheck`, closed with one resolution path for import and
+qualified reference, and defect 1018 fixed. 22 tests fail, each carried with an
+owner ([S127 evidence delta §19.70 and §19.73](../tests/plan/s127-evidence-delta.md)).
+Phase 1 of S128 chooses the focus module and the scope. Candidates:
 
-1. **Typecheck's carries**: 14 defects over 73 cells (4 grade A), with
-   [ACT-1098](actions/ACT-1098-typecheck-maintenance-economy-findings-from-the-s124-audit.md) and
-   [ACT-1122](actions/ACT-1122-typecheck-import-seed-helpers-model-exports.md).
-2. **The definition/export restriction** (condition 48, user ruling
-   2026-12-04, spec §8.6.4): a module may not define `f` and export a
-   different `f`. Grade C, provisionally `src/`; `design`(int) places the gate
-   and counts the stdlib, examples and exemplar modules it would refuse.
-3. **Private names and submodules** (user, 2026-12-05, spec §8.7.3), with
-   the user's rulings on condition 49 (2026-12-05): "If it's importable, it
-   should be addressable with FQname - this is implying duplicated resolution
-   paths which we should investigate." "Re-exporting a private name is
-   allowed." "A module should not be able to access private symbols merely by
-   FQ. Again this is implying duplicated resolution code."
-   - D1 (typecheck) and D3 (`src/`) stay defects. `arch` and `qa` investigate
-     why import and qualified reference resolve through separate paths, so
-     the fix converges them rather than patching each.
-   - D2 is not a defect. `spec` records the ruling, which conflicts with
-     §8.7.3's "MUST NOT be exported" bullet, and `test` retires or inverts
-     `tests/spec_08_modules.rs::s126_private_subtree_export_not_importable_neg`,
-     which now asserts the wrong outcome.
-4. **Clean-up step**, now standing (`METHOD.md`): first item
-   [ACT-1124](actions/ACT-1124-coverage-annotations-out-of-spec-headings.md),
-   coverage annotations out of spec headings.
-5. [ACT-1125](actions/ACT-1125-study-of-ambiguous-definitions-and-imports.md):
-   `spec`'s study of ambiguous definitions and imports, ahead of a single
-   user ruling (including the parked question of refusing a deliberate
-   same-type clash when it is written).
-6. [ACT-1123](actions/ACT-1123-dotted-member-through-a-re-exporting-module.md)
-   intake to `qa`.
-
-Scheduled for S127 whatever its focus module (user, 2026-12-03, "carry it
-but note it for next sprint regardless of focus module. diagnostics are
-critical to maintain."):
-- Defect 1018: platform frees bypass the host allocator's accounting, so
-  `CRANELISP_ALLOC_PARITY`, `RC_STATS` and `/mem` misreport correct programs
-  (grade B, `cranelisp-platform`; evidence plan
-  [§2](../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
+1. **The platform ADT boundary**, with both directions approved by the user
+   for S128 Phase 1 (2026-12-11, "approve both for S128 phase 1. do parametric
+   types matter? only concrete types should have code generated."), per
+   [`design/arch/platform-interface.md` §2.1](../design/arch/platform-interface.md):
+   - R1: a typed tag-or-block view in `cranelisp-platform`, so a field-less
+     variant crossing the boundary is not dereferenced. It changes every
+     platform that reads a field.
+   - R2: the platform calls a host release entry when it takes a value's
+     count to zero. Three points are open: naming the concrete type, entering
+     release after the decrement, and the wording of bounded contexts §5
+     invariant 3.
+   - Five failing tests in `tests/s127_platform_adt_boundary.rs` record both.
+2. **Disposition of the [S127 platform audit](../audits/cranelisp-platform-s127.md)**
+   with the user.
+3. **Typecheck's carries:**
+   - [ACT-1134](actions/ACT-1134-build-the-impl-fixed-trait-variable.md), the
+     impl-fixed trait variable (ten cells);
+   - the function result from an overloaded call (two cells, older than S127);
+   - [ACT-1135](actions/ACT-1135-typecheck-large-error-results.md),
+     `result_large_err`, scheduled by the user for the next sprint with
+     typecheck as its focus;
+   - [ACT-1138](actions/ACT-1138-typecheck-builtin-docstring-copy.md).
+4. **`src/` carries:**
+   - [ACT-1127](actions/ACT-1127-partial-module-after-refused-turn-retry.md);
+   - [ACT-1132](actions/ACT-1132-scheduler-reports-not-gated-by-registration.md);
+   - [ACT-1133](actions/ACT-1133-repl-only-refusal-does-not-name-the-importing-module.md);
+   - [ACT-1128](actions/ACT-1128-generated-definition-chain-compile-cost.md);
+   - [ACT-1126](actions/ACT-1126-chunked-quote-lowering.md).
+5. **Clean-up step:**
+   - [ACT-1136](actions/ACT-1136-stdlib-compile-test-dominates-suite-time.md),
+     one test setting the suite's wall time;
+   - [ACT-1137](actions/ACT-1137-io-trampoline-design-reduction.md).
+6. **For the user:** whether a hook should refuse a background full-suite run.
+   `dev` ran the suite in the background three times in S127 against the
+   testing rule ([S127 lessons](archive/sprint-127.md#lessons)).
 
 Carried without a date:
 - [ACT-0995](actions/ACT-0995-repl-later-submodule-declaration-resolution.md)
   (S125-Q10);
 - [ACT-1009](actions/ACT-1009-repl-restore-last-known-good.md) (S125-Q11);
 - [ACT-1115](actions/ACT-1115-reanchoring-fallback-when-nothing-expanded.md);
-- [ACT-1112](actions/ACT-1112-move-race-from-built-in-to-library.md).
+- [ACT-1112](actions/ACT-1112-move-race-from-built-in-to-library.md);
+- ACT-1117 to ACT-1121, filed at the S126 close.
 
 LLVM stays excluded by user direction.
 

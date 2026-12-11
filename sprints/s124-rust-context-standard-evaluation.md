@@ -362,4 +362,4 @@ Not determined:
 | Citations and layout | `git grep` counts of design paths, bounded-context citations and test-module declarations |
 | Edge history | `git log -G` over crate manifests; `git show` of `d1949fbf`, `ef69ede5`, `e7470e17`, `701a5f20` |
 | Existing edge guard | `crates/cranelisp-backend/tests/no_primitives_dep.rs`; a search of the primitives crate for a reverse guard |
-| Audit evidence | `audits/cranelisp-backend-s122.md` F6, F7, F11; `audits/cranelisp-frontend-s123.md` R5 |
+| Audit evidence | [backend S122 assessment](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md) F6, F7, F11; [frontend S123 assessment](https://github.com/alilee/cranelisp/blob/640d2ec729cf828839515de7ec689d47d1aa5af3/audits/cranelisp-frontend-s123.md) R5 |

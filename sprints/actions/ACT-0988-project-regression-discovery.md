@@ -11,7 +11,7 @@ refers_to:
   - repl/spec/16-test-discovery.md
   - src/session_v4/test_runner.rs
   - src/repl/commands.rs
-  - stdlib/testing/runner.cl
+  - stdlib/test-runner.cl
 ---
 
 ## Request
