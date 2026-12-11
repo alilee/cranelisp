@@ -17,9 +17,6 @@ use cranelisp_types::{
 use crate::abi_facts::adopt_produced_value;
 use crate::adt::{AdtField, adt_node, child_field, scalar_field, tag_of};
 
-/// Threshold below which values are bare nullary tags, not heap pointers.
-const NULLARY_THRESHOLD: i64 = cranelisp_types::NULLARY_TAG_THRESHOLD as i64;
-
 /// A one-field node holding an owned reference.
 fn wrap(tag: i64, field: Owned) -> Owned {
     adt_node(tag, [AdtField::Owned(field)])
@@ -43,13 +40,17 @@ fn build_runtime_list<const N: usize>(items: [Owned; N]) -> Owned {
 
 /// Read items from a runtime SList (SCons chain) into a Vec.
 ///
+/// The walk ends at `SNil`, the list type's one field-less constructor, so it
+/// asks the list's own question rather than whether a word is a tag or a block.
+///
 /// # Safety
 /// `list` must be a valid SList value (SNil tag or a live SCons node).
 unsafe fn read_slist<'a>(mut list: Borrowed<'a>) -> Vec<Borrowed<'a>> {
     let mut result = Vec::new();
-    while list.raw_for_read() >= NULLARY_THRESHOLD {
-        // SAFETY: the loop guard establishes the current node is an SCons;
-        // its closed layout carries reference-bearing head and tail fields.
+    while list.raw_for_read() != TAG_SNIL {
+        // SAFETY: SNil is SList's only field-less constructor, so any other
+        // valid SList word is a live SCons node; its closed layout carries
+        // reference-bearing head and tail fields.
         let (head, tail) = unsafe { (child_field(list, 0), child_field(list, 1)) };
         result.push(head);
         list = tail;
@@ -72,9 +73,7 @@ fn make_sexp_sym(name: &str) -> Owned {
 // sconcat: concatenate two runtime SList values
 // ---------------------------------------------------------------------------
 
-/// Increment the reference count of a heap-allocated value (shallow).
-///
-/// No-op for nullary tags (bare values < NULLARY_TAG_THRESHOLD).
+/// Acquire one new reference to a borrowed value (shallow).
 ///
 /// This is the ONLY inc these bodies perform, in both of the two roles the
 /// producers have (`design/runtime/s118-structural-embedding-ownership.md`
@@ -83,12 +82,9 @@ fn make_sexp_sym(name: &str) -> Owned {
 /// pointers), and exactly one inc on the node **shared** by a structural
 /// embed (`sconcat`'s `ys` tail, RE-1).
 ///
-/// Routes through the blessed `cranelisp_intrinsics::rc::rc_inc` entry point —
-/// the single owner of the shallow-inc discipline (Principle 7). The
-/// nullary-tag skip lives inside `rc_inc`, which is what makes it safe to
-/// call on a `ys` that is `SNil`. This replaces the former *non-atomic*
-/// `*rc_ptr += 1` (audit MED-1), which became a genuine data race once the S85
-/// auto-IO wiring let a spark fork a callee sharing a value inc'd here.
+/// Intrinsics' `Borrowed::to_owned` owns the increment and its skip of a
+/// field-less tag, which is what makes it safe to call on a `ys` that is
+/// `SNil`; primitives makes no tag-or-block test of its own.
 fn shallow_rc_inc(val: Borrowed<'_>) -> Owned {
     val.to_owned()
 }
@@ -130,8 +126,8 @@ pub(crate) fn sconcat(xs: Owned, ys: Owned) -> Owned {
     let items = unsafe { read_slist(xs.as_borrowed()) };
     let ys_borrowed = ys.as_borrowed();
     let result = if items.is_empty() {
-        // No items from xs: the result IS ys. One inc on the node returned —
-        // nullary-safe, so an SNil `ys` is skipped inside `rc_inc`.
+        // No items from xs: the result IS ys. One inc on the node returned;
+        // an SNil `ys` is skipped inside intrinsics.
         shallow_rc_inc(ys_borrowed)
     } else {
         // RE-1: one inc on the node embedded as the tail. Not a walk — the

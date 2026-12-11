@@ -644,7 +644,9 @@ fn dec_shallow_io_skips_nullary() {
     let deallocs = dealloc_count();
     dec_shallow_io(crate::handle::test_owned(0));
     dec_shallow_io(crate::handle::test_owned(1));
-    dec_shallow_io(crate::handle::test_owned(NULLARY_THRESHOLD - 1));
+    dec_shallow_io(crate::handle::test_owned(
+        (cranelisp_types::NULLARY_TAG_THRESHOLD as i64) - 1,
+    ));
     assert_eq!(alloc_count() - allocs, 0);
     assert_eq!(dealloc_count() - deallocs, 0);
 }
@@ -1068,7 +1070,7 @@ fn sexp_node_payload(fields: &[SexpField]) -> usize {
 #[test]
 fn every_recursive_field_in_the_decode_table_releases_at_depth() {
     let mut rows = 0;
-    for raw in 0..NULLARY_THRESHOLD {
+    for raw in 0..(cranelisp_types::NULLARY_TAG_THRESHOLD as i64) {
         let fields = sexp_fields(SexpTag::decode(raw));
         for (through, field) in fields.iter().enumerate() {
             if matches!(field.kind, SexpFieldKind::Shallow) {

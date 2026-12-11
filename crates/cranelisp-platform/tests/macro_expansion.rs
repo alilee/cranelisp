@@ -1,14 +1,16 @@
-//! Crate-integration tests for the reworked `declare_platform!` macro
-//! (FIXME 0286 / platform-interface.md §6.1) — the three-exports model:
-//! the exported GOT (`__cranelisp_got_platform_<name>`), the manifest
-//! (`cranelisp_platform_manifest`), and the embedded generated schema +
-//! layout-hash (`__cranelisp_layout_hash_<name>`).
+//! Crate-integration tests for the `declare_platform!` macro's exports
+//! (platform-interface.md §5.5.5): the ABI stamp
+//! (`__cranelisp_abi_version_<name>`), the exported GOT
+//! (`__cranelisp_got_platform_<name>`), the manifest entry
+//! (`cranelisp_platform_manifest_<name>`), and the embedded generated schema
+//! with its layout hash (`__cranelisp_layout_hash_<name>`).
 //!
 //! These assert the *behaviour* of the macro's emitted exports; the
 //! *compilation contract* of the arm surface is in `macro_full_arm_compile.rs`.
 
 use cranelisp_platform::{
-    CLAdt, CLAdtType, CLInt, HostContext, SchedulingClass, Schema, set_global_schema,
+    CLAdt, CLAdtType, CLAdtView, CLHeap, CLInt, HostContext, SchedulingClass, Schema,
+    set_global_schema,
 };
 use std::sync::atomic::Ordering;
 
@@ -70,9 +72,20 @@ extern "C" fn test_alloc(_size: i64) -> i64 {
     0
 }
 
-// No block is allocated through `test_alloc`, so no last reference is dropped.
+// No string is built in this test binary, so none is freed.
 extern "C" fn unreached_free(_base: i64) {
-    unreachable!("no heap block is released in this test binary")
+    unreachable!("no string is freed in this test binary")
+}
+
+// The one block this binary builds holds no counted word, so its release is
+// its own free.
+extern "C" fn test_release(base: i64, _type_key: *const u8, _type_key_len: usize) {
+    // SAFETY: `base` is the test's block, whose header records its size.
+    unsafe {
+        let total = *(base as *const i64) as usize;
+        let layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
+        std::alloc::dealloc(base as *mut u8, layout);
+    }
 }
 
 /// Call the macro-emitted manifest entry point exactly as the host would, so
@@ -82,21 +95,17 @@ fn invoke_manifest() -> cranelisp_platform::PlatformManifest {
         alloc: test_alloc,
         alloc_with_tag: cranelisp_platform::null_alloc_with_tag,
         free: unreached_free,
+        release: test_release,
     };
     unsafe { cranelisp_platform_manifest(&callbacks) }
 }
 
 // spec: design/arch/platform-interface.md §5.1 — the macro exports the GOT
 // `__cranelisp_got_platform_<name>` and populates slot i with functions[i]'s
-// pointer (manifest order IS GOT slot order). ABI v7.
+// pointer (manifest order IS GOT slot order).
 #[test]
 fn macro_exports_got_in_manifest_order() {
     let manifest = invoke_manifest();
-    assert_eq!(
-        manifest.abi_version,
-        cranelisp_platform::ABI_VERSION,
-        "the macro-emitted manifest must carry the crate's current ABI version"
-    );
     assert_eq!(manifest.function_count, 2);
 
     // GOT slot i must equal manifest functions[i].ptr — one declared order.
@@ -116,16 +125,40 @@ fn macro_exports_got_in_manifest_order() {
     assert_ne!(s0, s1, "the two functions occupy distinct GOT slots");
 }
 
-// spec: design/arch/platform-interface.md §5.5.4 — the macro exports the
-// layout hash `__cranelisp_layout_hash_<name>`, extracted from the embedded
-// artifact's `;; layout-hash:` header.
+// The exports read back by their linked names, as a loader reads them.
+unsafe extern "C" {
+    #[link_name = "__cranelisp_abi_version_macro-test"]
+    static STAMP: u32;
+    #[link_name = "__cranelisp_layout_hash_macro-test"]
+    static LAYOUT_HASH: core::ffi::c_char;
+}
+
+// spec: design/arch/platform-interface.md §5.8 — the schema arm exports the
+// stamp: one `u32` holding the crate's `ABI_VERSION`, under the name the host
+// computes with `platform_abi_version_symbol`.
 #[test]
-fn macro_exports_layout_hash_from_header() {
-    assert_eq!(__CRANELISP_LAYOUT_HASH, "macrotesthash");
+fn macro_exports_abi_stamp_under_the_helper_name() {
+    assert_eq!(
+        cranelisp_platform::platform_abi_version_symbol("macro-test"),
+        "__cranelisp_abi_version_macro-test"
+    );
+    // SAFETY: the macro defines the symbol as a `u32` static.
+    assert_eq!(unsafe { STAMP }, cranelisp_platform::ABI_VERSION);
+}
+
+// spec: design/arch/platform-interface.md §5.5.4 — the layout hash is the
+// header's text followed by one NUL, so a reader that stops at the first NUL
+// reads the whole hash.
+#[test]
+fn macro_exports_layout_hash_as_nul_terminated_bytes() {
+    assert_eq!(&__CRANELISP_LAYOUT_HASH, b"macrotesthash\0");
+    // SAFETY: the export is a NUL-terminated byte array.
+    let read = unsafe { core::ffi::CStr::from_ptr(&raw const LAYOUT_HASH) };
+    assert_eq!(read.to_bytes(), b"macrotesthash");
 }
 
 // spec: design/arch/platform-interface.md §5.5 — the macro installs the
-// embedded generated schema so CLAdt::read_field resolves fields by name.
+// embedded generated schema so a block's read_field resolves fields by name.
 #[test]
 fn macro_installs_schema_for_name_based_read() {
     invoke_manifest(); // installs the global schema
@@ -144,14 +177,12 @@ fn macro_installs_schema_for_name_based_read() {
             p as i64
         }
     };
-    let r: CLAdt<Rectangle> = CLAdt::from_raw(base);
+    let CLAdtView::Block(r) = CLAdt::<Rectangle>::from_raw(base).view() else {
+        panic!("a Rectangle is never a tag");
+    };
     assert_eq!(i64::from(r.read_field::<CLInt>("w")), 11);
     assert_eq!(i64::from(r.read_field::<CLInt>("h")), 22);
-    unsafe {
-        let total = 16 + 8 + 2 * 8;
-        let layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
-        std::alloc::dealloc(base as *mut u8, layout);
-    }
+    drop(CLAdt::<Rectangle>::from_raw(base).into_owned_consuming());
     // Belt-and-braces: a freshly parsed copy of the same artifact agrees.
     let _ = set_global_schema; // surface witness — the installer is public
     let schema = Schema::parse(

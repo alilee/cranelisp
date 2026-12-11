@@ -356,6 +356,7 @@ impl CompilerSession {
             // Decision 35; Arc retention now lives on each Code::Jit /
             // Code::Linker on `ModuleEntry::Def.code`.
             kept_dlls: Mutex::new(Vec::new()),
+            owed_platform_releases: Default::default(),
             // D1b: the introspection STORE is REPL-only — `Some(empty map)`
             // under `RunMode::Repl`, `None` in `--run`/`--link` (no allocation
             // in batch). Same `run_mode` carrier that gates population (D1 §4).
@@ -2908,6 +2909,7 @@ impl CompilerSession {
         // A trace body compiled before the prelude published is recompiled
         // before the program runs (`design/int/s125-binary-clean.md` §6.2).
         crate::trace_recompile::drain(&self.shared)?;
+        let ready = self.shared.ready_to_execute()?;
 
         // Look up main's compiled code on its symbol-table entry (G6). ONE read
         // yields the callable address, the declared result type, AND the code
@@ -2928,8 +2930,7 @@ impl CompilerSession {
         // Cranelift via `compile_and_register_defn`, with the
         // `extern "C" fn() -> i64` calling convention (zero-arg defn, i64
         // return) the driver transmutes to.
-        let value =
-            cranelisp_intrinsics::panic::cranelisp_run_program(code_ptr, result_type.is_io());
+        let value = ready.run_program(code_ptr, result_type.is_io());
 
         // Ownership of the word crosses into the one program-result owner
         // here. The host (`main.rs::run`) then observes the exit code and
@@ -3570,14 +3571,20 @@ impl CompilerSession {
             });
         }
 
-        // Source the platforms the program loaded at compile time (via
-        // `(platform "…")` → `load_and_register_platform`, retained on
-        // `kept_dlls`) and derive the three `--link` inputs from them
-        // (platform-interface.md §7.3): the rlib paths the linker force-loads,
-        // the manifest symbol names the startup stub calls, and the per-platform
-        // layout-hash checks the startup stub bakes.
-        let (platform_manifest_names, platform_rlib_paths, platform_layout_checks) =
-            self.linked_platform_link_data()?;
+        // Sprint 67 Cluster B sub-fire 3: cache dir via ObjectCache facade.
+        let cache_dir =
+            self.shared
+                .cache
+                .cache_dir()
+                .ok_or_else(|| CranelispError::ModuleError {
+                    message: "cache directory not configured — cannot write startup .o".into(),
+                    location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+                })?;
+
+        // One record per platform the program loaded at compile time, with the
+        // archives to force-load and the release objects to link
+        // (`design/int/io-integration.md` §2.8).
+        let platform_inputs = self.linked_platform_inputs(&cache_dir)?;
 
         // Sprint 58 Wave 2 / Decision 36: every user-defined function is
         // declared bare-`Linkage::Local` by `compile_to_module` (no
@@ -3593,33 +3600,16 @@ impl CompilerSession {
         // colliding with the C `main`. Both come from `host_entry_symbols()`.
         let (stub_entry_symbol, entry_fn_name) = crate::exe::host_entry_symbols()?;
 
-        // Generate startup .o stub. The per-platform layout-hash checks
-        // (platform-interface.md §5.5.4 `--link` gate) are derived above from the
-        // linked platforms (`linked_platform_link_data`): for each platform that
-        // exported a layout hash, the compiler regenerates the schema from the
-        // live `platform.<name>` table and bakes the resulting expected hash, so
-        // a stale platform builds but aborts at process start. Empty when no
-        // platform is linked (the as-built no-platform path).
         let startup_bytes = crate::exe::generate_startup_object(
-            &platform_manifest_names,
+            &platform_inputs.platforms,
             main_returns_io,
             entry_fn_name,
             stub_entry_symbol,
-            &platform_layout_checks,
             &result_exit,
             // After the environment supply, so file-supplied values bake too.
             &cranelisp_intrinsics::runtime_switches::capture_runtime_switches(),
         )?;
 
-        // Sprint 67 Cluster B sub-fire 3: cache dir via ObjectCache facade.
-        let cache_dir =
-            self.shared
-                .cache
-                .cache_dir()
-                .ok_or_else(|| CranelispError::ModuleError {
-                    message: "cache directory not configured — cannot write startup .o".into(),
-                    location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
-                })?;
         let startup_o_path = cache_dir.join("__startup.o");
         std::fs::write(&startup_o_path, &startup_bytes).map_err(|e| {
             CranelispError::ModuleError {
@@ -3668,6 +3658,7 @@ impl CompilerSession {
         // the `_main` alias .o. The alias is appended last so its Export
         // `_main` resolves the startup stub's Import.
         let mut all_o_paths = o_paths;
+        all_o_paths.extend(platform_inputs.release_objects);
         all_o_paths.push(alias_o_path);
 
         // Link.
@@ -3676,122 +3667,107 @@ impl CompilerSession {
             &all_o_paths,
             &startup_o_path,
             &bundle_lib,
-            &platform_rlib_paths,
+            &platform_inputs.rlib_paths,
         )
     }
 
-    /// Derive the three `--link` platform inputs from the loaded-platform
-    /// registry (`SharedState::kept_dlls`) — platform-interface.md §7.3.
+    /// The `--link` inputs for the platforms the program loaded at compile
+    /// time, one per platform however many times its form was processed
+    /// (`design/int/io-integration.md` §2.8; platform-interface.md §7.3).
     ///
-    /// Each `(platform "<name>")` declaration in the entry program loaded a DLL
-    /// at compile time, retained on `kept_dlls`. For the standalone binary the
-    /// linker must statically link those platforms instead. Returns, in order:
-    ///
-    /// - **manifest names** — the symbol the startup stub calls to populate each
-    ///   platform's GOT (`collect_platform_manifest_names`);
-    /// - **rlib paths** — the static archives the linker `-force_load`s
-    ///   (`find_platform_rlibs`), so the platform's `#[export_name]` GOT +
-    ///   manifest + layout-hash symbols resolve in the produced binary;
-    /// - **layout-hash checks** — for each platform that exported a layout hash
-    ///   (i.e. marshals ADTs), the compiler regenerates the schema from the live
-    ///   `platform.<name>` table (the same backend generator the load-time gate
-    ///   runs) and bakes the expected hash into the startup stub, so a stale
-    ///   statically-linked platform aborts at process start (§5.5.4 `--link`
-    ///   gate).
-    pub(crate) fn linked_platform_link_data(
+    /// Each record holds the platform's name, its layout check if it exported
+    /// a hash, and its releases. The expected hash is regenerated from the
+    /// live tables, so a drifted archive aborts at start. The releases are
+    /// compiled into an object beside the startup object; a refusal is
+    /// located at the form of the platform's last retained load.
+    pub(crate) fn linked_platform_inputs(
         &self,
-    ) -> Result<
-        (
-            Vec<String>,
-            Vec<PathBuf>,
-            Vec<cranelisp_backend::exe::PlatformLayoutCheck>,
-        ),
-        CranelispError,
-    > {
-        // Dedup by platform identity (name) BEFORE handing the enumeration to
-        // the backend. `kept_dlls` carries one `LoadedPlatform` per *processed*
-        // `(platform <P>)` form, and a multi-module program re-processes the
-        // entry module's `(platform <P>)` form on every retry-from-top
-        // dependency drive (S78 cluster orchestration) — so the SAME platform
-        // appears in `kept_dlls` once per retry. Without dedup the backend
-        // startup-stub emitter (`exe.rs` ~:221/:236) tries to `define_data` the
-        // same `__cranelisp_expected_hash_<P>` / `__cranelisp_layout_name_<P>`
-        // symbols once per duplicate → "Duplicate definition of identifier"
-        // (DEF-4), and `find_platform_rlibs` lists the same `.rcgu.o` set twice
-        // → "multiple definition" on layout-hash-less platforms. Each platform
-        // must contribute exactly one layout-check entry and one kept-DLL entry
-        // regardless of how many modules (or retries) reference it.
-        let platform_names: Vec<String> = {
+        cache_dir: &Path,
+    ) -> Result<PlatformLinkInputs, CranelispError> {
+        // `kept_dlls` holds one handle per processed `platform` form, and a
+        // retry-from-top re-processes the entry's form, so a platform can
+        // appear several times; each contributes one record. The last handle
+        // is the load that was retained last.
+        let loads: Vec<(String, Span, bool)> = {
             let guard = self
                 .shared
                 .kept_dlls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            dedup_platform_names_preserving_order(guard.iter().map(|p| p.name.as_str()))
+            let names =
+                dedup_platform_names_preserving_order(guard.iter().map(|p| p.name.as_str()));
+            names
+                .into_iter()
+                .map(|name| {
+                    let last = guard
+                        .iter()
+                        .rev()
+                        .find(|p| p.name == name)
+                        .unwrap_or_else(|| unreachable!("invariant: a deduped name was kept"));
+                    let has_hash = last.layout_hash.is_some();
+                    let span = last.span;
+                    (name, span, has_hash)
+                })
+                .collect()
         };
 
-        // Per-platform-namespaced manifest symbols (DEF-5 / §5.5.5): the deduped
-        // platform NAMES drive the symbol list, not the count, so two distinct
-        // platforms produce two distinct `cranelisp_platform_manifest_<name>`
-        // imports instead of colliding on a shared bare name.
-        let manifest_names = crate::exe::collect_platform_manifest_names(&platform_names);
-
+        let names: Vec<String> = loads.iter().map(|(name, ..)| name.clone()).collect();
         let rlib_paths = crate::exe::find_platform_rlibs(
-            &platform_names,
+            &names,
             &self.shared.project_root,
             &self.lib_dirs(),
             &self.platform_dirs(),
         )?;
 
-        // Per-platform layout-hash checks: only for platforms that exported a
-        // layout hash. The expected hash is regenerated from the live tables (NOT
-        // read from the DLL) — the `--link` gate compares the compiler's
-        // freshly-computed hash against the statically-linked
-        // `__cranelisp_layout_hash_<name>`, so a drifted platform refuses.
-        //
-        // Driven off the SAME deduped name list as the manifest/rlib inputs so
-        // each platform's gate symbols are emitted exactly once. A platform that
-        // exported a layout hash is identified by its (unique) name; we re-read
-        // the layout-hash presence from the first matching `kept_dlls` entry.
-        let mut layout_checks = Vec::new();
-        for name in &platform_names {
-            let has_layout_hash = {
-                let guard = self
-                    .shared
-                    .kept_dlls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard
-                    .iter()
-                    .find(|p| p.name == *name)
-                    .map(|p| p.layout_hash.is_some())
-                    .unwrap_or(false)
-            };
-            if !has_layout_hash {
-                // Scalar-only platform (no ADTs) exports no hash — no gate.
-                continue;
-            }
-            {
-                let module_path = ModuleFullPath::from(format!("platform.{}", name));
+        let mut platforms = Vec::with_capacity(loads.len());
+        let mut release_objects = Vec::new();
+        for (name, span, has_hash) in loads {
+            let layout_check = has_hash.then(|| {
                 let roots = self
                     .shared
                     .symbol_tables
-                    .get(&module_path)
+                    .get(&crate::platform::platform_module_path(&name))
                     .map(|t| cranelisp_backend::schema::platform_effect_roots(&t))
                     .unwrap_or_default();
-                let expected_hash = cranelisp_backend::schema::compute_layout_hash(
-                    &self.shared.symbol_tables,
-                    &roots,
-                );
-                layout_checks.push(cranelisp_backend::exe::PlatformLayoutCheck {
+                cranelisp_backend::exe::PlatformLayoutCheck {
                     name: name.clone(),
-                    expected_hash,
-                });
-            }
+                    expected_hash: cranelisp_backend::schema::compute_layout_hash(
+                        &self.shared.symbol_tables,
+                        &roots,
+                    ),
+                }
+            });
+            let (releases, object) = crate::exe::write_release_object(
+                &name,
+                &self.shared.symbol_tables,
+                span,
+                cache_dir,
+            )?;
+            release_objects.extend(object);
+            platforms.push(crate::exe::LinkedPlatform {
+                name,
+                layout_check,
+                releases,
+            });
         }
 
-        Ok((manifest_names, rlib_paths, layout_checks))
+        Ok(PlatformLinkInputs {
+            platforms,
+            rlib_paths,
+            release_objects,
+        })
     }
+}
+
+/// The platform inputs of one `--link` (`CompilerSession::linked_platform_inputs`).
+pub(crate) struct PlatformLinkInputs {
+    /// One record per linked platform, in first-load order.
+    pub(crate) platforms: Vec<crate::exe::LinkedPlatform>,
+    /// The archives the linker force-loads.
+    pub(crate) rlib_paths: Vec<PathBuf>,
+    /// The platforms' release objects; a platform with nothing to release
+    /// has none.
+    pub(crate) release_objects: Vec<PathBuf>,
 }
 
 impl Drop for CompilerSession {

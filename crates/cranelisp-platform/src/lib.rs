@@ -41,7 +41,7 @@
 //! | [`CLFloat`] | IEEE 754 `f64` bit-cast | No |
 //! | [`CLString`] | Base pointer to `[total_size][rc][len][bytes...]` | Yes ([`CLHeap`]) |
 //! | [`CLIO<CL>`] | Base pointer to an IO node (`Pure`/`Effect`/`Bind`/`Par`) | Yes |
-//! | [`CLAdt<T>`] | Base pointer to `[total_size][rc][tag][pad][fields...]` | Yes ([`CLHeap`]) |
+//! | [`CLAdt<T>`] | A field-less variant's tag, or the base pointer to `[total_size][rc][tag][pad][fields...]`; [`CLAdt::view`] says which | A block is ([`CLHeap`]); a tag is never counted |
 //!
 //! [`CLOwned<T>`] is the host-side RAII wrapper that holds a heap-typed
 //! value with correct RC discipline across multiple host-callback
@@ -65,18 +65,23 @@
 //!   to match Cranelift's `atomic_rmw` semantics — `Relaxed` is unsound
 //!   because it allows the dec to be reordered before object-field reads
 //!   (potential read-after-free).
-//! - Drop with old RC = 1 hands the base pointer to the host's
-//!   [`HostCallbacks::free`]; the host allocated the block and the host
-//!   releases and counts it. The crate holds no other release path.
+//! - Drop with old RC = 1 hands the value to the host once: a string's base
+//!   to [`HostCallbacks::free`], an ADT block's base and its marker's schema
+//!   key to [`HostCallbacks::release`]. The host allocated the block, and the
+//!   host releases what it holds and frees it. The crate holds no other
+//!   release path (`design/platform/platform.md` §4.6).
 //!
 //! # ABI versioning
 //!
 //! [`ABI_VERSION`] is the single layout-discipline gate between host
 //! and DLL. Per Principle 14 (FFI layout discipline), any
 //! layout-affecting change to a `#[repr(C)]` struct or a const the DLL
-//! reads by hard-coded offset bumps the version; the host rejects
-//! mismatched DLLs with [`PlatformError::AbiVersionMismatch`]. See
-//! [`ABI_VERSION`]'s rustdoc for the bump-rule enumeration.
+//! reads by hard-coded offset bumps the version. Every platform exports the
+//! version it was built with as the data symbol
+//! [`platform_abi_version_symbol`] names; a loader reads it before calling
+//! the platform and refuses an absent or different stamp
+//! (`design/arch/platform-interface.md` §5.8). See [`ABI_VERSION`]'s rustdoc
+//! for the bump-rule enumeration.
 //!
 //! # Schema mechanism — embedded generated artifact (Sprint 76, FIXME 0286)
 //!
@@ -91,13 +96,19 @@
 //! header as the data symbol `__cranelisp_layout_hash_<name>` for the host's
 //! load/link staleness gate (`design/arch/platform-interface.md` §5.5).
 //!
-//! DLL authors write `extern "C" fn rectangle_area(r: CLAdt<Rectangle>) ->
-//! CLInt { r.read_field::<CLInt>("w") ... }`. Field-access reads are
-//! **callback-free**: [`CLAdt::read_field`] resolves the field's byte offset +
-//! declared [`FieldType`] **by name** from the embedded schema and transmutes
-//! at that offset — no host round-trip per access. Construction
-//! ([`CLAdt::construct`]) routes through [`HostCallbacks::alloc_with_tag`]
-//! (wired by the host since S76).
+//! An ADT word is a field-less variant's tag or a block's base, and
+//! [`CLAdt::view`] says which. Field reads exist only on the block
+//! ([`CLAdtBlock::read_field`]), so a field read on a tag does not compile:
+//!
+//! ```ignore
+//! let CLAdtView::Block(rect) = r.view() else { unreachable!("a product") };
+//! let w: CLInt = rect.read_field("w");
+//! ```
+//!
+//! Field reads are **callback-free**: the block resolves the field's byte
+//! offset and declared [`FieldType`] **by name** from the embedded schema — no
+//! host round-trip per access. Construction with fields
+//! ([`CLAdt::construct`]) routes through [`HostCallbacks::alloc_with_tag`].
 //!
 //! The Sprint 71 schema *declaration* dialect (the `LazyLock<Schema>`-as-DSL
 //! static, marker-type auto-emission, `GetSchema`, `schema_types:`) is
@@ -135,7 +146,6 @@
 //! - Principles 6, 8, 14, 15, 18 — design budget, no-interim, FFI
 //!   layout, facade-types-live-with-behaviour, structural invariants.
 
-use core::ffi::c_void;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -143,7 +153,9 @@ mod schema;
 pub use schema::{Ctor, Field, FieldType, ParseLoc, Schema, SchemaParseError, TypeShape};
 
 mod adt;
-pub use adt::{CLAdt, CLAdtType, CLTypeWitness, ExpectedFieldType, set_global_schema};
+pub use adt::{
+    CLAdt, CLAdtBlock, CLAdtType, CLAdtView, CLTypeWitness, ExpectedFieldType, set_global_schema,
+};
 
 // Host-reactor C-ABI (effect-concurrency track) — the host-owned reactor vtable
 // (`HostCtx`), the C-ABI `Waker`/`WakerVTable`, and the poll-shape `PollFn`. Under
@@ -192,8 +204,11 @@ pub use std::sync::atomic::AtomicPtr as MacroAtomicPtr;
 /// (i)  Any field added/removed/reordered in `HostCallbacks`,
 ///      `PlatformFn`, `PlatformManifest`: BUMP.
 /// (ii) Any change to `HEAP_HEADER_SIZE`, `STRING_HEADER_BYTES`, `IO_TAG_*`,
-///      or a node layout that a DLL constructs or reads (including
-///      `IO_PURE_GLUE_OFFSET` and the `IO_EFFECT_*_OFFSET` family): BUMP.
+///      `GOT_TABLE_SIZE`, `NULLARY_TAG_THRESHOLD`, or a node layout that a DLL
+///      constructs or reads (including `IO_PURE_GLUE_OFFSET` and the
+///      `IO_EFFECT_*_OFFSET` family): BUMP. A platform compiles each in: the
+///      GOT size fixes the table the host wraps in place, and the threshold
+///      decides whether an ADT word is a tag or a block.
 /// (iii) Any new `CL_TYPE_TAG_*` const value: BUMP (DLLs built against
 ///       the old ABI don't know to populate the new tag).
 /// (iv) Adding a new pub `CL<T>` wrapper variant — alone — does NOT
@@ -203,6 +218,10 @@ pub use std::sync::atomic::AtomicPtr as MacroAtomicPtr;
 ///
 /// Every bump rides with a `public-api.txt` regeneration and a narrative
 /// update naming the changed item (S67 close baseline-diff discipline).
+///
+/// The stamp a platform exports to carry this value is outside it: its name
+/// pattern ([`platform_abi_version_symbol`]) and its representation, one `u32`
+/// in native byte order, never change.
 ///
 /// **History**: v1 (Sprint 67-and-prior) — initial ABI; v2 (Sprint 71) —
 /// `HostCallbacks` grows `alloc_with_tag` + `validate_schema` for the
@@ -309,7 +328,16 @@ pub use std::sync::atomic::AtomicPtr as MacroAtomicPtr;
 /// instead of Rust's deallocator, so every platform free is counted by the host
 /// allocator. A v11 DLL reads a two-field table and frees with its own
 /// allocator, bypassing the host's ledger (rule (i)).
-pub const ABI_VERSION: u32 = 12;
+/// v13 (Sprint 128, rows TB-1, HR-1, VA-1, DS-1) — four changes, one step.
+/// An ADT word is a field-less variant's tag or a block's base ([`CLAdt::view`]),
+/// where a v12 DLL counted every word as a block (rule (ii)). [`HostCallbacks`]
+/// appends `release`, and a [`CLAdt`] block's last reference goes to it with
+/// the marker's schema key, where a v12 DLL frees the one block (rule (i)).
+/// The version moves out of [`PlatformManifest`] into the exported stamp, read
+/// before the entry is called, and [`PlatformFn`] loses its `drop_state` hook,
+/// which no host called (rule (i)). The layout-hash export becomes the hash's
+/// bytes and a NUL, where a v12 DLL exports a Rust `&str`.
+pub const ABI_VERSION: u32 = 13;
 
 /// The exported-symbol name of a platform's manifest entry point, namespaced by
 /// the platform's raw `name:` literal (`cranelisp_platform_manifest_<name>`).
@@ -329,6 +357,31 @@ pub const ABI_VERSION: u32 = 12;
 pub fn platform_manifest_symbol(name: &str) -> String {
     format!("cranelisp_platform_manifest_{name}")
 }
+
+/// The exported-symbol name of a platform's ABI stamp,
+/// `__cranelisp_abi_version_<name>`: one `u32` holding the [`ABI_VERSION`] the
+/// platform was built with.
+///
+/// A loader reads the stamp first, with no call, and refuses the platform when
+/// it is absent or differs from the host's version. Only then is the entry
+/// called (`design/arch/platform-interface.md` §5.8). The name pattern and the
+/// representation are outside [`ABI_VERSION`] and never change.
+///
+/// This is the single source of the name, as [`platform_manifest_symbol`] is
+/// for the entry's: [`declare_platform!`] spells the same string with `concat!`,
+/// and a unit test pins the two equal. `name` is the raw `name:` literal.
+pub fn platform_abi_version_symbol(name: &str) -> String {
+    format!("__cranelisp_abi_version_{name}")
+}
+
+/// The type of a platform's manifest entry point,
+/// `cranelisp_platform_manifest_<name>`.
+///
+/// [`declare_platform!`] binds the entry it generates to this type, so the
+/// two cannot disagree without a compile error. The entry installs the
+/// callbacks it is given and returns the manifest. A host calls it only after
+/// the platform's stamp has matched (`design/arch/platform-interface.md` §5.8).
+pub type PlatformManifestEntry = unsafe extern "C" fn(*const HostCallbacks) -> PlatformManifest;
 
 /// IO task tree tags -- shared between platform DLLs and the host trampoline.
 pub const IO_TAG_PURE: i64 = 0;
@@ -557,11 +610,6 @@ pub struct PlatformFn {
     /// manifest index` and dispatches GOT-indirect against
     /// `__cranelisp_got_platform_<name>`.
     pub ptr: *const u8,
-    /// Poll-shape leaf state-teardown hook (the former
-    /// `ConcurrentPlatformFn.drop_state`); `None` for blocking effects and for
-    /// poll leaves whose state is entirely host-known. Baked into the host-built
-    /// state-closure's `drop_glue_ptr`. Single-ABI cutover (§6.8.0).
-    pub drop_state: Option<unsafe extern "C" fn(state: *mut c_void)>,
     /// Number of i64 parameters.
     pub param_count: u32,
     /// Fully-qualified, fully concrete type signature as an S-expression
@@ -597,24 +645,19 @@ unsafe impl Sync for PlatformFn {}
 /// DLL code can call back into the host runtime for.
 ///
 /// `#[repr(C)]` layout-contract type; layout governed by [`ABI_VERSION`]
-/// per Principle 14. The host (`int`) constructs a `HostCallbacks`
-/// instance with fn pointers into `cranelisp-intrinsics` (per Decision
-/// 0043) and passes it to each loaded DLL's
-/// `cranelisp_platform_manifest` entry point; [`HostContext::init`]
-/// stores it for the DLL's lifetime.
+/// per Principle 14. The host builds the table and passes it to a platform's
+/// [`PlatformManifestEntry`], only after the platform's stamp has matched;
+/// [`HostContext::init`] stores it for the DLL's lifetime.
 ///
-/// # Current shape (ABI v12)
+/// # Current shape (ABI v13)
 ///
-/// The struct is the host allocator's surface and nothing else: `alloc`,
-/// `alloc_with_tag` (consumed by [`CLAdt::construct`], because ADT construction
-/// across the FFI needs the host allocator) and `free` (consumed by
-/// [`CLHeap::dec_rc`], so the host that allocated a block releases and counts
-/// it). The production table is built by one host function,
-/// `cranelisp_intrinsics::host_callbacks`. The
-/// former `validate_schema` channel is **gone** (FIXME 0288): schema validation
-/// is superseded by the layout-hash gate (platform-interface.md §5.5.4) — the
-/// host regenerates the schema from its live tables and compares the canonical
-/// hash to the DLL's exported `__cranelisp_layout_hash_<name>`.
+/// The struct is the host heap's surface and nothing else: `alloc`,
+/// `alloc_with_tag` (consumed by [`CLAdt::construct`]), `free` (a string's
+/// last reference) and `release` (an ADT block's last reference). Neither
+/// `free` nor `release` raises or lowers a count the platform holds, and no
+/// entry calls a closure. Any other capability rides an exported symbol
+/// (`design/arch/platform-interface.md` §6.6). The former `validate_schema`
+/// channel is **gone** (FIXME 0288): the layout-hash gate supersedes it.
 #[repr(C)]
 pub struct HostCallbacks {
     /// Allocate `size` bytes, returns payload pointer (base + 16).
@@ -649,8 +692,24 @@ pub struct HostCallbacks {
     /// so the free is counted, leaves the host's live set and passes through
     /// its diagnostic modes. [`CLHeap::dec_rc`] calls it exactly once per
     /// block, when its decrement takes the count from 1 to 0, and touches the
-    /// block no further.
+    /// block no further. The crate calls it for a [`CLString`] only.
     pub free: extern "C" fn(base: i64),
+
+    /// Release one value by its type: everything the block refers to, then
+    /// the block.
+    ///
+    /// Receives the block's **alloc base pointer** and the schema key of its
+    /// concrete type, as UTF-8 bytes and their length. The caller's
+    /// precondition is `free`'s: its decrement took the count from 1 to 0, it
+    /// calls once and does not touch the block again. A [`CLAdt`] block's last
+    /// reference reaches it with the marker's [`CLAdtType::TYPE_NAME`].
+    ///
+    /// The host releases through the generated release for that type and
+    /// frees through its counted free, from any thread on which a wrapper is
+    /// dropped. It can re-enter a platform: a released `IO` field discharges a
+    /// platform thunk whose captures release in turn. An unknown key ends the
+    /// process naming the key (`design/arch/platform-interface.md` §6.6).
+    pub release: extern "C" fn(base: i64, type_key: *const u8, type_key_len: usize),
 }
 
 /// Permanent uninitialized-host fallback for `HostCallbacks::alloc_with_tag`.
@@ -679,15 +738,14 @@ pub extern "C" fn null_alloc_with_tag(
 
 /// Platform manifest returned by the DLL's entry point.
 ///
-/// Returned by `cranelisp_platform_manifest` (emitted by
-/// [`declare_platform!`]) when the host calls into the loaded DLL.
-/// Carries the platform name, version, ABI-version stamp, and an array
-/// of [`PlatformFn`] descriptors.
+/// Returned by the [`PlatformManifestEntry`] that [`declare_platform!`]
+/// emits, when the host calls into the loaded DLL. Carries the platform
+/// name, its version string and an array of [`PlatformFn`] descriptors.
 ///
-/// # Load-time validation
+/// # No ABI version
 ///
-/// The host (`int::load_platform_dll`) reads `abi_version` first and
-/// refuses mismatched DLLs with [`PlatformError::AbiVersionMismatch`].
+/// The ABI version is established before the manifest exists, by the stamp
+/// [`platform_abi_version_symbol`] names, so the manifest carries no copy.
 /// Any field added/removed/reordered in this struct is a layout-affecting
 /// change requiring an [`ABI_VERSION`] bump (per Principle 14 — see
 /// [`ABI_VERSION`] for the bump rules).
@@ -709,8 +767,6 @@ pub extern "C" fn null_alloc_with_tag(
 /// threads.
 #[repr(C)]
 pub struct PlatformManifest {
-    /// Must match `cranelisp_platform::ABI_VERSION`.
-    pub abi_version: u32,
     /// Platform name (e.g. "stdio").
     pub name: *const u8,
     pub name_len: usize,
@@ -819,30 +875,17 @@ impl From<CLFloat> for f64 {
 
 // -- CLType trait --
 
-/// Marker trait for cranelisp value types that can cross the DLL
-/// boundary as a `#[repr(transparent)]` `i64`.
+/// A cranelisp value type that crosses the DLL boundary as one
+/// `#[repr(transparent)]` `i64`.
 ///
-/// Convention-sealed: only the four primitive wrappers ([`CLInt`],
-/// [`CLBool`], [`CLFloat`], [`CLString`]) plus [`CLAdt<T>`] implement
-/// `CLType`. [`CLIO<T>`] deliberately does not: IO nodes are platform return
-/// containers, not values that can themselves be passed or nested through this
-/// wrapper boundary. The `Copy`
-/// super-bound suffices in practice — DLL authors don't own any `Copy`
-/// type satisfying the `i64` + ABI contract. A `mod sealed { pub trait
-/// Sealed {} }` super-bound is a candidate future cleanup but not
-/// required (per audit F8 — the existing super-bound is consistent
-/// across declaration sites).
-///
-/// # S67 W1 narrowing — `to_raw` only
-///
-/// The trait was narrowed to a single method during the S67 baseline
-/// pass. Earlier facade drafts speculated `type_signature` / `from_repr`
-/// / `to_repr` — none of those are needed: host-side code never
-/// constructs a CL\* from a raw `i64` (the DLL hands them back as `i64`
-/// and the host doesn't reverse the construction), and `type_signature`
-/// belongs to the manifest, not the value wrapper (the type-sig string
-/// lives on [`PlatformFn::type_sig`] / [`OwnedPlatformFnDescriptor::type_sig`]
-/// — both at the descriptor level).
+/// The crate implements it for [`CLInt`], [`CLBool`], [`CLFloat`], [`CLString`]
+/// and [`CLAdt<T>`]. [`CLIO<T>`] does not implement it, so none of the crate's
+/// typed constructors accepts an IO node as a value: a `CLIO` cannot be the
+/// payload of [`CLIO::pure`] or a field of [`CLAdt::construct`] through these
+/// wrappers. That is a property of the supplied wrappers, not of the trait.
+/// `CLType` is public and unsealed, and a word an author forges — through
+/// `from_raw`, `CLInt::from` or a raw field — is the author's defect
+/// (`design/arch/platform-interface.md` §5.6).
 pub trait CLType: Copy {
     fn to_raw(self) -> i64;
 }
@@ -896,7 +939,8 @@ impl CLType for CLFloat {
 /// runtime, intrinsics' force guard is its sole consumer and hands every
 /// fault to the process terminator, which reports it against the effect's
 /// fully qualified name and ends the process (`spec/12-runtime.md` §12.7.6;
-/// `design/platform/platform.md` §4.2 and §5 invariant 10). A host caller of
+/// `design/platform/platform.md` §4.2; `design/arch/bounded-contexts.md` §5
+/// invariant 9). A host caller of
 /// [`call_effect_thunk`] must treat a non-null `fault_cause` the same way.
 ///
 /// # Field discipline
@@ -937,9 +981,10 @@ pub struct EffectOutcome {
 /// [`CLIO::pure`] / [`CLIO::effect`] / [`CLIO::effect_on_resource`] for
 /// the three constructors.
 ///
-/// A platform function returns `CLIO<CL>` where `CL: CLType`. Because `CLIO`
-/// itself does not implement `CLType`, a DLL cannot construct a nested
-/// `Pure (IO a)` payload or accept an IO node as an ordinary argument.
+/// A platform function returns `CLIO<CL>` where `CL: CLType`. `CLIO` itself
+/// does not implement [`CLType`], so the crate's typed constructors build no
+/// nested `Pure (IO a)` payload and take no IO node as an ordinary argument.
+/// A forged word is outside that guarantee ([`CLType`]).
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct CLIO<CL: CLType>(i64, std::marker::PhantomData<CL>);
@@ -1251,6 +1296,41 @@ fn get_host_free() -> extern "C" fn(i64) {
     unsafe { std::mem::transmute(ptr) }
 }
 
+/// The host's release, set by `HostContext::init()` from
+/// `HostCallbacks::release`. Reads as [`null_release`] until a host is
+/// installed.
+static GLOBAL_RELEASE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The type of `HostCallbacks::release`.
+pub(crate) type HostRelease = extern "C" fn(i64, *const u8, usize);
+
+/// Uninitialized-host fallback for `HostCallbacks::release`.
+///
+/// Reached only when an ADT block's last reference is dropped before any host
+/// has called [`HostContext::init`] — in practice a crate unit test that did
+/// not wire a release. `extern "C"`, so the panic ends the process instead of
+/// unwinding through the dropping wrapper.
+pub(crate) extern "C" fn null_release(_base: i64, _type_key: *const u8, _type_key_len: usize) {
+    panic!(
+        "releasing a cranelisp ADT block requires HostCallbacks::release, but \
+         no host has called HostContext::init to wire it (uninitialized-host \
+         fallback).\n\
+         \n\
+         If you are running tests inside cranelisp-platform, install a test \
+         release via HostContext::init in test setup."
+    )
+}
+
+pub(crate) fn get_host_release() -> HostRelease {
+    let ptr = GLOBAL_RELEASE.load(Ordering::SeqCst);
+    if ptr.is_null() {
+        return null_release;
+    }
+    // SAFETY: pointer set by `HostContext::init()` from
+    // `HostCallbacks::release`, which has the type `HostRelease`.
+    unsafe { std::mem::transmute(ptr) }
+}
+
 /// Get the global allocator function. Panics if not initialized.
 fn get_global_alloc() -> extern "C" fn(i64) -> i64 {
     let ptr = GLOBAL_ALLOC.load(Ordering::SeqCst);
@@ -1359,15 +1439,12 @@ impl From<&str> for CLString {
 ///
 /// The receiver shape is `&self` for RC operations; the method names
 /// are [`inc_rc`](Self::inc_rc), [`dec_rc`](Self::dec_rc),
-/// [`raw_ptr`](Self::raw_ptr), [`own`](Self::own), and
-/// [`into_owned_consuming`](Self::into_owned_consuming). Per audit F5
-/// (R3 disposition — S71): the asymmetry `inc_rc` / `dec_rc` (rather
-/// than `rc_inc` / `rc_dec`) is intentional and matches the historical
-/// name from `cranelisp-intrinsics`. Renaming would propagate a
-/// consumer cascade across `platforms/stdio` + `platforms/test-capture`
-/// + intrinsics + every test using `CLHeap` directly; deferred to a
-/// future sprint with explicit consumer-cascade analysis. Source is
-/// authoritative.
+/// [`own`](Self::own), and
+/// [`into_owned_consuming`](Self::into_owned_consuming). The block's base is
+/// the wrapper's word, [`CLType::to_raw`]. The spelling `inc_rc` / `dec_rc`
+/// (rather than `rc_inc` / `rc_dec`) is intentional: it matches
+/// `cranelisp-intrinsics`, and renaming it is a cascade through every
+/// platform and test that uses `CLHeap` (audit F5, S71).
 ///
 /// # RC ordering — `SeqCst`, not `Relaxed`
 ///
@@ -1386,49 +1463,31 @@ impl From<&str> for CLString {
 ///
 /// Currently only [`CLString`] and [`CLAdt<T>`] implement `CLHeap`.
 /// `CLInt` / `CLBool` / `CLFloat` are value types (no heap allocation,
-/// no RC). DLL authors do not implement `CLHeap` directly — they use
-/// the existing wrappers.
+/// no RC). `CLAdt<T>` overrides the two count operations, because its word
+/// may be a field-less variant's tag, which is never counted
+/// ([`CLAdt::view`]). DLL authors do not implement `CLHeap` directly —
+/// they use the existing wrappers.
 pub trait CLHeap: CLType + Copy {
-    /// Get the raw base pointer.
-    fn raw_ptr(&self) -> i64;
-
     /// Atomically increment the reference count.
     ///
     /// Uses `Ordering::SeqCst` to match the backend's Cranelift `atomic_rmw`
     /// semantics (arch decision 13). `Relaxed` is unsound because it allows
     /// reordering of the increment relative to field reads.
     fn inc_rc(&self) {
-        let base = self.raw_ptr();
-        let rc_addr = (base + 8) as *mut i64; // rc at base+8
-        // SAFETY: `base` is a valid heap allocation base pointer with layout
-        // `[alloc_size: i64][rc: i64][payload...]`. The RC field at base+8 is
-        // an i64 with 8-byte alignment, valid for atomic access. The allocation
-        // is live (RC >= 1) so the pointer is not dangling.
-        unsafe {
-            use std::sync::atomic::AtomicI64;
-            let atomic = &*(rc_addr as *const AtomicI64);
-            atomic.fetch_add(1, Ordering::SeqCst);
-        }
+        heap_inc_rc(self.to_raw());
     }
 
     /// Atomically decrement the reference count.
     /// If the old RC was 1 (now 0), hands the block to the host's
-    /// [`HostCallbacks::free`] and touches it no further.
+    /// [`HostCallbacks::free`] and touches it no further. [`CLAdt`] overrides
+    /// this to hand a block to [`HostCallbacks::release`] instead.
     ///
     /// Uses `Ordering::SeqCst` -- `Relaxed` for dec is unsound because it
     /// allows the dec to be reordered before reads of object fields,
     /// potentially reading freed memory.
     fn dec_rc(&self) {
-        let base = self.raw_ptr();
-        let rc_addr = (base + 8) as *mut i64; // rc at base+8
-        // SAFETY: Same invariants as `inc_rc` — `base` is a valid live heap
-        // allocation, and RC at base+8 is an aligned i64 suitable for atomic ops.
-        let old_rc = unsafe {
-            use std::sync::atomic::AtomicI64;
-            let atomic = &*(rc_addr as *const AtomicI64);
-            atomic.fetch_sub(1, Ordering::SeqCst)
-        };
-        if old_rc == 1 {
+        let base = self.to_raw();
+        if let Decrement::LastReference = heap_dec_rc(base) {
             get_host_free()(base);
         }
     }
@@ -1457,9 +1516,38 @@ pub trait CLHeap: CLType + Copy {
     }
 }
 
-impl CLHeap for CLString {
-    fn raw_ptr(&self) -> i64 {
-        self.0 // base pointer
+impl CLHeap for CLString {}
+
+/// The one increment every heap wrapper's count reaches.
+pub(crate) fn heap_inc_rc(base: i64) {
+    let rc_addr = (base + 8) as *const std::sync::atomic::AtomicI64; // rc at base+8
+    // SAFETY: `base` is a live heap block's base, with layout
+    // `[alloc_size: i64][rc: i64][payload...]`. The RC field at base+8 is an
+    // 8-aligned i64, valid for atomic access while the block is live (RC >= 1).
+    unsafe { (*rc_addr).fetch_add(1, Ordering::SeqCst) };
+}
+
+/// What [`heap_dec_rc`] did to the count.
+#[must_use]
+pub(crate) enum Decrement {
+    /// The count went from 1 to 0: the caller held the last reference, hands
+    /// the block to the host once and touches it no further.
+    LastReference,
+    /// Another reference remains.
+    Shared,
+}
+
+/// The one decrement every heap wrapper's release reaches. Where a last
+/// reference goes is the wrapper's: the decrement holds nothing across that
+/// call, which can re-enter the crate.
+pub(crate) fn heap_dec_rc(base: i64) -> Decrement {
+    let rc_addr = (base + 8) as *const std::sync::atomic::AtomicI64; // rc at base+8
+    // SAFETY: as `heap_inc_rc`.
+    let old_rc = unsafe { (*rc_addr).fetch_sub(1, Ordering::SeqCst) };
+    if old_rc == 1 {
+        Decrement::LastReference
+    } else {
+        Decrement::Shared
     }
 }
 
@@ -1474,15 +1562,9 @@ impl CLHeap for CLString {
 /// directly (no inc on wrap) — used by platform externs capturing a
 /// heap parameter into an Effect closure per Decision 0024.
 ///
-/// # Methods — what exists
-///
-/// Currently only [`new`](Self::new) and `Drop` are implemented. The
-/// pre-S71 facade speculated an `into_inner(self) -> T` method that
-/// would release ownership without dec'ing; per audit F1 (R3
-/// disposition — S71): no such method exists in source, and the
-/// marker-type design for `CLAdt<T>` does not need it. The audit's
-/// resolution stands — rustdoc records what is actually implemented;
-/// `into_inner` is not added speculatively.
+/// [`into_raw`](Self::into_raw) is the inverse of
+/// [`CLHeap::into_owned_consuming`]: it gives up the wrapper without
+/// releasing, for a value handed back to the program.
 ///
 /// # `#[non_exhaustive]` — deliberately absent
 ///
@@ -1502,6 +1584,14 @@ impl<T: CLHeap> CLOwned<T> {
     pub fn new(val: T) -> Self {
         val.inc_rc();
         CLOwned { inner: val }
+    }
+
+    /// Give up the wrapper without releasing. The returned word carries the
+    /// wrapper's reference, so the caller must hand it to an owner — a
+    /// platform effect's result, which the program then owns — or the block
+    /// leaks.
+    pub fn into_raw(self) -> T {
+        std::mem::ManuallyDrop::new(self).inner
     }
 }
 
@@ -1599,6 +1689,9 @@ impl HostContext {
 
         let free_fn = unsafe { (*raw).free };
         GLOBAL_FREE.store(free_fn as *mut (), Ordering::SeqCst);
+
+        let release_fn = unsafe { (*raw).release };
+        GLOBAL_RELEASE.store(release_fn as *mut (), Ordering::SeqCst);
     }
 }
 
@@ -1616,12 +1709,11 @@ impl HostContext {
 ///
 /// # Auto-projection — `!Send + !Sync`
 ///
-/// The raw `ptr: *const u8` field forces auto-projection of `!Send +
-/// !Sync` on this struct. That projection is intentional: callers who
-/// move descriptors across threads MUST wrap in `Arc<>` or similar.
-/// The fn pointer itself is invariant for the DLL's lifetime (BC §5
-/// invariant 6 — no DLL unloading mid-session), but the auto-projection
-/// keeps the boundary disciplined.
+/// The raw `ptr: *const u8` field makes this struct `!Send + !Sync`, and no
+/// wrapper changes that: `Arc<T>` is itself `Send` only when `T` is
+/// `Send + Sync`. A caller that needs the data on another thread copies out
+/// the owned fields it needs. The fn pointer is valid for the session (BC §5
+/// invariant 6 — no DLL unloading mid-session).
 ///
 /// # `#[non_exhaustive]`
 ///

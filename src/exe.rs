@@ -28,8 +28,9 @@ use cranelisp_types::{
 /// `compile_to_module`. Mirrors the existing `generate_main_alias_object`.
 ///
 /// # Arguments
-/// * `platform_manifest_names` — symbol names for platform manifest functions
-///   (e.g., `["cranelisp_platform_manifest"]`). Empty if no platforms.
+/// * `platforms` — one record per linked platform, read in order for each of
+///   the stub's platform steps (`design/int/io-integration.md` §2.8). Empty
+///   if no platforms.
 /// * `main_returns_io` — passed to `cranelisp_run_program` as the flag that
 ///   decides whether the unified driver forces the IO task tree before
 ///   producing the exit code (FIXME 0366 — the stub no longer emits a direct
@@ -48,23 +49,15 @@ use cranelisp_types::{
 ///   between the conversion and `exit`. `release_symbol: None` ⇒ a
 ///   scalar/value-layout result ⇒ the emitted stub is byte-identical to the
 ///   pre-0745 one.
-/// * `platform_layout_checks` — per-platform layout-hash checks to bake into the
-///   `start` stub (platform-interface.md §5.5.4 `--link` gate). For each check
-///   the stub declares the rlib's `__cranelisp_layout_hash_<name>` as imported
-///   data, bakes the compiler-computed expected hash + name as `.rodata`, and
-///   calls `cranelisp_check_layout_hash(linked, expected, name)` before `main`
-///   — a stale platform builds but aborts at process start with rebuild
-///   guidance. Empty = no checks (the as-built no-platform path).
 /// * `runtime_switches` — the opaque capture from
 ///   `cranelisp_intrinsics::runtime_switches::capture_runtime_switches`, baked
 ///   as read-only data and installed by the stub's first call
 ///   (`design/int/environment.md` §3.1). Never parsed here.
 pub fn generate_startup_object(
-    platform_manifest_names: &[String],
+    platforms: &[LinkedPlatform],
     main_returns_io: bool,
     entry_fn_name: &str,
     stub_entry_symbol: &str,
-    platform_layout_checks: &[cranelisp_backend::exe::PlatformLayoutCheck],
     result_exit: &crate::result_owner::StartupResultExit,
     runtime_switches: &[u8],
 ) -> Result<Vec<u8>, CranelispError> {
@@ -88,15 +81,13 @@ pub fn generate_startup_object(
         result_exit.release_symbol.as_ref(),
         runtime_switches,
     )?;
-    let layout_check_ids = declare_layout_checks(&mut obj_module, platform_layout_checks)?;
-    let platform_inits = declare_platform_inits(&mut obj_module, platform_manifest_names)?;
+    let platform_imports = declare_platform_imports(&mut obj_module, platforms)?;
     let start_func_id = declare_start_export(&mut obj_module, stub_entry_symbol)?;
 
     let func = build_startup_func(
         &mut obj_module,
         &rt,
-        &layout_check_ids,
-        &platform_inits,
+        &platform_imports,
         start_func_id,
         main_returns_io,
         result_exit,
@@ -171,24 +162,57 @@ struct RuntimeImports {
     release: Option<cranelisp_backend::cranelift_module::FuncId>,
 }
 
-/// The per-platform layout-hash check symbols baked into the `start` stub
-/// (platform-interface.md §5.5.4 `--link` gate): the compare-and-abort
-/// intrinsic + per-platform (imported linked-hash, baked expected-hash, baked
-/// name) data ids.
-struct LayoutCheckIds {
-    check_fn: cranelisp_backend::cranelift_module::FuncId,
-    per_platform: Vec<(
-        cranelisp_backend::cranelift_module::DataId,
+/// One linked platform as the startup stub reads it
+/// (`design/int/io-integration.md` §2.8): its name, its layout check if it
+/// exported a hash, and the release of each owning schema key. One record per
+/// platform keeps its stamp, entry, check and registrations aligned.
+#[derive(Debug, Clone)]
+pub struct LinkedPlatform {
+    pub name: String,
+    pub layout_check: Option<cranelisp_backend::exe::PlatformLayoutCheck>,
+    pub releases: Vec<LinkedRelease>,
+}
+
+/// One owning schema key and the symbol of its release in the platform's
+/// release object.
+#[derive(Debug, Clone)]
+pub struct LinkedRelease {
+    pub key: String,
+    pub symbol: cranelisp_types::LinkerSymbol,
+}
+
+/// The startup stub's platform imports: the three doors, each present only
+/// when a platform needs it, and each platform's own symbols.
+struct PlatformImports {
+    init: Option<cranelisp_backend::cranelift_module::FuncId>,
+    check_layout: Option<cranelisp_backend::cranelift_module::FuncId>,
+    register_release: Option<cranelisp_backend::cranelift_module::FuncId>,
+    platforms: Vec<PlatformIds>,
+}
+
+/// One platform's symbols in the stub.
+struct PlatformIds {
+    /// The manifest entry, imported; only its address is taken.
+    entry: cranelisp_backend::cranelift_module::FuncId,
+    /// The archive's `__cranelisp_abi_version_<name>`, imported as data and
+    /// loaded at start, never baked.
+    stamp: cranelisp_backend::cranelift_module::DataId,
+    /// The baked NUL-terminated name, shared by the init door and the check.
+    name: cranelisp_backend::cranelift_module::DataId,
+    /// The imported linked hash and the baked expected hash.
+    layout: Option<(
         cranelisp_backend::cranelift_module::DataId,
         cranelisp_backend::cranelift_module::DataId,
     )>,
+    releases: Vec<ReleaseIds>,
 }
 
-/// The platform-initialisation imports: the shared `cranelisp_init_platform`
-/// (present only when platforms exist) and one manifest fn per linked platform.
-struct PlatformInits {
-    init: Option<cranelisp_backend::cranelift_module::FuncId>,
-    manifests: Vec<cranelisp_backend::cranelift_module::FuncId>,
+/// One registration: the baked key bytes, their length, and the imported
+/// release.
+struct ReleaseIds {
+    key: cranelisp_backend::cranelift_module::DataId,
+    key_len: usize,
+    release: cranelisp_backend::cranelift_module::FuncId,
 }
 
 /// Declare the always-present imported runtime functions and bake the switch
@@ -316,97 +340,135 @@ fn declare_runtime_imports(
     })
 }
 
-/// Declare the layout-hash check intrinsic + per-platform data symbols
-/// (platform-interface.md §5.5.4 `--link` gate). Mirrors backend's
-/// `generate_startup_object_checked` (int owns the startup `.o` emission, BC §3
-/// invariant 7). For each check: an imported `__cranelisp_layout_hash_<name>`
-/// (the rlib's embedded hash), a baked expected-hash cstring, a baked name
-/// cstring; the compare-and-abort is `cranelisp_check_layout_hash`. `None` when
-/// no platform layout checks are requested.
-fn declare_layout_checks(
-    obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
-    platform_layout_checks: &[cranelisp_backend::exe::PlatformLayoutCheck],
-) -> Result<Option<LayoutCheckIds>, CranelispError> {
-    use cranelift::prelude::*;
-    use cranelisp_backend::cranelift_module::{Linkage, Module};
+/// The bundle's door that enters a linked platform after comparing its stamp.
+const INIT_PLATFORM_SYMBOL: &str = "cranelisp_init_platform";
+/// Intrinsics' layout-hash compare-and-abort.
+const CHECK_LAYOUT_SYMBOL: &str = "cranelisp_check_layout_hash";
+/// Intrinsics' owner-less door to the platform release map.
+const REGISTER_RELEASE_SYMBOL: &str = "cranelisp_register_platform_release";
 
-    if platform_layout_checks.is_empty() {
-        return Ok(None);
-    }
+/// Declare an imported function taking `params` and returning nothing.
+fn declare_import(
+    obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
+    symbol: &str,
+    params: &[cranelift::prelude::Type],
+) -> Result<cranelisp_backend::cranelift_module::FuncId, CranelispError> {
+    use cranelift::prelude::AbiParam;
+    use cranelisp_backend::cranelift_module::{Linkage, Module};
     let mut sig = obj_module.make_signature();
-    sig.params.push(AbiParam::new(types::I64)); // linked hash ptr
-    sig.params.push(AbiParam::new(types::I64)); // expected hash ptr
-    sig.params.push(AbiParam::new(types::I64)); // platform name ptr
-    let check_fn = obj_module
-        .declare_function("cranelisp_check_layout_hash", Linkage::Import, &sig)
+    sig.params
+        .extend(params.iter().map(|ty| AbiParam::new(*ty)));
+    obj_module
+        .declare_function(symbol, Linkage::Import, &sig)
         .map_err(|e| CranelispError::CodegenError {
-            message: format!("failed to declare cranelisp_check_layout_hash: {e}"),
+            message: format!("failed to declare {symbol}: {e}"),
             location: ErrorLocation::from_span(Span::SYNTHETIC),
-        })?;
-    let mut per_platform = Vec::with_capacity(platform_layout_checks.len());
-    for check in platform_layout_checks {
-        let linked_sym = format!("__cranelisp_layout_hash_{}", check.name);
-        let linked_id = obj_module
-            .declare_data(&linked_sym, Linkage::Import, false, false)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare {linked_sym}: {e}"),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
-        let expected_id = define_cstr_data(
+        })
+}
+
+fn declare_imported_data(
+    obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
+    symbol: &str,
+) -> Result<cranelisp_backend::cranelift_module::DataId, CranelispError> {
+    use cranelisp_backend::cranelift_module::{Linkage, Module};
+    obj_module
+        .declare_data(symbol, Linkage::Import, false, false)
+        .map_err(|e| CranelispError::CodegenError {
+            message: format!("failed to declare {symbol}: {e}"),
+            location: ErrorLocation::from_span(Span::SYNTHETIC),
+        })
+}
+
+/// Declare the platform doors and each platform's entry, stamp, name, layout
+/// check and releases.
+fn declare_platform_imports(
+    obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
+    platforms: &[LinkedPlatform],
+) -> Result<PlatformImports, CranelispError> {
+    use cranelift::prelude::types;
+
+    // `cranelisp_init_platform(manifest_fn: i64, abi_version: u32, name: *const u8)`.
+    let init = match platforms.is_empty() {
+        true => None,
+        false => Some(declare_import(
             obj_module,
-            &format!("__cranelisp_expected_hash_{}", check.name),
-            &check.expected_hash,
+            INIT_PLATFORM_SYMBOL,
+            &[types::I64, types::I32, types::I64],
+        )?),
+    };
+    // `cranelisp_check_layout_hash(linked, expected, name)`.
+    let check_layout = match platforms.iter().any(|p| p.layout_check.is_some()) {
+        true => Some(declare_import(
+            obj_module,
+            CHECK_LAYOUT_SYMBOL,
+            &[types::I64, types::I64, types::I64],
+        )?),
+        false => None,
+    };
+    // `cranelisp_register_platform_release(key, key_len, release)`.
+    let register_release = match platforms.iter().any(|p| !p.releases.is_empty()) {
+        true => Some(declare_import(
+            obj_module,
+            REGISTER_RELEASE_SYMBOL,
+            &[types::I64, types::I64, types::I64],
+        )?),
+        false => None,
+    };
+
+    let mut ids = Vec::with_capacity(platforms.len());
+    for platform in platforms {
+        let name = &platform.name;
+        let entry = declare_import(
+            obj_module,
+            &cranelisp_platform::platform_manifest_symbol(name),
+            &[],
+        )?;
+        let stamp = declare_imported_data(
+            obj_module,
+            &cranelisp_platform::platform_abi_version_symbol(name),
         )?;
         let name_id = define_cstr_data(
             obj_module,
-            &format!("__cranelisp_layout_name_{}", check.name),
-            &check.name,
+            &format!("__cranelisp_platform_name_{name}"),
+            name,
         )?;
-        per_platform.push((linked_id, expected_id, name_id));
+        let layout = match &platform.layout_check {
+            None => None,
+            Some(check) => Some((
+                declare_imported_data(obj_module, &format!("__cranelisp_layout_hash_{name}"))?,
+                define_cstr_data(
+                    obj_module,
+                    &format!("__cranelisp_expected_hash_{name}"),
+                    &check.expected_hash,
+                )?,
+            )),
+        };
+        let mut releases = Vec::with_capacity(platform.releases.len());
+        for (index, release) in platform.releases.iter().enumerate() {
+            releases.push(ReleaseIds {
+                key: define_cstr_data(
+                    obj_module,
+                    &format!("__cranelisp_release_key_{name}_{index}"),
+                    &release.key,
+                )?,
+                key_len: release.key.len(),
+                release: declare_import(obj_module, release.symbol.as_ref(), &[types::I64])?,
+            });
+        }
+        ids.push(PlatformIds {
+            entry,
+            stamp,
+            name: name_id,
+            layout,
+            releases,
+        });
     }
-    Ok(Some(LayoutCheckIds {
-        check_fn,
-        per_platform,
-    }))
-}
-
-/// Declare `cranelisp_init_platform` (only when platforms exist) and each
-/// platform manifest function, all as imported.
-fn declare_platform_inits(
-    obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
-    platform_manifest_names: &[String],
-) -> Result<PlatformInits, CranelispError> {
-    use cranelift::prelude::*;
-    use cranelisp_backend::cranelift_module::{Linkage, Module};
-
-    let init = if !platform_manifest_names.is_empty() {
-        let mut init_sig = obj_module.make_signature();
-        init_sig.params.push(AbiParam::new(types::I64));
-        Some(
-            obj_module
-                .declare_function("cranelisp_init_platform", Linkage::Import, &init_sig)
-                .map_err(|e| CranelispError::CodegenError {
-                    message: format!("failed to declare cranelisp_init_platform: {e}"),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                })?,
-        )
-    } else {
-        None
-    };
-
-    let mut manifests = Vec::new();
-    for manifest_name in platform_manifest_names {
-        let manifest_sig = obj_module.make_signature();
-        let fid = obj_module
-            .declare_function(manifest_name, Linkage::Import, &manifest_sig)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare {manifest_name}: {e}"),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
-        manifests.push(fid);
-    }
-
-    Ok(PlatformInits { init, manifests })
+    Ok(PlatformImports {
+        init,
+        check_layout,
+        register_release,
+        platforms: ids,
+    })
 }
 
 /// Declare the entry stub (exported). macOS exports `start` (linked `-e _start`);
@@ -426,14 +488,15 @@ fn declare_start_export(
         })
 }
 
-/// Emit the entry-stub body: populate the primitives GOT, init platforms, run
-/// the layout-hash gate, drive the program via `cranelisp_run_program`, then
-/// observe, release and exit with its result.
+/// Emit the entry-stub body: install the switches, populate the primitives
+/// GOT, enter each platform with its archive's stamp, check each layout hash,
+/// register each release, drive the program via `cranelisp_run_program`, then
+/// observe, release and exit with its result
+/// (`design/int/io-integration.md` §2.8).
 fn build_startup_func(
     obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
     rt: &RuntimeImports,
-    layout_check_ids: &Option<LayoutCheckIds>,
-    platform_inits: &PlatformInits,
+    platform_imports: &PlatformImports,
     start_func_id: cranelisp_backend::cranelift_module::FuncId,
     main_returns_io: bool,
     result_exit: &crate::result_owner::StartupResultExit,
@@ -470,34 +533,7 @@ fn build_startup_func(
         let init_primitives_ref = obj_module.declare_func_in_func(rt.init_primitives, builder.func);
         builder.ins().call(init_primitives_ref, &[]);
 
-        // 1. Initialize platforms before calling main.
-        if let Some(init_fid) = platform_inits.init {
-            let init_ref = obj_module.declare_func_in_func(init_fid, builder.func);
-            for &manifest_fid in &platform_inits.manifests {
-                let manifest_ref = obj_module.declare_func_in_func(manifest_fid, builder.func);
-                let addr = builder.ins().func_addr(types::I64, manifest_ref);
-                builder.ins().call(init_ref, &[addr]);
-            }
-        }
-
-        // 1.5. Layout-hash gate (platform-interface.md §5.5.4 `--link`): compare
-        // the compiler-computed expected hash against the rlib's statically
-        // linked `__cranelisp_layout_hash_<name>` and abort on mismatch — before
-        // main runs, so a stale platform refuses at process start.
-        if let Some(ids) = layout_check_ids {
-            let check_ref = obj_module.declare_func_in_func(ids.check_fn, builder.func);
-            for &(linked_id, expected_id, name_id) in &ids.per_platform {
-                let linked_gv = obj_module.declare_data_in_func(linked_id, builder.func);
-                let expected_gv = obj_module.declare_data_in_func(expected_id, builder.func);
-                let name_gv = obj_module.declare_data_in_func(name_id, builder.func);
-                let linked_ptr = builder.ins().global_value(types::I64, linked_gv);
-                let expected_ptr = builder.ins().global_value(types::I64, expected_gv);
-                let name_ptr = builder.ins().global_value(types::I64, name_gv);
-                builder
-                    .ins()
-                    .call(check_ref, &[linked_ptr, expected_ptr, name_ptr]);
-            }
-        }
+        emit_platform_steps(obj_module, &mut builder, platform_imports);
 
         // 2. Run the program via the driver. Take main's address (it is
         // imported `Linkage::Import` and never called directly) and the
@@ -542,6 +578,63 @@ fn build_startup_func(
     }
 
     Ok(func)
+}
+
+/// The stub's platform steps, each over every platform in turn: enter it with
+/// its archive's stamp, then check each layout hash, then register each
+/// release. The check precedes registration, so a refused layout registers
+/// nothing; the entry precedes the check, so the NUL reader never meets an
+/// ABI 12 hash (`design/int/io-integration.md` §2.8).
+fn emit_platform_steps(
+    obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
+    builder: &mut cranelift::prelude::FunctionBuilder<'_>,
+    imports: &PlatformImports,
+) {
+    use cranelift::prelude::*;
+    use cranelisp_backend::cranelift_module::Module;
+
+    let data_ptr = |obj_module: &mut cranelisp_backend::cranelift_object::ObjectModule,
+                    builder: &mut FunctionBuilder<'_>,
+                    id| {
+        let gv = obj_module.declare_data_in_func(id, builder.func);
+        builder.ins().global_value(types::I64, gv)
+    };
+
+    if let Some(init) = imports.init {
+        let init_ref = obj_module.declare_func_in_func(init, builder.func);
+        for platform in &imports.platforms {
+            let entry_ref = obj_module.declare_func_in_func(platform.entry, builder.func);
+            let entry = builder.ins().func_addr(types::I64, entry_ref);
+            let stamp_ptr = data_ptr(obj_module, builder, platform.stamp);
+            let stamp = builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), stamp_ptr, 0); // stamp: u32
+            let name = data_ptr(obj_module, builder, platform.name);
+            builder.ins().call(init_ref, &[entry, stamp, name]);
+        }
+    }
+    if let Some(check) = imports.check_layout {
+        let check_ref = obj_module.declare_func_in_func(check, builder.func);
+        for platform in &imports.platforms {
+            let Some((linked, expected)) = platform.layout else {
+                continue;
+            };
+            let linked = data_ptr(obj_module, builder, linked);
+            let expected = data_ptr(obj_module, builder, expected);
+            let name = data_ptr(obj_module, builder, platform.name);
+            builder.ins().call(check_ref, &[linked, expected, name]);
+        }
+    }
+    if let Some(register) = imports.register_release {
+        let register_ref = obj_module.declare_func_in_func(register, builder.func);
+        for release in imports.platforms.iter().flat_map(|p| &p.releases) {
+            let key = data_ptr(obj_module, builder, release.key);
+            let key_len = builder.ins().iconst(types::I64, release.key_len as i64);
+            let release_ref = obj_module.declare_func_in_func(release.release, builder.func);
+            let address = builder.ins().func_addr(types::I64, release_ref);
+            builder.ins().call(register_ref, &[key, key_len, address]);
+        }
+    }
 }
 
 // ── Main return type ────────────────────────────────────────────────────
@@ -1321,35 +1414,63 @@ pub fn find_bundle_lib() -> Result<PathBuf, CranelispError> {
     })
 }
 
-// ── Platform manifest name collection ───────────────────────────────────
+// ── Platform release objects ────────────────────────────────────────
 
-/// Collect the per-platform-namespaced manifest symbol names the startup stub
-/// must call (one per linked platform, to force each platform's GOT-population
-/// code in).
-///
-/// Each platform DLL/rlib exports its manifest entry point as
-/// `cranelisp_platform_manifest_<name>` (`declare_platform!` emits it via
-/// `#[unsafe(export_name = …)]`; the suffix matches the GOT and layout-hash
-/// exports — platform-interface.md §5.5.5). Calling it populates that platform's
-/// exported GOT (manifest order IS GOT slot order) and returns the descriptor
-/// block. The startup stub declares each as an imported zero-arg fn and passes
-/// its address to `cranelisp_init_platform` (`generate_startup_object`).
-///
-/// **Multi-platform `--link` is supported (DEF-5 fix).** Because the manifest
-/// export is now namespaced per platform name, `-force_load`ing two platform
-/// rlibs no longer collides on a shared `cranelisp_platform_manifest` symbol.
-/// The names are sourced from the loaded-platform registry
-/// (`SharedState::kept_dlls`) by the caller, which passes the deduped platform
-/// **names** (not the count). The symbol string is computed via the shared
-/// `cranelisp_platform::platform_manifest_symbol` helper — never an inline
-/// `format!` — so emit and consume agree by construction (Principle 7).
-pub fn collect_platform_manifest_names(platform_names: &[String]) -> Vec<String> {
-    // One manifest call per linked platform (each populates its own GOT),
-    // namespaced by the platform's raw `name:` literal.
-    platform_names
-        .iter()
-        .map(|name| cranelisp_platform::platform_manifest_symbol(name))
-        .collect()
+/// Compile `platform`'s release unit into an object for the stub's ISA and
+/// write it beside the startup object, returning each owning key with its
+/// release symbol and the object's path (`design/int/io-integration.md`
+/// §2.8). An empty unit writes no object. A refusal from the release entry
+/// is a link error located at `span`, the platform's form.
+pub fn write_release_object(
+    platform: &str,
+    tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    span: Span,
+    cache_dir: &Path,
+) -> Result<(Vec<LinkedRelease>, Option<PathBuf>), CranelispError> {
+    use cranelisp_backend::cranelift_module::default_libcall_names;
+    use cranelisp_backend::cranelift_object::{ObjectBuilder, ObjectModule};
+
+    let codegen_error = |message: String| CranelispError::CodegenError {
+        message,
+        location: ErrorLocation::from_span(Span::SYNTHETIC),
+    };
+    let isa = cranelisp_backend::build_isa(true)?;
+    let builder = ObjectBuilder::new(
+        isa,
+        format!("cranelisp_releases_{platform}"),
+        default_libcall_names(),
+    )
+    .map_err(|e| codegen_error(format!("failed to create ObjectBuilder: {e}")))?;
+    let mut module = ObjectModule::new(builder);
+    let releases = cranelisp_backend::compile_platform_releases(
+        &crate::platform::platform_module_path(platform),
+        tables,
+        &mut module,
+    )
+    .map_err(|error| CranelispError::CodegenError {
+        message: error.to_string(),
+        location: ErrorLocation::from_span(span),
+    })?;
+    if releases.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let bytes = module
+        .finish()
+        .emit()
+        .map_err(|e| codegen_error(format!("failed to emit platform release object: {e}")))?;
+    let path = cache_dir.join(format!("__releases_{platform}.o"));
+    std::fs::write(&path, &bytes).map_err(|e| CranelispError::ModuleError {
+        message: format!("failed to write platform release object: {e}"),
+        location: ErrorLocation::from_span_file(Span::SYNTHETIC, Some(path.clone())),
+    })?;
+    let releases = releases
+        .into_iter()
+        .map(|(key, artifact)| LinkedRelease {
+            key,
+            symbol: artifact.symbol,
+        })
+        .collect();
+    Ok((releases, Some(path)))
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -1478,7 +1599,7 @@ mod tests {
     fn startup_bytes_for(
         result_exit: &crate::result_owner::StartupResultExit,
     ) -> Result<Vec<u8>, CranelispError> {
-        generate_startup_object(&[], true, "main", "start", &[], result_exit, &[1])
+        generate_startup_object(&[], true, "main", "start", result_exit, &[1])
     }
 
     fn scalar_exit() -> crate::result_owner::StartupResultExit {
@@ -1509,9 +1630,8 @@ mod tests {
     #[test]
     fn startup_stub_bakes_the_switch_capture_verbatim() {
         let capture = b"\x01S123-OPAQUE-CAPTURE-BYTES";
-        let bytes =
-            generate_startup_object(&[], true, "main", "start", &[], &scalar_exit(), capture)
-                .expect("emit stub");
+        let bytes = generate_startup_object(&[], true, "main", "start", &scalar_exit(), capture)
+            .expect("emit stub");
         assert!(
             bytes.windows(capture.len()).any(|w| w == capture),
             "the capture is embedded byte for byte"
@@ -1521,7 +1641,7 @@ mod tests {
             text.contains(INSTALL_SWITCHES_SYMBOL),
             "the install entry is imported"
         );
-        let other = generate_startup_object(&[], true, "main", "start", &[], &scalar_exit(), &[1])
+        let other = generate_startup_object(&[], true, "main", "start", &scalar_exit(), &[1])
             .expect("emit stub");
         assert!(
             !other.windows(capture.len()).any(|w| w == capture),
@@ -1543,19 +1663,9 @@ mod tests {
         let capture = [1u8, 2, 3, 4, 5];
         let rt = declare_runtime_imports(&mut module, "main", None, &capture).unwrap();
         let start = declare_start_export(&mut module, "start").unwrap();
-        let func = build_startup_func(
-            &mut module,
-            &rt,
-            &None,
-            &PlatformInits {
-                init: None,
-                manifests: Vec::new(),
-            },
-            start,
-            true,
-            &scalar_exit(),
-        )
-        .unwrap();
+        let platforms = declare_platform_imports(&mut module, &[]).unwrap();
+        let func =
+            build_startup_func(&mut module, &rt, &platforms, start, true, &scalar_exit()).unwrap();
 
         let callees: Vec<u32> = func
             .layout
@@ -1963,26 +2073,155 @@ mod tests {
         assert_eq!(rlibs, vec![rlib]);
     }
 
-    // spec: platform-interface.md §7.3 / §5.5.5 / §6.7 — the manifest symbol is
-    // per-platform namespaced (`cranelisp_platform_manifest_<name>`, DEF-5), one
-    // per linked platform name; none linked ⇒ none collected. Two distinct
-    // platforms produce two distinct manifest symbols (the collision DEF-5
-    // fixes).
+    /// Build the stub for `platforms` and return its callees in order, as
+    /// import symbol names, with the platform imports.
+    fn stub_callees(platforms: &[LinkedPlatform]) -> (Vec<String>, String) {
+        use cranelift::codegen::ir::{ExternalName, InstructionData};
+        use cranelisp_backend::cranelift_module::{Module, default_libcall_names};
+        use cranelisp_backend::cranelift_object::{ObjectBuilder, ObjectModule};
+
+        let isa = cranelisp_backend::build_isa(true).unwrap();
+        let builder = ObjectBuilder::new(isa, "t", default_libcall_names()).unwrap();
+        let mut module = ObjectModule::new(builder);
+        let rt = declare_runtime_imports(&mut module, "main", None, &[1]).unwrap();
+        let imports = declare_platform_imports(&mut module, platforms).unwrap();
+        let start = declare_start_export(&mut module, "start").unwrap();
+        let func =
+            build_startup_func(&mut module, &rt, &imports, start, true, &scalar_exit()).unwrap();
+        let names: std::collections::HashMap<u32, String> = module
+            .declarations()
+            .get_functions()
+            .map(|(id, decl)| (id.as_u32(), decl.linkage_name(id).into_owned()))
+            .collect();
+        let callees = func
+            .layout
+            .blocks()
+            .flat_map(|b| func.layout.block_insts(b))
+            .filter_map(|inst| match func.dfg.insts[inst] {
+                InstructionData::Call { func_ref, .. } => match func.dfg.ext_funcs[func_ref].name {
+                    ExternalName::User(r) => {
+                        names.get(&func.params.user_named_funcs()[r].index).cloned()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        (callees, func.display().to_string())
+    }
+
+    fn linked(name: &str, hash: bool, keys: &[&str]) -> LinkedPlatform {
+        LinkedPlatform {
+            name: name.to_string(),
+            layout_check: hash.then(|| cranelisp_backend::exe::PlatformLayoutCheck {
+                name: name.to_string(),
+                expected_hash: format!("hash-{name}"),
+            }),
+            releases: keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| LinkedRelease {
+                    key: key.to_string(),
+                    symbol: cranelisp_types::LinkerSymbol::from(format!("__release_{name}_{i}")),
+                })
+                .collect(),
+        }
+    }
+
+    // spec: design/int/io-integration.md §2.10 int cell 4 — the stub's order:
+    // primitives GOT, each platform entered with its archive's stamp, each
+    // layout check, each release registration, then the driver. The stamp is
+    // an imported data symbol loaded as 32 bits, never a baked constant.
     #[test]
-    fn collect_platform_manifest_names_namespaced_per_platform() {
-        assert!(collect_platform_manifest_names(&[]).is_empty());
-        assert_eq!(
-            collect_platform_manifest_names(&["shapes".to_string()]),
-            vec!["cranelisp_platform_manifest_shapes".to_string()]
+    fn startup_stub_enters_checks_then_registers_before_the_driver() {
+        let platforms = [
+            linked("alpha", true, &["(user/Box primitives/Int)", "user/Tree"]),
+            linked("beta", false, &["user/Leaf"]),
+        ];
+        let (callees, clif) = stub_callees(&platforms);
+        let position = |symbol: &str| {
+            callees
+                .iter()
+                .position(|c| c == symbol)
+                .unwrap_or_else(|| panic!("{symbol} is called: {callees:?}"))
+        };
+        let count = |symbol: &str| callees.iter().filter(|c| *c == symbol).count();
+        assert_eq!(count(INIT_PLATFORM_SYMBOL), 2, "{callees:?}");
+        assert_eq!(count(CHECK_LAYOUT_SYMBOL), 1, "one platform has a hash");
+        assert_eq!(count(REGISTER_RELEASE_SYMBOL), 3, "one call per key");
+        let last_init = callees
+            .iter()
+            .rposition(|c| c == INIT_PLATFORM_SYMBOL)
+            .unwrap();
+        let first_register = position(REGISTER_RELEASE_SYMBOL);
+        assert!(position("cranelisp_init_primitives") < position(INIT_PLATFORM_SYMBOL));
+        assert!(last_init < position(CHECK_LAYOUT_SYMBOL), "{callees:?}");
+        assert!(
+            position(CHECK_LAYOUT_SYMBOL) < first_register,
+            "{callees:?}"
         );
-        // Two distinct platforms → two distinct manifest symbols (no collision).
-        assert_eq!(
-            collect_platform_manifest_names(&["web".to_string(), "stdio".to_string()]),
-            vec![
-                "cranelisp_platform_manifest_web".to_string(),
-                "cranelisp_platform_manifest_stdio".to_string()
-            ]
+        let last_register = callees
+            .iter()
+            .rposition(|c| c == REGISTER_RELEASE_SYMBOL)
+            .unwrap();
+        assert!(
+            last_register < position("cranelisp_run_program"),
+            "{callees:?}"
         );
+        assert!(
+            clif.contains("load.i32"),
+            "the stamp is loaded from the archive's symbol:\n{clif}"
+        );
+        assert!(
+            !clif.contains(&format!("iconst.i32 {}", cranelisp_platform::ABI_VERSION)),
+            "the stamp is not baked:\n{clif}"
+        );
+    }
+
+    // spec: design/int/io-integration.md §2.10 int cell 4 (control) — a
+    // platform with no hash and no owning key is entered and nothing else; no
+    // platform, no platform door.
+    #[test]
+    fn startup_stub_without_hash_or_keys_only_enters_the_platform() {
+        let (callees, _) = stub_callees(&[linked("gamma", false, &[])]);
+        assert_eq!(
+            callees
+                .iter()
+                .filter(|c| *c == INIT_PLATFORM_SYMBOL)
+                .count(),
+            1,
+            "{callees:?}"
+        );
+        assert!(
+            !callees.iter().any(|c| c == CHECK_LAYOUT_SYMBOL),
+            "{callees:?}"
+        );
+        assert!(
+            !callees.iter().any(|c| c == REGISTER_RELEASE_SYMBOL),
+            "{callees:?}"
+        );
+        let (none, _) = stub_callees(&[]);
+        assert!(!none.iter().any(|c| c == INIT_PLATFORM_SYMBOL), "{none:?}");
+    }
+
+    // spec: platform-interface.md §5.8 — the stub imports each archive's own
+    // stamp symbol and the per-platform namespaced entry, one per platform.
+    #[test]
+    fn startup_object_imports_each_platform_stamp_and_entry() {
+        let bytes = generate_startup_object(
+            &[linked("web", false, &[]), linked("stdio", false, &[])],
+            true,
+            "main",
+            "start",
+            &scalar_exit(),
+            &[1],
+        )
+        .expect("emit stub");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        for name in ["web", "stdio"] {
+            assert!(text.contains(&cranelisp_platform::platform_abi_version_symbol(name)));
+            assert!(text.contains(&cranelisp_platform::platform_manifest_symbol(name)));
+        }
     }
 
     // spec: design/backend/executable-generation.md §12.6 — `for_host()` returns

@@ -49,10 +49,11 @@
 //!
 //! The `unsafe impl Send + Sync` is needed because `cranelift_jit::JITModule`
 //! contains non-`Sync` interior mutability (symbol cache); after
-//! `compile_to_module` finalises the JIT, the pages are stable and the
-//! `Jit` is effectively read-only from external observers. Workers only
-//! clone the `Arc` and read `ptr`; they do not call mutating methods on
-//! the contained `Jit` after construction.
+//! `compile_to_module` or `compile_platform_releases` finalises the JIT, the
+//! pages are stable and the `Jit` is effectively read-only from external
+//! observers. Holders only clone and drop the `Arc`; they do not call mutating
+//! methods on the contained `Jit` after construction. The last clone may drop
+//! on any thread, including one a platform started, and unmaps the code there.
 
 use std::sync::Arc;
 
@@ -101,8 +102,9 @@ impl std::fmt::Debug for Code {
 // `Send + Sync`). `Jit` (cranelift JIT module wrapper) is not auto-`Sync`
 // because of `JITModule`'s interior mutability around its symbol cache, but
 // the post-finalize state we hold here is read-only: `Code` instances only
-// support cloning the Arc (which is thread-safe refcount bumps). Callable
-// addresses are read from the GOT, not from `Code`.
+// support cloning the Arc (which is thread-safe refcount bumps). `Code`
+// supplies retention only: a callable's address is read from the GOT and a
+// release's from its `DropGlueArtifact`, never through `Code`.
 unsafe impl Send for Code {}
 unsafe impl Sync for Code {}
 

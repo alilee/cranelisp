@@ -331,7 +331,7 @@ fn extract_cached_specs(
     // it. We re-resolve platform DLLs after install so each
     // `PlatformEffect`-kind entry's `fn_ptr` is repopulated
     // (Decision 26 — re-derive on cache-hit load via the same
-    // `load_and_register_platform` path used by fresh build).
+    // staged load the fresh build takes).
     let platforms: Vec<PlatformSpec> = cached.symbol_table.platforms.clone();
 
     // Capture the reference edges BEFORE moving the symbol table, so every
@@ -485,53 +485,36 @@ fn occupied_table_error(dep: &ModuleFullPath) -> CranelispError {
     }
 }
 
-/// Re-resolve platform fn ptrs for each `(platform …)` decl recorded on the
-/// cached SymbolTable. Returns `false` (a cache miss) if any platform fails to
-/// load. Phase between install and scheduler register.
+/// Reload each platform recorded on the cached table and retain it through
+/// the same staged step as a fresh load (`design/int/io-integration.md` §2.4,
+/// §2.6). Returns `false`, a cache miss, if any platform fails to load; a
+/// refused platform leaves no table.
 ///
-/// Sprint 58 Step 5b §3.2 — the GOT is `#[serde(skip)]` so cache-hit arrives
-/// with all slots null; re-running `load_and_register_platform` opens the DLL,
-/// validates the manifest, and populates the live entries on the synthetic
-/// `platform.{name}` module. Unlike the fresh-build `handle_platform` path,
-/// this cache-restore composition INTENTIONALLY skips the §7.2
-/// associated-`.cl`-type-module pre-resolve (FIXME 0323): the cached sigs were
-/// already FQ-resolved at build time and decoded into the restored SymbolTable
-/// above, so there is no unresolved type-ref to drive a dependency for — only
-/// the fn-ptr GOT slots (`#[serde(skip)]`) need re-populating. Failures here
-/// are non-fatal at the cache-hit level (we treat them as "platform missing —
-/// fall back to full rebuild" per `design/int/int.md` §7.1); we abandon the
-/// cache-hit attempt and let the normal load path retry.
+/// The cached GOT is `#[serde(skip)]`, so the library's slab is wrapped again.
+/// The associated-module pre-resolve is skipped: the restored table's
+/// signatures were resolved when it was built. No layout-hash gate runs here:
+/// only a dependency's restore reaches this leg, and a dependency whose table
+/// records a platform is a miss (§2.1, §2.5).
 fn reresolve_cached_platforms(ctx: &ModuleCompiler, cached_platforms: &[PlatformSpec]) -> bool {
     let shared = match ctx.shared_state {
         Some(s) => s,
         None => return true,
     };
+    let search = crate::platform::PlatformSearch {
+        project_root: ctx.project_root,
+        lib_dirs: ctx.lib_dirs,
+        platform_dirs: ctx.platform_dirs,
+    };
     for spec in cached_platforms {
-        match crate::platform::load_and_register_platform(
+        match crate::platform::load_and_stage_platform(
             ctx.symbol_tables,
             ctx.module_aliases,
             &spec.name,
-            ctx.project_root,
-            ctx.lib_dirs,
-            ctx.platform_dirs,
+            &search,
             spec.span,
         ) {
-            Ok(platform) => {
-                // `register_platform_in_tc` already wrapped the DLL's exported
-                // GOT in place and set `got_slot = manifest index` per entry
-                // (platform-interface.md §6.4); no per-slot allocation / fn-ptr
-                // store is needed on cache-hit either. Retain the DLL handle for
-                // session lifetime so the wrapped slab + pointers stay valid.
-                shared
-                    .kept_dlls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(platform);
-            }
-            Err(_) => {
-                // Cache invalid for this run — treat as cache miss.
-                return false;
-            }
+            Ok(staged) => staged.retain(ctx.symbol_tables, Some(shared)),
+            Err(_) => return false,
         }
     }
     true

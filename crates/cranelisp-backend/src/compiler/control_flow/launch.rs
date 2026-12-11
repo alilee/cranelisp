@@ -26,11 +26,7 @@ use cranelisp_intrinsics::alloc::{HeapAdt, HeapClosure};
 use super::FnCompiler;
 use crate::compiler::ownership_plan::CaptureEntry;
 
-/// `IO_TAG_LAUNCH` — emitted as the literal `5` at the bake (the backend carries
-/// no `concurrency` feature and reads no platform const at codegen, the
-/// `par_bind.rs` `IO_TAG_PAR = 3` / `compile_poll_effect` `= 4` convention).
-/// Canonical home: `cranelisp_platform::IO_TAG_LAUNCH`.
-const IO_TAG_LAUNCH: i64 = 5;
+use cranelisp_platform::IO_TAG_LAUNCH;
 impl<'a, M: Module, C, L> FnCompiler<'a, M, C, L>
 where
     C: cranelisp_types::CodeStore,

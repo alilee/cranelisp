@@ -17,10 +17,10 @@ only what the next code-touching agent would otherwise re-derive from source.
 Most modules externalize their tests to `foo/tests.rs` via a trailing
 `#[cfg(test)] mod tests;` (the `#[path]` is implicit — the sibling dir):
 `alloc`, `catalog`, `diagnostics`, `drop`, `handle`, `heap_string`, `io`,
-`io_guard`, `io_observer`, `ivar`, `layout`, `panic`, `rc`, `reactor`,
-`runtime_switches`, `trace`, `trace_format`, and `vec_runtime`. `heap_access`
-and `strand` keep `mod tests { … }` inline in their `.rs` files; `lib.rs` also
-keeps the DEF-6 `host_callbacks` pin inline. `test_child` (child-process cells)
+`io_guard`, `io_observer`, `ivar`, `layout`, `panic`, `platform_host`, `rc`,
+`reactor`, `runtime_switches`, `trace`, `trace_format`, and `vec_runtime`.
+`heap_access` and `strand` keep `mod tests { … }` inline in their `.rs` files.
+`test_child` (child-process cells)
 and `source_census` (the production-source walk behind the structural census
 tests in `handle` and `io_guard`) are `#[cfg(test)]` support modules; the walk
 excludes them and every `tests.rs`, so a token in test code never counts. `drop/rc_balance.rs` is a second test file under `drop/` holding
@@ -49,8 +49,10 @@ the consuming dec sequences (those stay per-module by design).
   returns base; `heap_alloc_payload` returns base+16 and is the ONLY correct
   wiring for `HostCallbacks::alloc` (DLLs write from payload 0). DEF-6 (S86)
   corrupted the RC header one node per host↔DLL crossing by wiring the base
-  form; `host_callbacks()` in `lib.rs` is the one construction site and its
-  fn-ptr identity is pinned by `host_callbacks_alloc_is_payload_returning`.
+  form; the crate-private `platform_host::host_callbacks()` is the one
+  construction site, reached by other crates only through
+  `load_platform_manifest`, and its fn-ptr identity is pinned by
+  `host_callbacks_alloc_is_payload_returning`.
 - `cranelisp_alloc_with_tag` builds `[hdr|tag@16|field_0@24|…]` byte-identical
   to the backend's `HeapAdt` emission so a host-built ADT is indistinguishable
   from a JIT-built one; data-constructor layout only (nullary ctors are bare
@@ -68,8 +70,10 @@ the consuming dec sequences (those stay per-module by design).
   `drop::consume_{slist,sexp,vec_of_heap,io_tree}`, which mirror the backend's
   inline drop glue (`emit_rc_dec_with_inline_drop_glue`). Pick the wrong
   consume fn and you leak or dangle.
-- **Nullary-tag guard**: every RC entry no-ops when `ptr < NULLARY_TAG_THRESHOLD`
-  (a bare Mixed-category tag, not a heap pointer). Preserve it in any new RC path.
+- **Nullary-tag guard**: every RC entry no-ops on a bare Mixed-category tag, decided
+  by the one predicate `handle::is_tag_word` (unsigned, as emitted code compares;
+  `ownership-and-disposal.md` §2.1). Call it in any new RC path; never compare
+  against `NULLARY_TAG_THRESHOLD` elsewhere.
 - **An `Effect` node owns its platform thunk** (`ownership-and-disposal.md`
   §6.2): a force borrows it; the IO teardown tail discharges it once through
   `cranelisp_platform::drop_effect_thunk`. Build test `Effect` nodes with

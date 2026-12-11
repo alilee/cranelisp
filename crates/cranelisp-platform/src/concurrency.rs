@@ -57,9 +57,9 @@ pub struct Waker {
 /// supplying the [`Waker`] the host reactor will fire when the resource is ready.
 ///
 /// "Platforms own the *what*; the host owns the *when*" (§12). Cancellation is the
-/// host simply ceasing to poll + dropping the effect node, whose state-closure
-/// `drop_glue_ptr` runs the (optional) [`crate::PlatformFn::drop_state`] hook —
-/// the platform never truly blocks, so nothing is ever stuck inside a syscall.
+/// host ceasing to poll and dropping the effect node; the state closure's glue
+/// releases the host-known state. A leaf has no teardown hook of its own. The
+/// platform never truly blocks, so nothing is ever stuck inside a syscall.
 #[repr(C)]
 pub struct HostCtx {
     /// Register read-readiness on a raw fd; the reactor wakes `waker` when readable.
@@ -103,8 +103,7 @@ pub type PollFn =
 // Historical note (single-ABI cutover, §6.8.0): `ConcurrentPlatformFn` and
 // `ConcurrentPlatformManifest` were DELETED here — the unified `crate::PlatformFn`
 // / `crate::PlatformManifest` carry both blocking and poll-shape effects natively
-// (each effect's shape is `concurrency.blocking`). The reserved `drop_state`
-// poll-leaf teardown hook moved onto `crate::PlatformFn`.
+// (each effect's shape is `concurrency.blocking`).
 // ---------------------------------------------------------------------
 
 // ---------------------------------------------------------------------

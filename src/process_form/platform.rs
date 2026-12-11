@@ -143,68 +143,47 @@ pub(super) fn handle_platform(
         }
     }
 
-    // All referenced type modules are live — register the platform's sigs (GOT
-    // wrap in place + FQ-resolved schemes + got_slot = manifest index).
-    crate::platform::register_platform_in_tc(ctx.symbol_tables, ctx.module_aliases, &platform)?;
+    let is_repl = ctx
+        .shared_state
+        .map(|s| s.run_mode.is_repl())
+        .unwrap_or(false);
+    admit_platform(
+        ctx.symbol_tables,
+        ctx.module_aliases,
+        ctx.shared_state,
+        platform,
+        is_repl,
+    )?;
+    Ok(BlockAction::Continue)
+}
 
-    // The platform module's `SymbolTable` now wraps the DLL's exported GOT in
-    // place (`register_platform_in_tc`, platform-interface.md §6.4) and carries
-    // `got_slot = manifest index` per entry — the GOT-indirect dispatch arm in
-    // backend (`apply.rs`) reaches the platform fns identically to any user
-    // module. No per-slot allocation / fn-ptr store is needed here anymore (the
-    // DLL owns + populated the slab); the old G8 slot-allocation loop is gone.
-    let module_path = ModuleFullPath::from(format!("platform.{}", platform.name));
-
-    // Layout-hash gate (platform-interface.md §5.5.4, §6.4): regenerate the
-    // schema from the live tables (the same backend generator the DLL ran at
-    // /platform-schema time) and compare its canonical hash to the DLL's
-    // exported `__cranelisp_layout_hash_<name>`. REPL warns-and-loads (the
-    // regeneration bootstrap, §5.5.1); `--run` (non-REPL) hard-refuses. A
-    // platform that declared no schema (scalar-only, no ADTs) exports no hash —
-    // tolerated (first-build/absent, §5.5.4).
-    if let Some(dll_hash) = &platform.layout_hash {
-        let roots = ctx
-            .symbol_tables
-            .get(&module_path)
-            .map(|t| cranelisp_backend::schema::platform_effect_roots(&t))
-            .unwrap_or_default();
-        let host_hash = cranelisp_backend::schema::compute_layout_hash(ctx.symbol_tables, &roots);
-        // is_repl: the explicit run-mode signal (D1 ruling §4). REPL warns-and-
-        // loads on layout-hash drift (the regeneration bootstrap, §5.5.1);
-        // `--run`/`--link` hard-refuse. Read from `SharedState.run_mode` — the
-        // single source of truth — replacing the former `introspection.is_some()`
-        // proxy (introspection became always-`Some` under S78, conflating a REPL
-        // facility with the batch discriminator). Absent shared state (unit-test
-        // paths that never load a real platform) defaults to non-REPL = refuse.
-        let is_repl = ctx
-            .shared_state
-            .map(|s| s.run_mode.is_repl())
-            .unwrap_or(false);
-        match layout_hash_gate(dll_hash, &host_hash, &platform.name, is_repl, spec.span) {
+/// Admit a loaded platform whose signatures' type modules are live: stage its
+/// table aside, gate the staged table, and only then retain it, so a refusal
+/// leaves the session as it was (`design/int/io-integration.md` §2.4).
+///
+/// The layout-hash gate regenerates the schema from the staged table's roots
+/// and the live type modules and compares its hash with the library's
+/// (platform-interface.md §5.5.4). A mismatch warns and loads in the REPL, the
+/// regeneration bootstrap, and refuses in `--run` and `--link`. A platform
+/// with no schema exports no hash and is not gated.
+pub(crate) fn admit_platform(
+    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    module_aliases: &cranelisp_types::ModuleAliases,
+    shared: Option<&crate::session_v4::SharedState>,
+    platform: crate::platform::LoadedPlatform,
+    is_repl: bool,
+) -> Result<(), CranelispError> {
+    let staged = crate::platform::stage_platform(symbol_tables, module_aliases, platform)?;
+    let loaded = staged.platform();
+    if let Some(dll_hash) = &loaded.layout_hash {
+        let roots = cranelisp_backend::schema::platform_effect_roots(staged.table());
+        let host_hash = cranelisp_backend::schema::compute_layout_hash(symbol_tables, &roots);
+        match layout_hash_gate(dll_hash, &host_hash, &loaded.name, is_repl, loaded.span) {
             LayoutHashGate::Accept => {}
             LayoutHashGate::WarnAndLoad(msg) => eprintln!("{msg}"),
             LayoutHashGate::Refuse(err) => return Err(err),
         }
     }
-
-    // Retain the DLL handle on the session's `kept_dlls` pool so that the
-    // GOT pointers remain valid for the session lifetime. Without this
-    // push, the `LoadedPlatform` would drop at the end of this function,
-    // `libloading::Library::drop` would `dlclose` the DLL, and every
-    // GOT entry would dangle.
-    if let Some(shared) = ctx.shared_state {
-        shared
-            .kept_dlls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(platform);
-    } else {
-        // REPL path without a shared_state: leak the DLL handle so its
-        // pointers remain valid for the process lifetime. This matches the
-        // pre-G8 comment that "Platform DLLs are leaked (kept alive for
-        // process lifetime)". Dropping `platform` here would `dlclose` the
-        // DLL and dangle every GOT entry.
-        std::mem::forget(platform);
-    }
-    Ok(BlockAction::Continue)
+    staged.retain(symbol_tables, shared);
+    Ok(())
 }

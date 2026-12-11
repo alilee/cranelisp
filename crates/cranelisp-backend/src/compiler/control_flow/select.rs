@@ -24,11 +24,7 @@ use cranelisp_intrinsics::alloc::HeapAdt;
 
 use super::FnCompiler;
 
-/// `IO_TAG_SELECT` — emitted as the literal `6` at the bake (the backend carries
-/// no `concurrency` feature and reads no platform const at codegen, the
-/// `par_bind.rs` `IO_TAG_PAR = 3` / `launch.rs` `IO_TAG_LAUNCH = 5` convention).
-/// Canonical home: `cranelisp_platform::IO_TAG_SELECT`.
-const IO_TAG_SELECT: i64 = 6;
+use cranelisp_platform::IO_TAG_SELECT;
 
 impl<'a, M: Module, C, L> FnCompiler<'a, M, C, L>
 where

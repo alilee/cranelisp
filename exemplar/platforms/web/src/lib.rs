@@ -281,17 +281,8 @@ pub extern "C" fn bind_listener(port: CLInt, n: CLInt) -> CLIO<CLAdt<Listener>> 
         };
         // web/Listener is a single-ctor product (tag 0): fields [fd, pool].
         let fields = [fd, n];
-        adt_into_raw(CLAdt::<Listener>::construct(0, &fields))
+        CLAdt::<Listener>::construct(0, &fields).into_raw()
     })
-}
-
-/// Forget a freshly-`construct`ed (RC=1) owned ADT and hand its base pointer to
-/// the caller (`forget` suppresses the `CLOwned` dec so the caller adopts the
-/// RC=1 ref).
-fn adt_into_raw<T: CLAdtType>(owned: CLOwned<CLAdt<T>>) -> CLAdt<T> {
-    let adt: CLAdt<T> = *owned;
-    std::mem::forget(owned);
-    adt
 }
 
 // ---------------------------------------------------------------------
@@ -318,6 +309,9 @@ pub unsafe extern "C" fn accept_conn_pollfn(
     let reactor = unsafe { Reactor::new(host, waker) };
     // SAFETY: leaf arg 0 is a live `web/Listener` base pointer (the effect declares it).
     let listener = CLAdt::<Listener>::from_raw(unsafe { env.arg(0) });
+    let CLAdtView::Block(listener) = listener.view() else {
+        unreachable!("web/Listener has no field-less variant")
+    };
     let listener_fd: CLInt = listener.read_field("fd");
     let listener_fd = i64::from(listener_fd) as i32;
     PollState::new(&env).drive(
@@ -338,7 +332,7 @@ fn accept_step(listener_fd: i32, reactor: &Reactor) -> PollStep {
         set_nonblocking(cfd);
         // Opaque 1-field Connection carrying the accepted fd.
         let fields = [cfd as i64];
-        let adt = adt_into_raw(CLAdt::<Connection>::construct(0, &fields));
+        let adt = CLAdt::<Connection>::construct(0, &fields).into_raw();
         if std::env::var("WEBDBG").is_ok() {
             eprintln!("[WEB] accept built Connection ptr={:#x}", adt.to_raw());
         }
@@ -351,7 +345,7 @@ fn accept_step(listener_fd: i32, reactor: &Reactor) -> PollStep {
         // connection so the cranelisp side stays total rather than the DLL
         // wedging the strand.
         let fields = [-1i64];
-        let adt = adt_into_raw(CLAdt::<Connection>::construct(0, &fields));
+        let adt = CLAdt::<Connection>::construct(0, &fields).into_raw();
         PollStep::Ready(adt.to_raw())
     }
 }
@@ -380,6 +374,9 @@ pub unsafe extern "C" fn read_conn_pollfn(
     let reactor = unsafe { Reactor::new(host, waker) };
     // SAFETY: leaf arg 0 is a live `web/Connection` base pointer.
     let conn = CLAdt::<Connection>::from_raw(unsafe { env.arg(0) });
+    let CLAdtView::Block(conn) = conn.view() else {
+        unreachable!("web/Connection has no field-less variant")
+    };
     let conn_fd: CLInt = conn.read_field("fd");
     let conn_fd = i64::from(conn_fd) as i32;
     // Skeleton step 1: the Consume leaf acquires its own (read-direction) token permit.
@@ -480,7 +477,7 @@ fn build_request(raw: &str) -> i64 {
     let path: CLString = parsed.path.into();
     let body: CLString = parsed.body.into();
     let fields = [method.to_raw(), path.to_raw(), body.to_raw()];
-    adt_into_raw(CLAdt::<Request>::construct(0, &fields)).to_raw()
+    CLAdt::<Request>::construct(0, &fields).into_raw().to_raw()
 }
 
 // ---------------------------------------------------------------------
@@ -508,6 +505,9 @@ pub unsafe extern "C" fn send_conn_pollfn(
     let reactor = unsafe { Reactor::new(host, waker) };
     // SAFETY: leaf arg 0 is a live `web/Connection` base pointer.
     let conn = CLAdt::<Connection>::from_raw(unsafe { env.arg(0) });
+    let CLAdtView::Block(conn) = conn.view() else {
+        unreachable!("web/Connection has no field-less variant")
+    };
     let conn_fd: CLInt = conn.read_field("fd");
     let conn_fd = i64::from(conn_fd) as i32;
     // Skeleton step 1: the Consume leaf acquires its own (write-direction) token permit.
@@ -551,6 +551,9 @@ fn ensure_write_buffered(conn_fd: i32, env: &PollEnv) {
     }
     // SAFETY: leaf arg 1 is a live `web/Response` base pointer.
     let resp = CLAdt::<Response>::from_raw(unsafe { env.arg(1) });
+    let CLAdtView::Block(resp) = resp.view() else {
+        unreachable!("web/Response has no field-less variant")
+    };
     let status: CLInt = resp.read_field("status");
     let content_type: CLString = resp.read_field("content-type");
     let body: CLString = resp.read_field("body");

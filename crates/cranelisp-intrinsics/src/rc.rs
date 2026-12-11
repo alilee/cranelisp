@@ -378,8 +378,8 @@ pub(crate) extern "C" fn extern_adapt_str_len_stat() -> i64 {
 /// glue), or ADTs with heap fields (need drop glue to recursively dec fields).
 /// Those have specialised code paths.
 ///
-/// No-op for values below `NULLARY_TAG_THRESHOLD` (bare nullary tags of
-/// Mixed-category ADTs).
+/// No-op for a word that, read as unsigned, is below `NULLARY_TAG_THRESHOLD`
+/// (a bare nullary tag of a Mixed-category ADT).
 ///
 /// # Safety
 ///
@@ -388,7 +388,7 @@ pub(crate) extern "C" fn extern_adapt_str_len_stat() -> i64 {
 #[inline]
 pub fn consume_shallow(handle: crate::handle::Owned) {
     let ptr = handle.into_raw();
-    if ptr < cranelisp_types::NULLARY_TAG_THRESHOLD as i64 {
+    if crate::handle::is_tag_word(ptr) {
         return; // bare tag — no heap alloc to dec
     }
     // A2 PREcheck (design §7.5): the env-gated seam validation runs FIRST —
@@ -447,8 +447,8 @@ pub fn consume_shallow(handle: crate::handle::Owned) {
 /// (Principle 7) — open-coded `fetch_add` / `*rc_ptr += 1` at extern call
 /// sites must route through here.
 ///
-/// No-op for values below `NULLARY_TAG_THRESHOLD` (bare nullary tags of
-/// Mixed-category ADTs — not heap pointers).
+/// No-op for a word that, read as unsigned, is below `NULLARY_TAG_THRESHOLD`
+/// (a bare nullary tag of a Mixed-category ADT, not a heap pointer).
 ///
 /// # Ordering
 ///
@@ -466,7 +466,7 @@ pub fn consume_shallow(handle: crate::handle::Owned) {
 /// nullary tag (< `NULLARY_TAG_THRESHOLD`).
 #[inline]
 pub fn rc_inc(ptr: i64) {
-    if ptr < cranelisp_types::NULLARY_TAG_THRESHOLD as i64 {
+    if crate::handle::is_tag_word(ptr) {
         return; // bare tag — no heap alloc to inc
     }
     // A1 PREcheck (design §7.5): the env-gated seam validation runs FIRST —
@@ -527,7 +527,7 @@ pub fn rc_inc(ptr: i64) {
 pub(crate) extern "C" fn rc_dec_check(ptr: i64) -> i64 {
     #[cfg(debug_assertions)]
     {
-        if ptr >= cranelisp_types::NULLARY_TAG_THRESHOLD as i64 && !alloc::is_live(ptr as usize) {
+        if !crate::handle::is_tag_word(ptr) && !alloc::is_live(ptr as usize) {
             let info = alloc::freed_info(ptr as usize);
             panic!(
                 "STALE RC DEC (JIT inline): about to dec non-live heap pointer {ptr:#x} \

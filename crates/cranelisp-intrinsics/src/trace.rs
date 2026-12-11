@@ -44,9 +44,6 @@ const TAG_OFFSET: usize = HeapAdt::TAG_OFFSET as usize;
 const FIELD0_OFFSET: usize = HeapAdt::field_offset(0) as usize;
 const FIELD1_OFFSET: usize = HeapAdt::field_offset(1) as usize;
 
-/// Threshold below which values are bare nullary tags, not heap pointers.
-const NULLARY_THRESHOLD: i64 = cranelisp_types::NULLARY_TAG_THRESHOLD as i64;
-
 // TraceCall ADT constructor tag (single constructor)
 const TAG_TRACE_CALL: i64 = 0;
 
@@ -609,7 +606,7 @@ unsafe fn trace_atomic_dec_rc(ptr: i64) -> i64 {
 fn consume_slist_of_string(handle: Owned) {
     let mut ptr = handle.into_raw();
     loop {
-        if ptr < NULLARY_THRESHOLD {
+        if crate::handle::is_tag_word(ptr) {
             return;
         }
         let old_rc = unsafe { trace_atomic_dec_rc(ptr) };
@@ -631,7 +628,7 @@ fn consume_slist_of_string(handle: Owned) {
 fn consume_slist_of_trace(handle: Owned) {
     let mut ptr = handle.into_raw();
     loop {
-        if ptr < NULLARY_THRESHOLD {
+        if crate::handle::is_tag_word(ptr) {
             return;
         }
         let old_rc = unsafe { trace_atomic_dec_rc(ptr) };
@@ -659,7 +656,7 @@ fn consume_slist_of_trace(handle: Owned) {
 /// intrinsics' `drop` module does NOT reference this fn (`tracing.md` §4.1).
 pub fn consume_trace_call(handle: Owned) {
     let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
+    if crate::handle::is_tag_word(ptr) {
         return;
     }
     let old_rc = unsafe { trace_atomic_dec_rc(ptr) };

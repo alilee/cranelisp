@@ -559,7 +559,7 @@ fn cache_v27_meta_rejected_after_shadowed_param_reach_correction() {
 /// `primitives/IO.Pure` constructor entry that no longer exists. Its serde
 /// shape still loads (the removed `internal` flag is an ignored field), so
 /// only the version refuses it.
-// spec: design/backend/backend.md §9 (the approved 36 -> 37 bump); tests/plan/s125-evidence-delta.md IO-7
+// spec: design/backend/module-caching.md §14.2 (the approved 36 -> 37 bump); tests/plan/s125-evidence-delta.md IO-7
 #[test]
 fn cache_v36_meta_naming_io_pure_rejected_after_opaque_io() {
     let io = FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("IO"));

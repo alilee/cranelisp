@@ -13,7 +13,7 @@
 //! [`cache::load_cached_object`]; `design/arch/bounded-contexts.md` §3 owns
 //! what crosses the boundary):
 //!
-//! - [`compile_to_module`] — the sole CLIF emission path. Generic over
+//! - [`compile_to_module`] — the sole entry that emits a callable. Generic over
 //!   `M: Module + CodeFinalizer`: the same body emits byte-identical CLIF
 //!   whether `M` is the JIT's module from [`jit::Jit::jit_module`]
 //!   (priority/REPL workers, per-symbol cardinality) or an `ObjectModule`
@@ -23,6 +23,10 @@
 //!   `compile_to_module::<ObjectModule>` followed by the **caller** finalising
 //!   (`obj_module.finish().emit()`); see the §"Object file contract" notes in
 //!   this source and the [`CodeFinalizer`] trait.
+//! - [`compile_platform_releases`] — a loaded platform's release unit: the
+//!   canonical release of each owning schema entry, from the same drop-glue
+//!   registry and through the same finishing code, with no callable and no
+//!   mode.
 //! - [`produce_disasm`] — on-demand machine-code disassembly (REPL `/disasm`).
 //!   The caller passes back the [`FunctionArtifacts`] it received for that
 //!   function; the backend persists no size. Factored out of the compile
@@ -156,6 +160,7 @@ pub mod got_observer;
 pub mod heap;
 mod intrinsic_call;
 pub mod jit;
+mod platform_releases;
 pub(crate) mod primitives_inline;
 
 // Platform-interface schema generator (platform-interface.md §5.5/§6.0; BC §3
@@ -178,7 +183,7 @@ pub use code::Code;
 pub mod error;
 pub use error::{CompilationError, LinkerError};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cranelift_module::FuncId;
 
@@ -601,8 +606,8 @@ impl CodeFinalizer for cranelift_object::ObjectModule {
 /// Compile the functions named by `names` (all inside `module_path`) into a
 /// Cranelift module.
 ///
-/// This is the ONLY compilation entry point in the backend crate.
-/// See design/backend/compile-to-module.md §2 (PRESCRIPTIVE).
+/// This is the only entry that emits a callable; [`compile_platform_releases`]
+/// emits only canonical releases. See design/backend/compile-to-module.md §2.
 ///
 /// On `Ok`, [`CompilationArtifacts::functions`] holds exactly one entry for
 /// each target passed, keyed by that target. `capture_clif` selects whether
@@ -685,6 +690,56 @@ where
         capture_clif,
     )
     .map_err(|failure| failure.in_module(&module_path))
+}
+
+/// Compile the canonical release of every owning entry of one loaded
+/// platform's schema into `module`, and return each entry's key text with its
+/// artifact, ordered by key.
+///
+/// The schema's roots are [`schema::platform_effect_roots`] of `platform`'s
+/// table in `tables`, as the layout-hash gate reads them, so the keys are the
+/// text [`schema::generate_schema`] writes for the same platform. A key whose
+/// type has no field-carrying constructor owns nothing and has no entry; an
+/// empty map means nothing to release.
+///
+/// Each artifact is the canonical drop glue for the key's type, the same body
+/// [`compile_to_module`] emits for that type, declared `extern "C" fn(i64)`.
+/// Its symbol is [`cranelisp_types::drop_glue_symbol_name`] under `platform`,
+/// and its address is present only on a JIT module. The caller retains what
+/// keeps that address mapped. The unit holds only glue: no callable, no GOT
+/// data and no CLIF capture. It is never cached. Mode is `module`, as for
+/// [`compile_to_module`].
+///
+/// # Errors
+///
+/// [`CompilationError::ModuleFailed`] naming `platform` when it has no table
+/// in `tables`, when an entry's key renders the placeholder `_` and so does not
+/// name one concrete type (the cause names the key), or when glue construction
+/// fails.
+pub fn compile_platform_releases<M, C, L>(
+    platform: &ModuleFullPath,
+    tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+    module: &mut M,
+) -> Result<BTreeMap<String, DropGlueArtifact>, CompilationError>
+where
+    M: Module + CodeFinalizer,
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+{
+    let roots = match tables.get(platform) {
+        Some(table) => schema::platform_effect_roots(table.value()),
+        None => {
+            return Err(error::module_failed(
+                platform.clone(),
+                CranelispError::CodegenError {
+                    message: format!("no symbol table for platform '{platform}'"),
+                    location: ErrorLocation::from_span(Span::SYNTHETIC),
+                },
+            ));
+        }
+    };
+    platform_releases::compile_releases(platform, &roots, tables, module)
+        .map_err(|error| error::module_failed(platform.clone(), error))
 }
 
 /// A failure inside `compile_to_module`, before the entry names its module.
@@ -802,11 +857,6 @@ where
         &mut glue_registry,
     )?;
 
-    // S0: the completeness fence runs after body compilation and BEFORE
-    // `finalize_for_code_read()`, so `project_drop_glues` still observes
-    // finalized addresses (the ruling-9 artifact contract is unchanged).
-    let glue_ids = glue_registry.finish()?;
-
     // Step 4a (§3.1): emit the per-module `__cranelisp_got_{M}` data symbol.
     emit_module_got_data::<M, C, L>(
         module,
@@ -817,12 +867,8 @@ where
         &unit_slots,
     )?;
 
-    // Step 4: Finalize definitions.
-    // For the JIT's module: patches relocations, makes code pages executable.
-    // For ObjectModule: no-op (bytes emitted at a later `finish()` call).
-    module.finalize_for_code_read()?;
-
-    let drop_glues = project_drop_glues(module, glue_ids);
+    // Step 4: fence the glue registry, finalize, and project the glue.
+    let drop_glues = finish_glue_and_finalize(module, glue_registry)?;
 
     // Step 5 (§3.1): per-target finalized-ptr → GOT-slot direct-write +
     // GotEvent, and the target's artefact from the same read.
@@ -841,6 +887,22 @@ where
         compile_duration: compile_start.elapsed(),
         drop_glues,
     })
+}
+
+/// The tail every emission entry runs after its bodies: the registry's
+/// completeness fence, finalisation, then each glue's artifact.
+///
+/// The fence runs after every release seam has requested its glue and before
+/// finalisation, so the projection observes finalised addresses. For the JIT's
+/// module finalisation patches relocations and makes the pages executable; for
+/// an `ObjectModule` it is a no-op and no glue has an address.
+fn finish_glue_and_finalize<M: Module + CodeFinalizer>(
+    module: &mut M,
+    glue_registry: drop_glue::DropGlueRegistry,
+) -> Result<HashMap<ConcreteType, DropGlueArtifact>, CranelispError> {
+    let glue_ids = glue_registry.finish()?;
+    module.finalize_for_code_read()?;
+    Ok(project_drop_glues(module, glue_ids))
 }
 
 fn project_drop_glues<M: CodeFinalizer>(

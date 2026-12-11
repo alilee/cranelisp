@@ -311,6 +311,7 @@ fn nice_worker_lifecycle_spawn_and_shutdown() {
         // Sprint 58 Wave 3b: kept_jits / kept_linkers dissolved per
         // Decision 35.
         kept_dlls: Mutex::new(Vec::new()),
+        owed_platform_releases: Default::default(),
         // D1b: store is REPL-only; `run_mode` is `Repl` below, so `Some`.
         introspection: crate::session_v4::RunMode::Repl
             .populates_introspection()

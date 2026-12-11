@@ -328,6 +328,10 @@ pub struct SharedState {
     /// (end of session) all pointers are simultaneously invalidated, which
     /// is fine because nothing can still be calling them after drop.
     pub kept_dlls: Mutex<Vec<LoadedPlatform>>,
+    /// The loaded platforms whose releases are owed: inserted by a load's
+    /// retain step, cleared by the settle in the readiness step before
+    /// compiled code next runs (`design/int/io-integration.md` §2.7).
+    pub(crate) owed_platform_releases: crate::platform::releases::OwedPlatformReleases,
     /// Per-symbol introspection data, **REPL-only** (D1/D1b). `Some(map)` only
     /// under `RunMode::Repl`; `None` in `--run`/`--link` — the store does not
     /// exist in batch (it is not merely unpopulated). The compile pipeline reads

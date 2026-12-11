@@ -1264,7 +1264,7 @@ pub(crate) fn test_effect_node(
     static HOST: cranelisp_platform::HostContext = cranelisp_platform::HostContext::new();
     static WIRED: std::sync::Once = std::sync::Once::new();
     WIRED.call_once(|| {
-        let callbacks = crate::host_callbacks();
+        let callbacks = crate::platform_host::host_callbacks();
         // SAFETY: `init` copies the callbacks out of the live local.
         unsafe { HOST.init(&callbacks) };
     });

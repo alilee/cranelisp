@@ -374,7 +374,13 @@ impl Schema {
         ctor.fields
             .iter()
             .position(|f| f.name == field_name)
-            .map(|idx| 8 + idx * 8)
+            .map(Self::field_offset_of_index)
+    }
+
+    /// The payload offset of a constructor's `idx`-th field: the u32 tag and
+    /// its pad take the first 8 bytes.
+    pub(crate) fn field_offset_of_index(idx: usize) -> usize {
+        8 + idx * 8
     }
 
     /// Look up a field's declared [`FieldType`] — drives the type-witness check
@@ -407,7 +413,11 @@ impl Schema {
 
     /// Pick the constructor named by `ctor_name`, defaulting to the sole
     /// constructor of a product when `ctor_name` is `None`.
-    fn select_ctor<'s>(&self, shape: &'s TypeShape, ctor_name: Option<&str>) -> Option<&'s Ctor> {
+    pub(crate) fn select_ctor<'s>(
+        &self,
+        shape: &'s TypeShape,
+        ctor_name: Option<&str>,
+    ) -> Option<&'s Ctor> {
         match ctor_name {
             Some(cn) => shape.ctors.iter().find(|c| c.name == cn),
             None if shape.ctors.len() == 1 => Some(&shape.ctors[0]),
@@ -723,10 +733,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Render a [`FieldType`] back to its canonical artifact text — used to
-/// re-render an applied type-expression *key* so it matches the generator's
-/// emitted key string by construction.
-fn render_field_type(ft: &FieldType) -> String {
+/// Render a [`FieldType`] back to its canonical artifact text. The parser
+/// renders every applied type key with it, and an ADT field witness compares a
+/// marker's key with it, so the key text has one producer.
+pub(crate) fn render_field_type(ft: &FieldType) -> String {
     match ft {
         FieldType::Scalar(name) => name.clone(),
         FieldType::Adt(name, args) if args.is_empty() => name.clone(),

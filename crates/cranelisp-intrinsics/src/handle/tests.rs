@@ -111,3 +111,23 @@ fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
     assert!(!handle.contains("impl Copy for Owned"));
     assert!(!sources[Path::new("drop.rs")].contains("pub type ElemConsumeFn"));
 }
+
+// spec: design/intrinsics/ownership-and-disposal.md §2.1 — a word is a tag
+// exactly when, read as unsigned, it is below the threshold: one below is a
+// tag, the threshold itself is a block, and a negative word is a block.
+#[test]
+fn a_word_is_a_tag_exactly_when_unsigned_below_the_threshold() {
+    let threshold = cranelisp_types::NULLARY_TAG_THRESHOLD as i64;
+    assert!(is_tag_word(0));
+    assert!(is_tag_word(threshold - 1));
+    assert!(!is_tag_word(threshold));
+    assert!(!is_tag_word(-1));
+    assert!(!is_tag_word(i64::MIN));
+
+    let negative = unsafe { Owned::from_abi(-1) };
+    assert!(
+        !negative.is_nullary_tag(),
+        "the public test is the predicate"
+    );
+    std::mem::forget(negative);
+}

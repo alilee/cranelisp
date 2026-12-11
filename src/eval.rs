@@ -759,7 +759,7 @@ impl CompilerSession {
             // flight*).
             let shared = &self.shared;
             on_compile_thread(|| crate::trace_recompile::drain(shared))??;
-            let ready = self.shared.scheduler.wait_execution_ready()?;
+            let ready = self.shared.ready_to_execute()?;
             let result = crate::pipeline::execute_compiled_expr(
                 check.display.as_ref(),
                 &self.shared,

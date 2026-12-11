@@ -148,8 +148,8 @@ The user may revisit this boundary. Promotion is a one-line `(export …)`.
   [the in-language runner](../design/arch/test-discovery.md#43-the-in-language-runner-over-discovered-pairs).
 - Self-tests are stdlib-internal evidence. Solution-level evidence lives in
   `tests/stdlib_conformance.rs`, owned by `test`:
-  - `stdlib_all_public_modules_compile_and_run` compiles and runs every public
-    module;
+  - the eight `stdlib_public_modules_compile_and_run_*` cells partition the
+    public modules between them and together compile and run every one;
   - the `stdlib_core_io_*` and `stdlib_timeout_*` cases exercise `core.io`.
 - Coverage: 27 of the 38 non-prelude modules carry self-tests. Nine more are
   shells that need none. Two definition-bearing modules have no self-tests:

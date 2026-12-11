@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cranelisp_platform::{ABI_VERSION, HostCallbacks, OwnedPlatformFnDescriptor, PlatformManifest};
+use cranelisp_platform::{ABI_VERSION, OwnedPlatformFnDescriptor, PlatformManifestEntry};
 use cranelisp_types::{
     CranelispError, ErrorLocation, ModuleFullPath, Scheme, Sexp, Span, Symbol, Type, Visibility,
 };
@@ -38,6 +38,9 @@ pub struct LoadedPlatform {
     /// no schema (scalar-only platform — first-build/absent tolerated,
     /// §5.5.4). Used by the load-time hash gate.
     pub layout_hash: Option<String>,
+    /// The span of the `platform` form whose load produced this handle: where
+    /// a later refusal for the platform, at the settle or the link, is located.
+    pub span: Span,
 }
 
 // SAFETY: LoadedPlatform holds a Library handle whose code+data segments are
@@ -131,154 +134,123 @@ pub fn resolve_platform_path(
     None
 }
 
-/// Validate a DLL's declared ABI version against the host's `ABI_VERSION`.
+/// Load a platform library: read its ABI stamp, enter it only if the stamp
+/// matches, and lift its manifest (`design/int/io-integration.md` §2.3).
 ///
-/// Extracted from `load_platform_dll` (Step 4) as the smallest testable owner
-/// of the `manifest.abi_version != ABI_VERSION` branch — `load_platform_dll`
-/// itself dlopens a real DLL, so the comparison cannot otherwise be exercised
-/// with a perturbed version (platform-interface.md §5.2; the manifest's
-/// `abi_version` is a C-ABI fact the host checks at load). Returns
-/// `PlatformError::AbiVersionMismatch { expected, found }` on mismatch (both
-/// values populated so the user message names the host's expected version and
-/// the DLL's stale one), `Ok(())` on match. Minimum mechanism, no behaviour
-/// change — the load path and the unit test call the same branch.
-fn check_abi_version(
-    found: u32,
-    dll_path: &Path,
-    location: ErrorLocation,
-) -> Result<(), CranelispError> {
-    if found != ABI_VERSION {
-        return Err(CranelispError::Platform(
-            cranelisp_types::PlatformError::AbiVersionMismatch {
-                dll: dll_path.to_path_buf(),
-                expected: ABI_VERSION,
-                found,
-                location,
-            },
-        ));
-    }
-    Ok(())
-}
-
-/// Load a platform DLL, validate the manifest, and extract descriptors.
+/// 1. Open the library.
+/// 2. Read the stamp `platform_abi_version_symbol(name)`. A library that
+///    exports none was built against an older `cranelisp-platform` and is
+///    refused with `PlatformError::LoadFailed` and rebuild guidance.
+/// 3. Resolve the entry `platform_manifest_symbol(name)`, or refuse with
+///    `PlatformError::ManifestNotFound`.
+/// 4. Enter it through `platform_host::load_platform_manifest`, which compares
+///    the stamp first; a refusal is `PlatformError::AbiVersionMismatch`, and
+///    the entry was not called.
+/// 5. Lift the descriptors, then resolve the GOT slab and the NUL-terminated
+///    layout hash the entry left behind.
 ///
-/// Steps:
-/// 1. Open the shared library via `libloading`.
-/// 2. Look up the per-platform-namespaced `cranelisp_platform_manifest_<name>`
-///    entry point (platform-interface.md §5.5.5 / §6.7 — the manifest export is
-///    suffixed by the platform name like the GOT and layout-hash exports, so two
-///    platforms can link into one binary; DEF-5). The symbol name is computed
-///    from `platform_name` via `cranelisp_platform::platform_manifest_symbol` —
-///    the shared emit/consume helper, never an inline `format!`. The name is
-///    known here from the `(platform "<name>")` declaration (the caller's lookup
-///    key), before the manifest is read.
-/// 3. Call it with a `HostCallbacks` containing the runtime allocator.
-/// 4. Validate ABI version.
-/// 5. Convert C-ABI manifest to safe Rust types.
-///
-/// Returns a `LoadedPlatform` that must remain alive for the process lifetime.
+/// Every refusal carries the library's path, which names the platform, and
+/// the `platform` form's span. The returned library must stay loaded while
+/// anything wraps its GOT.
 pub fn load_platform_dll(
     platform_name: &str,
     dll_path: &Path,
     span: Span,
 ) -> Result<LoadedPlatform, CranelispError> {
-    // Per Decision 42 / FIXME 0104: build a fresh `ErrorLocation` per
-    // construction site so the user sees the `(platform "name")` form's
-    // coordinates.
     let location = || ErrorLocation::from_span_file(span, Some(dll_path.to_path_buf()));
-
-    // Step 1: Open the library.
-    let library = unsafe {
-        libloading::Library::new(dll_path).map_err(|e| {
-            CranelispError::Platform(cranelisp_types::PlatformError::LoadFailed {
-                dll: dll_path.to_path_buf(),
-                cause: e.to_string(),
-                location: location(),
-            })
-        })?
+    let load_failed = |cause: String| {
+        CranelispError::Platform(cranelisp_types::PlatformError::LoadFailed {
+            dll: dll_path.to_path_buf(),
+            cause,
+            location: location(),
+        })
     };
 
-    // Steps 2–5: obtain `(name, version, descriptors)` from the platform's
-    // manifest. Calling a manifest fn ALSO inits the host context (allocator)
-    // and populates the DLL's exported GOT slab (manifest order IS GOT slot
-    // order, §5.1), which we dlsym in step 6.
-    //
-    // The single divergence-proof `HostCallbacks` builder (FIXME 0419): one
-    // construction site wires the DEF-6-correct payload-returning `alloc` +
-    // the real `cranelisp_alloc_with_tag`. Every mode (this JIT/REPL path, the
-    // `--link` startup stub in `cranelisp-exe-bundle`, the test mirror) calls it.
-    let callbacks = cranelisp_intrinsics::host_callbacks();
+    // SAFETY: opening a library runs its initialisers; a platform is trusted
+    // code the program declared.
+    let library =
+        unsafe { libloading::Library::new(dll_path) }.map_err(|e| load_failed(e.to_string()))?;
 
-    // Single-ABI cutover (`design/arch/platform-interface.md` §6.8.0): ONE loader
-    // path. The v6/v7 either/or probe (`cranelisp_concurrent_manifest`) is gone —
-    // dlsym the per-platform-namespaced `cranelisp_platform_manifest_<name>`
-    // (§5.5.5 / §6.7), read the unified manifest, validate the ABI, and lift via
-    // the lone `manifest_to_descriptors` (which carries each effect's
-    // `ConcurrencyDescriptor` and derives its `scheduling_class`). A platform may
-    // mix blocking and poll-shape effects in this one manifest.
-    let (name, version, descriptors) = {
-        let manifest_sym_name = cranelisp_platform::platform_manifest_symbol(platform_name);
-        type ManifestFn = unsafe extern "C" fn(*const HostCallbacks) -> PlatformManifest;
-        let manifest_fn: libloading::Symbol<ManifestFn> = unsafe {
-            library.get(manifest_sym_name.as_bytes()).map_err(|_e| {
-                CranelispError::Platform(cranelisp_types::PlatformError::ManifestNotFound {
-                    dll: dll_path.to_path_buf(),
-                    location: location(),
-                })
-            })?
-        };
-        let manifest = unsafe { manifest_fn(&callbacks) };
-        check_abi_version(manifest.abi_version, dll_path, location())?;
-        // `manifest_to_descriptors` constructs `PlatformError::LoadFailed` with
-        // `ErrorLocation::unknown()`; rewrite both at this call site so the user
-        // sees the `(platform "name")` form span.
-        unsafe {
-            cranelisp_platform::manifest_to_descriptors(&manifest).map_err(|e| match e {
-                cranelisp_types::PlatformError::LoadFailed { cause, .. } => {
-                    CranelispError::Platform(cranelisp_types::PlatformError::LoadFailed {
-                        dll: dll_path.to_path_buf(),
-                        cause,
-                        location: location(),
-                    })
-                }
-                // Defensive: forward any non-LoadFailed variant.
-                other => CranelispError::Platform(other),
-            })?
-        }
-    };
+    let stamp_symbol = cranelisp_platform::platform_abi_version_symbol(platform_name);
+    // SAFETY: the stamp is one exported `u32` (platform-interface.md §5.8),
+    // a representation outside `ABI_VERSION` that never changes.
+    let abi_version = unsafe {
+        library
+            .get::<*const u32>(stamp_symbol.as_bytes())
+            .map(|stamp| stamp.read())
+    }
+    .map_err(|_| {
+        load_failed(format!(
+            "platform '{platform_name}' exports no ABI stamp '{stamp_symbol}', so it was built \
+             against an older cranelisp-platform; rebuild it against the current \
+             cranelisp-platform (ABI version {ABI_VERSION})"
+        ))
+    })?;
 
-    // Step 6: dlsym the exported GOT slab + the layout-hash data symbol
-    // (platform-interface.md §5.1, §5.5.4, §6.4). The manifest fn above
-    // populated the GOT slab (slot i = functions[i]'s fn ptr). The host wraps
-    // it in place (`GotTable::with_static_backing`) in `register_platform_in_tc`
-    // — no copy; lifetime = this dlopen handle, kept on `SharedState::kept_dlls`.
-    let got_sym_name = format!("__cranelisp_got_platform_{name}");
-    let got_base = unsafe {
-        let sym: libloading::Symbol<*const std::sync::atomic::AtomicPtr<u8>> =
-            library.get(got_sym_name.as_bytes()).map_err(|_e| {
-                CranelispError::Platform(cranelisp_types::PlatformError::LoadFailed {
+    let entry_symbol = cranelisp_platform::platform_manifest_symbol(platform_name);
+    // SAFETY: the entry's type is the one `declare_platform!` binds it to.
+    let entry: PlatformManifestEntry = unsafe {
+        library
+            .get::<PlatformManifestEntry>(entry_symbol.as_bytes())
+            .map(|entry| *entry)
+    }
+    .map_err(|_| {
+        CranelispError::Platform(cranelisp_types::PlatformError::ManifestNotFound {
+            dll: dll_path.to_path_buf(),
+            location: location(),
+        })
+    })?;
+
+    // SAFETY: the stamp and the entry come from the same library.
+    let manifest =
+        unsafe { cranelisp_intrinsics::platform_host::load_platform_manifest(abi_version, entry) }
+            .ok_or_else(|| {
+                CranelispError::Platform(cranelisp_types::PlatformError::AbiVersionMismatch {
                     dll: dll_path.to_path_buf(),
-                    cause: format!(
-                        "platform DLL does not export its GOT symbol '{got_sym_name}' \
-                         (rebuild the platform with the current declare_platform! macro)"
-                    ),
+                    expected: ABI_VERSION,
+                    found: abi_version,
                     location: location(),
                 })
             })?;
-        // The exported symbol is the array `[AtomicPtr<u8>; GOT_TABLE_SIZE]`;
-        // `Symbol` derefs to a pointer-to-the-array's-first-element. Take the
-        // raw element address (the slab base).
-        *sym
-    };
 
-    // The layout-hash export is optional (scalar-only platforms declare no
-    // schema; first builds tolerated, §5.5.4).
+    // `manifest_to_descriptors` reports an unlocated `LoadFailed`; locate it
+    // at the form.
+    let (name, version, descriptors) =
+        unsafe { cranelisp_platform::manifest_to_descriptors(&manifest) }.map_err(|e| match e {
+            cranelisp_types::PlatformError::LoadFailed { cause, .. } => load_failed(cause),
+            other => CranelispError::Platform(other),
+        })?;
+
+    // The entry populated the exported GOT slab (slot i = functions[i]).
+    let got_sym_name = format!("__cranelisp_got_platform_{name}");
+    // SAFETY: the symbol is the slab `[AtomicPtr<u8>; GOT_TABLE_SIZE]`; the
+    // `Symbol` is its address.
+    let got_base = unsafe {
+        library
+            .get::<*const std::sync::atomic::AtomicPtr<u8>>(got_sym_name.as_bytes())
+            .map(|sym| *sym)
+    }
+    .map_err(|_| {
+        load_failed(format!(
+            "platform DLL does not export its GOT symbol '{got_sym_name}' \
+             (rebuild the platform with the current declare_platform! macro)"
+        ))
+    })?;
+
+    // The hash's bytes and one NUL; absent for a platform with no schema
+    // (§5.5.4).
     let layout_hash_sym_name = format!("__cranelisp_layout_hash_{name}");
+    // SAFETY: the export is NUL-terminated (platform design §4.7), and a
+    // stamped platform never exports the fat reference ABI 12 did.
     let layout_hash: Option<String> = unsafe {
         library
-            .get::<*const &str>(layout_hash_sym_name.as_bytes())
+            .get::<*const std::ffi::c_char>(layout_hash_sym_name.as_bytes())
             .ok()
-            .map(|sym| (**sym).to_string())
+            .map(|sym| {
+                std::ffi::CStr::from_ptr(*sym)
+                    .to_string_lossy()
+                    .into_owned()
+            })
     };
 
     Ok(LoadedPlatform {
@@ -288,66 +260,106 @@ pub fn load_platform_dll(
         descriptors,
         got_base,
         layout_hash,
+        span,
     })
 }
 
-/// Register a loaded platform's functions in the host symbol tables.
+/// A loaded platform whose signatures have all been checked, with its
+/// `platform.<name>` table built aside from the session's tables
+/// (`design/int/io-integration.md` §2.4).
 ///
-/// Creates the `platform.{name}` module and inserts a `ModuleEntry::Def` per
-/// platform function, with `got_slot = manifest index` and the scheme resolved
-/// from the FQ sig. The module's `GotTable` WRAPS the DLL's exported GOT slab
-/// in place (`GotTable::with_static_backing` — no copy; the dlopen handle on
-/// `SharedState::kept_dlls` keeps it alive), so GOT-indirect dispatch reaches
-/// the platform fns identically to any user/stdlib module (platform-interface.md
-/// §5.3, §6.4). No imports are injected (FQ sigs, §5.3); the old
-/// `(jit_name, ptr)` / `JITBuilder::symbol` direct-extern path is gone — fn
-/// pointers live in the GOT, dispatched GOT-indirect.
-pub fn register_platform_in_tc(
-    symbol_tables: &dashmap::DashMap<
-        cranelisp_types::ModuleFullPath,
-        crate::code::SessionSymbolTable,
-    >,
+/// Nothing of it is in the session until [`StagedPlatform::retain`]. Dropping
+/// it instead drops the table and then closes the library.
+pub struct StagedPlatform {
+    table: crate::code::SessionSymbolTable,
+    platform: LoadedPlatform,
+}
+
+/// Check every signature of `platform` against the session's tables and
+/// install its functions, each at its manifest index, into a table that is not
+/// in `symbol_tables`.
+///
+/// A signature names only fully qualified types of other modules
+/// (platform-interface.md §5.3), so the check needs nothing from the
+/// platform's own table. It is resolved from `primitives`, which every session
+/// mounts: resolving from `platform.<name>` would create that table in the
+/// session before the load is accepted.
+pub fn stage_platform(
+    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     module_aliases: &cranelisp_types::ModuleAliases,
-    platform: &LoadedPlatform,
-) -> Result<(), CranelispError> {
-    let module_path = ModuleFullPath::from(format!("platform.{}", platform.name));
-
-    // Ensure the platform module exists, then WRAP the DLL's exported GOT slab
-    // in place as the module's GOT (platform-interface.md §5.3 / §6.4 — no
-    // copy). The slab was populated by the manifest fn at load (slot i =
-    // functions[i]'s fn ptr); `got_data_symbol_name("platform.<name>")` ==
-    // `__cranelisp_got_platform_<name>` matches the DLL's exported symbol, so
-    // `Jit::new`'s per-module GOT registration (jit.rs step 2) wires the
-    // GOT-indirect data symbol to this slab base for free.
-    cranelisp_types::ensure_module_exists(symbol_tables, &module_path);
-    {
-        // SAFETY: `got_base` is the address of the DLL's exported
-        // `[AtomicPtr<u8>; GOT_TABLE_SIZE]` static (`__cranelisp_got_platform_<name>`),
-        // populated by the manifest fn. The DLL handle is retained for the
-        // session (`SharedState::kept_dlls`), so the slab is `'static`-valid for
-        // every reader of the resulting `GotTable`. `with_static_backing`'s
-        // contract (one backing per slab; writable section for the trace swap;
-        // exactly `GOT_TABLE_SIZE` slots) is satisfied by the macro-emitted
-        // static (`#[export_name]` writable `__DATA` array of that exact type).
-        let slab: &'static [std::sync::atomic::AtomicPtr<u8>; cranelisp_types::GOT_TABLE_SIZE] =
-            unsafe { &*(platform.got_base as *const _) };
-        let got = std::sync::Arc::new(cranelisp_types::GotTable::with_static_backing(slab));
-        if let Some(mut table) = symbol_tables.get_mut(&module_path) {
-            table.got = got;
-        }
-    }
-
+    platform: LoadedPlatform,
+) -> Result<StagedPlatform, CranelispError> {
+    let module_path = platform_module_path(&platform.name);
+    let mut table = crate::code::SessionSymbolTable::new_with_params(module_path);
     for (slot, desc) in platform.descriptors.iter().enumerate() {
         install_platform_fn(
             symbol_tables,
             module_aliases,
-            &module_path,
+            &mut table,
             &platform.name,
             slot,
             &PlatformFnSpec::of(desc),
         )?;
     }
-    Ok(())
+    Ok(StagedPlatform { table, platform })
+}
+
+impl StagedPlatform {
+    /// The staged `platform.<name>` table, for the layout-hash gate's roots.
+    pub fn table(&self) -> &crate::code::SessionSymbolTable {
+        &self.table
+    }
+
+    pub fn platform(&self) -> &LoadedPlatform {
+        &self.platform
+    }
+
+    /// The one step that puts a platform in the session: retain the library,
+    /// wrap its exported GOT slab as the table's GOT, publish the table in
+    /// place of any earlier one, and owe the platform's releases
+    /// (`design/int/io-integration.md` §2.4, §2.6, §2.7).
+    ///
+    /// The library is retained before the table is published, so no table in
+    /// the session wraps a slab whose library is not held (Principle 22).
+    /// Without session state there is nothing to owe or retain in, and the
+    /// library is kept loaded for the process.
+    pub fn retain(
+        self,
+        symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+        shared: Option<&crate::session_v4::SharedState>,
+    ) {
+        let StagedPlatform {
+            mut table,
+            platform,
+        } = self;
+        // SAFETY: `got_base` is the library's exported
+        // `[AtomicPtr<u8>; GOT_TABLE_SIZE]` static, populated by its entry.
+        // The library is retained below for the session (or the process), so
+        // the slab outlives every reader of this `GotTable`. The static is the
+        // writable array `with_static_backing` requires.
+        let slab: &'static [std::sync::atomic::AtomicPtr<u8>; cranelisp_types::GOT_TABLE_SIZE] =
+            unsafe { &*(platform.got_base as *const _) };
+        table.got = std::sync::Arc::new(cranelisp_types::GotTable::with_static_backing(slab));
+        let module_path = platform_module_path(&platform.name);
+        let span = platform.span;
+        match shared {
+            Some(shared) => shared
+                .kept_dlls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(platform),
+            None => std::mem::forget(platform),
+        }
+        symbol_tables.insert(module_path.clone(), table);
+        if let Some(shared) = shared {
+            shared.owed_platform_releases.owe(module_path, span);
+        }
+    }
+}
+
+/// The module a platform's functions live in, `platform.<name>`.
+pub fn platform_module_path(name: &str) -> ModuleFullPath {
+    ModuleFullPath::from(format!("platform.{name}"))
 }
 
 /// The manifest facts `install_platform_fn` reads from one descriptor.
@@ -379,7 +391,7 @@ impl<'a> PlatformFnSpec<'a> {
 fn install_platform_fn(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     module_aliases: &cranelisp_types::ModuleAliases,
-    module_path: &ModuleFullPath,
+    table: &mut crate::code::SessionSymbolTable,
     platform_name: &str,
     slot: usize,
     desc: &PlatformFnSpec<'_>,
@@ -389,13 +401,8 @@ fn install_platform_fn(
     // to a `TypeExpr`; `check_type_expr` resolves its FQ leaf names
     // (`primitives/Int`, `shapes/Rectangle`) directly against the named
     // modules (auto-loaded per FIXME 0268) — NO injected imports (§5.3).
-    let ty = parse_and_check_platform_type_sig(
-        symbol_tables,
-        module_aliases,
-        module_path,
-        desc.type_sig,
-        desc.name,
-    )?;
+    let ty =
+        parse_and_check_platform_type_sig(symbol_tables, module_aliases, desc.type_sig, desc.name)?;
 
     // Spec §8.9.3: a platform fn MUST return `IO _`. Foreign
     // native code's purity is unverifiable — the compiler can only trust the
@@ -418,26 +425,20 @@ fn install_platform_fn(
         .map(|n| Symbol::from(n.as_str()))
         .collect();
 
-    // Insert directly into the module's symbol table with the GOT slot =
-    // manifest index (§5.3). The slot now rides on the `PlatformEffect`
-    // variant (S83 reshape, FIXME 0358 — PlatformEffect IS GOT-callable);
-    // the GOT-indirect dispatch arm in backend (`apply.rs`) activates on
-    // the variant's `got_slot`.
-    if let Some(mut table) = symbol_tables.get_mut(module_path) {
-        table
-            .install_platform(
-                Symbol::from(desc.name),
-                scheme,
-                param_names,
-                (!desc.docstring.is_empty()).then(|| desc.docstring.to_string()),
-                slot as u64,
-                desc.scheduling_class,
-                desc.poll_shape,
-                slot,
-                Visibility::Public,
-            )
-            .map_err(|error| platform_install_error(error, module_path, platform_name, desc))?;
-    }
+    let module_path = table.path.clone();
+    table
+        .install_platform(
+            Symbol::from(desc.name),
+            scheme,
+            param_names,
+            (!desc.docstring.is_empty()).then(|| desc.docstring.to_string()),
+            slot as u64,
+            desc.scheduling_class,
+            desc.poll_shape,
+            slot,
+            Visibility::Public,
+        )
+        .map_err(|error| platform_install_error(error, &module_path, platform_name, desc))?;
     Ok(())
 }
 
@@ -577,10 +578,10 @@ fn parse_and_check_platform_type_sig(
         crate::code::SessionSymbolTable,
     >,
     module_aliases: &cranelisp_types::ModuleAliases,
-    module_path: &ModuleFullPath,
     sig: &str,
     fn_name: &str,
 ) -> Result<Type, CranelispError> {
+    let resolution_root = ModuleFullPath::from("primitives");
     let expr =
         cranelisp_frontend::parse_type_expr(sig).map_err(|e| CranelispError::ModuleError {
             message: format!(
@@ -591,7 +592,8 @@ fn parse_and_check_platform_type_sig(
         })?;
     let expr = fqize_type_expr(expr);
 
-    let mut ctx = cranelisp_typecheck::SymbolTableAccess::live(symbol_tables, module_path.clone());
+    let mut ctx =
+        cranelisp_typecheck::SymbolTableAccess::live(symbol_tables, resolution_root.clone());
     // Platform type signatures are FULLY QUALIFIED (`primitives/Int`,
     // `shapes/Rectangle`; platform-interface.md §5.3 — NO injected imports),
     // so the prelude bare-name outer-scope fallback (S78 §2.7) never fires
@@ -603,7 +605,7 @@ fn parse_and_check_platform_type_sig(
         symbol_tables,
         module_aliases,
         &prelude_fallback,
-        module_path,
+        &resolution_root,
         Span::SYNTHETIC,
     )
     .map_err(|e| CranelispError::ModuleError {
@@ -809,7 +811,7 @@ pub(crate) fn extract_platform_name(sexp: &Sexp) -> Option<(String, Span)> {
 /// name matches the declared name — but do NOT register the sigs in the symbol
 /// tables.
 ///
-/// This is the load half of `load_and_register_platform`, split out so the
+/// This is the load half of `load_and_stage_platform`, split out so the
 /// worker can interpose the §7.2 "resolve + compile associated `.cl` type
 /// module(s) BEFORE sigs" step between loading the DLL (which surfaces the
 /// descriptor sig strings naming `shapes/Rectangle` etc.) and registering the
@@ -908,43 +910,39 @@ fn collect_type_expr_modules(expr: &cranelisp_types::TypeExpr, acc: &mut Vec<Mod
     }
 }
 
-/// Full platform loading pipeline: resolve path, load DLL, validate manifest,
-/// register in the host symbol tables (GOT wrapped in place, got_slot = manifest
-/// index, FQ sigs — no injected imports, no jit_name registration).
-///
-/// Returns the loaded platform; the caller MUST keep it alive (retain on
-/// `SharedState::kept_dlls`) so the wrapped GOT slab + fn pointers stay valid.
-///
-/// NOTE: this composition does NOT perform the §7.2 associated-type-module
-/// pre-resolve — it is retained for callers (unit tests) whose platforms have
-/// scalar-only sigs (`stdio`). The worker (`handle_platform`) uses
-/// `load_platform_checked` + `referenced_sig_modules` + `register_platform_in_tc`
-/// so it can drive the type-module deps between load and register.
-#[allow(clippy::too_many_arguments)]
-pub fn load_and_register_platform(
-    symbol_tables: &dashmap::DashMap<
-        cranelisp_types::ModuleFullPath,
-        crate::code::SessionSymbolTable,
-    >,
+/// Resolve, load and stage a platform with no associated-module pre-resolve:
+/// for the cache restore, whose signatures' type modules the restored table
+/// already names, and for loads whose signatures name only `primitives`.
+/// The caller retains the result ([`StagedPlatform::retain`]) or drops it.
+pub fn load_and_stage_platform(
+    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     module_aliases: &cranelisp_types::ModuleAliases,
     platform_name: &str,
-    project_root: &Path,
-    lib_dirs: &[PathBuf],
-    platform_dirs: &[PathBuf],
+    search: &PlatformSearch<'_>,
     span: Span,
-) -> Result<LoadedPlatform, CranelispError> {
-    let platform =
-        load_platform_checked(platform_name, project_root, lib_dirs, platform_dirs, span)?;
+) -> Result<StagedPlatform, CranelispError> {
+    let platform = load_platform_checked(
+        platform_name,
+        search.project_root,
+        search.lib_dirs,
+        search.platform_dirs,
+        span,
+    )?;
+    stage_platform(symbol_tables, module_aliases, platform)
+}
 
-    // Register in the host symbol tables (GOT wrap + FQ sigs).
-    register_platform_in_tc(symbol_tables, module_aliases, &platform)?;
-
-    Ok(platform)
+/// The directories a platform name is resolved in (spec §8.11.3).
+pub struct PlatformSearch<'a> {
+    pub project_root: &'a Path,
+    pub lib_dirs: &'a [PathBuf],
+    pub platform_dirs: &'a [PathBuf],
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+pub(crate) mod releases;
 
 #[cfg(test)]
 mod tests;

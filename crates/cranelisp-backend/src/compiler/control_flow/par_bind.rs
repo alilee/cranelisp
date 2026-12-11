@@ -79,8 +79,10 @@ where
         let par_payload_size = (8 + 8 + n * 16) as i64;
         let par_ptr = heap::emit_alloc(&mut self.builder, self.module, alloc_id, par_payload_size);
 
-        // Store tag=3 (IO_TAG_PAR) at offset 16.
-        let tag_val = self.builder.ins().iconst(types::I64, 3);
+        let tag_val = self
+            .builder
+            .ins()
+            .iconst(types::I64, cranelisp_platform::IO_TAG_PAR);
         heap::heap_store(&mut self.builder, tag_val, par_ptr, HeapAdt::TAG_OFFSET);
 
         // Store count at offset 24.

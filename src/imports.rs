@@ -424,7 +424,7 @@ pub(crate) fn check_definition_export<'t>(
 // |    W6, FIXME 0740 disposition)           |         |                        |
 // | lifecycle.rs PRIMITIVES_TABLE whole-table| yes     | named legal-skip: own  |
 // |   session-init mount                     |         | definitions before pool|
-// | platform.rs::register_platform_in_tc     | yes     | named legal-skip:      |
+// | platform.rs::StagedPlatform::retain      | yes     | named legal-skip:      |
 // |   (DLL-load orchestration)               |         | canonical own-def only |
 //
 // **bootstrap legal-skip, with a detection proof (not an argument).**

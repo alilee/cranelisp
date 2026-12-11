@@ -78,9 +78,13 @@ question.
 
 - **Raw-heap test helpers are `unsafe fn`.** `marshal/tests.rs`'s `rc_of` and
   `nodes_and_elements` document their real precondition (a live, unreleased
-  base pointer owned across the read) and are justified at call sites. The
-  nullary-threshold check is a termination test, not a validity proof; do not
+  base pointer owned across the read) and are justified at call sites. Their
+  `SNil` and tag checks are termination tests, not validity proofs; do not
   convert these back to safe functions.
+- **No threshold in production source.** A test helper that asks whether a
+  raw word is a tag compares unsigned, as emitted code does, and a chain walk
+  stops at `SNil`. Production source must not name `NULLARY_TAG_THRESHOLD`;
+  `abi_facts/tests.rs` guards it (design invariant 17).
 - **Count RC operations in a child process, never with `set_var`.** The
   `rc_inc` tally is armed by `CRANELISP_RC_STATS` in an already-forced
   `LazyLock`, so `set_var` is a silent no-op.

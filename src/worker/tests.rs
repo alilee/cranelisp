@@ -3065,6 +3065,7 @@ fn test_shared_state() -> crate::session_v4::SharedState {
         next_type_id: AtomicU32::new(0),
         typecheck_products: dashmap::DashMap::new(),
         kept_dlls: Mutex::new(Vec::new()),
+        owed_platform_releases: Default::default(),
         introspection: Some(dashmap::DashMap::new()),
         importable_indices: crate::session_v4::ImportableIndices::default(),
         retained_code: Mutex::new(Vec::new()),

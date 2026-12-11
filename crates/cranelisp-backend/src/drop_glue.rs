@@ -677,10 +677,7 @@ mod tests {
     use crate::CodeFinalizer;
     use cranelift_module::{Module, default_libcall_names};
     use cranelift_object::{ObjectBuilder, ObjectModule};
-    use cranelisp_types::{
-        CallableOrigin, DefnVariant, Expr, FQTypeName, Scheme, Symbol, SynthSpec, TemplateBody,
-        TemplateKind, TypeDefInfo, TypeName, Visibility,
-    };
+    use cranelisp_types::{FQTypeName, TypeName};
 
     fn adt(module: &str, name: &str, args: Vec<ConcreteType>) -> ConcreteType {
         ConcreteType::ADT(
@@ -704,84 +701,7 @@ mod tests {
             .unwrap()
     }
 
-    fn insert_type(
-        table: &mut SymbolTable,
-        module: &ModuleFullPath,
-        name: &str,
-        type_params: &[&str],
-        ctors: Vec<(&str, usize, Vec<Type>, Vec<Type>)>,
-    ) -> FQTypeName {
-        let fq = FQTypeName::new(module.clone(), TypeName::from(name));
-        crate::test_support::install_type_fixture(
-            table,
-            Symbol::from(name),
-            TypeDefInfo {
-                name: fq.clone(),
-                type_params: type_params.iter().map(|p| Symbol::from(*p)).collect(),
-                constructors: ctors.iter().map(|(n, ..)| Symbol::from(*n)).collect(),
-            },
-        );
-        for (ctor_name, tag, fields, result_args) in ctors {
-            let result = Type::ADT(fq.clone(), result_args);
-            let scheme_ty = if fields.is_empty() {
-                result
-            } else {
-                Type::Fn(fields.clone(), Box::new(result))
-            };
-            let scheme = Scheme {
-                type_vars: vec![],
-                constraints: HashMap::new(),
-                ty: scheme_ty,
-            };
-            let symbol = Symbol::from(ctor_name);
-            let param_names = (0..fields.len())
-                .map(|i| Symbol::from(format!("f{i}")))
-                .collect();
-            if scheme.ty.is_concrete() {
-                crate::test_support::install_ctor_fixture(
-                    table,
-                    symbol,
-                    scheme,
-                    param_names,
-                    fq.clone(),
-                    tag,
-                    fields.len(),
-                    None,
-                    None,
-                    None,
-                );
-            } else {
-                table
-                    .install_template(
-                        symbol,
-                        scheme,
-                        param_names,
-                        None,
-                        tag as u64,
-                        CallableOrigin::Ctor {
-                            type_name: fq.clone(),
-                            tag,
-                            field_count: fields.len(),
-                            type_def: None,
-                        },
-                        TemplateBody::Synth(SynthSpec::new(DefnVariant {
-                            params: vec![],
-                            body: Expr::IntLit {
-                                value: tag as i64,
-                                span: Span::SYNTHETIC,
-                                inferred_type: Some(Box::new(Type::Int)),
-                            },
-                            span: Span::SYNTHETIC,
-                        })),
-                        TemplateKind::Parametric,
-                        vec![],
-                        Visibility::Public,
-                    )
-                    .expect("install constructor-template fixture");
-            }
-        }
-        fq
-    }
+    use crate::test_support::install_adt_fixture as insert_type;
 
     // spec: appendix-c-nfr §C.1.4 — per-type drop glue recursively releases
     // heap-typed fields, including recursive type graphs.

@@ -119,7 +119,6 @@ fn manifest_to_descriptors_utf8_failure_returns_load_failed_with_unknown_locatio
     let bad_name: &[u8] = &[0xFFu8];
     let version: &[u8] = b"0.1.0";
     let manifest = PlatformManifest {
-        abi_version: ABI_VERSION,
         name: bad_name.as_ptr(),
         name_len: bad_name.len(),
         version: version.as_ptr(),
@@ -175,9 +174,10 @@ fn mock_heap_alloc(payload_size: usize) -> i64 {
     }
 }
 
-// The inverse of the mock allocators: release a block through the size its
-// header records. Wired as `HostCallbacks::free` in every test whose drops may
-// reach a last reference, so the crate's release route is the one exercised.
+// The inverse of the mock allocators: give a block back through the size its
+// header records. Wired as `HostCallbacks::free` and, through `test_release`,
+// as `HostCallbacks::release` in every test whose drops may reach a last
+// reference, so the crate's routes to the host are the ones exercised.
 extern "C" fn test_free(base: i64) {
     // SAFETY: `base` is a block from one of this module's mock allocators,
     // whose header records the allocation's total size at base+0.
@@ -186,6 +186,12 @@ extern "C" fn test_free(base: i64) {
         let layout = std::alloc::Layout::from_size_align_unchecked(total_size, 8);
         std::alloc::dealloc(base as *mut u8, layout);
     }
+}
+
+// A mock host's release of one value: its blocks hold no counted words, so the
+// release is the block's own free.
+extern "C" fn test_release(base: i64, _type_key: *const u8, _type_key_len: usize) {
+    test_free(base);
 }
 
 // Read the current RC from a mock allocation.
@@ -197,62 +203,128 @@ fn read_rc(base: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------
-// Release through the host (row HF-1) — design/platform/platform.md §4.6.
+// Release through the host (rows HF-1 and HR-1) — design/platform/platform.md
+// §4.6. A recording host records the base each entry receives and, for
+// `release`, the key; each test asserts on its own block only.
 // ---------------------------------------------------------------------
 
-static RELEASED: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+static FREED: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+static RELEASED: std::sync::Mutex<Vec<(i64, String)>> = std::sync::Mutex::new(Vec::new());
 
 extern "C" fn recording_free(base: i64) {
-    RELEASED.lock().unwrap().push(base);
+    FREED.lock().unwrap().push(base);
     test_free(base);
 }
 
-fn wire_recording_free() {
+extern "C" fn recording_release(base: i64, type_key: *const u8, type_key_len: usize) {
+    // SAFETY: the wrapper passes its marker's `TYPE_NAME`, a `&'static str`.
+    let key = unsafe { std::slice::from_raw_parts(type_key, type_key_len) };
+    let key = String::from_utf8(key.to_vec()).expect("the key is UTF-8");
+    RELEASED.lock().unwrap().push((base, key));
+    test_free(base);
+}
+
+fn wire_recording_host() {
     let cb = HostCallbacks {
         alloc: effect_force_test_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: recording_free,
+        release: recording_release,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
     unsafe { host.init(&cb) };
 }
 
-fn releases_of(base: i64) -> usize {
+fn frees_of(base: i64) -> usize {
+    FREED.lock().unwrap().iter().filter(|&&b| b == base).count()
+}
+
+/// The keys `release` received for `base`, in call order.
+fn release_keys_of(base: i64) -> Vec<String> {
     RELEASED
         .lock()
         .unwrap()
         .iter()
-        .filter(|&&b| b == base)
-        .count()
+        .filter(|(b, _)| *b == base)
+        .map(|(_, key)| key.clone())
+        .collect()
 }
 
-// spec: design/platform/platform.md §4.6 — a last-reference drop calls the
-// installed free once, with the base the wrapper holds.
+struct SeamPair;
+impl CLAdtType for SeamPair {
+    const TYPE_NAME: &'static str = "seam/Pair";
+}
+
+/// A mock tagged block with `field_count` zero fields: `[size][rc = 1][tag][pad][fields…]`.
+fn mock_block(field_count: usize) -> i64 {
+    mock_heap_alloc(8 + 8 * field_count)
+}
+
+// spec: design/platform/platform.md §4.6 — a last `CLString` drop calls the
+// installed free once, with the base the wrapper holds, and never release.
 #[test]
-fn last_reference_drop_releases_through_the_host_free_once() {
-    wire_recording_free();
+fn last_string_drop_frees_once_and_never_releases() {
+    wire_recording_host();
     let base = mock_heap_alloc(8);
     drop(CLString(base).into_owned_consuming());
-    assert_eq!(
-        releases_of(base),
-        1,
-        "the host frees the block exactly once"
+    assert_eq!(frees_of(base), 1, "the host frees the block exactly once");
+    assert!(
+        release_keys_of(base).is_empty(),
+        "a string is never released by type"
     );
 }
 
-// spec: design/platform/platform.md §4.6 — a drop above a count of 1 only
-// decrements; the host is not asked to free a block still referenced.
+// spec: design/platform/platform.md §4.6 (row HR-1) — a last `CLAdt` block
+// drop calls release once with the base and the marker's `TYPE_NAME`, and
+// never free.
 #[test]
-fn drop_above_count_one_does_not_release() {
-    wire_recording_free();
-    let base = mock_heap_alloc(8);
-    let s = CLString(base);
+fn last_block_drop_releases_by_type_once_and_never_frees() {
+    wire_recording_host();
+    let base = mock_block(2);
+    drop(CLAdt::<SeamPair>::from_raw(base).into_owned_consuming());
+    assert_eq!(release_keys_of(base), vec!["seam/Pair".to_string()]);
+    assert_eq!(frees_of(base), 0, "a block is never freed as one block");
+}
+
+// spec: design/platform/platform.md §4.6 — a drop above a count of 1 only
+// decrements; the host is not asked to free or release a block still
+// referenced. The last reference then takes the wrapper's own route.
+#[test]
+fn drop_above_count_one_calls_neither_entry() {
+    wire_recording_host();
+    let string = mock_heap_alloc(8);
+    let s = CLString(string);
     drop(s.own());
-    assert_eq!(read_rc(base), 1, "the caller's reference survives");
-    assert_eq!(releases_of(base), 0, "no free while a reference remains");
+    assert_eq!(read_rc(string), 1, "the caller's reference survives");
+    assert_eq!(frees_of(string), 0);
+    assert!(release_keys_of(string).is_empty());
+
+    let block = mock_block(1);
+    let adt = CLAdt::<SeamPair>::from_raw(block);
+    drop(adt.own());
+    assert_eq!(read_rc(block), 1, "the caller's reference survives");
+    assert_eq!(frees_of(block), 0);
+    assert!(release_keys_of(block).is_empty());
+
     drop(s.into_owned_consuming());
-    assert_eq!(releases_of(base), 1, "the last reference releases it");
+    drop(adt.into_owned_consuming());
+    assert_eq!(frees_of(string), 1, "the string's last reference is freed");
+    assert_eq!(release_keys_of(block), vec!["seam/Pair".to_string()]);
+}
+
+// spec: design/platform/platform.md §4.6 — the count operations on a tag call
+// neither entry. The tag is a small integer, so any access through it faults.
+#[test]
+fn tag_count_operations_call_neither_entry() {
+    wire_recording_host();
+    let tag = CLAdt::<SeamPair>::from_raw(3);
+    tag.inc_rc();
+    tag.dec_rc();
+    drop(tag.own());
+    drop(tag.into_owned_consuming());
+    assert_eq!(frees_of(3), 0);
+    assert!(release_keys_of(3).is_empty());
 }
 
 // spec: design/platform/platform-dlls.md §4 — `into_owned_consuming` must NOT
@@ -309,6 +381,23 @@ fn own_vs_into_owned_consuming_rc_semantics_differ() {
     // ref itself is consumed and freed. Contrast verified above.
 }
 
+// spec: design/platform/platform.md §2 — `CLOwned::into_raw` gives up the
+// wrapper without releasing: the returned word carries the wrapper's
+// reference, which no later drop decrements.
+#[test]
+fn into_raw_keeps_the_reference_it_gives_up() {
+    wire_recording_host();
+    let base = mock_heap_alloc(8);
+    let s = CLString(base);
+    let raw = s.own().into_raw();
+    assert_eq!(raw.to_raw(), base);
+    assert_eq!(read_rc(base), 2, "into_raw does not decrement");
+    assert_eq!(frees_of(base), 0);
+    drop(raw.into_owned_consuming());
+    drop(s.into_owned_consuming());
+    assert_eq!(frees_of(base), 1, "the two references free once");
+}
+
 // spec: design/platform/platform-dlls.md §4 — the capture-Effect pattern used
 // by platform externs (print, capture_print): caller transfers one ref,
 // extern wraps via `into_owned_consuming`, closure holds `CLOwned`,
@@ -337,7 +426,7 @@ fn decision24_capture_effect_pattern_balanced() {
     // closure's lifetime, then drop the closure to trigger CLOwned::drop.
     let boxed: Box<dyn FnOnce() -> i64> = Box::new(move || {
         // While the closure is live, RC stays at 1.
-        read_rc(owned.raw_ptr())
+        read_rc(owned.to_raw())
     });
 
     let rc_during_call = boxed();
@@ -352,13 +441,13 @@ fn decision24_capture_effect_pattern_balanced() {
 // `tests/plan/PLAN.md` §Platform structural and crossing evidence.
 // ---------------------------------------------------------------------
 
-// ABI_VERSION is 12 because `HostCallbacks` gained `free` (row HF-1). A v11
-// DLL reads a two-field table and frees with its own allocator, so it must be
-// refused at load.
-// spec: design/platform/platform.md §4.3, §4.6
+// ABI_VERSION is 13: `HostCallbacks` gained `release`, the manifest lost its
+// version and `PlatformFn` its `drop_state`, and an ADT word may be a tag (rows
+// TB-1, HR-1, VA-1, DS-1). The pin makes a bump deliberate.
+// spec: design/platform/platform.md §4.3
 #[test]
-fn abi_version_is_12() {
-    assert_eq!(ABI_VERSION, 12);
+fn abi_version_is_13() {
+    assert_eq!(ABI_VERSION, 13);
 }
 
 // The macro's `concat!("cranelisp_platform_manifest_", name)` export-name
@@ -373,7 +462,7 @@ fn manifest_symbol_helper_matches_macro_concat() {
     // The macro emits `concat!("cranelisp_platform_manifest_", $name)`.
     // Mirror that compile-time concat here and assert the runtime helper
     // produces the identical string for the same name.
-    for name in ["shapes", "stdio", "test-capture", "shapes-badabi", "web"] {
+    for name in ["shapes", "stdio", "test-capture", "adt-probe", "web"] {
         let macro_emitted = format!("cranelisp_platform_manifest_{name}");
         assert_eq!(platform_manifest_symbol(name), macro_emitted);
     }
@@ -382,6 +471,24 @@ fn manifest_symbol_helper_matches_macro_concat() {
     assert_eq!(
         platform_manifest_symbol("shapes"),
         concat!("cranelisp_platform_manifest_", "shapes"),
+    );
+}
+
+// The stamp's name has the same single source as the manifest's: the helper
+// must equal the macro's `concat!` spelling. The macro's export under that
+// name is pinned in `declare.rs`'s tests, which read it back by the literal.
+// spec: design/arch/platform-interface.md §5.5.5, §5.8
+#[test]
+fn abi_version_symbol_helper_matches_macro_concat() {
+    for name in ["shapes", "stdio", "test-capture", "adt-probe", "web"] {
+        assert_eq!(
+            platform_abi_version_symbol(name),
+            format!("__cranelisp_abi_version_{name}")
+        );
+    }
+    assert_eq!(
+        platform_abi_version_symbol("shapes"),
+        concat!("__cranelisp_abi_version_", "shapes"),
     );
 }
 
@@ -418,6 +525,7 @@ fn wire_test_host() {
         alloc: effect_force_test_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: test_free,
+        release: test_release,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -655,6 +763,7 @@ fn effect_node_is_40_bytes_with_null_fn_name_and_capacity_1() {
         alloc: recording_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: test_free,
+        release: test_release,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -763,6 +872,7 @@ fn effect_on_resource_with_capacity_appends_capacity_at_offset_32_byte_identical
         alloc: rec_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: test_free,
+        release: test_release,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -905,6 +1015,7 @@ fn wire_alloc(cb_alloc: extern "C" fn(i64) -> i64) {
         alloc: cb_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: test_free,
+        release: test_release,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -1181,9 +1292,9 @@ fn t25_null_alloc_with_tag_panic_message_contract() {
     );
 }
 
-// T27 — HostCallbacks carries the three allocator fn-pointer fields (ABI v12,
-// row HF-1; `validate_schema` was removed by FIXME 0288).
-// spec: bounded-contexts.md §5 — HostCallbacks { alloc, alloc_with_tag, free }
+// T27 — HostCallbacks carries the heap's four entries (ABI v13, rows HF-1 and
+// HR-1; `validate_schema` was removed by FIXME 0288).
+// spec: design/arch/platform-interface.md §6.6 — HostCallbacks { alloc, alloc_with_tag, free, release }
 //
 // Structural construction site — confirms the fields exist with the
 // chosen extern "C" fn signatures.
@@ -1196,6 +1307,7 @@ fn t27_host_callbacks_carries_new_fn_pointer_fields() {
         alloc: dummy_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: test_free,
+        release: test_release,
     };
     // Field-existence verified by the struct literal; assert one
     // pointer-equal sanity check.
@@ -1242,7 +1354,6 @@ fn descriptor_scheduling_class(class_discriminant: u32) -> SchedulingClass {
         name: fn_name.as_ptr(),
         name_len: fn_name.len(),
         ptr: std::ptr::null(),
-        drop_state: None,
         param_count: 0,
         type_sig: type_sig.as_ptr(),
         type_sig_len: type_sig.len(),
@@ -1257,7 +1368,6 @@ fn descriptor_scheduling_class(class_discriminant: u32) -> SchedulingClass {
     };
     let funcs = [func];
     let manifest = PlatformManifest {
-        abi_version: ABI_VERSION,
         name: name.as_ptr(),
         name_len: name.len(),
         version: version.as_ptr(),
@@ -1342,6 +1452,7 @@ fn resource_serial_token_lands_on_effect_node() {
         alloc: token_test_alloc,
         alloc_with_tag: null_alloc_with_tag,
         free: test_free,
+        release: test_release,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -1374,60 +1485,10 @@ fn resource_serial_token_lands_on_effect_node() {
 }
 
 // ======================================================================
-// S96 single-ABI cutover (§6.8.0) — unified `PlatformFn` structural guards.
-// These REPLACE the deleted gated `ConcurrentPlatformFn` field-order guard:
-// there is now ONE manifest entry type carrying both blocking and poll-shape
-// effects (via `concurrency.blocking`). Ungated — they run in the default
-// (only) lane.
+// `#[repr(C)]` declaration order of the three manifest-and-callback types at
+// ABI 13. The DLL and the host read each by byte offset, so a reorder without
+// an ABI_VERSION bump misreads a platform built from another revision.
 // ======================================================================
-
-// design: platform-interface.md §6.8.0 — the unified `PlatformFn` is the sole
-// C-ABI manifest entry. Its `#[repr(C)]` field order is the FROZEN v8 byte
-// layout (governed by ABI_VERSION = 8): `ptr` is the type-erased effect fn
-// (blocking CLIO fn or PollFn), `drop_state` is the poll-leaf teardown hook
-// (sits between `ptr` and `param_count`), and `concurrency:
-// ConcurrencyDescriptor` (the trailing field) REPLACES v6's `scheduling_class:
-// u32`. A reorder breaks the GOT-indirect manifest read.
-#[test]
-fn platform_fn_repr_c_field_order_v8() {
-    use core::mem::offset_of;
-    let offs = [
-        offset_of!(PlatformFn, name),
-        offset_of!(PlatformFn, name_len),
-        offset_of!(PlatformFn, ptr),
-        offset_of!(PlatformFn, drop_state),
-        offset_of!(PlatformFn, param_count),
-        offset_of!(PlatformFn, type_sig),
-        offset_of!(PlatformFn, type_sig_len),
-        offset_of!(PlatformFn, docstring),
-        offset_of!(PlatformFn, docstring_len),
-        offset_of!(PlatformFn, param_names),
-        offset_of!(PlatformFn, param_name_lens),
-        offset_of!(PlatformFn, param_name_count),
-        offset_of!(PlatformFn, concurrency),
-    ];
-    assert_eq!(offset_of!(PlatformFn, name), 0, "name leads the v8 layout");
-    for w in offs.windows(2) {
-        assert!(
-            w[0] < w[1],
-            "v8 PlatformFn field order frozen: offsets must be strictly \
-                 increasing in declaration order, got {offs:?}"
-        );
-    }
-    // `drop_state` sits strictly between `ptr` and `param_count`.
-    assert!(
-        offset_of!(PlatformFn, ptr) < offset_of!(PlatformFn, drop_state)
-            && offset_of!(PlatformFn, drop_state) < offset_of!(PlatformFn, param_count),
-        "drop_state must sit between ptr and param_count"
-    );
-    // The concurrency descriptor is the trailing field (subsumes v6
-    // scheduling_class).
-    assert_eq!(
-        offset_of!(PlatformFn, concurrency),
-        *offs.iter().max().unwrap(),
-        "concurrency descriptor is the last field"
-    );
-}
 
 /// Fails when `offs`, listed in the frozen declaration order, is not strictly
 /// increasing from 0 — i.e. when the `#[repr(C)]` declaration was reordered.
@@ -1443,18 +1504,42 @@ fn assert_declaration_order_frozen(ty: &str, abi: u32, offs: &[usize]) {
     );
 }
 
-// design: platform.md §4.3 — the DLL builds `PlatformManifest` and the host
-// reads it by byte offset; a reorder without an ABI_VERSION bump misreads an
-// out-of-tree DLL. `abi_version` must lead under every version, because the
-// host reads it before trusting any other field.
+// design: platform-interface.md §5.2, §6.8.0 — the one manifest entry type,
+// with no teardown hook (row DS-1). `concurrency` stays the trailing field.
 #[test]
-fn platform_manifest_repr_c_field_order_v11() {
+fn platform_fn_repr_c_field_order_v13() {
+    use core::mem::offset_of;
+    let offs = [
+        offset_of!(PlatformFn, name),
+        offset_of!(PlatformFn, name_len),
+        offset_of!(PlatformFn, ptr),
+        offset_of!(PlatformFn, param_count),
+        offset_of!(PlatformFn, type_sig),
+        offset_of!(PlatformFn, type_sig_len),
+        offset_of!(PlatformFn, docstring),
+        offset_of!(PlatformFn, docstring_len),
+        offset_of!(PlatformFn, param_names),
+        offset_of!(PlatformFn, param_name_lens),
+        offset_of!(PlatformFn, param_name_count),
+        offset_of!(PlatformFn, concurrency),
+    ];
+    assert_declaration_order_frozen("PlatformFn", 13, &offs);
+    assert_eq!(
+        offset_of!(PlatformFn, param_count),
+        offset_of!(PlatformFn, ptr) + std::mem::size_of::<*const u8>(),
+        "nothing sits between ptr and param_count"
+    );
+}
+
+// design: platform.md §4.3, §4.7 — the manifest carries no version: the stamp
+// is read before the manifest exists (row VA-1), so `name` leads.
+#[test]
+fn platform_manifest_repr_c_field_order_v13() {
     use core::mem::offset_of;
     assert_declaration_order_frozen(
         "PlatformManifest",
-        11,
+        13,
         &[
-            offset_of!(PlatformManifest, abi_version),
             offset_of!(PlatformManifest, name),
             offset_of!(PlatformManifest, name_len),
             offset_of!(PlatformManifest, version),
@@ -1465,19 +1550,25 @@ fn platform_manifest_repr_c_field_order_v11() {
     );
 }
 
-// design: platform.md §4.3 — the host builds `HostCallbacks` and the DLL
-// reads it by byte offset.
+// design: platform.md §4.6 — the host builds `HostCallbacks` and the DLL reads
+// it by byte offset: four entries, `release` last (row HR-1).
 #[test]
-fn host_callbacks_repr_c_field_order_v12() {
+fn host_callbacks_repr_c_field_order_v13() {
     use core::mem::offset_of;
     assert_declaration_order_frozen(
         "HostCallbacks",
-        12,
+        13,
         &[
             offset_of!(HostCallbacks, alloc),
             offset_of!(HostCallbacks, alloc_with_tag),
             offset_of!(HostCallbacks, free),
+            offset_of!(HostCallbacks, release),
         ],
+    );
+    assert_eq!(
+        std::mem::size_of::<HostCallbacks>(),
+        4 * std::mem::size_of::<usize>(),
+        "four entries and nothing else"
     );
 }
 
@@ -1515,7 +1606,6 @@ fn manifest_to_descriptors_lifts_poll_shape_descriptor() {
         name: name.as_ptr(),
         name_len: name.len(),
         ptr: dummy_poll as *const u8,
-        drop_state: None,
         param_count: 1,
         type_sig: sig.as_ptr(),
         type_sig_len: sig.len(),
@@ -1529,7 +1619,6 @@ fn manifest_to_descriptors_lifts_poll_shape_descriptor() {
     let plat = b"async-demo";
     let ver = b"0.1.0";
     let manifest = PlatformManifest {
-        abi_version: ABI_VERSION,
         name: plat.as_ptr(),
         name_len: plat.len(),
         version: ver.as_ptr(),
@@ -1569,6 +1658,14 @@ fn cladt_send_when_param_send<T: CLAdtType + Send>() {
 fn cladt_sync_when_param_sync<T: CLAdtType + Sync>() {
     assert_sync::<CLAdt<T>>();
 }
+fn cladt_view_send_when_param_send<T: CLAdtType + Send>() {
+    assert_send::<CLAdtView<T>>();
+    assert_send::<CLAdtBlock<T>>();
+}
+fn cladt_view_sync_when_param_sync<T: CLAdtType + Sync>() {
+    assert_sync::<CLAdtView<T>>();
+    assert_sync::<CLAdtBlock<T>>();
+}
 fn clio_send_when_param_send<CL: CLType + Send>() {
     assert_send::<CLIO<CL>>();
 }
@@ -1602,12 +1699,16 @@ fn marshalling_types_are_send_and_sync_compile_fence() {
 
     cladt_send_when_param_send::<FenceMarker>();
     cladt_sync_when_param_sync::<FenceMarker>();
+    cladt_view_send_when_param_send::<FenceMarker>();
+    cladt_view_sync_when_param_sync::<FenceMarker>();
     clio_send_when_param_send::<CLInt>();
     clio_sync_when_param_sync::<CLInt>();
     clowned_send_when_param_send::<CLString>();
     clowned_sync_when_param_sync::<CLString>();
 
     assert_send_and_sync::<CLAdt<FenceMarker>>();
+    assert_send_and_sync::<CLAdtView<FenceMarker>>();
+    assert_send_and_sync::<CLAdtBlock<FenceMarker>>();
     assert_send_and_sync::<CLIO<CLInt>>();
     assert_send_and_sync::<CLIO<CLBool>>();
     assert_send_and_sync::<CLIO<CLFloat>>();

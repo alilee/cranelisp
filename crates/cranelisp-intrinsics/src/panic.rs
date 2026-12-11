@@ -32,6 +32,9 @@ pub(crate) enum Fault<'a> {
     BackstopExpired(&'a str),
     /// The runtime's configuration was supplied wrongly, at `site`.
     Configuration { site: &'a str, detail: &'a str },
+    /// A platform released a block under a schema key with no registered
+    /// release (`platform-host.md` §6). Carries the key.
+    UnknownReleaseKey(&'a str),
 }
 
 impl Fault<'_> {
@@ -52,14 +55,19 @@ impl Fault<'_> {
                 OneLine(site),
                 OneLine(detail)
             ),
+            Fault::UnknownReleaseKey(key) => format!(
+                "error: platform release: no release is registered for `{}`\n",
+                OneLine(key)
+            ),
         }
     }
 
     pub(crate) fn exit_status(&self) -> i32 {
         match self {
-            Fault::Dispatch { .. } | Fault::RuntimeDefect(_) | Fault::Configuration { .. } => {
-                FAULT_EXIT_STATUS
-            }
+            Fault::Dispatch { .. }
+            | Fault::RuntimeDefect(_)
+            | Fault::Configuration { .. }
+            | Fault::UnknownReleaseKey(_) => FAULT_EXIT_STATUS,
             Fault::BackstopExpired(_) => BACKSTOP_EXIT_STATUS,
         }
     }

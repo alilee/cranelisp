@@ -8,11 +8,13 @@
 //! the macro's `schema:` embed arm); marker types are author-defined and keyed
 //! by FQ name. No DLL loading.
 
-use cranelisp_platform::{CLAdt, CLAdtType, CLInt, CLOwned, Schema, set_global_schema};
+use cranelisp_platform::{
+    CLAdt, CLAdtBlock, CLAdtType, CLAdtView, CLInt, CLOwned, Schema, set_global_schema,
+};
 use std::sync::Once;
 
 mod common;
-use common::{alloc_full_heap_adt, dealloc_heap_adt, read_rc};
+use common::{alloc_full_heap_adt, read_rc, release_last, wire_mock_host};
 
 // -----------------------------------------------------------------
 // Author-defined marker types, keyed by FQ name.
@@ -28,10 +30,19 @@ impl CLAdtType for Bounds {
     const TYPE_NAME: &'static str = "geometry/Bounds";
 }
 
+/// A product has no field-less variant, so its word is always a block.
+fn block<T: CLAdtType>(adt: CLAdt<T>) -> CLAdtBlock<T> {
+    match adt.view() {
+        CLAdtView::Block(block) => block,
+        CLAdtView::Tag(tag) => panic!("a product is never a tag; found {tag}"),
+    }
+}
+
 static INSTALL: Once = Once::new();
 
 /// Install the test's generated-artifact schema once (OnceLock under the hood).
 fn install_schema() {
+    wire_mock_host();
     INSTALL.call_once(|| {
         let artifact = "\
 ;; layout-hash: products
@@ -49,10 +60,10 @@ fn install_schema() {
 fn product_read_field_by_name() {
     install_schema();
     let p = alloc_full_heap_adt(0, &[10, 20]);
-    let point: CLAdt<Point> = CLAdt::from_raw(p);
+    let point = block(CLAdt::<Point>::from_raw(p));
     assert_eq!(i64::from(point.read_field::<CLInt>("x")), 10);
     assert_eq!(i64::from(point.read_field::<CLInt>("y")), 20);
-    dealloc_heap_adt(p);
+    release_last::<Point>(p);
 }
 
 // spec: design/arch/platform-interface.md §5.5.2 — typed fields drive
@@ -63,17 +74,18 @@ fn bounds_nested_read_via_own_field() {
     install_schema();
     let point_payload = alloc_full_heap_adt(0, &[10, 20]);
     let bounds_payload = alloc_full_heap_adt(0, &[point_payload, point_payload]);
-    let bounds: CLAdt<Bounds> = CLAdt::from_raw(bounds_payload);
+    let bounds = block(CLAdt::<Bounds>::from_raw(bounds_payload));
 
     assert_eq!(read_rc(point_payload), 1);
     {
-        let tl: CLOwned<CLAdt<Point>> = bounds.own_field::<CLAdt<Point>>("tl");
+        let tl_owned: CLOwned<CLAdt<Point>> = bounds.own_field("tl");
         assert_eq!(read_rc(point_payload), 2, "own_field inc'd");
+        let tl = block(*tl_owned);
         assert_eq!(i64::from(tl.read_field::<CLInt>("x")), 10);
         assert_eq!(i64::from(tl.read_field::<CLInt>("y")), 20);
-    } // tl drops → dec
+    } // tl_owned drops → dec
     assert_eq!(read_rc(point_payload), 1);
 
-    dealloc_heap_adt(bounds_payload);
-    dealloc_heap_adt(point_payload);
+    release_last::<Bounds>(bounds_payload);
+    release_last::<Point>(point_payload);
 }

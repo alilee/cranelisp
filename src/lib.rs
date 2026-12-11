@@ -83,6 +83,7 @@ pub(crate) mod platform;
 // methods) is the whole `pub` surface — every other item in the module is
 // `pub(crate)`, `GlueTarget` included (FIXME 0899).
 pub(crate) mod pretty;
+pub(crate) mod readiness;
 pub mod result_owner;
 pub(crate) mod session_setup;
 // process_form — the cluster / per-form gap-orchestration family extracted

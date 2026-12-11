@@ -223,7 +223,7 @@ unsafe fn render_value(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> S
         k if k == DescriptorKind::Bool as i32 => render_bool(word != 0),
         k if k == DescriptorKind::Float as i32 => render_float(f64::from_bits(word as u64)),
         k if k == DescriptorKind::String as i32 => {
-            if word == 0 || (word as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD {
+            if crate::handle::is_tag_word(word) {
                 format!("<invalid-string:{word}>")
             } else {
                 // SAFETY: the value is a live HeapString (guarded above).
@@ -246,7 +246,7 @@ unsafe fn render_value(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> S
 /// `desc.kind == Vec`; `value` is a `HeapVec` pointer or nullary.
 unsafe fn render_vec(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> String {
     let word = value.raw_for_read();
-    if word == 0 || (word as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD {
+    if crate::handle::is_tag_word(word) {
         return "[]".to_string();
     }
     let base = word as *const u8;
@@ -304,7 +304,7 @@ unsafe fn render_adt(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> Str
     // CtorEntry stride = 4 i32s (tag, n_fields, name_off, fields_off).
     let entries_base = unsafe { ctab.add(2) };
 
-    let is_nullary = (word as usize) < cranelisp_types::NULLARY_TAG_THRESHOLD;
+    let is_nullary = crate::handle::is_tag_word(word);
     let runtime_tag: i64 = if is_nullary {
         word
     } else {

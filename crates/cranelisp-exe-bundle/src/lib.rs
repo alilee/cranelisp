@@ -65,6 +65,10 @@ pub use cranelisp_intrinsics::ivar;
 // is force-linked here like every other startup intrinsic.
 pub use cranelisp_intrinsics::layout;
 pub use cranelisp_intrinsics::panic;
+// `cranelisp_register_platform_release` — the linked start's release
+// registration (io-integration.md §2.8). The startup stub imports it by symbol
+// and nothing in Rust names it.
+pub use cranelisp_intrinsics::platform_host;
 pub use cranelisp_intrinsics::rc;
 pub use cranelisp_intrinsics::runtime_switches;
 // `(trace ...)` works in all modes incl. `--link` (S76, FIXME 0255), so
@@ -100,39 +104,146 @@ pub extern "C" fn cranelisp_init_primitives() {
     std::sync::LazyLock::force(&cranelisp_primitives::PRIMITIVES_TABLE);
 }
 
-/// Initialize a platform by calling its manifest function with host callbacks.
+/// Enter one linked platform, before `main`, if its ABI stamp matches.
 ///
-/// Called from the startup stub of standalone executables. Takes the manifest
-/// function pointer as i64 (obtained via `func_addr` in Cranelift IR),
-/// constructs `HostCallbacks` with the runtime allocator, and calls the
-/// manifest function — which triggers `HostContext::init()` and sets GLOBAL_ALLOC.
+/// Called from the startup stub of a standalone executable with the address
+/// of the platform's manifest entry (`func_addr` in Cranelift IR), the value
+/// of its linked `__cranelisp_abi_version_<name>` stamp, and its name as a
+/// NUL-terminated string. Populates the primitives GOT first, so it is ready
+/// whichever platform the stub enters first.
 ///
-/// Also forces `cranelisp_init_primitives()` so the primitives `LazyLock`
-/// runs before any compiled code dispatches through `__cranelisp_got_primitives`.
+/// On a matching stamp the entry runs once with the host's callbacks and its
+/// manifest is discarded: a linked program needs no descriptors. On any other
+/// stamp the entry is not called; one line naming the platform and both
+/// versions goes to stderr and the process aborts, as the layout-hash refusal
+/// does.
 #[unsafe(no_mangle)]
-pub extern "C" fn cranelisp_init_platform(manifest_fn_ptr: i64) {
-    // Force the primitives table's `LazyLock` so __cranelisp_got_primitives
-    // is populated before any backend-emitted import resolves through it.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // Called from the startup stub; cannot be marked unsafe.
+pub extern "C" fn cranelisp_init_platform(manifest_fn: i64, abi_version: u32, name: *const u8) {
     cranelisp_init_primitives();
 
-    type ManifestFn = extern "C" fn(
-        *const cranelisp_platform::HostCallbacks,
-    ) -> cranelisp_platform::PlatformManifest;
-    let manifest_fn: ManifestFn = unsafe { std::mem::transmute(manifest_fn_ptr) };
-    // The single divergence-proof `HostCallbacks` builder (FIXME 0419). Both the
-    // JIT path (`src/platform.rs`) and this `--link` startup stub call the ONE
-    // construction site in `cranelisp-intrinsics`, so the DEF-6 payload-vs-base
-    // `alloc` mismatch cannot recur by hand-mirror. (The former 10-line
-    // cross-file "this makes the --link path match" comment dissolved: there is
-    // no sibling literal to match — there is one literal.)
-    let callbacks = cranelisp_intrinsics::host_callbacks();
-    manifest_fn(&callbacks);
+    // SAFETY: the stub passes the address of the platform's manifest entry.
+    let entry: cranelisp_platform::PlatformManifestEntry =
+        unsafe { std::mem::transmute(manifest_fn) };
+    // SAFETY: the stamp and the entry come from the same linked platform.
+    if unsafe { platform_host::load_platform_manifest(abi_version, entry) }.is_some() {
+        return;
+    }
+
+    // SAFETY: the stub bakes the platform's name as a NUL-terminated string.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy();
+    let expected = cranelisp_platform::ABI_VERSION;
+    eprintln!(
+        "platform '{name}' ABI version {abi_version} does not match the executable's {expected} — rebuild the platform and relink"
+    );
+    std::process::abort();
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    use cranelisp_platform::{ABI_VERSION, HostCallbacks, PlatformManifest};
+
+    /// Names the child body a re-executed test binary runs; unset, every
+    /// child body returns at once.
+    const CHILD_SELECTOR: &str = "EXE_BUNDLE_TEST_CHILD";
+
+    fn selected(name: &str) -> bool {
+        std::env::var(CHILD_SELECTOR).as_deref() == Ok(name)
+    }
+
+    /// Re-run this test binary on the child body `name` alone.
+    fn run_child(name: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .env(CHILD_SELECTOR, name)
+            .args([
+                &format!("tests::{name}"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("spawn child")
+    }
+
+    unsafe extern "C" fn recording_entry(_callbacks: *const HostCallbacks) -> PlatformManifest {
+        eprintln!("ENTRY-CALLED");
+        PlatformManifest {
+            name: std::ptr::null(),
+            name_len: 0,
+            version: std::ptr::null(),
+            version_len: 0,
+            functions: std::ptr::null(),
+            function_count: 0,
+        }
+    }
+
+    fn init_with_stamp(abi_version: u32) {
+        crate::cranelisp_init_platform(
+            recording_entry as *const () as i64,
+            abi_version,
+            c"bundle-test".as_ptr().cast(),
+        );
+        eprintln!("RETURNED-FROM-INIT");
+    }
+
+    #[test]
+    fn child_inits_with_a_later_stamp() {
+        if selected("child_inits_with_a_later_stamp") {
+            init_with_stamp(ABI_VERSION + 1);
+        }
+    }
+
+    #[test]
+    fn child_inits_with_the_host_stamp() {
+        if selected("child_inits_with_the_host_stamp") {
+            init_with_stamp(ABI_VERSION);
+        }
+    }
+
+    // spec: design/int/io-integration.md §2.10 cell 5 — a stamp other than
+    // `ABI_VERSION` ends the process before the entry is called, with one line
+    // naming the platform and both versions.
+    #[test]
+    fn the_init_door_aborts_on_a_differing_stamp_naming_both_versions() {
+        use std::os::unix::process::ExitStatusExt;
+        let end = run_child("child_inits_with_a_later_stamp");
+        let stderr = String::from_utf8_lossy(&end.stderr);
+        assert_eq!(end.status.signal(), Some(6), "SIGABRT:\n{stderr}");
+        let found = ABI_VERSION + 1;
+        let expected = format!(
+            "platform 'bundle-test' ABI version {found} does not match the executable's {ABI_VERSION} — rebuild the platform and relink"
+        );
+        assert!(
+            stderr.lines().any(|l| l == expected),
+            "expected `{expected}` in:\n{stderr}"
+        );
+        assert!(!stderr.contains("ENTRY-CALLED"), "{stderr}");
+        assert!(!stderr.contains("RETURNED-FROM-INIT"), "{stderr}");
+    }
+
+    // spec: design/int/io-integration.md §2.10 cell 5 — the control: the
+    // matching stamp calls the entry once and returns.
+    #[test]
+    fn the_init_door_enters_a_matching_platform_once_and_returns() {
+        let end = run_child("child_inits_with_the_host_stamp");
+        let stderr = String::from_utf8_lossy(&end.stderr);
+        assert_eq!(end.status.code(), Some(0), "{stderr}");
+        assert_eq!(stderr.matches("ENTRY-CALLED").count(), 1, "{stderr}");
+        assert!(stderr.contains("RETURNED-FROM-INIT"), "{stderr}");
+    }
+
+    /// The linked start imports `cranelisp_register_platform_release` by symbol
+    /// and nothing in Rust names it; the re-export is what keeps it in the
+    /// archive (`design/int/io-integration.md` §2.8).
+    #[test]
+    fn the_release_registration_door_is_re_exported() {
+        let door: extern "C" fn(*const u8, usize, extern "C" fn(i64)) =
+            crate::platform_host::cranelisp_register_platform_release;
+        assert_ne!(door as usize, 0);
+    }
+
     /// The generated per-concrete drop glue that `--link` relocates (S118 W4,
     /// FIXME 0745 / `design/int/result-owner.md` §3.3 + §6 row 7) calls exactly
     /// runtime symbols from its body: `runtime/dealloc` (every shape's outer

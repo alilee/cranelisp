@@ -15,8 +15,8 @@ use cranelisp_types::{
 use super::child::{Record, RecordSink};
 use super::discovery::{self, Discovery};
 use super::selection::SelectionInputs;
+use crate::readiness::ExecutionReady;
 use crate::result_owner::{OwnedProgramResult, ReleasePlan, SessionGlueResolver};
-use crate::scheduler::ExecutionReadiness;
 use crate::session_v4::{CompilerSession, SharedState};
 
 /// The outcome of one test run: the report text, the discovery warnings and
@@ -170,7 +170,7 @@ impl CompilerSession {
         };
         self.refuse_dev_session_externs()?;
         crate::trace_recompile::drain(&self.shared)?;
-        let ready = self.shared.scheduler.wait_execution_ready()?;
+        let ready = self.shared.ready_to_execute()?;
         let Discovery { tests, warnings } =
             discovery::scan_modules(&self.shared.symbol_tables, &modules);
         let tests = tests
@@ -182,7 +182,7 @@ impl CompilerSession {
         for warning in warnings {
             sink.write(&Record::Warning(warning.message))?;
         }
-        execute(prepared, &mut sink)?;
+        execute(prepared, &mut sink, &ready)?;
         sink.write(&Record::End)
     }
 
@@ -217,11 +217,11 @@ impl CompilerSession {
 
 /// Prepare every test before any runs. `_ready` shows that no load a test
 /// could call or overlap is in flight (`design/int/int.md` §7.1, *No load in
-/// flight*).
+/// flight*) and that every loaded platform's releases are registered.
 fn prepare(
     shared: &SharedState,
     tests: Vec<FQSymbol>,
-    _ready: &ExecutionReadiness,
+    _ready: &ExecutionReady,
 ) -> Result<Vec<PreparedTest>, CranelispError> {
     tests
         .into_iter()
@@ -296,11 +296,15 @@ fn prepare_call(
 
 /// Run each prepared test in order, recording `start` before the call and
 /// its outcome after its result is released.
-fn execute(prepared: Vec<PreparedTest>, sink: &mut RecordSink) -> Result<(), CranelispError> {
+fn execute(
+    prepared: Vec<PreparedTest>,
+    sink: &mut RecordSink,
+    ready: &ExecutionReady,
+) -> Result<(), CranelispError> {
     for test in prepared {
         sink.write(&Record::Start(test.id))?;
         let outcome = match test.call {
-            Some(call) => run_one(call),
+            Some(call) => run_one(call, ready),
             None => TestOutcome::Fail {
                 reason: UNAVAILABLE_REASON.to_string(),
             },
@@ -317,7 +321,7 @@ fn execute(prepared: Vec<PreparedTest>, sink: &mut RecordSink) -> Result<(), Cra
 /// and no load is in flight (§6.1), so no other host thread runs compiled code
 /// during the call. A fault ends the process inside the call, so a
 /// return always carries a result to observe and release.
-fn run_one(call: PreparedCall) -> TestOutcome {
+fn run_one(call: PreparedCall, ready: &ExecutionReady) -> TestOutcome {
     let PreparedCall {
         code,
         code_owner,
@@ -327,7 +331,7 @@ fn run_one(call: PreparedCall) -> TestOutcome {
     // callable whose scheme is exactly `(Fn [] (Option String))`, so it has the
     // driver's non-IO entry shape, `extern "C" fn() -> i64`. `code_owner` keeps
     // its code mapped until this function returns.
-    let value = cranelisp_intrinsics::panic::cranelisp_run_program(code, false);
+    let value = ready.run_program(code, false);
     let result = release.own(value);
     let outcome = observe(&result);
     result.release();

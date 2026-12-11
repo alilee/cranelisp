@@ -2283,3 +2283,275 @@ mod gap_verdict {
         s.shutdown();
     }
 }
+
+// ---------------------------------------------------------------------------
+// design/int/io-integration.md §2.10 int cell 6 — a refused load publishes
+// nothing. The `shapes` library is loaded beside a project whose `shapes`
+// module matches it; the drift is planted by replacing the library's exported
+// hash with a stale one, which the gate compares exactly as it compares a
+// changed type.
+// ---------------------------------------------------------------------------
+mod refused_load_publishes_nothing {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use crate::session_v4::CompilerSession;
+    use cranelisp_types::{CranelispError, ModuleFullPath, PlatformError, Span};
+
+    const SHAPES_SOURCE: &str = "(deftype Rectangle [:primitives/Int w :primitives/Int h])\n";
+
+    fn target_debug() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug")
+    }
+
+    /// A session with `shapes` loaded, or `None` if the library is not built.
+    fn session_with_shapes(root: &Path) -> Option<CompilerSession> {
+        crate::platform::resolve_platform_path("shapes", root, &[], &[target_debug()])?;
+        std::fs::write(root.join("shapes.cl"), SHAPES_SOURCE).unwrap();
+        let mut s = CompilerSession::new(
+            crate::session_v4::SessionSettings {
+                no_color: true,
+                no_cache: true,
+                codegen_behaviour: cranelisp_types::CodegenBehaviour::InMemoryAndObject,
+                priority_workers: 1,
+                nice_workers: 1,
+                run_mode: crate::session_v4::RunMode::Repl,
+            },
+            root.to_path_buf(),
+            "user",
+        )
+        .unwrap();
+        s.set_lib_dirs(Vec::new());
+        s.load_module_by_reference(&ModuleFullPath::from("shapes"))
+            .unwrap_or_else(|e| panic!("the shapes module loads: {:?}", e.error));
+        Some(s)
+    }
+
+    fn load_shapes(root: &Path, stale: bool) -> crate::platform::LoadedPlatform {
+        let mut platform = crate::platform::load_platform_checked(
+            "shapes",
+            root,
+            &[],
+            &[target_debug()],
+            Span::new(3, 19),
+        )
+        .expect("the shapes library loads");
+        assert!(
+            platform
+                .layout_hash
+                .as_deref()
+                .is_some_and(|h| !h.is_empty()),
+            "precondition: shapes exports a hash"
+        );
+        if stale {
+            platform.layout_hash = Some("stale-layout-hash".to_string());
+        }
+        platform
+    }
+
+    /// Admit `platform` as `--run` and `--link` do: a mismatch refuses.
+    fn admit(
+        s: &CompilerSession,
+        platform: crate::platform::LoadedPlatform,
+    ) -> Result<(), CranelispError> {
+        crate::process_form::admit_platform(
+            &s.shared.symbol_tables,
+            &s.shared.module_aliases,
+            Some(&s.shared),
+            platform,
+            false,
+        )
+    }
+
+    fn shapes_table() -> ModuleFullPath {
+        ModuleFullPath::from("platform.shapes")
+    }
+
+    fn kept(s: &CompilerSession) -> usize {
+        s.shared.kept_dlls.lock().unwrap().len()
+    }
+
+    fn assert_layout_refusal(outcome: Result<(), CranelispError>) {
+        match outcome {
+            Err(CranelispError::Platform(PlatformError::LayoutHashMismatch {
+                platform, ..
+            })) => {
+                assert_eq!(platform, "shapes")
+            }
+            other => panic!("expected LayoutHashMismatch, got {other:?}"),
+        }
+    }
+
+    // spec: design/arch/platform-interface.md §6.4 — a layout refusal leaves
+    // no `platform.shapes` table, retains no handle and owes nothing.
+    #[test]
+    fn layout_refusal_leaves_the_session_as_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(s) = session_with_shapes(root.path()) else {
+            eprintln!("skipping test: shapes platform not built");
+            return;
+        };
+        assert_layout_refusal(admit(&s, load_shapes(root.path(), true)));
+        assert!(
+            !s.shared.symbol_tables.contains_key(&shapes_table()),
+            "a refused load publishes no table"
+        );
+        assert_eq!(kept(&s), 0, "a refused load retains no handle");
+        assert!(s.shared.owed_platform_releases.owed().is_empty());
+    }
+
+    // spec: design/arch/platform-interface.md §6.4 — a refused reload after
+    // an accepted load keeps the earlier table's GOT and the earlier handle.
+    #[test]
+    fn refused_reload_keeps_the_accepted_table() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(s) = session_with_shapes(root.path()) else {
+            eprintln!("skipping test: shapes platform not built");
+            return;
+        };
+        admit(&s, load_shapes(root.path(), false)).expect("the matching load is accepted");
+        let got = Arc::clone(&s.shared.symbol_tables.get(&shapes_table()).unwrap().got);
+
+        assert_layout_refusal(admit(&s, load_shapes(root.path(), true)));
+        let table = s
+            .shared
+            .symbol_tables
+            .get(&shapes_table())
+            .expect("still published");
+        assert!(Arc::ptr_eq(&table.got, &got), "the earlier GOT stays");
+        assert_eq!(kept(&s), 1, "only the accepted handle is retained");
+    }
+
+    // spec: design/int/io-integration.md §2.4 — control: a matching load
+    // publishes the table backed by the library's slab, retains one handle
+    // and owes the platform's releases.
+    #[test]
+    fn matching_load_publishes_and_retains_once() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(s) = session_with_shapes(root.path()) else {
+            eprintln!("skipping test: shapes platform not built");
+            return;
+        };
+        let platform = load_shapes(root.path(), false);
+        let slab = platform.got_base;
+        admit(&s, platform).expect("the matching load is accepted");
+        let table = s
+            .shared
+            .symbol_tables
+            .get(&shapes_table())
+            .expect("published");
+        assert!(
+            !table.got.load_slot(0).is_null(),
+            "the GOT is the library's populated slab"
+        );
+        assert_eq!(table.got.load_slot(0), unsafe {
+            (*slab).load(std::sync::atomic::Ordering::Acquire)
+        });
+        assert_eq!(kept(&s), 1);
+        assert_eq!(s.shared.owed_platform_releases.owed(), vec![shapes_table()]);
+    }
+
+    // -----------------------------------------------------------------
+    // design/int/io-integration.md §2.4 — a signature refusal partway
+    // through staging. The library's own `area` descriptor passes its check;
+    // a second descriptor, moved out of a second load of the same library and
+    // renamed, declares a non-`IO` result and is refused by `stage_platform`
+    // after `area` has been installed in the staged table.
+    // -----------------------------------------------------------------
+
+    const LATER_FN: &str = "area-pure";
+
+    /// `shapes` with a second descriptor after `area` whose signature does
+    /// not return `IO` (spec §8.9.3).
+    fn load_shapes_with_later_refusal(root: &Path) -> crate::platform::LoadedPlatform {
+        let mut platform = load_shapes(root, false);
+        assert_eq!(
+            platform.descriptors.len(),
+            1,
+            "precondition: shapes declares only `area`"
+        );
+        let mut later = load_shapes(root, false)
+            .descriptors
+            .pop()
+            .expect("the second load has `area`");
+        later.name = LATER_FN.to_string();
+        later.type_sig = "(Fn [shapes/Rectangle] primitives/Int)".to_string();
+        platform.descriptors.push(later);
+        platform
+    }
+
+    fn assert_later_signature_refusal(outcome: Result<(), CranelispError>) {
+        match outcome {
+            Err(CranelispError::ModuleError { message, .. }) => {
+                assert!(
+                    message.contains(&format!("shapes/{LATER_FN}")) && message.contains("IO"),
+                    "the refusal names the later function and the IO rule: {message}"
+                )
+            }
+            other => panic!("expected the later signature's refusal, got {other:?}"),
+        }
+    }
+
+    // spec: design/int/io-integration.md §2.4 — a first load whose later
+    // descriptor fails its signature check publishes no table, retains no
+    // handle and owes no release, although an earlier descriptor passed.
+    #[test]
+    fn later_signature_refusal_leaves_the_session_as_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(s) = session_with_shapes(root.path()) else {
+            eprintln!("skipping test: shapes platform not built");
+            return;
+        };
+        assert_later_signature_refusal(admit(&s, load_shapes_with_later_refusal(root.path())));
+        assert!(
+            !s.shared.symbol_tables.contains_key(&shapes_table()),
+            "a refused load publishes no table, not even one holding the accepted `area`"
+        );
+        assert_eq!(kept(&s), 0, "a refused load retains no handle");
+        assert!(
+            s.shared.owed_platform_releases.owed().is_empty(),
+            "a refused load owes no release"
+        );
+    }
+
+    // spec: design/int/io-integration.md §2.4 — a reload refused by a later
+    // descriptor's signature keeps the earlier accepted table, its GOT and
+    // its one handle, and owes no release of its own.
+    #[test]
+    fn later_signature_refusal_on_reload_keeps_the_accepted_table() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(s) = session_with_shapes(root.path()) else {
+            eprintln!("skipping test: shapes platform not built");
+            return;
+        };
+        admit(&s, load_shapes(root.path(), false)).expect("the matching load is accepted");
+        let got = Arc::clone(&s.shared.symbol_tables.get(&shapes_table()).unwrap().got);
+        // Settle the accepted load's releases, so a release the refused
+        // reload owed would show as owed rather than merge with this one.
+        crate::platform::releases::settle(
+            &s.shared.owed_platform_releases,
+            &s.shared.symbol_tables,
+        )
+        .expect("the accepted load's releases register");
+        assert!(s.shared.owed_platform_releases.owed().is_empty());
+
+        assert_later_signature_refusal(admit(&s, load_shapes_with_later_refusal(root.path())));
+        let table = s
+            .shared
+            .symbol_tables
+            .get(&shapes_table())
+            .expect("the accepted table is still published");
+        assert!(Arc::ptr_eq(&table.got, &got), "the earlier GOT stays");
+        assert!(table.get("area").is_some(), "the accepted `area` stays");
+        assert!(
+            table.get(LATER_FN).is_none(),
+            "nothing of the refused reload is installed"
+        );
+        drop(table);
+        assert_eq!(kept(&s), 1, "only the accepted handle is retained");
+        assert!(
+            s.shared.owed_platform_releases.owed().is_empty(),
+            "the refused reload owes no release"
+        );
+    }
+}

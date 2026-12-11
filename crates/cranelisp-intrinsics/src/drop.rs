@@ -9,7 +9,8 @@
 //! drop glue (see `emit_rc_dec_with_inline_drop_glue` in
 //! `cranelisp-backend::compiler::mod::rs`). Each function:
 //!
-//! 1. Skips if `ptr` is a bare nullary tag (< NULLARY_TAG_THRESHOLD).
+//! 1. Skips if `ptr` is a bare nullary tag (read as unsigned, below
+//!    `NULLARY_TAG_THRESHOLD`).
 //! 2. Atomically dec's the RC with Release ordering.
 //! 3. If the old RC was 1 (sole reference): issues an Acquire fence, walks
 //!    the heap-typed fields of the value, dec's each via the appropriate
@@ -46,8 +47,8 @@ use cranelisp_platform::{
     IO_TAG_PURE, IO_TAG_SELECT,
 };
 use cranelisp_types::{
-    HeapHeader, NULLARY_TAG_THRESHOLD, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL, TAG_SEXP_BRACKET,
-    TAG_SEXP_FLOAT, TAG_SEXP_INT, TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM,
+    HeapHeader, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT,
+    TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM,
 };
 
 use crate::alloc::{self, HeapAdt, HeapClosure};
@@ -57,9 +58,6 @@ use crate::rc;
 // Vec layout authority — the blessed, `const _: () = assert!(…)`-locked offsets
 // (`design/intrinsics/heap-layout.md` §1). This module reads them; it does not restate them.
 use crate::vec_runtime::{CAP_OFFSET, DATA_PTR_OFFSET, LEN_OFFSET};
-
-/// NULLARY_TAG_THRESHOLD as i64 for comparison with pointer values.
-const NULLARY_THRESHOLD: i64 = NULLARY_TAG_THRESHOLD as i64;
 
 // ---------------------------------------------------------------------------
 // Heap field access
@@ -465,7 +463,7 @@ fn release_walk(first: ReleaseItem) {
 /// otherwise the node's fields stay with their other holders.
 fn take_last_reference(handle: Owned) -> Option<i64> {
     let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
+    if crate::handle::is_tag_word(ptr) {
         return None;
     }
     // SAFETY: `ptr` passed the nullary-tag guard and names a live node whose
@@ -512,7 +510,7 @@ fn sexp_fields(tag: SexpTag) -> &'static [SexpField] {
 /// i64 values.
 pub fn consume_vec_with(handle: Owned, elem_consume: fn(Owned)) {
     let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
+    if crate::handle::is_tag_word(ptr) {
         return;
     }
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
@@ -580,7 +578,7 @@ pub fn consume_vec_of_string(handle: Owned) {
 /// `ptr` must be a valid IO tree root pointer (rc > 0) or bare nullary tag.
 pub fn consume_io_tree(handle: Owned) {
     let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
+    if crate::handle::is_tag_word(ptr) {
         return;
     }
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
@@ -742,7 +740,7 @@ pub(crate) extern "C" fn free_io_node(ptr: i64) {
 /// §6.1, §6.2).
 pub fn dec_shallow_io(handle: Owned) {
     let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
+    if crate::handle::is_tag_word(ptr) {
         return;
     }
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
@@ -770,7 +768,7 @@ pub fn dec_shallow_io(handle: Owned) {
 /// `ptr` must be a valid closure heap pointer (rc > 0) or bare nullary tag.
 pub fn consume_closure(handle: Owned) {
     let ptr = handle.into_raw();
-    if ptr < NULLARY_THRESHOLD {
+    if crate::handle::is_tag_word(ptr) {
         return;
     }
     // SAFETY: `ptr` cleared the nullary-tag guard above, so per this fn's

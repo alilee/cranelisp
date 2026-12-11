@@ -56,7 +56,8 @@ use std::collections::BTreeMap;
 use dashmap::DashMap;
 
 use cranelisp_types::{
-    CallableOrigin, FQTypeName, ModuleFullPath, Subst, Symbol, SymbolTable, Type, apply,
+    CallableOrigin, ConcreteType, FQTypeName, ModuleFullPath, Subst, Symbol, SymbolTable, Type,
+    apply,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -270,43 +271,75 @@ fn abi_layout_args(ty: &Type) -> Option<&[Type]> {
 /// `Vec` render as the applied parenthesised form. The recursion mirrors the
 /// type-expression shapes a `deftype` field can carry.
 fn field_type_sexpr(ty: &Type) -> String {
-    match ty {
-        Type::Int => "primitives/Int".to_string(),
-        Type::Bool => "primitives/Bool".to_string(),
-        Type::Float => "primitives/Float".to_string(),
-        Type::String => "primitives/String".to_string(),
-        Type::ADT(fqtn, args) => {
-            if fqtn.name.as_ref() == VEC_TYPE_NAME {
-                let elem = args
-                    .first()
-                    .map(field_type_sexpr)
-                    .unwrap_or_else(|| "_".to_string());
-                format!("({VEC_TYPE_NAME} {elem})")
-            } else if args.is_empty() {
-                format!("{fqtn}")
-            } else {
-                let arg_strs: Vec<String> = args.iter().map(field_type_sexpr).collect();
-                format!("({fqtn} {})", arg_strs.join(" "))
-            }
-        }
-        // Residual type variables / higher-kinded apps with no concrete
-        // instantiation: the platform sigs are monomorphic so this should not
-        // occur for a reachable field, but render a stable placeholder rather
-        // than panic — the layout-hash gate catches any real divergence.
-        Type::Var(_) | Type::TyConApp(_, _) | Type::Fn(_, _) => "_".to_string(),
-    }
+    let mut rendered = Rendered::default();
+    rendered.field_type(ty);
+    rendered.text
 }
 
 /// Render the **map key** for a walked type — the structured type expression
 /// (platform-interface.md §5.5.3). A zero-arg ADT keys by its bare FQ name; a
 /// concrete instantiation keys by the applied form `(Option shapes/Rectangle)`
 /// — machine-read, never a mangle.
-fn type_key_sexpr(fqtn: &FQTypeName, args: &[Type]) -> String {
-    if args.is_empty() {
-        format!("{fqtn}")
-    } else {
-        let arg_strs: Vec<String> = args.iter().map(field_type_sexpr).collect();
-        format!("({fqtn} {})", arg_strs.join(" "))
+fn type_key_sexpr(fqtn: &FQTypeName, args: &[Type]) -> Rendered {
+    let mut rendered = Rendered::default();
+    rendered.applied(&fqtn.to_string(), args);
+    rendered
+}
+
+/// Rendered schema text, and whether any position rendered the placeholder.
+#[derive(Default)]
+struct Rendered {
+    text: String,
+    /// Some position had no concrete type to name and rendered as `_`, which
+    /// §5.5.2's field grammar does not admit. Such text can stand for more than
+    /// one type.
+    placeholder: bool,
+}
+
+impl Rendered {
+    fn field_type(&mut self, ty: &Type) {
+        match ty {
+            Type::Int => self.text.push_str("primitives/Int"),
+            Type::Bool => self.text.push_str("primitives/Bool"),
+            Type::Float => self.text.push_str("primitives/Float"),
+            Type::String => self.text.push_str("primitives/String"),
+            Type::ADT(fqtn, args) if fqtn.name.as_ref() == VEC_TYPE_NAME => {
+                self.text.push('(');
+                self.text.push_str(VEC_TYPE_NAME);
+                self.text.push(' ');
+                match args.first() {
+                    Some(elem) => self.field_type(elem),
+                    None => self.placeholder(),
+                }
+                self.text.push(')');
+            }
+            Type::ADT(fqtn, args) => self.applied(&fqtn.to_string(), args),
+            // Residual type variables, higher-kinded apps and function types
+            // have no schema spelling. Platform signatures are monomorphic, so
+            // a reachable field should not carry one; the layout-hash gate
+            // catches any real divergence, and the release entry refuses a key
+            // that contains one.
+            Type::Var(_) | Type::TyConApp(_, _) | Type::Fn(_, _) => self.placeholder(),
+        }
+    }
+
+    fn applied(&mut self, head: &str, args: &[Type]) {
+        if args.is_empty() {
+            self.text.push_str(head);
+            return;
+        }
+        self.text.push('(');
+        self.text.push_str(head);
+        for arg in args {
+            self.text.push(' ');
+            self.field_type(arg);
+        }
+        self.text.push(')');
+    }
+
+    fn placeholder(&mut self) {
+        self.text.push('_');
+        self.placeholder = true;
     }
 }
 
@@ -316,6 +349,10 @@ fn type_key_sexpr(fqtn: &FQTypeName, args: &[Type]) -> String {
 /// and the ordering is canonical — two runs over identical resolved source
 /// produce byte-identical text and therefore an identical hash).
 struct SchemaEntry {
+    /// The type the key renders.
+    ty: Type,
+    /// Whether the key rendered the placeholder (see [`Rendered`]).
+    placeholder_key: bool,
     ctors: Vec<WalkedCtor>,
 }
 
@@ -352,7 +389,10 @@ where
             push_nested(&ty, &mut stack);
             continue;
         };
-        let key = type_key_sexpr(fqtn, args);
+        let Rendered {
+            text: key,
+            placeholder: placeholder_key,
+        } = type_key_sexpr(fqtn, args);
         if out.contains_key(&key) {
             continue;
         }
@@ -367,7 +407,14 @@ where
                 push_nested(fty, &mut stack);
             }
         }
-        out.insert(key, SchemaEntry { ctors });
+        out.insert(
+            key,
+            SchemaEntry {
+                ty: ty.clone(),
+                placeholder_key,
+                ctors,
+            },
+        );
     }
 
     out
@@ -467,6 +514,40 @@ where
     let body = emit_schema_body(&entries);
     let hash = hash_hex(body.as_bytes());
     format!(";; layout-hash: {hash}\n{body}")
+}
+
+/// What one schema entry's key names, for the release entry.
+pub(crate) enum KeyedType {
+    /// The key names exactly this type.
+    Concrete(ConcreteType),
+    /// The key renders the placeholder, so it can stand for more than one type.
+    Ambiguous,
+}
+
+/// Each entry of the schema closed over `roots`: the key text
+/// [`generate_schema`] writes for it, with the type that key names, ordered by
+/// key. The same walk produces the schema, so the keys are the artifact's
+/// keys by construction.
+pub(crate) fn keyed_entry_types<C, L>(
+    symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+    roots: &[Type],
+) -> Vec<(String, KeyedType)>
+where
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+{
+    closure_walk(symbol_tables, roots)
+        .into_iter()
+        .map(|(key, entry)| {
+            // A type with no placeholder in its key has no variable or
+            // higher-kinded head anywhere, so the narrowing cannot fail on it.
+            let named = match ConcreteType::from_type(&entry.ty) {
+                Ok(ty) if !entry.placeholder_key => KeyedType::Concrete(ty),
+                _ => KeyedType::Ambiguous,
+            };
+            (key, named)
+        })
+        .collect()
 }
 
 /// Derive the root ADT type set from a platform module's symbol table — every

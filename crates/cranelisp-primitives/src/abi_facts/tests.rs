@@ -279,3 +279,23 @@ fn no_body_names_an_intrinsics_panic_item() {
         );
     }
 }
+
+// spec: design/primitives/primitives.md §2.4 and invariant 17 — primitives
+// holds no tag-or-block test: a walk ends at its type's field-less constructor
+// tag, and every general skip of a field-less tag is intrinsics'. Imports and
+// comments count, so an aliased import cannot hide the name.
+#[test]
+fn no_production_source_names_the_tag_threshold() {
+    let sites: BTreeMap<String, usize> = production_sources()
+        .into_iter()
+        .filter_map(|(path, source)| {
+            let count = source.matches("NULLARY_TAG_THRESHOLD").count();
+            (count != 0).then(|| (path.display().to_string(), count))
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        expected(&[]),
+        "production source names `NULLARY_TAG_THRESHOLD`"
+    );
+}

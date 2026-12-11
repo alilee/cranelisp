@@ -6,6 +6,14 @@
 
 use std::marker::PhantomData;
 
+/// Whether a counted value's word is a field-less variant's tag rather than a
+/// heap block's base: read as unsigned, it is below
+/// [`cranelisp_types::NULLARY_TAG_THRESHOLD`], as emitted code compares. The
+/// crate's one form of the test.
+pub(crate) fn is_tag_word(word: i64) -> bool {
+    (word as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64
+}
+
 /// One owned counted reference to a Cranelisp runtime value.
 ///
 /// This wrapper is ABI-identical to the raw runtime word. It is deliberately
@@ -52,9 +60,11 @@ impl Owned {
         self.0
     }
 
-    /// Whether this value is a bare nullary tag rather than a heap pointer.
+    /// Whether this value is a bare nullary tag rather than a heap pointer:
+    /// its word, read as unsigned, is below
+    /// [`cranelisp_types::NULLARY_TAG_THRESHOLD`].
     pub fn is_nullary_tag(&self) -> bool {
-        self.0 < cranelisp_types::NULLARY_TAG_THRESHOLD as i64
+        is_tag_word(self.0)
     }
 }
 

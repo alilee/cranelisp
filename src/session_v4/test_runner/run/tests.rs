@@ -76,7 +76,12 @@ fn records_of(prepared: Vec<PreparedTest>) -> Vec<Record> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records");
     let mut sink = RecordSink::create(&path).unwrap();
-    execute(prepared, &mut sink).expect("records are writable");
+    execute(
+        prepared,
+        &mut sink,
+        &crate::readiness::ExecutionReady::of_idle_scheduler(),
+    )
+    .expect("records are writable");
     super::super::child::read_records(&path).expect("the records decode")
 }
 

@@ -277,11 +277,11 @@ fn behavioural_div_i64_through_got_slot() {
     for (a, b, quotient) in [(7, -2, -3), (6, 2, 3), (i64::MIN, 1, i64::MIN)] {
         let some = call_i64_i64("div-i64", a, b);
         assert!(
-            some >= cranelisp_types::NULLARY_TAG_THRESHOLD as i64,
+            some as u64 >= cranelisp_types::NULLARY_TAG_THRESHOLD as u64,
             "{a} / {b} is a Some node, got {some}"
         );
-        // SAFETY: an above-threshold result is a fresh RC=1 Some node owned
-        // here until the release below.
+        // SAFETY: a result at or above the threshold is a fresh RC=1 Some
+        // node owned here until the release below.
         let (tag, field) = unsafe {
             let base = some as *const u8;
             (

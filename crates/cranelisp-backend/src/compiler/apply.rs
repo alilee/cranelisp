@@ -1400,13 +1400,16 @@ where
     ///   `capture(1+i)` = `arg_vals[i]`. The trampoline passes the env base
     ///   (`closure + 32`) as `state`, so the poll-fn sees its result at `state+0`
     ///   and its first arg (the resource handle) at `state+8`. The node holds the
-    ///   tag, the state-closure pointer (field 0) and two inert scalar fields
-    ///   (`0`, `1`) nothing reads (`io-trampoline.md §17.2`).
+    ///   tag, the state-closure pointer (field 0) and the scalars `0` and `1` in
+    ///   fields 1 and 2. Intrinsics' tag-agnostic token and capacity readers take
+    ///   them as unrestricted and serial, so the blocking pool groups the branch
+    ///   with no resource (`io-trampoline.md` §17.2).
     ///
     /// RC: the args reach here as owned values, so storing them into the env is
     /// an ownership transfer (no inc); the state-closure drop glue
     /// (`build_poll_state_drop_glue`) releases the heap-typed arg slots when the
-    /// node is consumed (`consume_io_tree`). The inert fields are scalars (§14.6).
+    /// node is consumed (`consume_io_tree`). Fields 1 and 2 are scalars
+    /// (`io-trampoline.md` §12.5).
     fn compile_poll_effect(
         &mut self,
         module_path: &cranelisp_types::ModuleFullPath,
@@ -1499,24 +1502,18 @@ where
             );
         }
 
-        // 3. Build the IO_TAG_EFFECT_POLL node — the v8-UNIFORM shape
-        //    (`io-trampoline.md §17.2`): `[header | tag=4 | state_closure | _ | _]`.
-        //
-        // v9 ctx-vtable: the two former `(token, capacity)` admission slots carry
-        // NOTHING the trampoline reads (`await_poll_node` is scheduling-blind — the
-        // platform poll-fn does all scheduling via `ctx.acquire`). The node keeps the
-        // `payload_size(3)` layout (so the read helpers + drop glue are byte-stable),
-        // and the two slots are baked with INERT zero/sentinel `iconst`s. The node is
-        // still a one-heap-field ADT (only field 0, the state-closure, is heap-typed);
-        // the two inert fields are `NeverHeap` scalars (no `rc_inc`, drop glue
-        // unchanged in shape, §14.6). No node growth (it does NOT grow 48→56), no
-        // `role` field, no `desc_out` region (`io-trampoline.md §17.2`).
+        // 3. Build the poll node, `[header | tag | state_closure | 0 | 1]`
+        //    (`io-trampoline.md` §17.2). Fields 1 and 2 carry no admission
+        //    state: the poll-fn schedules itself through `ctx.acquire`. They keep
+        //    the layout intrinsics' tag-agnostic readers expect, and `0` and `1`
+        //    are what those readers take as unrestricted and serial. Only field 0
+        //    is heap-typed (`io-trampoline.md` §12.5).
         let node_size = HeapAdt::payload_size(3) as i64;
         let node = heap::emit_alloc(&mut self.builder, self.module, alloc_id, node_size);
-        // IO_TAG_EFFECT_POLL = 4 (the `cranelisp-platform` gated constant; a
-        // literal here because the backend carries no `concurrency` feature —
-        // same convention as the `IO_TAG_PAR = 3` literal in `par_bind.rs`).
-        let tag = self.builder.ins().iconst(types::I64, 4);
+        let tag = self
+            .builder
+            .ins()
+            .iconst(types::I64, cranelisp_platform::IO_TAG_EFFECT_POLL);
         heap::heap_store(&mut self.builder, tag, node, HeapAdt::TAG_OFFSET);
         // field 0: ownership transfer of the state-closure (rc=1) into the node, no inc.
         heap::heap_store(&mut self.builder, clo, node, HeapAdt::field_offset(0));
@@ -1622,12 +1619,15 @@ where
         // env(2) = deadline_nanos = 0 (first-poll "not yet armed" sentinel).
         heap::heap_store(&mut self.builder, zero, clo, HeapClosure::capture_offset(2));
 
-        // IO_TAG_EFFECT_POLL = 4 node: [header | tag=4 | state_closure | token=0 |
-        // capacity=1]. Tokenless ⇒ token 0 (no-acquire), capacity 1 (the §2.18
+        // The poll node: [header | tag | state_closure | token=0 | capacity=1].
+        // Tokenless ⇒ token 0 (no-acquire), capacity 1 (the §2.18
         // "tokenless leaf passes (0,1) constants" convention). payload_size(3).
         let node_size = HeapAdt::payload_size(3) as i64;
         let node = heap::emit_alloc(&mut self.builder, self.module, alloc_id, node_size);
-        let tag = self.builder.ins().iconst(types::I64, 4);
+        let tag = self
+            .builder
+            .ins()
+            .iconst(types::I64, cranelisp_platform::IO_TAG_EFFECT_POLL);
         heap::heap_store(&mut self.builder, tag, node, HeapAdt::TAG_OFFSET);
         heap::heap_store(&mut self.builder, clo, node, HeapAdt::field_offset(0));
         let token = self.builder.ins().iconst(types::I64, 0);

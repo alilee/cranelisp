@@ -18,7 +18,7 @@ use cranelisp_types::{
     Type, TypeName, Visibility,
 };
 
-const IO_TAG_SELECT: i64 = 6;
+use cranelisp_platform::IO_TAG_SELECT;
 
 fn io_int_type() -> Type {
     Type::ADT(

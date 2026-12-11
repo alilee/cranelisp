@@ -3,7 +3,7 @@ use super::*;
 // -----------------------------------------------------------------
 // spec §8.9.3 — every platform fn MUST return `IO _`.
 // `require_io_return` is the smallest testable owner of the gate
-// `register_platform_in_tc` applies after the sig is checked (the full
+// `install_platform_fn` applies after the sig is checked (the full
 // path dlopens a real DLL; this drives the rejection with a perturbed
 // sig type, no DLL needed — the check is on the resolved return type).
 // -----------------------------------------------------------------
@@ -93,45 +93,78 @@ fn test_extract_platform_name() {
 }
 
 // -----------------------------------------------------------------
-// ABI-version-mismatch detection (platform-interface.md §5.2) — drives the
-// WIRED `manifest.abi_version != ABI_VERSION` branch with a perturbed
-// version, without dlopening a real DLL (load_platform_dll owns the dlopen;
-// check_abi_version is the smallest testable owner of the branch).
+// The stamp-first load (`design/int/io-integration.md` §2.3), over the
+// `abi-probe` fixtures `tests/scripts/build-link-prereqs.sh` builds: a
+// library stamped with a newer ABI, one with no stamp, and a compatible one.
+// The probe's entry exits 97 if it is ever called, so a refusal that
+// returns at all did not enter it.
 // -----------------------------------------------------------------
 
-// spec: design/arch/platform-interface.md §5.2 — a DLL whose declared ABI
-// version differs from the host's `ABI_VERSION` is refused with
-// PlatformError::AbiVersionMismatch carrying BOTH the expected (host) and
-// found (DLL) versions correct.
+fn abi_probe(variant: &str) -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/debug")
+        .join(format!("libcranelisp_abi_{variant}.{PLATFORM_EXT}"));
+    match path.exists() {
+        true => Some(path),
+        false => {
+            eprintln!("skipping test: {} not built", path.display());
+            None
+        }
+    }
+}
+
+// spec: design/arch/platform-interface.md §5.8 — a stamp the host does not
+// accept is refused with both versions before the entry is entered.
 #[test]
-fn abi_version_mismatch_detected() {
-    let dll = Path::new("/fake/stale-abi.dylib");
-    let perturbed = ABI_VERSION + 1;
-    let err = check_abi_version(perturbed, dll, ErrorLocation::unknown())
-        .expect_err("a perturbed ABI version must be refused");
-    match err {
-        CranelispError::Platform(cranelisp_types::PlatformError::AbiVersionMismatch {
+fn newer_stamp_is_refused_with_both_versions() {
+    let Some(path) = abi_probe("newer") else {
+        return;
+    };
+    match load_platform_dll("abi-probe", &path, Span::SYNTHETIC).map(|p| p.name) {
+        Err(CranelispError::Platform(cranelisp_types::PlatformError::AbiVersionMismatch {
             expected,
             found,
             ..
-        }) => {
-            assert_eq!(expected, ABI_VERSION, "expected = host ABI_VERSION");
-            assert_eq!(found, perturbed, "found = the DLL's declared version");
+        })) => {
+            assert_eq!(expected, ABI_VERSION);
+            assert_eq!(found, 999);
         }
         other => panic!("expected AbiVersionMismatch, got {other:?}"),
     }
 }
 
-// spec: design/arch/platform-interface.md §5.2 — a DLL declaring the host's
-// own `ABI_VERSION` passes the gate (Ok). Guards that check_abi_version's
-// extraction did not change behaviour on the happy path.
+// spec: design/arch/platform-interface.md §5.8 — a library with no stamp was
+// built against an older platform crate and is refused with rebuild guidance.
 #[test]
-fn abi_version_match_accepts() {
-    let dll = Path::new("/fake/ok.dylib");
-    assert!(
-        check_abi_version(ABI_VERSION, dll, ErrorLocation::unknown()).is_ok(),
-        "the host's own ABI_VERSION must pass the gate"
-    );
+fn unstamped_library_is_refused_with_rebuild_guidance() {
+    let Some(path) = abi_probe("unstamped") else {
+        return;
+    };
+    match load_platform_dll("abi-probe", &path, Span::SYNTHETIC).map(|p| p.name) {
+        Err(CranelispError::Platform(cranelisp_types::PlatformError::LoadFailed {
+            cause, ..
+        })) => {
+            assert!(cause.contains("rebuild"), "{cause}");
+            assert!(
+                cause.contains("__cranelisp_abi_version_abi-probe"),
+                "{cause}"
+            );
+        }
+        other => panic!("expected LoadFailed, got {other:?}"),
+    }
+}
+
+// spec: design/arch/platform-interface.md §5.8 — control: the host's own
+// stamp loads, and a schema-less platform's hash is absent.
+#[test]
+fn compatible_stamp_loads() {
+    let Some(path) = abi_probe("compatible") else {
+        return;
+    };
+    let platform = load_platform_dll("abi-probe", &path, Span::SYNTHETIC)
+        .unwrap_or_else(|e| panic!("the host's own stamp loads: {e:?}"));
+    assert_eq!(platform.name, "abi-probe");
+    assert!(!platform.got_base.is_null());
 }
 
 // spec: 10-io §10.9.1 — platform path resolution (explicit path bypass)
@@ -140,86 +173,6 @@ fn test_resolve_explicit_path_bypass() {
     // A name containing '/' is treated as an explicit path.
     let result = resolve_platform_path("./nonexistent.dylib", Path::new("."), &[], &[]);
     assert!(result.is_none()); // File doesn't exist, so None.
-}
-
-// -----------------------------------------------------------------
-// Host-side ADT marshaling — alloc_with_tag wiring (FIXME 0229 step 1).
-//
-// These tests pin the int-side wiring: a `HostCallbacks` constructed
-// exactly as `load_platform_dll` builds it must carry the REAL
-// `cranelisp_alloc_with_tag` intrinsic in its `alloc_with_tag` field
-// (not the R1-gate `null_alloc_with_tag` panic placeholder), and
-// invoking that field as a platform DLL would (via `CLAdt::construct`)
-// must produce the heap layout `CLAdt::read_tag`/`read_field` expect:
-// `[total_size | rc=1 | tag@HEAP_HEADER_SIZE | f0@+8 | f1@+16 ...]`,
-// returning the alloc BASE pointer. This is the int-side half of the
-// round-trip; the platform crate unit-tests the CLAdt read path
-// (adt.rs T9–T13) and the intrinsic crate unit-tests the layout
-// (alloc.rs `test_alloc_with_tag_*`).
-// -----------------------------------------------------------------
-
-/// Build the `HostCallbacks` exactly as `load_platform_dll` does, so the
-/// test exercises the wiring under test rather than a hand-built struct.
-/// Delegates to the ONE divergence-proof builder (FIXME 0419) that every
-/// production site now calls.
-fn wired_host_callbacks() -> HostCallbacks {
-    cranelisp_intrinsics::host_callbacks()
-}
-
-// spec: design/platform/platform.md §4.5 — the host wires the real
-// alloc_with_tag intrinsic; the R1 gate (null_alloc_with_tag panic) is
-// gone. A two-field ADT constructed through the callback round-trips:
-// tag + both fields read back at the documented offsets, RC = 1.
-#[test]
-fn alloc_with_tag_callback_round_trips_two_field_adt() {
-    let callbacks = wired_host_callbacks();
-    let fields: [i64; 2] = [0x0BAD_F00D_DEAD_BEEFu64 as i64, -42];
-
-    // Invoke as a platform DLL would (CLAdt::construct → alloc_with_tag).
-    let base = (callbacks.alloc_with_tag)(2, 2, fields.as_ptr());
-    assert_ne!(base, 0, "wired callback must return a non-null alloc base");
-
-    let header = cranelisp_types::HeapHeader::SIZE as i64;
-    // SAFETY: `base` is a freshly allocated tagged-ADT base pointer; the
-    // layout (total_size, rc, tag, fields) is the documented contract.
-    unsafe {
-        let total_size = *(base as *const i64);
-        // 16 header + 8 tag slot + 2*8 fields = 40.
-        assert_eq!(total_size, 40, "total_size = header + tag + 2 fields");
-        let rc = *((base + 8) as *const i64);
-        assert_eq!(rc, 1, "alloc_with_rc initialises RC to 1");
-        // Tag at payload+0 (base + HEAP_HEADER_SIZE) reads back as i64.
-        let tag = *((base + header) as *const i64);
-        assert_eq!(tag, 2, "variant tag at payload+0");
-        // Fields at payload+8 and payload+16 — copied verbatim.
-        let f0 = *((base + header + 8) as *const i64);
-        let f1 = *((base + header + 16) as *const i64);
-        assert_eq!(f0, fields[0], "field 0 copied verbatim");
-        assert_eq!(f1, fields[1], "field 1 copied verbatim");
-    }
-
-    // Free via the runtime dealloc (reads total_size from the header).
-    cranelisp_intrinsics::alloc::heap_dealloc(base);
-}
-
-// spec: design/platform/platform.md §4.5 — a nullary-shaped data
-// constructor (zero fields) round-trips through the wired callback:
-// tag-only payload, RC = 1, alloc base returned (not the R1 panic).
-#[test]
-fn alloc_with_tag_callback_round_trips_zero_field_adt() {
-    let callbacks = wired_host_callbacks();
-    let base = (callbacks.alloc_with_tag)(7, 0, std::ptr::null());
-    assert_ne!(base, 0);
-
-    let header = cranelisp_types::HeapHeader::SIZE as i64;
-    // SAFETY: documented tagged-ADT layout for a zero-field constructor.
-    unsafe {
-        let total_size = *(base as *const i64);
-        assert_eq!(total_size, 24, "total_size = 16 header + 8 tag slot");
-        let tag = *((base + header) as *const i64);
-        assert_eq!(tag, 7);
-    }
-    cranelisp_intrinsics::alloc::heap_dealloc(base);
 }
 
 // (FIXME 0233 step 1) The ad-hoc `parse_platform_type_sig` + `sexp_to_type`
@@ -324,6 +277,8 @@ fn test_load_stdio_platform_dll() {
 
     // The DLL must export its GOT slab (dlsym'd at load).
     assert!(!platform.got_base.is_null(), "platform must export its GOT");
+    // stdio declares no schema, so it exports no hash.
+    assert_eq!(platform.layout_hash, None);
 }
 
 // spec: 10-io §10.9.1 — register platform functions in typechecker
@@ -347,19 +302,27 @@ fn test_register_platform_in_tc() {
     crate::bootstrap::mount_synthetic_modules(&symbol_tables, &next_type_id)
         .expect("test bootstrap mount");
     let module_aliases = cranelisp_types::ModuleAliases::default();
-    let platform = load_and_register_platform(
+    let staged = load_and_stage_platform(
         &symbol_tables,
         &module_aliases,
         "stdio",
-        project_root,
-        &[],
-        &[target_debug],
+        &PlatformSearch {
+            project_root,
+            lib_dirs: &[],
+            platform_dirs: &[target_debug],
+        },
         Span::SYNTHETIC,
     )
     .unwrap();
+    let module_path = ModuleFullPath::from("platform.stdio");
+    assert!(
+        !symbol_tables.contains_key(&module_path),
+        "staging publishes nothing"
+    );
+    let platform_name = staged.platform().name.clone();
+    staged.retain(&symbol_tables, None);
 
     // Check the platform.stdio module exists and has the functions.
-    let module_path = ModuleFullPath::from("platform.stdio");
     let table = symbol_tables.get(&module_path);
     assert!(table.is_some(), "platform.stdio module should exist");
 
@@ -419,8 +382,7 @@ fn test_register_platform_in_tc() {
         "platform GOT slot 0 must be populated by the DLL manifest"
     );
 
-    // Platform should be kept alive.
-    assert_eq!(platform.name, "stdio");
+    assert_eq!(platform_name, "stdio");
 }
 
 // spec: §8.11.5 — assemble_platform_dirs reads CRANELISP_PLATFORM_PATH
@@ -469,13 +431,15 @@ fn test_platform_name_mismatch_error() {
     );
     let module_aliases = cranelisp_types::ModuleAliases::default();
     // Try to load with wrong name — manifest says "stdio" but we say "wrong-name"
-    let result = load_and_register_platform(
+    let result = load_and_stage_platform(
         &symbol_tables,
         &module_aliases,
         "wrong-name",
-        project_root,
-        &[],
-        &[target_debug],
+        &PlatformSearch {
+            project_root,
+            lib_dirs: &[],
+            platform_dirs: &[target_debug],
+        },
         Span::SYNTHETIC,
     );
 
@@ -766,20 +730,20 @@ fn spec<'a>(name: &'a str, type_sig: &'a str, params: &'a [String]) -> PlatformF
 fn install_fixture_fn(desc: &PlatformFnSpec<'_>) -> (Result<(), CranelispError>, bool) {
     let s = crate::repl::test_support::session();
     let module_path = ModuleFullPath::from("platform.fixture");
-    cranelisp_types::ensure_module_exists(&s.shared.symbol_tables, &module_path);
+    let mut table = crate::code::SessionSymbolTable::new_with_params(module_path.clone());
     let outcome = install_platform_fn(
         &s.shared.symbol_tables,
         &cranelisp_types::ModuleAliases::default(),
-        &module_path,
+        &mut table,
         "fixture",
         0,
         desc,
     );
-    let installed = s
-        .shared
-        .symbol_tables
-        .get(&module_path)
-        .is_some_and(|table| table.get(desc.name).is_some());
+    let installed = table.get(desc.name).is_some();
+    assert!(
+        !s.shared.symbol_tables.contains_key(&module_path),
+        "checking a signature creates no table in the session"
+    );
     (outcome, installed)
 }
 

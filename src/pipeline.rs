@@ -145,14 +145,15 @@ thread_local! {
 /// trampoline. (Eval-result lifetime / reclaim is driven by the `Code::Jit`
 /// `Drop` when the entry is later replaced — `int.md` §5.3.)
 ///
-/// `_ready` shows that no cached object load is outstanding and no load is in
-/// flight that could run compiled code beside this call
-/// (`design/int/int.md` §7.1, *No load in flight*).
+/// `ready` shows that no load is in flight that could run compiled code beside
+/// this call (`design/int/int.md` §7.1, *No load in flight*) and that every
+/// loaded platform's releases are registered; it is the only way to the
+/// driver.
 pub fn execute_compiled_expr(
     display: Option<&cranelisp_types::DisplayInfo>,
     shared: &crate::session_v4::SharedState,
     current_module: &ModuleFullPath,
-    _ready: crate::scheduler::ExecutionReadiness,
+    ready: crate::readiness::ExecutionReady,
 ) -> Result<crate::result_owner::OwnedProgramResult, CranelispError> {
     #[cfg(test)]
     AT_EXECUTION.with(|hook| {
@@ -236,7 +237,7 @@ pub fn execute_compiled_expr(
     let is_io = ty.is_io();
     // A failed stdout write is ignored, as for every REPL display line.
     let _ = write_io_execution_notice(is_io, &mut std::io::stdout());
-    let value = cranelisp_intrinsics::panic::cranelisp_run_program(got_addr, is_io);
+    let value = ready.run_program(got_addr, is_io);
 
     // The word crosses into the one program-result owner here. The owner stays
     // armed across the `EvalResult::Val` boundary and is released by the REPL

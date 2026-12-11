@@ -6,8 +6,13 @@
 //! follows [`cranelisp_platform::HostCallbacks::alloc_with_tag`]'s five-step
 //! contract. These helpers return and accept the allocation base, as `CLAdt`
 //! does, and intentionally expose no production API.
+//!
+//! A test gives a block up as a platform does, by dropping its last reference
+//! through the wrapper ([`release_last`]); the mock host's `release` frees it.
 
-use cranelisp_platform::HEAP_HEADER_SIZE;
+use cranelisp_platform::{
+    CLAdt, CLAdtType, CLHeap, HEAP_HEADER_SIZE, HostCallbacks, HostContext, null_alloc_with_tag,
+};
 use cranelisp_types::HeapHeader;
 
 pub(crate) fn alloc_full_heap_adt(tag: u32, fields: &[i64]) -> i64 {
@@ -28,7 +33,7 @@ pub(crate) fn alloc_full_heap_adt(tag: u32, fields: &[i64]) -> i64 {
     }
 }
 
-pub(crate) fn dealloc_heap_adt(base: i64) {
+fn dealloc_heap_adt(base: i64) {
     unsafe {
         let total_size = *(base as *const i64) as usize;
         let layout = std::alloc::Layout::from_size_align_unchecked(total_size, 8);
@@ -39,4 +44,35 @@ pub(crate) fn dealloc_heap_adt(base: i64) {
 #[allow(dead_code)] // Shared module is compiled once per integration-test binary.
 pub(crate) fn read_rc(base: i64) -> i64 {
     unsafe { *((base + 8) as *const i64) }
+}
+
+extern "C" fn unused_alloc(_size: i64) -> i64 {
+    unreachable!("these tests build no string or IO node")
+}
+
+extern "C" fn unused_free(_base: i64) {
+    unreachable!("these tests release no string")
+}
+
+// The mock blocks hold no counted words, so releasing one is its own free.
+extern "C" fn mock_release(base: i64, _type_key: *const u8, _type_key_len: usize) {
+    dealloc_heap_adt(base);
+}
+
+/// Install the mock host whose `release` frees the block it is handed.
+pub(crate) fn wire_mock_host() {
+    static HOST: HostContext = HostContext::new();
+    let callbacks = HostCallbacks {
+        alloc: unused_alloc,
+        alloc_with_tag: null_alloc_with_tag,
+        free: unused_free,
+        release: mock_release,
+    };
+    // SAFETY: `&callbacks` is a valid HostCallbacks for the duration of init.
+    unsafe { HOST.init(&callbacks) };
+}
+
+/// Drop the last reference to a block through its wrapper.
+pub(crate) fn release_last<T: CLAdtType>(base: i64) {
+    drop(CLAdt::<T>::from_raw(base).into_owned_consuming());
 }

@@ -16,8 +16,13 @@ use cranelisp_types::{
     TAG_SNIL,
 };
 
-/// NULLARY_TAG_THRESHOLD cast to i64 for comparison with runtime values.
-const NULLARY_THRESHOLD: i64 = NULLARY_TAG_THRESHOLD as i64;
+/// Whether a runtime ADT word is a bare nullary tag rather than a block
+/// pointer: below the threshold, compared unsigned, as the intrinsics
+/// predicate compares it, so a word with the sign bit set is a block, never
+/// a tag (`design/intrinsics/ownership-and-disposal.md` §2.1).
+fn is_tag_word(word: i64) -> bool {
+    (word as u64) < NULLARY_TAG_THRESHOLD as u64
+}
 
 // Sexp and SList cells are data-constructor values; their layout is
 // `HeapAdt`'s (BC §4b invariant 2).
@@ -221,7 +226,7 @@ impl Unmarshal {
         let raw = val.raw_for_read();
         // SAFETY: as `read_node`'s: `val` is a heap Sexp cell, whose tag
         // word is at `TAG_OFFSET`.
-        let tag = (raw >= NULLARY_THRESHOLD).then(|| unsafe { read_i64(raw, TAG_OFFSET) });
+        let tag = (!is_tag_word(raw)).then(|| unsafe { read_i64(raw, TAG_OFFSET) });
         let takes_level = matches!(
             tag,
             Some(TAG_SEXP_LIST | TAG_SEXP_BRACKET | TAG_SEXP_ANNOTATED)
@@ -243,7 +248,7 @@ impl Unmarshal {
     fn read_node(&mut self, val: Borrowed<'_>) -> Sexp {
         let raw = val.raw_for_read();
         debug_assert!(
-            raw >= NULLARY_THRESHOLD,
+            !is_tag_word(raw),
             "runtime_to_sexp: expected heap pointer, got bare tag {raw}"
         );
 
@@ -296,7 +301,7 @@ impl Unmarshal {
     fn read_slist(&mut self, mut slist: Borrowed<'_>) -> Vec<Sexp> {
         let mut result = Vec::new();
         loop {
-            if slist.raw_for_read() < NULLARY_THRESHOLD {
+            if is_tag_word(slist.raw_for_read()) {
                 // SNil (bare tag 0) or other nullary — end of list
                 debug_assert_eq!(
                     slist.raw_for_read(),
@@ -456,6 +461,17 @@ mod tests {
         .read_slist(slist)
     }
     use cranelisp_types::HeapHeader;
+
+    // spec: design/intrinsics/ownership-and-disposal.md §2.1 — the tag-or-block
+    // test is unsigned, as intrinsics' predicate: the word below the threshold
+    // is a tag; the threshold and a word with the sign bit set are blocks.
+    #[test]
+    fn tag_word_test_is_unsigned() {
+        let threshold = NULLARY_TAG_THRESHOLD as i64;
+        assert!(is_tag_word(threshold - 1), "threshold - 1 is a tag");
+        assert!(!is_tag_word(threshold), "the threshold is a block");
+        assert!(!is_tag_word(-1), "a sign-bit word is a block, not a tag");
+    }
 
     // spec: design/arch/bounded-contexts.md §4b invariant 2 — the marshaller
     // reads and writes Sexp cells at the layout owner's offsets
@@ -712,7 +728,7 @@ mod tests {
     /// (Str/Sym), and every SList spine SCons cell + its element cells
     /// (recursively).
     fn collect_cell_rcs(base: i64, out: &mut Vec<(&'static str, i64)>) {
-        if base < NULLARY_THRESHOLD {
+        if is_tag_word(base) {
             return; // bare nullary tag (SNil) — not a heap cell
         }
         out.push(("cell", cell_rc(base)));
@@ -721,7 +737,7 @@ mod tests {
         let field0 = unsafe { read_i64(base, FIELD0_OFFSET) };
         match tag {
             TAG_SEXP_STR | TAG_SEXP_SYM => {
-                if field0 >= NULLARY_THRESHOLD {
+                if !is_tag_word(field0) {
                     out.push(("string", cell_rc(field0)));
                 }
             }
@@ -736,7 +752,7 @@ mod tests {
     }
 
     fn collect_slist_rcs(mut slist: i64, out: &mut Vec<(&'static str, i64)>) {
-        while slist >= NULLARY_THRESHOLD {
+        while !is_tag_word(slist) {
             out.push(("scons", cell_rc(slist)));
             // SAFETY: SCons cell with a head and a tail.
             let head = unsafe { read_i64(slist, FIELD0_OFFSET) };

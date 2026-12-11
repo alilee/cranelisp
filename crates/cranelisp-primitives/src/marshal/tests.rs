@@ -259,6 +259,12 @@ fn decision24_sconcat_rc_balanced() {
 // and heap-typed elements — plus the rate and inc-count fences.
 // =====================================================================
 
+/// Whether a raw word is a field-less constructor's tag rather than a heap
+/// block's base, compared unsigned as emitted code compares.
+fn is_tag_word(word: i64) -> bool {
+    (word as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64
+}
+
 /// Read the RC word of a heap value through the canonical header offset.
 ///
 /// # Safety
@@ -268,13 +274,13 @@ fn decision24_sconcat_rc_balanced() {
 /// `alloc_with_rc`) and still owned by the caller across the read.
 ///
 /// That is a **caller** property and the reason this is an `unsafe fn`: the
-/// `NULLARY_THRESHOLD` assert below establishes neither provenance, liveness,
-/// nor shape — *any* `i64` above the threshold clears it. The assert is a
-/// tripwire for the one misuse a live value can legitimately be (a bare
-/// nullary tag, which carries no header at all), not a proof of validity.
+/// tag assert below establishes neither provenance, liveness, nor shape —
+/// *any* word at or above the threshold clears it. The assert is a tripwire
+/// for the one misuse a live value can legitimately be (a bare nullary tag,
+/// which carries no header at all), not a proof of validity.
 unsafe fn rc_of(ptr: i64) -> i64 {
     assert!(
-        ptr >= NULLARY_THRESHOLD,
+        !is_tag_word(ptr),
         "rc_of called on the bare nullary tag {ptr} — it has no header"
     );
     // SAFETY: the caller guarantees `ptr` is a live `alloc_with_rc` base, so
@@ -296,25 +302,24 @@ fn heap_slist(n: usize) -> i64 {
 ///
 /// # Safety
 ///
-/// `ptr` MUST be a **live, well-formed SList**: either `TAG_SNIL` (or another
-/// bare nullary tag) or a not-yet-released three-slot `TAG_SCONS` base from
-/// `alloc_adt_3`, whose tail cell recursively satisfies the same contract and
-/// whose whole chain the caller still owns across the walk.
+/// `ptr` MUST be a **live, well-formed SList**: either `TAG_SNIL` or a
+/// not-yet-released three-slot `TAG_SCONS` base from `alloc_adt_3`, whose tail
+/// cell recursively satisfies the same contract and whose whole chain the
+/// caller still owns across the walk.
 ///
-/// The loop condition (`ptr >= NULLARY_THRESHOLD`) is a *termination* test, not
-/// a validity test: it cannot distinguish an SCons base from any other above-
-/// threshold `i64`, so provenance, liveness and three-slot shape are the
-/// caller's to guarantee — hence `unsafe fn`. The returned element pointers
-/// inherit that guarantee and are only as valid as the chain they were read
-/// from.
+/// The loop condition (`ptr != TAG_SNIL`) is a *termination* test, not a
+/// validity test: it cannot distinguish an SCons base from any other word, so
+/// provenance, liveness and three-slot shape are the caller's to guarantee —
+/// hence `unsafe fn`. The returned element pointers inherit that guarantee and
+/// are only as valid as the chain they were read from.
 unsafe fn nodes_and_elements(mut ptr: i64) -> (Vec<i64>, Vec<i64>) {
     let (mut nodes, mut elements) = (Vec::new(), Vec::new());
-    while ptr >= NULLARY_THRESHOLD {
+    while ptr != TAG_SNIL {
         nodes.push(ptr);
         // SAFETY: the caller guarantees `ptr` is a live three-slot SCons base,
         // so both field offsets are inside its payload.
         let head = unsafe { read_i64(ptr, HeapAdt::field_offset(0) as usize) };
-        if head >= NULLARY_THRESHOLD {
+        if !is_tag_word(head) {
             elements.push(head);
         }
         // SAFETY: as above — field 1 is the same node's tail cell, and the

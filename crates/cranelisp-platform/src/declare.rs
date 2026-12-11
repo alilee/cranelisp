@@ -1,11 +1,11 @@
-//! The `declare_platform!` three-exports emitter — the DLL-author entry point.
+//! The `declare_platform!` exports emitter — the DLL-author entry point.
 //!
-//! This module co-locates the three-exports macro pair with the
-//! compile-time helper they depend on:
+//! This module co-locates the emitter macros with the compile-time helpers
+//! they depend on:
 //!
 //! - [`extract_layout_hash`] — pulls the `;; layout-hash: <hex>` header out of a
-//!   generated schema artifact at compile time so the `schema:` arm can export it
-//!   as `__cranelisp_layout_hash_<name>`.
+//!   generated schema artifact at compile time so the `schema:` arm can export it,
+//!   NUL-terminated, as `__cranelisp_layout_hash_<name>`.
 //! - [`schema_declares_type`] — checks at compile time that an `adts:` marker's
 //!   bare FQ key is an entry in that same artifact.
 //! - [`declare_platform!`] — the public macro every platform DLL invokes once
@@ -16,9 +16,9 @@
 //! (`cranelisp_platform::declare_platform!`) regardless of this module — the
 //! split is a placement change only, behaviour is identical. Every path inside
 //! the macros is `$crate::`-qualified, so they reference the crate facade
-//! (`HostCallbacks`, `PlatformFn`, `PlatformManifest`, `Schema`,
-//! `set_global_schema`, `MacroAtomicPtr`, `GOT_TABLE_SIZE`, `ABI_VERSION`) the
-//! same way from here as from `lib.rs`.
+//! (`HostCallbacks`, `PlatformFn`, `PlatformManifest`, `PlatformManifestEntry`,
+//! `Schema`, `set_global_schema`, `MacroAtomicPtr`, `GOT_TABLE_SIZE`,
+//! `ABI_VERSION`) the same way from here as from `lib.rs`.
 
 // -- declare_platform! macro --
 
@@ -28,8 +28,8 @@
 /// embed arm can export it as `__cranelisp_layout_hash_<name>`
 /// (platform-interface.md §5.5.4).
 ///
-/// `const fn` so the macro can use the result to initialise a `&'static str`
-/// data symbol with no runtime work. Scans for the `;; layout-hash:` marker and
+/// `const fn` so the macro can build the NUL-terminated data symbol from the
+/// result with no runtime work. Scans for the `;; layout-hash:` marker and
 /// returns the trimmed remainder of that line; returns `""` if absent (a
 /// first-build artifact may carry no header — the absence is tolerated, the
 /// layout-hash gate simply compares against an empty hash and the REPL warns).
@@ -170,11 +170,14 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 /// Declare a platform DLL with metadata and function registrations —
 /// the DLL-author entry point.
 ///
-/// Every platform DLL invokes `declare_platform!` exactly once. The macro
-/// implements the **three-exports model** (`design/arch/platform-interface.md`
-/// §1/§6.1, user-ratified 2026-06-07; FIXME 0286) — a platform exports its GOT,
-/// its manifest, and (optionally) its embedded generated schema + layout hash:
+/// Every platform DLL invokes `declare_platform!` exactly once. The macro is
+/// the one writer of a platform's exports, each suffixed by the raw `name:`
+/// literal (`design/arch/platform-interface.md` §5.5.5):
 ///
+/// 0. **The ABI stamp** — `__cranelisp_abi_version_<name>`, one `u32` holding
+///    [`crate::ABI_VERSION`], in every arm. A loader reads it before anything
+///    else and refuses an absent or different stamp without calling the entry
+///    (§5.8). [`crate::platform_abi_version_symbol`] names it for consumers.
 /// 1. **The exported GOT** — `__cranelisp_got_platform_<name>`, a
 ///    `[AtomicPtr<u8>; GOT_TABLE_SIZE]` static (the `__cranelisp_got_primitives`
 ///    precedent, FIXME 0280). Slot *i* holds the fn pointer of `functions[i]`
@@ -182,17 +185,18 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 ///    used slots inside `cranelisp_platform_manifest` at DLL load; the host
 ///    wraps the GOT in place (`GotTable::with_static_backing`) and dispatches
 ///    GOT-indirect at `got_slot = manifest index`.
-/// 2. **The manifest** — the `cranelisp_platform_manifest` extern fn returning
-///    a [`crate::PlatformManifest`] of [`crate::PlatformFn`] descriptors (name, FQ type_sig,
-///    scheduling class, docstring, param-names). The host builds its
-///    `SymbolTable` from this.
+/// 2. **The manifest entry** — `cranelisp_platform_manifest_<name>`, a
+///    [`crate::PlatformManifestEntry`] that installs the host's callbacks and
+///    returns a [`crate::PlatformManifest`] of [`crate::PlatformFn`]
+///    descriptors (name, FQ type_sig, concurrency, docstring, param-names).
+///    It does nothing until it is called.
 /// 3. **The embedded schema + layout hash** (optional `schema:` arm) — the
 ///    `/platform-schema`-generated artifact text, embedded via `include_str!`,
-///    parsed once into the per-DLL [`crate::Schema`] (`CLAdt::read_field` reads it by
-///    name); the artifact's `;; layout-hash:` header is exported as the data
-///    symbol `__cranelisp_layout_hash_<name>` (§5.5.4). The arm is optional —
-///    an absent schema is tolerated for first builds (the layout-hash gate then
-///    compares against an empty hash; the REPL warns).
+///    parsed once into the per-DLL [`crate::Schema`] (a block's field read
+///    resolves names against it); the artifact's `;; layout-hash:` header text
+///    is exported as the data symbol `__cranelisp_layout_hash_<name>`: its
+///    bytes followed by one NUL (§5.5.4). A header-less artifact exports a lone
+///    NUL, which the layout-hash gate compares as an empty hash.
 ///
 /// Platform functions are normal `extern "C"` Rust functions over the `CL*`
 /// wrapper family — defined outside the macro. **Platforms do not declare ADT
@@ -221,8 +225,8 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 /// blocking-effect sugar, lowered via
 /// [`crate::ConcurrencyDescriptor::from_scheduling_class`]) OR `descriptor:`
 /// ([`crate::ConcurrencyDescriptor`] expression — a poll-shape leaf, `blocking =
-/// 0`), and an OPTIONAL `drop_state:` (an
-/// `unsafe extern "C" fn(*mut c_void)` poll-leaf teardown hook).
+/// 0`). There is no teardown key: a poll-shape leaf's private state has no hook
+/// through which a host frees it.
 ///
 /// # The single ABI
 ///
@@ -236,10 +240,11 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 /// is an `extern "C"` fn returning [`crate::CLIO`]; a poll-shape leaf is a
 /// [`crate::PollFn`] (`unsafe extern "C" fn(state, *HostCtx, *Waker) -> Poll`).
 ///
-/// The current stamp matters at the load-time ABI gate: a DLL built from this
-/// crate stamps `abi_version: ABI_VERSION`, and the host rejects a mismatch with
-/// [`crate::PlatformError`]`::AbiVersionMismatch`. In-workspace host + platform
-/// DLLs rebuild together, so the stamp stays consistent.
+/// A DLL built from this crate stamps [`crate::ABI_VERSION`], and the host
+/// refuses a different stamp with
+/// [`crate::PlatformError`]`::AbiVersionMismatch` before calling the entry.
+/// In-workspace host + platform DLLs rebuild together, so the stamp stays
+/// consistent.
 ///
 /// # Example — no schema (scalar-only platform)
 ///
@@ -291,7 +296,7 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 #[macro_export]
 macro_rules! declare_platform {
     // Arm 1a: schema embed plus compile-time-bound ADT marker types. This
-    // delegates the three exports to arm 1 after emitting the markers and
+    // delegates the exports to arm 1 after emitting the markers and
     // checking their keys against the exact bytes arm 1 embeds.
     (
         name: $platform_name:literal,
@@ -312,7 +317,6 @@ macro_rules! declare_platform {
                     doc: $doc:literal,
                     params: [$($param:ident),* $(,)?],
                     $conc_key:ident: $conc_val:expr,
-                    $(drop_state: $drop_state:expr,)?
                 }
             ),* $(,)?
         ]
@@ -349,7 +353,6 @@ macro_rules! declare_platform {
                         doc: $doc,
                         params: [$($param),*],
                         $conc_key: $conc_val,
-                        $(drop_state: $drop_state,)?
                     }
                 ),*
             ]
@@ -372,7 +375,6 @@ macro_rules! declare_platform {
                     doc: $doc:literal,
                     params: [$($param:ident),* $(,)?],
                     $conc_key:ident: $conc_val:expr,
-                    $(drop_state: $drop_state:expr,)?
                 }
             ),* $(,)?
         ]
@@ -381,12 +383,30 @@ macro_rules! declare_platform {
         // `include_str!("<name>.platform-schema")`).
         const __CRANELISP_PLATFORM_SCHEMA_TEXT: &str = $schema_text;
 
-        // Export the layout hash (extracted from the artifact's
-        // `;; layout-hash:` header at compile time) as a data symbol the host
-        // compares against its live-tables regeneration (§5.5.4).
-        #[unsafe(export_name = concat!("__cranelisp_layout_hash_", $platform_name))]
-        pub static __CRANELISP_LAYOUT_HASH: &str =
+        // The artifact's `;; layout-hash:` header text, read at compile time.
+        const __CRANELISP_LAYOUT_HASH_TEXT: &str =
             $crate::extract_layout_hash(__CRANELISP_PLATFORM_SCHEMA_TEXT);
+
+        // Export the layout hash as its bytes and one NUL, a C layout the host
+        // compares against its live-tables regeneration (§5.5.4). An artifact
+        // without a header exports a lone NUL. A NUL inside the text is refused,
+        // so a reader that stops at the first NUL reads the whole hash.
+        #[unsafe(export_name = concat!("__cranelisp_layout_hash_", $platform_name))]
+        pub static __CRANELISP_LAYOUT_HASH: [u8; __CRANELISP_LAYOUT_HASH_TEXT.len() + 1] = {
+            let text = __CRANELISP_LAYOUT_HASH_TEXT.as_bytes();
+            let mut bytes = [0u8; __CRANELISP_LAYOUT_HASH_TEXT.len() + 1];
+            let mut i = 0;
+            while i < text.len() {
+                assert!(
+                    text[i] != 0,
+                    "declare_platform!: the schema artifact's layout hash contains a NUL \
+                     byte; regenerate the artifact with /platform-schema"
+                );
+                bytes[i] = text[i];
+                i += 1;
+            }
+            bytes
+        };
 
         $crate::__declare_platform_body!(
             name: $platform_name,
@@ -401,7 +421,6 @@ macro_rules! declare_platform {
                         doc: $doc,
                         params: [$($param),*],
                         $conc_key: $conc_val,
-                        $(drop_state: $drop_state,)?
                     }
                 ),*
             ]
@@ -421,7 +440,6 @@ macro_rules! declare_platform {
                     doc: $doc:literal,
                     params: [$($param:ident),* $(,)?],
                     $conc_key:ident: $conc_val:expr,
-                    $(drop_state: $drop_state:expr,)?
                 }
             ),* $(,)?
         ]
@@ -439,7 +457,6 @@ macro_rules! declare_platform {
                         doc: $doc,
                         params: [$($param),*],
                         $conc_key: $conc_val,
-                        $(drop_state: $drop_state,)?
                     }
                 ),*
             ]
@@ -464,21 +481,8 @@ macro_rules! __platform_concurrency {
     };
 }
 
-/// Lower the OPTIONAL per-fn `drop_state:` key to an `Option<fn>`. Absent ⇒
-/// `None`. Internal to [`declare_platform!`]; do not invoke directly.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __platform_drop_state {
-    () => {
-        ::core::option::Option::None
-    };
-    ($e:expr) => {
-        ::core::option::Option::Some($e)
-    };
-}
-
-/// Shared body of `declare_platform!` — emits the `cranelisp_platform_manifest`
-/// extern fn. Internal; do not invoke directly.
+/// Shared body of `declare_platform!` — emits the stamp, the GOT and the
+/// manifest entry. Internal; do not invoke directly.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __declare_platform_body {
@@ -495,11 +499,16 @@ macro_rules! __declare_platform_body {
                     doc: $doc:literal,
                     params: [$($param:ident),* $(,)?],
                     $conc_key:ident: $conc_val:expr,
-                    $(drop_state: $drop_state:expr,)?
                 }
             ),* $(,)?
         ]
     ) => {
+        // The ABI stamp (§5.8): the version this platform was built with, read
+        // by a loader before anything else. The pattern string MUST match
+        // `$crate::platform_abi_version_symbol` exactly.
+        #[unsafe(export_name = concat!("__cranelisp_abi_version_", $platform_name))]
+        pub static __CRANELISP_ABI_VERSION: u32 = $crate::ABI_VERSION;
+
         // The exported platform GOT (§5.1). Slot i holds the fn pointer of the
         // i-th declared function (manifest order IS GOT slot order); the rest stay
         // null. Lives in writable `__DATA`. The host wraps this in place via
@@ -521,7 +530,7 @@ macro_rules! __declare_platform_body {
             unsafe { $host.init(callbacks); }
 
             // Install the embedded generated schema (if this platform marshals
-            // ADTs) so `CLAdt::read_field` resolves field offsets by name (§5.5).
+            // ADTs) so a block's field read resolves offsets by name (§5.5).
             if let ::core::option::Option::Some(schema_text) = $schema_text {
                 let schema = $crate::Schema::parse(schema_text).expect(
                     "embedded platform schema artifact failed to parse — \
@@ -543,9 +552,8 @@ macro_rules! __declare_platform_body {
                 let _ = __got_slot;
             }
 
-            // Phase 1: capture each fn pointer, param info, the unified
-            // concurrency descriptor, and the optional drop_state hook before
-            // shadowing the identifier.
+            // Phase 1: capture each fn pointer, param info and the unified
+            // concurrency descriptor before shadowing the identifier.
             $(
                 #[allow(unused)]
                 let $fn_ident = {
@@ -567,10 +575,7 @@ macro_rules! __declare_platform_body {
                     };
                     let concurrency: $crate::ConcurrencyDescriptor =
                         $crate::__platform_concurrency!($conc_key $conc_val);
-                    let drop_state: ::core::option::Option<
-                        unsafe extern "C" fn(state: *mut ::core::ffi::c_void),
-                    > = $crate::__platform_drop_state!($($drop_state)?);
-                    (fn_ptr, name_ptrs_ptr, name_lens_ptr, param_count, concurrency, drop_state)
+                    (fn_ptr, name_ptrs_ptr, name_lens_ptr, param_count, concurrency)
                 };
             )*
 
@@ -581,7 +586,6 @@ macro_rules! __declare_platform_body {
                         name: $cl_name.as_ptr(),
                         name_len: $cl_name.len(),
                         ptr: ($fn_ident).0,
-                        drop_state: ($fn_ident).5,
                         param_count: ($fn_ident).3 as u32,
                         type_sig: $sig.as_ptr(),
                         type_sig_len: $sig.len(),
@@ -596,7 +600,6 @@ macro_rules! __declare_platform_body {
             ].into_boxed_slice());
 
             $crate::PlatformManifest {
-                abi_version: $crate::ABI_VERSION,
                 name: $platform_name.as_ptr(),
                 name_len: $platform_name.len(),
                 version: $platform_version.as_ptr(),
@@ -605,6 +608,9 @@ macro_rules! __declare_platform_body {
                 function_count: functions.len(),
             }
         }
+
+        // The entry's one statement of type: a mismatch is a compile error here.
+        const _: $crate::PlatformManifestEntry = cranelisp_platform_manifest;
     };
 }
 
@@ -618,12 +624,11 @@ macro_rules! __declare_platform_body {
 //    `tests.rs::extract_layout_hash_reads_header` covers three basic cases;
 //    this DEEPENS to the boundary/negative cells it omits (mid-file marker,
 //    CRLF, EOF-without-newline, tab indent, empty input, near-miss markers).
-//  * `declare_platform!` — the three-exports emitter. The load-bearing invariant
+//  * `declare_platform!` — the exports emitter. The load-bearing invariant
 //    is **manifest order IS GOT slot order** (§5.1); we invoke the macro and
-//    pin it end-to-end (order, FQ-sig fidelity, count, abi_version, unused slots
-//    null) — untested anywhere (tests.rs builds manifests by hand, never via
-//    the macro).
-// spec: design/arch/platform-interface.md §5.5.4 / §5.1 / §6.1.
+//    pin it end-to-end (order, FQ-sig fidelity, count, unused slots null),
+//    and read the stamp and the layout hash back by their linked names.
+// spec: design/arch/platform-interface.md §5.5.4 / §5.1 / §5.8 / §6.1.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
@@ -795,15 +800,11 @@ mod tests {
             alloc: t_alloc,
             alloc_with_tag: crate::null_alloc_with_tag,
             free: crate::null_free,
+            release: crate::null_release,
         };
         // SAFETY: `cb` is a valid HostCallbacks; the macro reads it via init.
         let manifest = unsafe { cranelisp_platform_manifest(&cb) };
 
-        assert_eq!(
-            manifest.abi_version,
-            crate::ABI_VERSION,
-            "stamps the crate ABI"
-        );
         assert_eq!(manifest.function_count, 3, "three declared functions");
 
         // SAFETY: the macro leaks a &'static [PlatformFn] of function_count entries.
@@ -845,5 +846,55 @@ mod tests {
                 .is_null(),
             "the last GOT slot stays null for a 3-fn platform",
         );
+    }
+
+    // -- the data exports: the stamp and the layout hash (§4.7) --
+
+    // Read back by their linked names, as a loader reads them.
+    unsafe extern "C" {
+        #[link_name = "__cranelisp_abi_version_declaretest"]
+        static DECLARETEST_STAMP: u32;
+        #[link_name = "__cranelisp_layout_hash_headerless"]
+        static HEADERLESS_HASH: u8;
+    }
+
+    // spec: design/arch/platform-interface.md §5.8 — the arm without a schema
+    // also exports the stamp: one `u32` holding the crate's `ABI_VERSION`,
+    // under the helper's name. Nothing is called to read it.
+    #[test]
+    fn declare_platform_exports_the_abi_stamp_without_a_schema() {
+        assert_eq!(
+            crate::platform_abi_version_symbol("declaretest"),
+            "__cranelisp_abi_version_declaretest"
+        );
+        // SAFETY: the macro defines the symbol as a `u32` static.
+        assert_eq!(unsafe { DECLARETEST_STAMP }, crate::ABI_VERSION);
+        assert_eq!(__CRANELISP_ABI_VERSION, crate::ABI_VERSION);
+    }
+
+    mod headerless {
+        static HOST: crate::HostContext = crate::HostContext::new();
+
+        crate::declare_platform! {
+            name: "headerless",
+            version: "0.1.0",
+            host: HOST,
+            schema: "(schema (t/Unit (Unit 0 ())))",
+            functions: []
+        }
+
+        pub(super) fn layout_hash() -> &'static [u8] {
+            &__CRANELISP_LAYOUT_HASH
+        }
+    }
+
+    // spec: design/platform/platform.md §4.7 — an artifact without a header
+    // exports an empty hash: a lone NUL.
+    #[test]
+    fn declare_platform_headerless_artifact_exports_a_lone_nul() {
+        assert_eq!(headerless::layout_hash(), b"\0");
+        // SAFETY: the export is a NUL-terminated byte array.
+        let read = unsafe { core::ffi::CStr::from_ptr((&raw const HEADERLESS_HASH).cast()) };
+        assert!(read.to_bytes().is_empty());
     }
 }

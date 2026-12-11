@@ -17,8 +17,9 @@ fn exit_statuses_keep_their_values() {
             site: "s",
             detail: "d",
         },
+        Fault::UnknownReleaseKey("k"),
     ];
-    assert_eq!(kinds.map(|k| k.exit_status()), [1, 1, 70, 1]);
+    assert_eq!(kinds.map(|k| k.exit_status()), [1, 1, 70, 1, 1]);
 }
 
 // spec: design/intrinsics/process-lifecycle.md §1.1 — no report of any kind
@@ -82,7 +83,7 @@ fn configuration_report_names_its_site() {
 }
 
 /// Every report kind, each carrying `text` in every interpolated field.
-fn reports_carrying(text: &str) -> [String; 4] {
+fn reports_carrying(text: &str) -> [String; 5] {
     [
         Fault::Dispatch {
             fn_name: text,
@@ -96,6 +97,7 @@ fn reports_carrying(text: &str) -> [String; 4] {
             detail: text,
         }
         .report(),
+        Fault::UnknownReleaseKey(text).report(),
     ]
 }
 
@@ -158,7 +160,20 @@ fn a_single_line_payload_is_reported_verbatim_in_every_kind() {
             format!("error: runtime defect: {text}\n"),
             format!("{text}\n"),
             format!("error: runtime configuration: {text}: {text}\n"),
+            format!("error: platform release: no release is registered for `{text}`\n"),
         ]
+    );
+}
+
+// spec: design/intrinsics/process-lifecycle.md §1.1 — an unknown release key
+// reports the key the platform released a block under.
+#[test]
+fn unknown_release_key_report_names_the_key() {
+    let fault = Fault::UnknownReleaseKey("(shapes/Maybe shapes/Rectangle)");
+    assert_eq!(
+        fault.report(),
+        "error: platform release: no release is registered for \
+         `(shapes/Maybe shapes/Rectangle)`\n"
     );
 }
 

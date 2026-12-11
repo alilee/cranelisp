@@ -10,10 +10,11 @@
 //! ADT across the FFI boundary. Platforms do NOT declare ADTs -- `Rectangle`
 //! is an ordinary `.cl` type (see `shapes.cl`). The DLL only embeds the
 //! compiler-generated *schema artifact* (`shapes.platform-schema`), which maps
-//! field NAMES (`w`/`h`) to byte offsets so `read_field("w")` resolves.
+//! field NAMES (`w`/`h`) to byte offsets so a block's `read_field("w")`
+//! resolves.
 //!
 //! ## The fixture contract (agreed S79 Phase 3; /qa drives this exact interface)
-//! - Platform name: `shapes`. ABI v10.
+//! - Platform name: `shapes`.
 //! - ADT: `Rectangle` = `(deftype Rectangle [:Int w :Int h])`, FQ identity
 //!   `shapes/Rectangle` (defined in `shapes.cl`, not here).
 //! - Platform fn: `rectangle_area(r: CLAdt<Rectangle>) -> CLIO<CLInt>`, reading
@@ -38,7 +39,9 @@ static HOST: HostContext = HostContext::new();
 /// unverifiable, so the only sound treatment of foreign code is to sequence its
 /// effects through the trampoline).
 ///
-/// `read_field::<CLInt>("w")` / `("h")` resolve the byte offset from the
+/// A `Rectangle` has no field-less variant, so its word is always a block
+/// (`CLAdt::view`); the tag arm is unreachable. `read_field::<CLInt>("w")` /
+/// `("h")` on the block resolve the byte offset from the
 /// process-global schema installed at DLL load (the embedded
 /// `shapes.platform-schema` artifact); the layout-hash gate (host-side) refuses
 /// a schema that does not match the host's live-tables regeneration before this
@@ -54,7 +57,8 @@ static HOST: HostContext = HostContext::new();
 /// (Decision 24) the caller transfers its reference to us. Following the
 /// `stdio` capture-RC protocol, `into_owned_consuming` adopts the transferred
 /// reference (no inc on wrap) and the resulting `CLOwned` is captured by-move
-/// into the Effect closure; it releases the reference when the Effect node is freed. The field reads happen inside the thunk against the still-live
+/// into the Effect closure; it releases the reference when the Effect node is
+/// freed. The field reads happen inside the thunk against the still-live
 /// allocation (`CLOwned` derefs to `CLAdt<Rectangle>`). `CLAdt<T>` is `Copy`
 /// and `'static` (a transparent pointer wrapper over a marker type), so the
 /// owned handle is `'static`-capturable. Net RC: caller +1 (transfer) →
@@ -64,8 +68,11 @@ pub extern "C" fn rectangle_area(r: CLAdt<Rectangle>) -> CLIO<CLInt> {
     // node is freed (consuming capture-RC protocol, Decision 24).
     let owned = <CLAdt<Rectangle> as CLHeap>::into_owned_consuming(r);
     CLIO::effect(move || {
-        let w: CLInt = owned.read_field("w");
-        let h: CLInt = owned.read_field("h");
+        let CLAdtView::Block(rect) = owned.view() else {
+            unreachable!("shapes/Rectangle has no field-less variant")
+        };
+        let w: CLInt = rect.read_field("w");
+        let h: CLInt = rect.read_field("h");
         CLInt::from(i64::from(w) * i64::from(h))
     })
 }
@@ -79,7 +86,7 @@ declare_platform! {
         /// Marker type for the `shapes/Rectangle` ADT parameter.
         ///
         /// Carries the fully-qualified cranelisp type identity that
-        /// [`CLAdt::read_field`] uses to look the layout up in the embedded
+        /// a block's `read_field` uses to look the layout up in the embedded
         /// schema. `CLAdt<Rectangle>` is transparent over the heap pointer;
         /// field access is schema-driven, not Rust-struct-driven.
         Rectangle => "shapes/Rectangle",

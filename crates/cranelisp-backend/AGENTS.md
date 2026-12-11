@@ -14,6 +14,12 @@ and the designs it indexes; this memory links to them and does not restate them.
   the JIT's module and `ObjectModule`. There is no object-compile entry: the
   object path is `compile_to_module::<ObjectModule>` plus the caller's
   `finish().emit()`.
+- `compile_to_module` is the only entry that emits a callable.
+  `compile_platform_releases` emits only a platform's canonical releases,
+  through the same registry and finishing tail
+  ([platform releases](../../design/backend/platform-releases.md) §3). A further
+  emission entry returns to `arch`
+  ([bounded contexts](../../design/arch/bounded-contexts.md) §3 invariant 1).
 - **The JIT compiles every call far.** `Jit::jit_module` returns a wrapper
   that clears `colocated` on every callee before compiling; a bare `JITModule`
   is not a `CodeFinalizer`
@@ -131,7 +137,8 @@ The `compiler` module is crate-private.
 | Intrinsic calls and the poll leaf's address | `intrinsic_call.rs` |
 | JIT, code handles, GOT observer | `jit.rs`, `code.rs`, `got_observer.rs` |
 | Cache and objects | `cache/{mod,manifest,serialize,object,linker}.rs` |
-| Executables, platform schema, artefacts, errors | `exe.rs`, `schema.rs`, `artefact.rs`, `error.rs` |
+| Executables, platform schema, errors | `exe.rs`, `schema.rs`, `error.rs` |
+| A platform's release unit | `platform_releases.rs` |
 
 ## Tests
 

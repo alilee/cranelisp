@@ -2242,6 +2242,7 @@ mod tests {
             next_type_id: AtomicU32::new(0),
             typecheck_products: dashmap::DashMap::new(),
             kept_dlls: Mutex::new(Vec::new()),
+            owed_platform_releases: Default::default(),
             introspection: Some(dashmap::DashMap::new()),
             importable_indices: ImportableIndices::default(),
             retained_code: Mutex::new(Vec::new()),

@@ -33,7 +33,7 @@ fn test_build_runtime_list_items() {
     let items = vec![alloc_owned_string(b"10"), alloc_owned_string(b"20")];
     let list = build_runtime_list(items);
     assert!(
-        list >= NULLARY_THRESHOLD,
+        !crate::handle::is_tag_word(list),
         "list head should be heap pointer"
     );
     assert_eq!(unsafe { read_i64(list, TAG_OFFSET) }, TAG_SCONS);
@@ -77,7 +77,7 @@ fn nanos_of(node: &Owned) -> i64 {
 /// The Strings an SList of rendered Strings holds, in order.
 fn strings_in(mut list: i64) -> Vec<String> {
     let mut strings = vec![];
-    while list >= NULLARY_THRESHOLD {
+    while !crate::handle::is_tag_word(list) {
         strings.push(string_at(unsafe { read_i64(list, FIELD0_OFFSET) }));
         list = unsafe { read_i64(list, FIELD1_OFFSET) };
     }
@@ -87,7 +87,7 @@ fn strings_in(mut list: i64) -> Vec<String> {
 /// The names of the `TraceCall`s in an SList of children, in order.
 fn child_names(mut list: i64) -> Vec<String> {
     let mut names = vec![];
-    while list >= NULLARY_THRESHOLD {
+    while !crate::handle::is_tag_word(list) {
         let child = unsafe { read_i64(list, FIELD0_OFFSET) };
         names.push(string_at(unsafe { read_i64(child, TRACE_TNAME_OFFSET) }));
         list = unsafe { read_i64(list, FIELD1_OFFSET) };
