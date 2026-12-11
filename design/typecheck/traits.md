@@ -199,10 +199,11 @@ Registration and body checking are two phases (ACT-0985, spec §5.13.1).
 
 - Steps 1–7 run in Pass 1 for every `impl` form of the cluster, in form order, and stage
   its shell.
-- Steps 8–9 run in the impl-body sweep (`typecheck.md` §5), after every Pass-1
-  registration and before any definition body, so an implementation body can use any
-  implementation or definition of its cluster. This restores `typecheck.md` §5.2
-  invariant 1 for implementations; no lookup waits for a later shell.
+- Steps 8–9 run in Pass 2, when the implementation's binding group comes
+  ([typecheck §5.4](typecheck.md#54-dependency-order-and-binding-groups-condition-54)):
+  after the definitions its bodies use, and before every body that names its trait's
+  methods. An implementation body can use any implementation of its cluster. This keeps `typecheck.md` §5.2 invariant 1 for
+  implementations; no lookup waits for a later shell.
 
 1. **Resolve the trait** from slot 1 (above). The not-found class (the resolver's
    `*NotFound` variants, whatever entry kind they name) becomes `unknown trait: <as
@@ -215,6 +216,31 @@ Registration and body checking are two phases (ACT-0985, spec §5.13.1).
    conventional trait over an ADT, the target must be applied to exactly the
    type's declared arity. Under- and over-application each have their own
    diagnostic.
+   - **The target head resolves once and is classified by its declaration**
+     (S127, T-0985). `checker.rs::resolve_impl_target_head`, qualifier-aware
+     and filtered to type candidates (spec §8.6.5 rule 2), yields the head's
+     declaration. An intrinsic type record is "not a type constructor"; a
+     defined type compares its declared `type_params` against the
+     application. The higher-kinded gate and the conventional arity gate read
+     that one result, and `impl_target_identity` takes the target's
+     `FQTypeName` from it. Preparation carries that identity into method
+     checking, and `concrete_type_for_impl_target` reads the declaration at
+     the identity, never resolving the spelling again (Principle 24). So
+     `(deftype Target A)` beside `(deftype Other Target)` implements for the
+     type `Target`, and the constructor `Other.Target` is never a rival. No
+     gate matches a spelling: a user type named `Float` is its own type,
+     qualified or not (Principle 19).
+   - **The built-in `Vec` declares one type parameter** (S127, defect 1104;
+     [row VS-1](../arch/interfaces.md#approved-changes-not-yet-in-source-s124)).
+     The declared arity is the single fact (Principle 07): the `src/bootstrap.rs`
+     seed declares `(Vec a)`, so `(impl Tr (Vec Int) …)` and
+     `(impl (Functor f) (Functor Vec) …)` pass the ordinary gates and
+     annotations resolve through the ordinary arity check. No gate has a
+     `Vec`-specific branch. Owed by `dev`(typecheck): the `builtins.rs` test
+     mirror still declares no parameter, and `crates/cranelisp-typecheck/src/resolve.rs::resolve_named`
+     still holds the carve-out keyed on the literals `primitives` and `Vec`;
+     the mirror declares `a` and the carve-out is deleted
+     ([typecheck §12](typecheck.md#12-designed-changes-not-yet-in-source)).
 3. **Field-accessor overlap.** Spec §7.3.1 permits an impl method whose name
    equals a field accessor of the target type. The method and the accessor stay
    distinct canonical declarations
@@ -228,31 +254,136 @@ Registration and body checking are two phases (ACT-0985, spec §5.13.1).
 7. **Stage the carriers** (§3.0.1). The shell is what makes the implementation visible
    to every body's dispatch (§7 step 4), so staging it here, before any body, is what
    lets an earlier implementation's body use a later one.
-   - **Two forms of one `(trait, type)` in one cluster.** Only one shell per key can be
-     staged at a time. When a later form's key equals a pending one, the earlier form
-     runs steps 8–9 immediately, at the later form's position, and commits; the later
-     form then stages and replaces it, as a same-key re-impl across clusters does
-     (spec §5.4.5). Considered: an unstaged earlier form checked in the sweep under the
-     later shell; not adopted, since the earlier form's only effect is its own errors.
-     Residual: that earlier body cannot use a definition or implementation declared
-     after the later form (§11).
-8. **Check method bodies** (the impl-body sweep). The sweep visits implementations in
-   form order, immediately after the Pass-1 sweep and before the checked definitions are
-   registered (`typecheck.md` §5.2 item 2). Everything after it is unchanged, so the
-   relative order of implementation bodies and definition bodies is unchanged. Each
-   implementation starts from the post-Pass-1 constraint snapshot, as each Pass-2 body
-   does, so one body's instantiation residue cannot reach the next (`typecheck.md` §5.2
-   item 3).
+   - **Two forms of one `(trait, type)` in one cluster refuse the cluster**
+     (spec §5.4.5, S125-Q2). When a later form's key equals a pending one, step 7
+     returns a located error at the later form that names the pair and the earlier
+     form's position. Nothing of either form is checked or committed; the Pass-1
+     failure path restores every staged shell. The pending set's key is the one
+     duplicate test: no second detector exists. Replacement remains a cross-cluster
+     operation only (a later turn's re-entry, §5.4.5). This retires the former
+     in-cluster supersession, in which the earlier form ran steps 8–9 at the later
+     form's position and committed; that commit was the only Pass-1 path that wrote
+     past a staged shell.
+   - **Coherence across modules is decided in `cranelisp-types`, not here**
+     (`spec/07-traits.md` §7.3, "Impl coherence and declaring module", user ruling 3 (b)).
+     A later turn may replace an implementation only in the module that declared it,
+     and two different implementations of one pair that meet in a program are refused.
+     `arch` placed that decision in one crate-private predicate at the pair's shell key,
+     inside `SymbolTable::stage_trait_impl_shell` (and `enrol_written_trait_impl`, which
+     typecheck does not call): it refuses when the prior shell names a different
+     `impl_module`, and its message names the declaring module. Typecheck makes no
+     coherence decision, compares no `impl_module`, and keeps no second detector; the
+     cluster-local duplicate test above is a different rule (one cluster, one form per
+     pair).
+   - **Typecheck adds only the location.** The types refusal carries no location.
+     `stage_trait_impl` (`traits/impl_check.rs`) sets the `impl` form's span on a
+     refusal from `stage_trait_impl_shell` whose location is unknown, and keeps its
+     variant and message, so the binary reports it at the `impl` form, never at
+     `0..0`. In source the call propagates the refusal with `?` unlocated; `dev`
+     (typecheck) adds that one `map_err`, with a module test whose fixture stages a
+     shell from one module and then a different `impl_module` for the pair, asserting
+     the location is the second form's span and the message names the first module.
+   - **Rollback stays correct.** A refused stage returns no token, so the refused form
+     has nothing to roll back; `stage_pending_trait_impl` pushes only on success.
+     `register_cluster`'s error exit abandons every implementation already staged in
+     the cluster, latest first, through the `ImplShellFrame`, and the frame's `Err`
+     exit deposits no token, so the live table is unchanged. This holds only if the
+     predicate refuses before `stage_trait_impl_shell` writes or reserves anything at
+     the key; that ordering is `cranelisp-types`' obligation, and its falsifier is the
+     prior shell, or a reservation, left changed after a refused stage.
+8. **Check method bodies.** An implementation's bodies are checked with its binding
+   group, before the group's definitions (`typecheck.md` §5.4); its method definitions
+   are registered after the last group (`typecheck.md` §5.2 item 2). Each implementation
+   starts from the post-Pass-1 constraint snapshot, so one body's instantiation residue
+   cannot reach the next (`typecheck.md` §5.2 item 3). Not yet in source
+   ([typecheck §12](typecheck.md#12-designed-changes-not-yet-in-source)).
    - The implementation's method entries are retained here, at the start of its own
-     step 8, not at step 7: another implementation's commit between the two would
-     retire a retained slot and make this one's rollback refuse. Nothing writes the
-     method entries before their own body check.
+     step 8, not at step 7. Nothing writes the method entries before their own body
+     check.
    - Each trait reference in the target's constraint slot (`(Box :Disp a)`)
      resolves through `resolve_trait`. An unknown trait is `TraitNotFound`, for
      every impl kind.
    - `Self` is seeded to the concrete target and each signature resolves against
      it. Arguments of a polymorphic target bind as variables (§3.2).
-   - The body is checked by `check_defn_body_with_types` (`inference.md` §4.3).
+   - The body is checked by `check_defn_body_with_types` (`inference.md` §4.3)
+     with the cluster's deferring settlement scope, as a Pass-2 body is (S127,
+     defect 1074). Its overload and auto-curry work joins the cluster's existing
+     finalize drain, after `resolve_multi_sig_overloads` has settled every
+     multi-signature family, so a body may call a same-cluster multi-signature
+     function in either order. The isolated scope, which drains at once, remains
+     only for monomorphisation rechecks; the caller passes the scope.
+   - **A method whose body has drain work is settled once, from the drained
+     substitution, before monomorphisation** (defect 1074; Principle 26). This
+     is one rule for every receiver, result and consumer; it replaces any
+     prediction at writeback of whether the drain will decide the type.
+     1. **Pending items are closed or open.** A pending overload or auto-curry
+        item of the body is *closed* when its types, under the current
+        substitution, share no variable with the method's parameter types: the
+        cluster's drain decides it. Otherwise it is *open*: it depends on the
+        receiver. The open/closed split decides only what writeback withholds;
+        the cluster drain (`crates/cranelisp-typecheck/src/program/register/multi_sig.rs::resolve_pending_overloads`)
+        still visits every pending item, open ones included. An open item whose
+        clause is selectable without the receiver's type, by arity for example,
+        is settled there. An open item that needs the receiver's type to choose
+        a clause is refused there, at the implementation, as the language
+        requires ([spec §7.1.5](../../spec/07-traits.md#715-default-method-implementations)):
+        a generic implementation's default is checked once, at its target type,
+        and is never deferred to an instance's recheck.
+     2. **Writeback withholds what closed items reach.** Let `W` be the free
+        variables of the closed items. The declared scheme generalises the
+        method's type over every free variable not in `W`, exactly as a variable
+        free in the environment is not generalised. A receiver variable stays
+        quantified, so same-cluster uses instantiate it freshly; a variable in
+        `W` is shared by every use until the drain binds it.
+     3. **Hold, then settle at one point.** Any method with drain work, open or
+        closed, is declared with that scheme and held in
+        `CheckState::pending_impl_views`, by mangled name, with its checked body
+        and callees; nothing settles it at writeback. A method with no drain
+        work settles at writeback, as a concrete view or a template.
+     4. **The settlement point** is immediately after the final auto-curry drain
+        ([monomorphisation §3.3](monomorphisation.md#33-the-driver-and-its-settlement-windows)
+        step 3) and before step 4 and both harvest windows. Each held method's
+        scheme becomes `generalize(apply(subst, declared type))`; a concrete
+        result builds its strict view and settles concrete, anything still open
+        settles as a template. That settled scheme is the one published:
+        publication never re-publishes the writeback scheme of a held method.
+        This holds only because every use instantiates the declared scheme,
+        the selected-implementation refinement included
+        ([§7](#7-method-resolution), "Result refinement").
+        Its callee harvest takes the late resolutions, as the checked bodies'
+        does.
+
+     | Receiver | Result | Same-cluster consumer | Later-cluster consumer |
+     |---|---|---|---|
+     | concrete | independent of drain work | instantiates the declared scheme; concrete view at the settlement point | reads the settled concrete scheme |
+     | concrete | decided by a closed item | shares the `W` variable, bound by the drain | reads the settled concrete scheme |
+     | generic | independent | instantiates the receiver freshly; template settled before window 1, so its demands are minted | reads the settled template |
+     | generic | decided by a closed item (`(impl T (Opt a))` inheriting `(value [self] (pick 1))`) | receiver fresh, result shared and bound to `Int` | reads `∀a. (Fn [(Opt a)] Int)`, so `(value (Some 1))` derives its instance |
+     | generic | decided by an open item selectable without the receiver's type (`(h self)`, clauses of different arity) | receiver fresh, result fresh per use | reads the template; the cluster drain chose the clause |
+     | generic | decided by an open item that needs the receiver's type (`(match self [None 0 (Some x) (pick x)])`, `pick` over `Int` and `Bool`) | refused at the implementation, by the language ([spec §7.1.5](../../spec/07-traits.md#715-default-method-implementations)): an ambiguous call to `pick`, reported with the implementation and method it occurs in | — |
+
+     No settlement window is added; the held set moves earlier in finalize, not
+     later. So `(impl T primitives/Int (defn f [x] (h x)))` beside a later
+     multi-signature `h` is accepted in either order.
+
+     **Falsifier.** At the end of finalize, a published implementation method
+     whose scheme differs from `generalize(apply(subst, declared type))`: one
+     that quantifies a variable the drain bound, or that was settled after
+     harvest window 1. Either shows as a later-cluster consumer that cannot
+     derive its instance, or a same-cluster consumer with no instance.
+
+     **Module test matrix for `dev`** (`traits/impl_check/tests.rs`, each driven
+     through `check_forms`): the first five rows of the table, each with a
+     same-cluster consumer and with a later-cluster consumer, ten cells; plus
+     an annotated-result control for the generic, closed-item row; plus the
+     existing S127 §19.49 (concrete receiver, default calling a family) and
+     §19.53 (generic receiver, independent result) cells kept green. The
+     generic closed-item row with a later-cluster consumer is the red-first
+     cell against the current build.
+   - **One predicate answers "already checked".** `program/support.rs::impl_method_checked`
+     is true for a mangled implementation method that is pending or settled
+     with a body; Pass 2 and the Pass-1 re-registration of generated
+     definitions both read it, so neither re-checks a method body.
    - A dispatch in the body to this same implementation, to any member, at another
      instantiation is an ordinary dispatch; the sweep runs no recursion judgment.
      Non-termination is refused when instantiated (spec §3.10, S124-Q7;
@@ -260,16 +391,37 @@ Registration and body checking are two phases (ACT-0985, spec §5.13.1).
    - The mangled method definition is written back through
      `finalize_impl_method_writeback`, the tail shared by the conventional and
      HKT paths.
-   - A body error restores this implementation's shell and method entries and writes no
-     record (§3.0.1); the later staged implementations are abandoned (shells restored).
-     A Pass-1 failure restores every staged shell.
+   - **Shells are published with the cluster, never committed by typecheck** (S127,
+     defect 1073; [row SH-1](../arch/interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1),
+     approved). A shell is written in the trait's home table (§1.3), outside staging,
+     even for a cluster's own trait. Every shell token staged in step 7 is held by the
+     cluster frame until `check_forms` returns, and the frame has two exits:
+     - **`Ok`:** each token is deposited, in staging order, in the staging table of the
+       module checked (`SymbolTable::hold_staged_impl_shell`). Typecheck commits none.
+       The binary takes the tokens where it consumes or drops that table, commits them
+       with the cluster's publication and rolls them back on a discard, so a cluster
+       that typechecks and then fails at codegen leaves no shell.
+     - **`Err`, a gap return included:** the frame rolls back every shell itself,
+       latest first, through `SymbolTable::rollback_trait_impl_shell` on the token's
+       trait home, and the staging table holds no token. The live table is unchanged,
+       as the facade promises.
+
+     Rollback is always that table call. A token dropped without commit or rollback
+     only releases its reservation and leaves its shell live, so every path out of the
+     frame must reach one of the two exits. The frame is the crate-private
+     `traits/impl_check.rs::ImplShellFrame`, closed once on the entry's exit. Every
+     rollback is attempted, and the first refusal any cleanup meets is the one
+     reported. Without the frame, a later implementation's failure, a Pass-2 or
+     finalize error, or a gap retry would leave an earlier shell whose methods were
+     discarded with staging, and the next call would be a codegen error naming an
+     internal symbol.
 9. **Return** the checked explicit and generated definitions to the accumulator, which
    registers them after the sweep exactly as it registers today's Pass-1 return
    (`typecheck.md` §5.2 item 2; [qualified trait impl §3](qualified-trait-impl.md#3-canonical-identity-consumption)).
 
 The split keeps every identity decision in Pass 1 and adds no lookup: step 8 reads only
-what steps 1–7 resolved. A cluster that fails anywhere is discarded whole by `int`, so the
-per-implementation restore matters for the snapshot it protects, not for ordering.
+what steps 1–7 resolved. `int` discards a failed cluster's staging; the shells are the one
+write outside staging, which is why the cluster frame owns their commit.
 `register_trait_impl` runs all nine steps for one form; only the per-form `Register`
 entry reaches it, and only in-crate tests call that entry for an `impl` (`typecheck.md`
 §5.1). Evidence: the committed ACT-0985 cell, and in `traits/impl_check/tests.rs`
@@ -374,15 +526,180 @@ polymorphic impl, and dispatch on a concrete `(Some 3)` finds it.
 
 - A default body is the declaration's parsed body (`TraitMethodKind::Default`).
 - For each default the impl omits, `generate_default_methods` mints the mangled
-  name (§3.1) and returns a `Defn` with that body. A method the impl provides
-  wins.
+  name (§3.1) and returns a `Defn` with a copy of that body. A method the impl
+  provides wins.
+- **Each copy is a new set of nodes** ([§4.2](#42-an-inherited-copy-has-its-own-node-identity)).
 - A default's body is checked in its implementation's step 8 (§3), and the generated
-  definition is registered after the impl-body sweep with the written methods
+  definition is registered after the last binding group with the written methods
   (`typecheck.md` §5.2 item 2). After that they are ordinary definitions.
+- **An inherited body's names resolve in the trait's home** (`spec/07-traits.md`
+  §7.1.5, `spec/08-modules.md` §8.6): the
+  body is written there, whichever module implements the trait. It is checked with
+  the home as its resolution scope and the implementing module as its write target,
+  the split a cross-module recheck uses
+  ([monomorphisation §3.7](monomorphisation.md#37-cross-module-body-recheck-scoping)
+  fact 1). So a default calling its home's `pick` reaches the home's `pick` whether
+  or not the implementing module imports it, and never captures, or is captured
+  by, a `pick` the implementing module defines: an overload is keyed by its
+  canonical identity under the scope switch (`infer.rs::scoped_overload_key`).
+- **Its calls demand instances like any body's.** The monomorphisation harvest scans
+  the single-signature implementation-method bodies, written and inherited, beside
+  the source program's definitions (`program/finalize.rs`), so a default calling a
+  generic definition of its home mints that instance in the implementing module.
 - Higher-kinded traits have no default methods (§2 step 3).
 
-`build_default_body`'s hard-coded `Eq`/`Ord` bodies cannot be reached from this
-path; see §11.
+### 4.1 Undefined names in a default body are refused at the declaration
+
+**Requirement.** `spec/07-traits.md` §7.1.5 as ruled at S127-Q6: an undefined name
+in a default body is an error at the declaration, reported once the trait's module or
+REPL turn completes, whether the default is inherited, overridden or never
+implemented. Later definitions of the same cluster count; a later REPL turn's do not.
+
+**Where it runs.** `traits/default_names.rs::check_default_body_names`, called by
+`program/register.rs::register_cluster` after Pass 1's tier 4, when every registration
+of the cluster is complete and before any body is checked (`typecheck.md` §5 item 1,
+tier 5). It checks definedness only: typing stays per implementation, in step 8 (§3).
+Because it runs inside registration, its refusal takes Pass 1's error exit, which
+abandons every staged shell through the cluster frame (§3 step 8, SH-1).
+
+**What it reads.**
+
+- The default bodies of the cluster's own trait declarations, from their installed
+  records, in form order and then method order. The cluster's module is the trait's
+  home, so names resolve where the body is written (§4).
+- Each body's module-scope references, from `program/order.rs::free_references`, the
+  walk the dependency order uses, so binders scope identically in both: parameters,
+  `let` and `ParBind` in sequence, lambda parameters, match-arm binders. A reference
+  is a free value (`Reference::Value`) or the constructor a pattern names
+  (`Reference::Constructor`), which is a reference and never a binder (spec §6.2.1).
+- A value reference is classified by `infer.rs::classify_free_value`, which returns a
+  `FreeValue`: a dotted member, a contested spelling, a declared scheme, an overload
+  family, a refusal, undefined, or a load gap. `infer_var` acts on the same call, so
+  the decision is made once and inference and this check cannot disagree on it
+  (Principle 24).
+- A constructor reference is classified by `infer.rs::classify_pattern_constructor`,
+  which returns defined, undefined or a gap. It decides before any scrutinee is
+  typed, by `check_constructor_pattern`'s rules: a dotted or qualified name resolves
+  alone; a bare name is defined when it resolves to a constructor, has constructor
+  candidates, or names a constructor of some type in scope, which a scrutinee of that
+  type would select. That last arm reads `scrutinee_constructor`, the lookup
+  inference uses once the scrutinee is typed.
+
+**Outcome.**
+
+- The first undefined name is a located `TypeError` at the name's own span, naming
+  the name, the trait and the method. It is reported once, at the declaration; an
+  inheriting `impl` is never checked before it, so no second report arises.
+- A gap from either classifier is recorded on `state.pending_gap`, so the error lifts
+  to `CheckError::Gap` and the cluster retries after the load (`typecheck.md` §7.3),
+  rather than refusing.
+- A contested spelling, a refusal (a rejected dotted parent, a private name) and a
+  found name are not undefined here; inference reports them where it meets them.
+
+**The constructor classification over-approximates "defined".** Without a scrutinee
+type, a bare constructor name counts as defined if any type in scope has a
+constructor of that name. A pattern whose scrutinee is of another type is therefore
+passed here and refused by inference when an `impl` inherits the default: reported
+at the impl, not at the declaration. It never refuses a name inference would accept.
+Grade: asserted. Falsifier: a constructor name this check refuses that inference
+resolves at an inheriting impl.
+
+**Known limitation: the constructor's span is derived.** The types AST's
+`Pattern::Constructor` carries the pattern's span, not its name's. `free_references`
+derives the name's span: the pattern's start for a bare nullary pattern, one past the
+`(` for a parenthesised one (which the parser builds only with at least one binder),
+and the written length. Whitespace or a comment after the `(` shifts the reported
+column; the message and the refusal are unaffected.
+
+- **Exact fix, for `arch`:** `cranelisp_types::Pattern::Constructor` gains a
+  `name_span: Span` field, filled by the frontend's AST builder from the name's
+  token, and `free_references` reads it. That adds a field to a public variant of
+  `cranelisp-types` and changes `cranelisp-frontend`'s producer, so it crosses the
+  inter-crate public-API gate. Typecheck's side is one line.
+
+### 4.2 An inherited copy has its own node identity
+
+**The fault (S127 evidence delta §19.68).** Two impls in one cluster that both
+inherit a default each receive a copy of the template body. The copies kept the
+template's source spans, and inside a cluster a span is a node's identity: every
+check-time record is keyed by it — `MethodResolutions` (`resolved_calls`,
+`var_refs`, `apply_refs`, `pattern_ctors`), `expr_types`, the pending overload
+and auto-curry items, and the late-callee harvest that filters by a body's spans.
+Two copies therefore shared one record, and the last writer won: an earlier
+concrete copy called the later impl's sibling, failing at codegen or answering
+wrongly. A parametric copy is rechecked per instance in isolated tables, which is
+why none was a victim.
+
+**The rule: a producer that copies nodes into a cluster gives every copy fresh
+identity.** This is the project's existing rule for synthesised nodes (frontend
+invariant 4, `next_synthetic_span`; `tests/AGENTS.md` class `node-span-collision`
+is classed at the node producer). So the fix is at the producer, not in the
+tables:
+
+- `generate_default_methods` re-spans each copy as it makes it: every span in
+  the copied body — every expression node, pattern, match arm, binding and
+  annotation — takes a fresh span from `cranelisp_frontend::next_synthetic_span`,
+  the one session allocator. No second allocator is added.
+- The re-span walk destructures every `Expr` and `Pattern` variant without `..`,
+  so a span-bearing field added later fails to compile until the walk covers it.
+  Completeness is then structural, not reviewed.
+- Binder provenance needs nothing extra: inference derives each `VarRef::Local`'s
+  binding span from the copy it checks, so references and binders stay paired.
+
+**Every span-keyed table is separated by the same act.** Because the copies no
+longer share any span, `expr_types` (qa's untested hazard), the resolution
+carriers, the pending drain items, the ownership sites and the late-callee
+filter all hold one fact per copy, with no per-table change and no change of key.
+Changing the key instead — `(body, span)` — was considered and not chosen: it
+touches every table, and `MethodResolutions` is `cranelisp-types`' public
+struct, so it would cross the public-API gate for a fault one producer causes.
+
+**Diagnostics keep the template's position.** A copy's spans mean nothing in the
+source. `generate_default_methods` records each fresh span against the template
+span it replaced, in a crate-private map on `CheckState`. At `check_forms`' error
+exit (`form.rs::lift_error`, and the test driver's exit), a located error or
+warning whose span is a copy span is relocated to its template span, so a
+type error inside an inherited default is still reported where the default is
+written, with the implementation and method named as §7.1.5 requires. The
+S127-Q6 declaration check (§4.1) and the dependency order read the template,
+not the copies, and are unaffected.
+
+**What else a user can meet.** The published body of an inherited method carries
+copy spans, as a macro expansion's does; a consumer that locates by span (a
+backend error) shows a synthetic position. No consumer treats these spans as
+`Span::SYNTHETIC`: that value is `0..0`, and the allocator never issues it, so
+the all-local license of `MonoExpr::synthetic_local_from_expr` is not granted
+(`design/typecheck/non-concrete-producer-obligations.md` §3.2 is unchanged).
+
+**A concrete impl's inherited copy is a real caller.** With its own nodes, the
+copy in a concrete implementation is checked, harvested and minted like any
+concrete body, so the calls it makes demand instances. Before, a collision could
+hide those demands. A default that calls another method at a growing type, such as
+`(deep [x] (size (Yep x)))`, inherited by `Int`, now instantiates `size` at
+`(Opt Int)`. Through a growing re-entry that meets the instantiation depth limit
+of `spec/03-types.md` §3.10, which is the language's answer for a reached
+non-terminating instantiation. The module fixture
+`crates/cranelisp-typecheck/src/traits/impl_check/tests.rs::reentry_shapes_check_at_template_time_without_a_caller`
+tests template-time checking with no caller, so its `Int` impl writes its own
+`deep`; with an inherited copy it would have a caller.
+
+**Not changed.** Public API: +0; `next_synthetic_span` is already public and
+typecheck already depends on `cranelisp-frontend`. No cross-crate contract moves.
+
+**For `sprint` and `arch`: the cache.** A module cached before the fix may hold
+the wrong callee in compiled code, and the cache has no way to know. The fix must
+ride a `CACHE_SCHEMA_VERSION` step (S127's one backend step, if it lands after
+this fix; otherwise its own), as OV-1's does.
+
+**Falsifier and evidence.** Falsifier: two nodes of one cluster's checked bodies
+with one span. `dev`'s module test, red first, in `traits/impl_check/tests.rs`:
+two concrete impls inheriting one default in one cluster, whose callee records at
+the call differ (each names its own impl's sibling), and whose copies share no
+span. A second module cell for `expr_types`: a default whose local's type
+differs by impl (`Int`, `String`), each copy's recorded type its own. A
+relocation cell: a type error inside an inherited copy is located at the
+template's span. `qa`'s e2e cells are §19.68's; probes 1, 3 and 4 must turn, or
+the mechanism is wrong (§19.68's refutation).
 
 ## 5. Core traits
 
@@ -390,7 +707,8 @@ path; see §11.
   `Ord`, `Display` and others) are standard-library source under `stdlib/`. They
   are checked through `check_forms` like any user module, with no special
   registration path. The optional-prelude principle holds: typecheck needs no
-  trait to exist.
+  trait to exist, and no decision reads a trait's or method's spelling or home
+  to treat it specially (§7 step 5).
 - **Test world.** In-crate tests build a synthetic world through the same
   `register_trait_decl` seam and the `register_cluster` path for `impl`
   (`checker/test_support.rs`, `program/test_support.rs`). `builtins.rs` is
@@ -417,9 +735,9 @@ implement. Constraints propagate in three stages:
 
 ### Detection
 
-- **Eager.** After each body, a trial generalisation decides the definition's
-  state. An unconstrained scheme is written back at once (`inference.md` §3). A
-  constrained definition is recorded as constrained, and `detect_constrained_fns`
+- **Eager.** When a binding group closes, its generalisation decides each
+  member's state, and every scheme, constrained or not, is written back
+  (`inference.md` §3). A constrained definition is also recorded as constrained, and `detect_constrained_fns`
   later reads its `Life::Template { kind: TemplateKind::Constrained(_) }` state
   from the table rather than a parallel marker.
 - **Final.** Finalize regeneralises every definition after all bodies. A
@@ -436,31 +754,93 @@ which case resolution is deferred.
 
 1. **Owning trait and home.** Resolve the method's record (§1.4). A name that is
    not a trait method is not dispatched here.
-2. **Dispatch argument.** Use the method's `hkt_param_index` (`hkt.md`), otherwise
-   argument 0. The index is read only from the resolved method's canonical declaration;
-   `None` there means argument 0. In source at `951622cf` a `None` instead falls through to
-   `hkt_param_idx_for_method`, which scans visible trait declarations for the first method
-   of the same bare name, so a same-named higher-kinded method could set a conventional
-   call's dispatch argument. That scan is not part of the design (ACT-1001 P-2, ruled
-   here; §11). With no argument at that position, a method whose signature
-   returns `self` dispatches on the call's recorded return type. Any other
-   signature defers.
+2. **Dispatch type** (S127, defect 1076; spec §7.1.1, §7.1.4).
+   - **Conventional method.** The dispatch type is what the method's own
+     scheme binds its `self` variable to at this call. The registered scheme
+     constrains exactly one variable by its own trait, and that is `self`
+     (§2); the occurrence rule (§2) guarantees it occurs. Match the scheme
+     against the settled call: the argument types present, paired position
+     by position, plus the call's recorded result type. Read the binding of
+     the `self` variable. One rule covers `self` in any parameter, nested
+     inside a parameter (`(Option self)`), and in the result only. Pairing
+     only the arguments present keeps an auto-curried partial call correct.
+     If `self` is still unbound, the call defers.
+   - **Higher-kinded method.** The index is the canonical declaration's
+     `hkt_param_index`, which every stored higher-kinded method carries
+     (`hkt.md` §4 item 4).
+   - Nothing else selects the position: there is no default to argument 0,
+     no separate return-type arm, and no bare-name scan of visible
+     declarations. `hkt_param_idx_for_method` and the declaration scan behind
+     it are deleted, which closes ACT-1001 P-2.
+   - **One reader.** `traits/dispatch.rs::self_binding` returns the binding.
+     Dispatch reads it, and so does the ambiguity backstop's return-dispatch
+     reading (`method_return_dispatch_type`), which matches `self` in the
+     recorded result wherever it occurs: for `(make [] (Fn [self] primitives/Int))`,
+     a call annotated `:(Fn [primitives/Bool] primitives/Int)` dispatches to the
+     `Bool` implementation and the backstop agrees.
+   - Considered: the first parameter written exactly `self`. Rejected; it
+     still dispatches wrongly when `self` occurs only nested or only in the
+     result.
 3. **Receiver identity.** Take the identity of the resolved dispatch type
    (typecheck §9.1.1). A scalar or an ADT has one; if the type is a variable
    or a function type, the call defers.
 4. **Impl lookup at the trait's home.** Probe the shell key for that identity
    (§1.3). A concrete type with no impl produces the located error
    `no impl of trait <FQ trait> for type <FQ type>`.
-5. **Primitive short-circuit.** A `(trait, method, type)` in
-   `primitive_for_trait_method`'s table becomes `ResolvedCall::BuiltinFn`, and
-   backend inlines it. Backend has no trait knowledge (Decision 43), so the table
-   lives here. See §11 for how it is keyed.
+5. **No primitive short-circuit** (S127, defect 1103). Every trait method
+   dispatches to its implementation's body. No trait is known to the
+   compiler (§5; spec §7.5, §7.7), so no table may replace an implementation
+   with a primitive by any key: a key on spellings captured a user's own
+   `Num`, and a key on the standard library's canonical home would privilege
+   a module by name (Principle 19). `primitive_for_trait_method` and its
+   caller are deleted. The standard library's implementations call the
+   primitives in their bodies, so results are unchanged; the cost is one call
+   per operator. `PendingDispatch::Builtin` remains for direct primitive references.
+   - **The cost is measured and accepted.** `dev` measured operator dispatch at
+     about three times slower on a 50-million-iteration loop: a constant
+     factor. `arch` records it, with its re-entry trigger and the recovery (a
+     lowering at the boundary that inlines an implementation method whose body
+     is a single primitive call, chosen by the body's shape and never by a
+     name), in the [performance backlog §6](../arch/backlog/performance.md#6--trait-method-dispatch-to-a-primitives-impl)
+     (Principle 27).
+   - A warm cache holds code compiled with the old substitution, so this
+     change rides S127's one step of `cranelisp_backend::cache::CACHE_SCHEMA_VERSION`,
+     a backend constant.
 6. **Otherwise** build `ResolvedCall::TraitMethod`:
    - the trait: its canonical name at its home;
    - the implementing type: the receiver identity from step 3;
    - the mangled symbol (§3.1);
    - `impl_module`, read from the shell that step 4 returned. Consumers read it
      and never re-derive it.
+
+**Result refinement from the selected implementation.** Once a call dispatches to
+a concrete implementation, `infer_apply` (`infer.rs`, after `settle_dispatch`)
+refines the call's result from the selected method's stored scheme, because a
+default with an unannotated result leaves only a fresh variable on the trait's
+carrier.
+
+- **The selected scheme is a use, so it is instantiated.** Each quantified
+  variable of the method gets a fresh variable at the call; the call never binds
+  the method's own variables. Step 8 (§3) settles a held method as
+  `generalize(apply(subst, declared type))` and relies on this: a call that
+  unified the stored scheme directly would bind its quantified variables and
+  settle the method at the caller's type (a generic receiver's independent result
+  published as `(Vec Int)`). Every reader of an implementation method's scheme
+  instantiates it; none unifies it in place.
+- **A saturated call refines parameters and result.** The instantiated
+  parameters meet the argument types, so a result that follows the receiver
+  refines, then the instantiated result meets the call's result.
+- **A call that does not supply every parameter refines nothing.** An
+  auto-curried partial call leaves `infer_apply` through the auto-curry path
+  before dispatch, so it never reaches the refinement; its result is a function
+  of the remaining parameters, and the drain resolves it. At the refinement, a
+  parameter count different from the argument count is therefore not a shape the
+  checker produces. If one arrives, neither the parameters nor the result is
+  unified: pairing a selected result with a non-saturated call's result would
+  equate a value with a function. In source the parameters are skipped but the
+  result is still unified; `dev` (typecheck) guards the result unification with
+  the same count test. Falsifier: a call reaching the refinement with fewer
+  arguments than the selected method has parameters.
 
 **Deferred resolution.** A call whose dispatch type is still a variable has no
 entry. `resolve_deferred_trait_calls` walks a body and retries each trait-method
@@ -479,9 +859,8 @@ bare trait name in the caller's scope:
 
 - the impl lookup (the keyed probe, typecheck §9.1.1);
 - the `FQTraitName` in the resolved call;
-- the `hkt_param_index` declaration scan, which reads the method from its own
-  trait at that home (`find_trait_method_decl` with a trait filter);
-  `method_self_in_return` reads the canonical declaration directly;
+- the dispatch type, read from the resolved method's own scheme and
+  declaration (§7 step 2);
 - constraint verification during monomorphisation (`verify_constraints`).
 
 The dispatch type follows the same rule: its identity comes from the type and
@@ -603,33 +982,11 @@ Violating any of these is an implementation bug.
 
 ## 11. Open items
 
-- **The earlier of two same-key `impl` forms in one cluster is checked at the later
-  form's position** (§3 step 7). Its body cannot use a definition or implementation
-  declared after the later form, and sees the Pass-1 constraints in force there. The
-  form is superseded either way, so the only effect is a refusal the sweep would not
-  raise. Trigger: a failing cell of that shape. Repair: check the earlier form in the
-  sweep, unstaged, under the later form's shell.
 - **Dead default-body fallback.** `generate_default_methods` skips every method
   without a parsed default body before its hard-coded fallback runs, so
   `type_resolve::build_default_body` is reachable only from its own tests. The
   production `stdlib/compare/eq.cl` declares `!=` as required. Retire the helper
   and its tests (`dev`, typecheck). This finding comes from reading the source.
-- **The primitive short-circuit is keyed by bare names.** The table in
-  `primitive_for_trait_method` (§7 step 5) matches the bare trait, method and type
-  names. It ignores the trait's home and the selected impl. A trait named `Num`
-  declared in any module, with an `Int` impl of `+`, would dispatch to `add-i64`
-  and silently skip the written body. An ADT named `Int` with its own `Num`
-  impl would also match, because the table reads only the bare name. Both
-  contradict canonical identity (Principle 19; spec §3.8.4 and §7.11.2). This is
-  a source-read lead that has not been executed. `qa` takes intake and decides on
-  a discriminating repro. If it is confirmed, `dev` (typecheck) keys the table on
-  the canonical trait and on the receiver identity from typecheck §9.1.1.
-- **The bare-name dispatch-index scan** (§7 step 2; ACT-1001 P-2). Ruled: delete
-  `hkt_param_idx_for_method` and read the index from the canonical declaration. Its
-  precondition is that every higher-kinded method's canonical signature carries its
-  index; `dev` pins that with a module row before deleting the scan. Not reproduced and
-  not scheduled in S124; scheduling is `sprint`'s.
-- **Constraint rigidity in impl-method bodies:** `inference.md` §6.
 
 ## 12. Cross-references
 

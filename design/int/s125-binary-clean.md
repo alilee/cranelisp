@@ -1063,8 +1063,10 @@ rows 3 and 4 are their RED-first rows.
 - `src/pipeline.rs::resolve_module_file` searches a child's whole dotted
   path, project root first, and never consults the declaring file's
   directory.
-- `process_form/dependency.rs::enrol_declared_submodule` is one of thirteen
-  callers making that search. The others are in cache restore, the
+- The load drive (`process_form/dependency.rs::drive_load`), which every
+  declared child now loads through, is one of the callers making that
+  search (S127; the count of thirteen was taken before the drive merged
+  four of them). The others are in cache restore, the
   dependency record, the index, `lifecycle.rs`, `/mod` and `dependency.rs`.
 - `write_inline_mod_to_disk` holds a second, correct derivation of the
   child path.

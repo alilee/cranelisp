@@ -132,12 +132,12 @@ Both are re-exported at the `cranelisp-runtime` crate root as `IoTraceFlushGuard
 
 ### Scenarios covered
 
-- **(A) Normal `main()` return (including non-zero exit).** `FlushGuard::drop` runs on scope exit. The `examples/21-hello-io.cl` happy path returns a sum-of-passes from `main`, which is the exit shape Slice 0's AC exercises.
+- **(A) Normal `main()` return (including non-zero exit).** `FlushGuard::drop` runs on scope exit. The `examples/29-hello-io.cl` happy path returns a sum-of-passes from `main`, which is the exit shape Slice 0's AC exercises.
 - **(B) Panic reaching the hook.** `install_panic_hook` chains `flush_to_stderr` **before** the previously-registered hook (typically the default unwinder printing the panic payload + backtrace). The chain order is important: the default unwinder terminates the thread, dropping thread-local ring buffers in the process, so we must drain first.
 
 ### Scenarios NOT covered
 
-- **`std::process::exit(code)`** — Rust `Drop` does not run on this path. If Slice 4 observes that the exit-201 failure uses `process::exit` rather than returning from `main`, mode B (per-event flush, currently reserved) is the fallback. For Slice 0's AC (`examples/21-hello-io.cl`), this does not matter: the example returns from `main` normally.
+- **`std::process::exit(code)`** — Rust `Drop` does not run on this path. If Slice 4 observes that the exit-201 failure uses `process::exit` rather than returning from `main`, mode B (per-event flush, currently reserved) is the fallback. For Slice 0's AC (`examples/29-hello-io.cl`), this does not matter: the example returns from `main` normally.
 - **`std::process::abort()`** — no hook runs.
 - **Process killed by SIGKILL / SIGABRT before the hook executes** — kernel-terminated; no user-space flush is possible. Mode B's per-event stderr writes are the only mitigation and are reserved for future evidence need.
 - **Thread-local buffers on worker threads that outlive `main`** — Rust drops TLS as part of thread teardown. The `dump_all_buffers` path the guard calls publishes the main-thread buffer + any previously-`publish_thread_buffer`'d worker buffers. Worker threads that never explicitly publish their buffer before `main` returns lose their events. This matches the existing behaviour and is documented rather than fixed — the instrumented code path (`run_io_trampoline`) is single-threaded on a given Par branch; worker-thread events are captured by the per-branch `publish` calls in `dispatch_par_branches` (Slice 4 will verify this end-to-end).
@@ -158,7 +158,7 @@ Both are re-exported at the `cranelisp-runtime` crate root as `IoTraceFlushGuard
 
 ## 9. Acceptance Criteria
 
-1. `CRANELISP_IO_TRACE=1 cargo run -- --run examples/21-hello-io.cl` produces a full trampoline event sequence from `TrampolineEnter` through at least one `PlatformEffect` to `TrampolineExit`, ending at process exit code. Output is merge-sorted by `(timestamp_ns, thread_id)`.
+1. `CRANELISP_IO_TRACE=1 cargo run -- --run examples/29-hello-io.cl` produces a full trampoline event sequence from `TrampolineEnter` through at least one `PlatformEffect` to `TrampolineExit`, ending at process exit code. Output is merge-sorted by `(timestamp_ns, thread_id)`.
 2. Off-path performance regression `< 1%` on `cargo nextest run` (5-run wall-clock median, unset vs baseline).
 3. Events are merge-sortable with `/int`'s scheduler trace (`CRANELISP_SCHEDULER_TRACE`) at debug time. **Shared timestamp domain**: both traces use the same monotonic-nanosecond anchor (`Instant::now()` at process start, stored in a runtime-exported `OnceLock<Instant>`). `thread_id` values come from `std::thread::ThreadId` in both traces. This lets Slice 4 correlate IO events with `/int`-side scheduler state changes by interleaving the two dumps on timestamp.
 4. `cargo check -p cranelisp-runtime` zero warnings. `cargo nextest run -p cranelisp-runtime --no-fail-fast` passes. (Slice 0 implementation gate, not this design gate.)

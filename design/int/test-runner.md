@@ -209,7 +209,7 @@ selects modules and resolves no name.
   through a defect.
 - **Cache parity.** Cache restore enrols declared children through the fresh
   path's mechanism (`process_form/cache_restore.rs`, which calls
-  `enrol_declared_submodule`). The walk's input tables are therefore the same on
+  `dependency::drive_load` from `register_cached_submodules`). The walk's input tables are therefore the same on
   fresh and cached runs. The permanent discriminator for that property is
   FIXME 0868's cache-restored-child cell. The FIXME's disposition belongs to its
   target role.

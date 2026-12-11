@@ -8,6 +8,12 @@ the two tag-directed node families down.
 the uncommitted tree (read 2026-12-01), as is the per-force poll-leaf state of
 §6.4 (row PR-1).
 
+**S127 status:** the depth-independent `Sexp` release of §5.1 is built,
+uncommitted, as `drop.rs`'s private `release_walk` (read 2026-12-09). The
+binary's temporary releaser is deleted: `src/marshal.rs` releases a refused
+macro result through `consume_sexp`. `qa` rules the evidence adequate
+([S127 evidence delta §19.38](../../tests/plan/s127-evidence-delta.md#1938-adequacy-of-the-depth-independent-release)).
+
 Consumes without restating: [intrinsics bounded context](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics), invariants 2
 (intrinsics owns the runtime heap layout) and 3 (the atomic-RC discipline and
 its per-site ordering table); `design/runtime/s119-typed-consume-funnel.md` (the
@@ -46,6 +52,8 @@ Out of scope here: reactor scheduling and executor lifetime
    (§6.3). No node word is written after publication. `EffectPoll` writes no
    node word either, and each force polls its own copy of the state closure's
    environment (§6.4).
+7. Releasing a `Sexp` or `SList` value uses stack that does not grow with the
+   value's nesting depth (§5.1).
 
 ## 2. The typed handle vocabulary
 
@@ -229,6 +237,101 @@ for `SexpAnnotated`.
 Field 1 is readable only under the tag-7 arm: every other heap `Sexp` node is a
 one-field, 32-byte allocation, so reading offset 32 on one is out of bounds.
 Either `Annotated` half may itself be a bare nullary `Sexp` tag.
+
+### 5.1 Release at any depth
+
+A `Sexp` value can nest past any stack, and some must still be released: a
+macro result refused by the compilation nesting limit
+([row NL-1](../arch/interfaces.md#the-compilation-nesting-limit-row-nl-1),
+spec appendix C §C.7) is a runtime value the binary hands back, and the binary
+interprets no tag to release it
+([bounded contexts §6](../arch/bounded-contexts.md#6-binary--int--src--cratescranelisp-exe-bundle),
+[Principle 07](../arch/principles/07-single-source-of-truth.md)). Both entries
+therefore release through one private iterative walk with an explicit
+worklist. The `Sexp`/`SList` cycle is a single walk, so neither entry calls the
+other.
+
+**The walk.** A work item is a pending `Sexp` or a pending `SList`, each
+holding exactly one `Owned` reference. `consume_sexp` starts the walk with a
+`Sexp` item and `consume_slist` with an `SList` item; their signatures do not
+change. Each item is processed with the steps §5 already states, and its
+children become new items instead of calls:
+
+- *`Sexp` item:* nullary guard, decrement, fence and the one tag decode. A
+  `Shallow` field (`SexpStr`, `SexpSym`) is discharged in place through
+  `rc::consume_shallow`, which cannot reach another `Sexp`. An `SList` field
+  becomes an `SList` item and a `Sexp` field (both `Annotated` halves) becomes
+  a `Sexp` item. Then the node is freed.
+- *`SList` item:* nullary guard, decrement, fence. The head becomes a `Sexp`
+  item and the tail an `SList` item, and the cell is freed.
+- *A non-last decrement ends the item.* Its fields are not read.
+- *The unknown tag* keeps §4's handling: no fields, gated report, the node
+  freed.
+
+**Exactly once, and only at zero.** Every counted reference has one holder at
+a time: the caller's handle, then the item built from it. A child becomes an
+item only after its parent's zero-observing decrement, and it moves out of the
+parent through `owned_field`, which stays the walk's one raw-to-`Owned` mint
+(§4). It is never retained. A shared child is therefore decremented once for
+each parent that releases it, and freed only by the item whose decrement
+observes the last reference; two threads releasing the last two references are
+ordered by the atomic decrement and the Acquire fence as before. The binary's
+stopgap retains each child before consuming its parent, because it reads fields
+it does not own; the walk owns the decrement, so it moves instead and adds no
+count traffic.
+
+**Order and memory.** The walk holds one item in hand and a stack of deferred
+items:
+
+- the first child a node yields is the next item, and any further child is
+  pushed (an `SCons` tail, an `Annotated` `sform`); the next item is otherwise
+  popped;
+- a bare nullary child (an `SNil` tail, a nullary `Annotated` half) is
+  discharged as the no-op it is, never queued.
+
+The stack then holds at most one deferred item for each open list or annotated
+level above the item in hand, so its peak is bounded by the value's nesting
+depth and does not grow with a list's length. An item is two words. A value in
+which no node has two heap children allocates no stack. Nodes are freed parent
+first; nothing observes free order, since a `Sexp` has no finalizer and every
+field is moved out before its node is freed.
+
+**Allocation and accounting.** The deferred stack is an ordinary Rust
+allocation, not an `alloc_with_rc` block. It is invisible to `alloc_count`,
+`dealloc_count`, `bytes_current` and the M1–M3 ledgers
+([`diagnostic-modes.md`](diagnostic-modes.md) §3), so a release's balance is
+unchanged. Its failure takes the process's allocation-failure path
+([`process-lifecycle.md`](process-lifecycle.md) §1.10). Every decrement still
+runs through `atomic_dec_rc`, so the A3 precheck, the stale-decrement
+assertion, the counters and the fault-plant funnel see each release as
+before.
+
+**Public surface: +0.** `consume_sexp` and `consume_slist` keep their
+signatures; the walk and its item type are private. Their rustdoc gains the
+depth guarantee as a stated outcome.
+
+**Not chosen.**
+
+- *Pointer reversal* (Deutsch–Schorr–Waite) needs no extra memory but writes
+  link words into nodes being freed and needs a visit mark for the two-field
+  `Annotated`. It adds unsafe writes on the teardown path to save two words
+  per open level.
+- *Threading deferred items through dying nodes*, by keeping a node's field
+  word as the stack link and freeing it when popped, also allocates nothing,
+  at the same cost in unsafe writes.
+
+  Either becomes worth its cost if a profile shows the stack's allocation, or
+  if a release must run where Rust may not allocate.
+
+**As built.** The build follows this section. The decrement-and-fence step
+is one private helper both item kinds share. A test-only, thread-local record
+of the deferred stack's peak lets the module rows assert the depth bound
+directly; it is absent from non-test builds.
+
+**Grade: measured.** The depth rows and the source scan of §8 keep the walk
+free of recursion, and the balance and shared-child rows measure exactly-once. *Falsifier:* a `Sexp` or `SList` release
+that faults on stack exhaustion at a depth whose deferred stack fits in
+memory, or a deep release whose allocation and free counts differ.
 
 ## 6. The IO family
 
@@ -608,6 +711,34 @@ Module-tier evidence and its detection limits:
 - the `Sexp` decode-coverage, declared-field, `Annotated`, nullary-half,
   scalar-tag and unknown-tag rows in `drop/tests.rs`, with the balance walk in
   `drop/rc_balance.rs`;
+- the §5.1 depth rows in `drop/tests.rs` (S127, uncommitted). Each builds its
+  value iteratively and releases it on a thread with a 256 KiB stack, at a
+  nesting depth of 100,000.
+  The recursive walk spends at least one frame of at least 16 bytes for each
+  level, 1.6 MB at that depth, so it exhausts the stack at least six times
+  over. Each row asserts that allocations equal frees:
+  - nested `SexpList`s, released through `consume_sexp`;
+  - the same nesting entered through `consume_slist`;
+  - `Annotated` nested through `sform`, and separately through `stype`;
+  - a flat list of 100,000 elements, whose recorded deferred-stack peak is
+    exactly one item. It cannot fail first: the old `consume_slist` already
+    looped over tails, so it guards the stack bound, not the recursion;
+  - a shared subtree with count 2 at the bottom of a deep value: after the
+    deep release the subtree is live with count 1, and its second release
+    frees it and balances;
+  - three rows `qa` added: mixed list and `Annotated` alternation; deep and
+    wide, four siblings at every level, with a peak of exactly the depth; and
+    every recursive field in the decode table released at depth.
+
+  `dev` reports eight of the ten seen red against the recursive walk, the flat
+  row excepted, and both plants caught: a walk queuing a child after a
+  non-last decrement, and one omitting the `sform` item, each removed in the
+  same change-set. The source-scan row
+  `release_walk_calls_no_recursive_release` fails if the walk's section calls
+  `consume_sexp`, `consume_slist` or `discharge_sexp_field`, or calls
+  `release_walk` itself; it was armed by a planted call. The two exact-peak
+  rows fail when the peak update is removed. Adequacy is `qa`'s
+  [§19.38](../../tests/plan/s127-evidence-delta.md#1938-adequacy-of-the-depth-independent-release);
 - the `Pure` witness and `free_io_node` disposal rows in `drop/tests.rs`,
   covering the scalar and `Owned(glue)` teardown arms and the shared-reference
   release (`dec_shallow_io_preserves_shared_reference`);
@@ -656,6 +787,13 @@ Module attribution and public acceptance are distinct, and both belong to
   deliberately omitted.
 
 ## 9. Potential extensions, with triggers
+
+- **The IO walk at depth.** `consume_io_tree` recurses for each `Bind` inner
+  tree, `Par` branch and `Launch` sub-tree, and the trace module's
+  `consume_slist_of_trace` for each trace level. Nothing bounds their depth
+  today. Trigger: a released IO tree or trace deep enough to exhaust a
+  worker's stack, which the row SD-1 report would show. The §5.1 walk is the
+  shape to reuse.
 
 - **Deriving the hand-written extern shims.** The crate's extern shims carry
   their ownership facts as rustdoc rather than deriving them; the natural

@@ -157,9 +157,30 @@ unknown type name in an HKT signature is a source error, not a fact to
 fabricate. Post-convergence, `Named` in every context routes through
 `resolve_terminal`, resolving against the symbol table exactly as the
 `defn`/`deftype`-field paths do (spec §8.5; the FIXME-0436 framing the trait-sig
-qualified arm already adopted). Concrete-scalar names keep the intrinsic
-fast-path inside `resolve_terminal`'s leaf (or, equivalently, a pre-check
-retained for `Int`/`Bool`/`Float`/`String`).
+qualified arm already adopted).
+
+**No scalar is recognised by its spelling (S127, defect 1097).** The intrinsic
+fast path once retained here (`TypeExprCtx::scalar_fastpath` with
+`intrinsic_scalar`, set in every trait, higher-kinded and impl signature
+context) resolved a bare `Int`, `Bool`, `Float` or `String` without the scope.
+It accepted an unimported bare scalar in a trait signature, contrary to spec
+§3.1 and §8.9.1, and captured a user type spelled `Float` as
+`primitives/Float`. Both are deleted: every context resolves a bare scalar
+spelling through the scope, as annotations, type fields and platform
+signatures already do, and a scalar is recognised by its resolved intrinsic
+declaration, never by its spelling (Principle 19, Principle 07). The impl-target
+gate follows the same rule ([traits §3 step 2](traits.md#registration-pipeline)).
+A trait method's signature is spelled in the trait's home, so when an
+implementation checks a method against it, the signature resolves in that
+home, not in the implementing module (`traits/impl_check.rs`, both the
+conventional and higher-kinded paths). The default prelude's fallback and the
+standard library's explicit imports keep conforming programs resolving.
+
+A trailing element of a trait method that does not resolve as a type is a
+default body, not a return type (spec §7.1), so `(size [self] Int)` with `Int`
+unimported declares a default method whose body is `Int`. The undefined `Int`
+is refused at the declaration, where it was written (`spec/07-traits.md` §7.1.5,
+S127-Q6; [traits §4.1](traits.md#41-undefined-names-in-a-default-body-are-refused-at-the-declaration)).
 
 **Behaviour change / test target (flag to `/qa` + `/dev`).** This tightens two
 paths that today accept silently:

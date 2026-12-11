@@ -42,9 +42,9 @@ no thread, runs no state machine, and makes no scheduling decision.
 - **The schema parser** — a small S-expression reader over the compiler-generated
   `/platform-schema` artifact, total and frontend-independent (Principle 3).
 - **Leaf-author ergonomics** — the `poll_support` scaffolds.
-- **Three per-DLL write-once globals** — the two allocator slots
-  (`GLOBAL_ALLOC`, `GLOBAL_ALLOC_WITH_TAG`) and the schema `OnceLock`
-  (`GLOBAL_SCHEMA`), each set once at DLL load and bounded by invariant 6 below.
+- **Per-DLL globals set at DLL load** — one slot per host allocator entry
+  (`GLOBAL_ALLOC`, `GLOBAL_ALLOC_WITH_TAG` and the free slot of §4.6) and the
+  schema `OnceLock` (`GLOBAL_SCHEMA`), bounded by invariant 6 below.
 
 **Does not own**
 
@@ -239,8 +239,8 @@ glue still drops the remaining captures. The caught payload is leaked rather
 than dropped, so a payload whose own destructor panics cannot escape either;
 that leak is bounded like the fault-cause bytes (§5 invariant 6). Nothing is
 reported to the host: the effect's result has already been delivered, there is
-no outcome channel at discharge, and `HostCallbacks` will not widen (§5
-invariant 3). The DLL's panic hook has already printed the message. What the
+no outcome channel at discharge, and `HostCallbacks` carries the allocator's
+entries and will not gain one (§5 invariant 3). The DLL's panic hook has already printed the message. What the
 panicking destructor failed to release stays leaked.
 
 *Grade: asserted, with a named falsifier — not structural.* Building the holder
@@ -299,7 +299,9 @@ So `Pure` and `Effect` are governed — `CLIO::*` builds them inside the DLL —
 host-interpreted and never cross the boundary. Adding those three tags was
 correctly no bump; widening `Pure` is one, and so is changing what `Effect`'s
 thunk word denotes (a repeatable borrowed thunk, ABI 11), because the layout
-does not move but the pointer's contract does.
+does not move but the pointer's contract does. Appending `free` to
+`HostCallbacks` is one too (ABI 12, §4.6): the struct is a layout contract, and
+a v11 DLL reads a two-field table.
 
 Mismatch is an unconditional load failure surfaced as
 `PlatformError::AbiVersionMismatch` — the host refuses to call anything in an
@@ -368,6 +370,83 @@ load. Per-item truth — including the uninitialized-host fallback that panics
 when a unit test constructs without a wired host — is the `HostCallbacks::
 alloc_with_tag` rustdoc, which is this layout's canonical statement.
 
+### 4.6 Release through the host
+
+The crate's side of row HF-1, approved by the user on 2026-12-05 and built at
+ABI 12. It closes defect 1018, in which `CLHeap::dec_rc`
+deallocated with Rust's allocator and so bypassed the host's ledger. The
+contract, with each side's obligations, is [platform interface §6.6](../arch/platform-interface.md#66-host-callbacks-and-retired-surface);
+the change is [row HF-1](../arch/interfaces.md#the-host-free-callback-row-hf-1).
+This section is how the crate meets its side.
+
+**The crate counts; the host releases.** Every wrapper release reaches one
+method, `CLHeap::dec_rc`: `CLOwned`'s drop, whichever of `own` or
+`into_owned_consuming` made it, including a capture dropped when the host
+discharges an `Effect` thunk. `dec_rc` keeps its `SeqCst` decrement. When the
+decrement takes the count from 1 to 0 it reads the free slot and calls it once
+with the base the wrapper holds, and touches the block no further. The host
+reads the block's size from its header, so the crate no longer does. At any
+other count it does nothing more. The trait method's signature does not change,
+so no wrapper and no platform author's source changes.
+
+**The slot.** `free` is the third allocator entry and takes the shape the other
+two have: `HostContext::init` copies it from the callbacks into a per-DLL
+`AtomicPtr` slot, `SeqCst`, beside the two allocation slots, and `dec_rc` reads
+that slot. No other code in the crate releases a cranelisp heap block, so the
+crate holds one release path and the host one free.
+
+**Before a host is installed** the slot is null and reads as a crate-private
+fallback that panics, naming the uninitialized host and the remedy, as
+`null_alloc_with_tag` does. The fallback is `extern "C"`, so the panic ends the
+process rather than unwinding through a drop. Production cannot reach it: a
+DLL's manifest entry point runs `init` before the host calls anything, and no
+cranelisp heap block exists in a DLL before a host does. Only a unit test that
+drops a last reference without wiring a host reaches it, and the abort names
+the omission.
+
+- *Rejected: falling back to Rust's deallocator.* It keeps a second release
+  path in the crate, the shape of the defect, and it is correct only while
+  platform and host share one allocator. Its only users would be tests, which
+  would then pass without exercising the host route.
+- *Rejected: a fallback that does nothing.* A silent leak hides a missed
+  wiring, where the panic reports it at the first release.
+
+**Captures are not heap blocks.** The boxes holding an `Effect` closure are
+Rust allocations the host frees by Rust's allocator (§4.2, "Allocator
+pairing"). Row HF-1 does not change them, and their pairing stays asserted
+with its falsifier.
+
+**Unit tests at the seam**, in `crates/cranelisp-platform/src/tests.rs`:
+
+- A wired recording free observes that a last-reference drop calls it once
+  with the base, and that a drop above a count of 1 does not call it. This is
+  row HF-1's seam test. It records the bases it receives and asserts on its own
+  block, so a test sharing the process cannot confuse it.
+- Every crate test that drops a last reference wires a test free that releases
+  the mock block through the size its header records, the inverse of the mock
+  allocator. A hand-built `HostCallbacks` literal that never reaches a last
+  drop carries a free that is never called.
+
+The free slot is process-global, like the allocation slots, so the seam test's
+assertions hold only while no other test re-wires the slot between its wiring
+and its drop. The suite runs each test in its own process (root `AGENTS.md`
+§Testing), which is what keeps them sound; a re-wiring in a shared process
+would surface as a missing release, a false failure rather than a false pass.
+
+**Grade: measured for the mechanism**, which `qa` has ruled adequate
+([evidence delta §19.37](../../tests/plan/s127-evidence-delta.md#1937-defect-1018-adequate-the-deep-release-repro-classified)):
+the crate's seam test with its two plants, the four print-balance cells seen
+red and then green, and an alloc-parity run. The application-scale workload is
+graded apart: it read 0 retained, once, by hand, on a library copy without test
+discovery; the committed cell is masked until the standard library's runner is
+fixed, and its first unmasked reading is the falsifier. That the host side is
+wired is *structural*: a `HostCallbacks` literal does not compile without
+`free`, and its one production builder is `cranelisp_intrinsics::host_callbacks`.
+That the crate holds no second release path is *asserted, with a named
+falsifier*: a call to a Rust deallocator on a cranelisp heap block in the
+crate's production source. The cells observe that only on the wrappers their
+programs drop.
+
 ---
 
 ## 5. Bounded-context invariants
@@ -387,9 +466,10 @@ a reader of this crate:
 3. **No closure-callback capability.** The boundary is **poll-in / wake-out**
    only. A cranelisp closure never crosses it; a continuation is the trampoline's
    own suspended state, not a handle a platform holds and calls. `HostCallbacks`
-   carries exactly `alloc` and `alloc_with_tag` and **will not widen** — the
+   is the host allocator's surface and nothing else: `alloc`, `alloc_with_tag`
+   and `free` (§4.6). It carries no other capability — the
    earlier forward commitment to `rc_inc`/`rc_dec`/`invoke_closure` is retired
-   (S98 user ruling). The residual case it was meant to serve — an un-invertible
+   (S98 user ruling), and the reference count stays on the platform side. The residual case it was meant to serve — an un-invertible
    synchronous C dispatcher such as a comparator or a GUI loop — is handled one
    layer lower, with the callback written in the platform's own language and only
    a poll-shaped effect exposed.
@@ -456,8 +536,8 @@ document's conventions exclude.
 The companion claim on the other side of the boundary — that the DLL never
 writes a non-zero glue word (§4.1) — carries the same grade, with its falsifier
 being any write to `IO_PURE_GLUE_OFFSET` in this crate or a `platforms/*` fixture
-other than `CLIO::pure`'s `0` sentinel, or a third `HostCallbacks` field that
-could supply one.
+other than `CLIO::pure`'s `0` sentinel, or a `HostCallbacks` entry that returns
+a value a DLL could write there. `free` returns nothing.
 
 ---
 
@@ -496,8 +576,8 @@ unattributable process abort, because poll frames carry no fault containment —
 | **Maintainability** | Strong. One version gate protects layout; the dependency story is one crate, no `libloading`, no frontend. Blast radius for a change is the boundary itself, which is exactly where the version gate sits. |
 | **Testability** (Principle 5) | Strong. Nothing in the crate requires a live DLL: `manifest_to_descriptors` takes a reference and returns owned data, the schema parser is a total function over `&str`, and the const scanners are pure. The `#[repr(C)]` layout pins make a field-order change conspicuous. |
 | **Observability** | Adequate, and improving where it matters. Load failures carry `PlatformError` with a location rather than a bare string; a dispatch fault carries its cause and the effect's name to the terminator's one report (§5 invariant 10). The remaining weak axis is field-name misses, which are runtime panics. |
-| **Concurrency-safety** | The crate has no threads. Its invariants: the two allocator slots and the callbacks pointer are `AtomicPtr`/`SeqCst`; RC is `SeqCst` deliberately, because `Relaxed` is unsound here (a dec reordering before a field read is a read-after-free); DLL handles are session-global (invariant 6), which is what justifies the `unsafe impl Send + Sync` on `PlatformFn`. |
-| **Performance** | `i64` passthrough where possible; only strings, ADTs and IO nodes allocate. An owned wrapper is one atomic increment on construct and one decrement on drop — the deliberate cost of RC compatibility with a concurrent runtime. |
+| **Concurrency-safety** | The crate has no threads. Its invariants: the allocator slots and the callbacks pointer are `AtomicPtr`/`SeqCst`; RC is `SeqCst` deliberately, because `Relaxed` is unsound here (a dec reordering before a field read is a read-after-free), and the last decrement hands the block to the host's free from whatever thread drops the wrapper (§4.6); DLL handles are session-global (invariant 6), which is what justifies the `unsafe impl Send + Sync` on `PlatformFn`. |
+| **Performance** | `i64` passthrough where possible; only strings, ADTs and IO nodes allocate. An owned wrapper is one atomic increment on construct and one decrement on drop — the deliberate cost of RC compatibility with a concurrent runtime. A last drop adds one call into the host's free, the same counted free emitted code makes. |
 
 ---
 
@@ -511,7 +591,7 @@ scheduled.
 | Compile-time field-name checking for `read_field` | a reported field-string mismatch, or a platform exceeding roughly a dozen distinct field names |
 | Marker support for applied instantiation keys | the first production marker that needs one; today all are bare `module/Type` |
 | A build-time concreteness check on manifest signatures | a second class of manifest-sig error surfacing only at load, or the load-time refusal's distance from the declaration proving to be the real cost |
-| Removing `PlatformFn.ptr` (redundant with the GOT) | the next `ABI_VERSION` bump taken for another reason — a bump should have one cause, so the refusal evidence stays unambiguous |
+| Removing `PlatformFn.ptr` (redundant with the GOT) | a consumer that needs the field gone. The removal is a layout change with its own `arch` row and its own `ABI_VERSION` bump; it never rides a bump taken for another cause, so each refusal has one explanation ([row HF-1](../arch/interfaces.md#the-host-free-callback-row-hf-1)) |
 | Renaming `inc_rc`/`dec_rc` to match the intrinsics spelling | a consumer cascade being paid for another reason |
 | A fault outcome on the poll path (`Poll` gains an attributed fault, an `arch` ABI decision; `poll-leaf-authoring.md` §2.1) | a poll leaf whose failure cannot be expressed in its result type and must end attributed rather than as a defect abort |
 

@@ -23,7 +23,7 @@ subject name and is kept because it is cited.
 
 - Each product field has exactly one accessor declaration: the canonical
   binding keyed `Type.field` (`Box.v`) in the type's home module, typed
-  `(Fn [Type] FieldType)` and always Public.
+  `(Fn [Type] FieldType)`, carrying the `deftype`'s visibility (spec §8.7.3).
 - The bare field spelling (`v`) is a candidate reference to that binding, not
   a second function. It carries the `deftype`'s visibility.
 - Shared bare spellings are candidate sets resolved at each use. No sentinel
@@ -72,7 +72,8 @@ callable. No accessor-specific typing mechanism exists.
   - scheme `(Fn [ADT] FieldType)`;
   - body `(fn [self$accessor] (match self$accessor [(Ctor f…) field]))`;
   - `CallableOrigin::Accessor`; and
-  - `Visibility::Public`.
+  - the type's visibility, so `deftype-` exposes no accessor outside the
+    defining subtree, under either spelling.
 
   A concrete type installs a concrete callable carrying its codegen view. A
   generic type installs a template carrying its synthesis recipe. An existing
@@ -88,7 +89,8 @@ it checks `CallableOrigin::Accessor` together with a one-argument
 one recogniser.
 
 Minting the canonical binding unconditionally is the load-bearing choice. It
-is always present and always Public, whatever else shares the bare spelling.
+is always present, with the type's visibility, whatever else shares the bare
+spelling.
 No path reconstructs, re-mints or re-scopes it when the spelling becomes
 contested. The former design made bare `v` the real function and `Box.v` a
 secondary alias whose existence and visibility changed with contest. Do not
@@ -115,9 +117,11 @@ identities (`use-site-candidate-selection.md` §9).
 - The dotted form resolves identically in value and call position, across
   `--run`, `--link` and the REPL. The REPL finds an earlier cluster's
   accessor because the probe reads the union view.
-- The dotted form works across modules: `m/Box.v` is Public, so the §8.7.3
-  visibility filter in `cranelisp-types::resolve` admits it whether or not
-  bare `v` is contested in `m`.
+- The dotted form works across modules: `m/Box.v` of a public type is
+  Public, so the §8.7.3 visibility filter in `cranelisp-types::resolve`
+  admits it whether or not bare `v` is contested in `m`. The accessor of a
+  `deftype-` is private, and the filter refuses it outside the defining
+  subtree as it refuses the type.
 - A bare `m/v` resolves across modules when its candidates select one
   declaration.
 
@@ -166,7 +170,11 @@ operations already on that crate's approved surface.
   - canonical binding and bare-candidate shape;
   - monomorphic, polymorphic and first-class typing;
   - contested and unique bare use;
-  - rejection of a non-member dotted reference.
+  - rejection of a non-member dotted reference;
+  - `every_key_a_type_registers_carries_its_visibility`: every canonical and
+    bare key a `deftype` or `deftype-` registers, constructors and accessors,
+    carries the type's visibility, on first registration and on the
+    accessor's replacement path.
 - **End-to-end.** `tests/spec_field_accessor.rs` and the §5.2.6/§8.5.2 cases in
   `tests/spec_05_definitions.rs`. Coverage status is the spec-side
   annotation band, which `qa` maintains.

@@ -73,11 +73,19 @@ is a map, not a second contract.
 - `signature_matches_exact` / `signature_matches_partial` — the importable-symbol
   search predicates (`signature-match.md`).
 - Scaffolding exposed for tests and direct drivers: `CheckState`,
-  `TypeCheckEnv`, `PreludeFallback`, `advance_next_id_past_table`,
-  `SymbolTableAccess`, `SymbolTableRead`, `SymbolTableMut`. Production `int`
-  uses the entry functions only.
+  `TypeCheckEnv`, `PreludeFallback`, `advance_next_id_past_table` and
+  `SymbolTableAccess` with its constructors. Production `int` uses the entry
+  functions only. The table guards `SymbolTableRead` and `SymbolTableMut`, and
+  the `current_symbol_table[_mut]` accessors on `TypeCheckEnv` and
+  `SymbolTableAccess`, are crate-private (row TE-1, approved by `arch` for
+  S127; no consumer outside the crate reads them).
 - Crate-owned result types: `CheckResult`, `CheckError` (`Gap` or located
   `TypeError`), `DispatchGap`, `UnresolvedDispatchSite`.
+- `check_exposure_overlap`, the overlap comparison the binary's installer asks
+  before it writes import or export exposures
+  ([§5.3](#53-overlap-at-registration-row-ov-1); row OV-1, exact signature
+  approved by `arch` 2026-12-07). The installer calls it from
+  `src/imports.rs`.
 - The symbol-table-ensure trace hook for `int`'s scheduler tracing.
 
 A `public-api.txt` change is an inter-crate public-API change: `arch` reviews it
@@ -94,7 +102,7 @@ phase checkpoint (`design/arch/AGENTS.md` §"Baseline-diff discipline").
 | Unit | Responsibility |
 |---|---|
 | `form.rs` | The public entry functions (§2). |
-| `program/` | The cluster pipeline (§5): `register` (Pass 1, including `register/multi_sig`), `body` (Pass 2), `finalize` (post-passes, harvest windows, ambiguity, publication), `mono_collect` (call-site demand collection), `callees` (the callee harvest), `support` (the concrete codegen-view builder), and the `#[cfg(test)]` `test_driver` and `test_support`. `mod program` is private and nothing in it is `pub`; a helper shared between its submodules is `pub(super)`, and `pub(crate)` only when a caller outside `program/` exists. |
+| `program/` | The cluster pipeline (§5): `register` (Pass 1, including `register/multi_sig`), `order` (Pass 2's binding groups in dependency order), `body` (Pass 2), `finalize` (post-passes, harvest windows, ambiguity, publication), `mono_collect` (call-site demand collection), `callees` (the callee harvest), `support` (the concrete codegen-view builder), and the `#[cfg(test)]` `test_driver` and `test_support`. `mod program` is private and nothing in it is `pub`; a helper shared between its submodules is `pub(super)`, and `pub(crate)` only when a caller outside `program/` exists. |
 | `traits/` | `registry` (trait declarations), `impl_check` (impl registration, HKT impl methods, method minting), `dispatch` (method resolution, dispatch-argument selection and impl lookup at the trait's home), `monomorphise` (the instance engine, `monomorphisation.md` §3.9), `type_resolve` (impl-target, declaration-identity, occurrence and constructor-variable predicates; the trait and HKT signature wrappers over `resolve` are `TypeCheckEnv` methods in `checker.rs`). `mod traits` is private and nothing in it is re-exported publicly; a helper shared between its submodules is `pub(super)`, and `pub(crate)` only when a caller outside `traits/` exists. |
 | `ownership/` | The ownership-inference pass: `classify`, `transfer`, `fixpoint`, `confinement`, `uniqueness`, `publish`, `sites`, `trace` (`design/typecheck/ownership-inference.md` §1.3). |
 | `checker.rs` | `TypeCheckEnv`, `CheckState`, cross-module lookup and the scope-resolution seam (§3.3). |
@@ -315,6 +323,11 @@ qualified walk, so existing semantics decide. The public surface does not change
   terminal: one with a scheme for a value, and a constructor for a pattern.
   The rooted helper stays for its other callers, which are not qualified
   references.
+- **A refusal is not a miss.** A private name, or a name reached through a
+  private submodule (spec §8.2.3, §8.7.3; row AC-1), is the walk's `Err`. It
+  requests no load and writes no gap; value and pattern positions report the
+  resolver's message located at the reference. Only a member-absent verdict
+  becomes a gap or a miss.
 - **The walk is not value position's only qualified step.** Before the walk,
   `lookup` resolves the full spelling through the seam. When that probe
   fails, the walk probes the same module and supplies its gap; the pattern
@@ -470,9 +483,10 @@ export positions; its evidence and status belong to that surface.
 
 ### 3.7 Own-module qualified names
 
-Status: **implemented (S126).** Own-module qualified names are canonical under
-the user's ruling (`sprints/archive/sprint-126.md` §"Phase 3 gate decisions"). `arch`
-approved the outcome shape; no public API changes.
+Status: **implemented (S126; own-module dotted members S127).** Own-module
+qualified names are canonical under the user's ruling
+(`sprints/archive/sprint-126.md` §"Phase 3 gate decisions"). `arch` approved
+the outcome shape; no public API changes.
 
 **Requirement.**
 
@@ -488,27 +502,19 @@ approved the outcome shape; no public API changes.
 `infer_var` and `infer_apply`'s callee both call it before any lookup. It
 returns the crate-private `ValueSpelling`. A spelling that is not own-module
 qualified, after §8.6.6 alias substitution (§9.8), is `Written` and is checked
-as written. An own-module spelling takes one of four arms, each stating the
+as written. An own-module spelling takes one of three arms, each stating the
 only reads it permits:
 
 | Arm | When | What it reads |
 |---|---|---|
 | `Recursion` | The member is the enclosing definition's own name, and its binding is the recursion binding `check_defn_body` installed (`is_recursion_self_ref`), not a deeper binder of the same name | The recursion binding under the bare name, so the self-call carve-out in `record_reference_target`, the overload gate and, through the carrier, the backend's self-call predicate see one self-reference (S113 FIXME 0655) |
 | `SameUnitFamily` | The member is an overload family checked in this unit: in `overloads` with no `overload_homes` entry | The bare-keyed family drain queue only; never the environment. A rehydrated imported family carries a home and is `Qualified` |
-| `OwnDotted` | The member is dotted (`T.m`) | The dotted core ([dotted members §3.1](dotted-ctor-registration.md#31-shared-core--checkerrsdotted_member_identity)) through a `DottedMember` whose `ParentScope` is `CurrentModule`, so only parent candidates whose home is the current module count |
-| `Qualified` | Every other own-module spelling, including one whose member a binder shadows | The one qualified chain (§3.5) |
+| `Qualified` | Every other own-module spelling, including one whose member a binder shadows and a dotted member `cur/T.m` | The one qualified chain (§3.5) |
 
 - **The environment is read only by `Written` and `Recursion`.**
-  `ValueSpelling::is_local` answers false for the other three arms, so every
+  `ValueSpelling::is_local` answers false for the other two arms, so every
   downstream read that asks whether a binder answers the spelling receives one
   answer. Binder capture of `cur/f` has no route to be written.
-- **`ParentScope`.** `DottedMember::parse` builds a bare dotted spelling with
-  `InScope`, which counts every type or trait the head names in bare scope.
-  Only `normalize_self_qualified` builds `CurrentModule`. The core applies the
-  scope before it counts parents, so a local and an imported `T` leave one
-  parent and `cur/T.m` names the local member. With no current-module parent
-  the outcome is the core's Miss. The core is otherwise unchanged: same role
-  filter, error transport and no literal-key fallback.
 - **Qualified.** `cranelisp-types`' qualified resolution answers a
   current-module qualifier through the caller's staged-plus-live view, keeping
   the candidates whose terminal home is the current module. It selects by
@@ -555,16 +561,44 @@ Considered and rejected:
 - Collapsing an environment-bound member to its bare name, the S126 three-arm
   rule: it lets a binder capture `cur/f`, contrary to §8.6.1.
 
+**Own-module dotted members** (S127, ACT-1123's inside face; condition 50).
+Spec §8.5.2 derives a dotted member from whatever its parent resolves to, so
+the parent of `cur/T.m` is what `cur/T` resolves to through the one qualified
+rule. `arch` approved that rule as row AC-1's rule 5 in the own-module arm of
+`cranelisp-types`' qualified resolution
+([the access rule](../arch/interfaces.md#the-access-rule-row-ac-1)). The split
+of a qualified dotted spelling into parent and member lives in types alone;
+typecheck keeps none.
+
+- **The resolver answers it.** The own-module arm reads the caller's staged
+  view in its order: the candidates whose home is the current module, else its
+  exports, never an import. When that view holds nothing under `T.m`, the arm
+  resolves `T` in the same order and answers `h/T.m` where `h` holds it. That
+  is types' interior; typecheck reads the answer as it reads any qualified
+  one.
+- **Typecheck has no parent step for it.** `normalize_self_qualified` gives
+  `cur/T.m` the `Qualified` arm, so it takes the one qualified chain (§3.5) as
+  `cur/f` does. `DottedMember::parse` serves bare dotted spellings only, whose
+  parent is counted in bare scope
+  ([dotted members §3.1](dotted-ctor-registration.md#31-shared-core--checkerrsdotted_member_identity)).
+- **Value and pattern agree.** A foreign `m/T.m`, an own-module `cur/T.m` and
+  a qualified constructor pattern all pass the spelling whole to the qualified
+  walk (`checker.rs::resolve_qualified_walk`, §3.5), so `(cur/T.MkT 4)`,
+  `(cur/Tr.tm 4)` and the pattern `(cur/T.MkT v)` are answered by one rule.
+  Inside a module `x` that re-exports `p`'s `T` and `Tr`, `x/T.MkT` and
+  `x/Tr.tm` reach `p`'s members; when `x` only imports them they are
+  `undefined variable`.
+- **Condition 47 holds by the arm's order.** A local `T` is found before an
+  export and an import is never read, so a local `T` still wins over an
+  imported one.
+- **No new lookup dependency in typecheck.** An own-module answer carries no
+  `lookup_module` (§3.4). A terminal reached through an export was recorded
+  against its home when the installer wrote the export (row AC-1).
+- **Returns to `arch` if** a qualified dotted spelling needs a parent step in
+  typecheck, in value or pattern position.
+
 **Open edges.**
 
-- **Own-module dotted pattern.** `(cur/T.MkT v)` in pattern position does not
-  reach `normalize_self_qualified`; it still takes the qualified walk of
-  constructor patterns (§3.5), so the `OwnDotted` parent scope does not apply
-  to it.
-- **Import-only `cur/f`.** When no candidate has the current module as its
-  home, `cranelisp-types` returns the bare name's candidate set, so `cur/f`
-  can still reach an import-only `f`. `arch` left that fallback unchanged;
-  whether the ruling refuses it is with `spec`.
 - Type and impl-target positions have their own self-qualified collapse in the
   type-expression resolver (§7.3.1); this section governs value and call
   positions.
@@ -607,15 +641,18 @@ falsifier, a second site in this crate that strips a current-module qualifier.
     type, carrier and `callees` edge; bare stays ambiguous),
     `own_module_qualified_same_program_call_records_carrier_and_edge`,
     `own_module_qualified_multi_arity_call_selects_arm`,
-    `own_module_qualified_call_refuses_argument_fitting_only_import` and
-    `own_module_dotted_member_selects_local_parent`;
+    `own_module_qualified_call_refuses_argument_fitting_only_import`,
+    `own_module_dotted_member_selects_local_parent` and
+    `own_module_dotted_member_through_reexported_parent` (a re-exported
+    parent answers, an imported one is `undefined variable`);
   - the no-gap miss: `own_module_qualified_miss_is_undefined_without_gap`,
     `own_module_alias_qualified_miss_is_undefined_without_gap`, with
     `foreign_module_qualified_miss_still_yields_gap` as the control.
 - E2E, `tests/qualified_self_reference_mc_x3.rs`:
   - the `s126_own_home_*` call cells and
     `qualified_absent_own_member_uniform_diagnostic_neg` for the no-gap miss;
-  - `s126_own_home_dotted_*` for `OwnDotted`;
+  - `s126_own_home_dotted_*` for own-module dotted members, through the
+    qualified chain;
   - `s126_own_home_*_shadow_*` for binder capture, with renamed-binder
     controls.
 
@@ -644,16 +681,54 @@ falsifier, a second site in this crate that strips a current-module qualifier.
    canonical declarations and exposes their module-scope candidates under
    `spec/08-modules.md` §8.6.4: type definitions, trait declarations and
    methods, trait impls, and signature schemes. Distinct canonical declarations
-   sharing a spelling coexist; use sites select among them
+   sharing a spelling are candidates; those that overlap refuse the cluster at
+   the end of its inference (§5.3), and use sites select among the rest
    (`use-site-candidate-selection.md`). No body is checked.
-   - **The impl-body sweep** follows Pass 1 (ACT-0985). It checks every
-     implementation's method bodies in form order, after every implementation's shell
-     is staged ([traits §3](traits.md#registration-pipeline)).
-     `program/register.rs::register_cluster` drives Pass 1, the sweep and the
-     registration of the implementations' method definitions, for `check_forms` and
-     the test driver alike.
+   - **Declaration tiers** (S127, ACT-0985 item 2; `spec/05-definitions.md` §5.13.1). A written
+     type may name any type or trait of the cluster, wherever it is declared,
+     so Pass 1 runs in tiers ordered by what each consumes. Each tier is one
+     sweep in form order; `program/register.rs::register_cluster` runs them.
+     1. *Type headers.* Every type definition installs a header through
+        `crates/cranelisp-typecheck/src/adt.rs::seed_type_header`, the one header installer: its name, type
+        parameters and visibility, read from the form with no type resolved,
+        and an empty constructor list. A type already resolving to this
+        definition (a retry, or a REPL redefinition) keeps its entry. No
+        later tier reads a header's constructors: a written type needs only
+        the name and arity, and the type's own registration in tier 3
+        replaces the header with the complete `TypeDefInfo`.
+     2. *Traits.* Every trait declaration classifies its method tails
+        (`s116-method-signature-resolution.md`), resolves its method schemes
+        against the cluster's type headers, and installs its declaration.
+     3. *Written types.* Type definitions (their constructor and accessor
+        schemes) and definition signatures resolve, in form order, each
+        against every type header and every trait of the cluster.
+     4. *Implementations.* Every `impl` runs steps 1–7 of
+        [traits §3](traits.md#registration-pipeline), against complete traits
+        and types.
+     5. *Default-body names.* With every registration of the cluster
+        complete, each default body of the cluster's trait declarations is
+        checked for undefined names
+        ([traits §4.1](traits.md#41-undefined-names-in-a-default-body-are-refused-at-the-declaration)).
+        This is a definedness check, not a body check, so §5.2 item 1 holds.
+
+     Nothing in a tier reads what a later tier installs. A cluster that fails
+     reports the first error of the earliest failing tier, which may come from
+     a form later in the source than another erroneous form. Evidence:
+     `crates/cranelisp-typecheck/src/program/register/tests.rs::written_types_name_types_and_traits_declared_later_in_the_cluster`
+     and its negative leg. A trait-method signature that names a trait (a
+     bound on a variable other than `Self`) has no legal spelling yet
+     ([ACT-0985](../../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md),
+     condition 55); when one lands, tier 2 resolves it against every trait of
+     the cluster, not only the traits before it in form order.
+   - **Every implementation's shell is staged in Pass 1**, and its method bodies
+     are checked in Pass 2, as a node of the dependency order
+     ([§5.4](#54-dependency-order-and-binding-groups-condition-54);
+     [traits §3](traits.md#registration-pipeline)).
+     `program/register.rs::register_cluster` drives Pass 1 for `check_forms` and
+     the test driver alike, and hands the staged implementations on to Pass 2.
 2. **Pass 2 — body check** (`program/body.rs`). Algorithm W checks each body
-   against its registration. The checked AST and initial canonical callees stay
+   against its registration, in dependency order by binding group (§5.4). The
+   checked AST and initial canonical callees stay
    in the private body ledger (`checked-body-publication.md`); active expression
    and resolution facts stay on `CheckState`. Initial callees come from
    `crates/cranelisp-typecheck/src/program/callees.rs::harvest_callees`.
@@ -679,7 +754,7 @@ calls `finalize_check_result`. None of these is public; `check_forms` is the ent
 |---|---|---|
 | Type definition | Register the type and its constructors (`adt.md`). | Nothing. |
 | Trait declaration | Register the declaration and its methods ([trait declaration](traits.md#2-trait-declaration)). | Nothing. |
-| Trait impl | Register the impl and stage its shell ([trait implementation](traits.md#3-trait-implementation)). Its written and generated method bodies are checked in the impl-body sweep that follows Pass 1, which returns the checked definitions. `register_cluster` stages it directly; the per-form `Register` arm for an `impl` runs all nine steps for one form and is reached only by in-crate tests. | Nothing. |
+| Trait impl | Register the impl and stage its shell ([trait implementation](traits.md#3-trait-implementation)). Its written and generated method bodies are checked in Pass 2 with its binding group (§5.4), which returns the checked definitions. `register_cluster` stages it directly; the per-form `Register` arm for an `impl` runs all nine steps for one form and is reached only by in-crate tests. | Nothing. |
 | Single-signature definition | Record the body's registration (fresh parameter and return variables) in the body ledger. | Check the body against that registration. An impl method already checked in Pass 1 is skipped. |
 | Multi-signature definition | Register one entry per clause (`monomorphisation.md` §11). | Check each clause body; overload settlement happens in finalize. |
 
@@ -694,27 +769,349 @@ performs the same wrapping for in-crate tests.
    definition was never registered is an error, not an implicit registration.
    This is what lets a body call a definition later in the cluster (spec §3.5.2),
    and an implementation body use an implementation declared later (spec §5.13.1).
-   Implementations meet it through the impl-body sweep (§5 item 1), except the
-   earlier of two same-key forms in one cluster ([traits §3](traits.md#registration-pipeline) step 7).
-2. **Pass 1 is one sweep in form order.** Each form registers when it is reached;
-   there is no hidden sort by form kind. The method definitions produced by impls,
-   explicit and generated, are registered after the impl-body sweep, and Pass 2 skips their already-checked bodies.
-   A body may refer to any definition in the cluster. A declaration-level reference
-   to a type declared later in the cluster is a different matter; see the open item
-   in §11.
+   Implementations meet it because every shell is staged in Pass 1 and every
+   implementation body is checked in Pass 2 (§5 item 1); two forms for
+   one `(trait, type)` pair refuse the cluster ([traits §3](traits.md#registration-pipeline) step 7).
+2. **Pass 1 runs in declaration tiers, each in form order** (§5 item 1). The
+   tiers are ordered by dependency, and no other ordering exists. The method
+   definitions produced by impls, explicit and generated, are registered after
+   the last binding group, and no pass checks their bodies again. A body may
+   refer to any definition in the cluster, and a declaration may refer to any type
+   or trait in the cluster (spec §5.13.1).
 3. **One `CheckState` per cluster.** All bodies share one substitution, so a call
-   in one body constrains the callee's registration variables. Each Pass-2 body
-   starts from the trait constraints Pass 1 left, and definitions already
-   generalised are re-settled before each body (`monomorphisation.md` §5.1).
-4. **Settlement follows all bodies.** A body's scheme may be generalised and
-   written back as soon as its check ends, so later siblings instantiate it
-   (`monomorphisation.md` §5.1); that writeback neither settles nor publishes.
-   Final generalisation, overload settlement and monomorphisation run in finalize,
-   after every body has been checked, so a body's expression types are provisional
-   until then. Nothing is published before finalize (§5 step 3).
+   in one body constrains the callee's registration variables until the callee
+   is generalised. Each binding group (§5.4) starts from the trait constraints
+   Pass 1 left, and definitions already generalised are re-settled before each
+   body (`monomorphisation.md` §5.1).
+4. **Settlement follows all bodies.** A binding group's schemes are generalised
+   and written back when the group closes, so later groups instantiate them
+   ([§5.4](#54-dependency-order-and-binding-groups-condition-54)); that writeback neither settles nor publishes. Final generalisation,
+   overload settlement and monomorphisation run in finalize, after every body
+   has been checked, so a body's expression types are provisional until then.
+   Nothing is published before finalize (§5 step 3).
 5. **One accumulator per cluster, owned by one call.** The accumulator is created
    before Pass 1 and consumed by finalize. It is never shared across threads; each
    `int` worker owns its call's `CheckState` and accumulator (§7.1).
+
+### 5.3 Overlap at registration (row OV-1)
+
+Status: **in source (S127).** `arch` approved the direction and the exact
+signature of the public function below on 2026-12-07
+([row OV-1](../arch/interfaces.md#overlap-at-registration-row-ov-1)). The
+comparison is `overlap.rs`; asker 1 is `program/finalize.rs::check_cluster_overlaps`;
+asker 2 is `check_exposure_overlap`, called by the installer in `src/imports.rs`.
+
+**Requirement.** Spec §8.6.4 refuses a module when two distinct value
+declarations under one of its spellings have inferred, generalised schemes that
+unify on type structure, bounds disregarded. For a multi-signature declaration,
+one unifying pair of constituent signatures suffices. The refusal does not wait
+for a use, and §8.6.5 selection applies only after registration succeeds; §8.8.3
+applies the rule to the implicit prelude's names.
+
+**One comparison, two askers.** The crate-private `overlap.rs`, beside
+`candidate_selection.rs`, owns the comparison, because unification is this
+crate's. Typecheck asks it at the end of a cluster's inference, and the binary's
+installer asks it through one public function before it writes a batch of
+import or export exposures. Neither asker compares schemes itself.
+
+- **The pair.** Two candidates of one spelling with distinct terminals, each a
+  value declaration in the sense of candidate selection's value role: a
+  callable, a trait method or an overloaded family. A family contributes
+  every clause, not only its first, through the constituent projection that
+  use-site trials also read ([selection §5.5](use-site-candidate-selection.md#55-multi-signature-candidates-s127-t-msig)). Each constituent signature of one is
+  compared with each of the other's. All type variables, quantified or free,
+  are renamed apart into a scratch range. The pair is then unified on a
+  scratch substitution through the one unifier (`unify.rs`), with no rigid
+  variables and no constraint discharge. One success is an overlap.
+- **No side effect.** The comparison reads no `CheckState`, advances no
+  fresh-identifier counter and writes no table. This is structural for the
+  shared comparison: `overlapping_constituents` takes only the two
+  declarations' schemes, and renames into identifiers counted down from the
+  top of the identifier range, clear of every variable either scheme holds.
+- **The candidates of a spelling** come from the `resolve_candidates` that
+  use-site selection reads. That is the module's view, staged over live, united
+  with the prelude's public candidates when the module has the fallback,
+  deduplicated by terminal, then filtered to value declarations. Lexical scope
+  never enters. Types, traits and macros are never compared (§8.6.4 category
+  separation).
+
+**Asker 1: the end of a cluster's inference.** The comparison runs in finalize
+after the overload drain, the final auto-curry drain and
+`regeneralize_only_polymorphic`, and before the test-function roots
+([monomorphisation §3.3](monomorphisation.md#33-the-driver-and-its-settlement-windows)
+step 4). From that point the substitution no longer changes any cluster
+declaration's type; every later step validates, mints instances or publishes.
+
+- **What is compared.** Every value declaration the cluster registers is
+  compared, under every spelling the module's table holds it:
+  - definitions and each clause of a multi-signature definition;
+  - the constructors and accessors of its types;
+  - the methods of its traits.
+
+  Each is compared against every other value candidate of that spelling:
+  cluster siblings, the module's earlier live declarations, its imports and
+  exports, and the prelude's names. A pair with no cluster member is not
+  compared again, because it passed one of the two askers when its later
+  member entered.
+- **The cluster declaration's scheme** is its registered type under the
+  settled substitution, generalised over what remains free: what finalize
+  will publish. It is not a written signature, and not a test root's concrete
+  instance, which step 4 mints afterwards.
+- **The refusal** is a located `TypeError`, so the live table is unchanged. Its
+  location is the declaration's name in its defining form, or the type or
+  trait declaration for a derived member. It names the spelling, both
+  canonical terminals and both types rendered by the one renderer (§8.3).
+  When several pairs overlap, it names the first cluster declaration in
+  source order, then the other terminal least in display order. The wording is
+  `dev`'s.
+
+**Precedence.** Spec §8.6.4 refuses an overlapping pair whether or not it is
+used, and requires the refusal to name the spelling and both declarations. It
+also compares inferred schemes, so a pair with a cluster member cannot be
+decided before that member's inference ends. The order of diagnostics follows
+from where each pair can first be decided:
+
+1. **An exposure pair is refused first.** The installer asks
+   `check_exposure_overlap` before it writes an import or export batch, which
+   is before any cluster of the module is inferred. A pair of imports, exports
+   or the prelude is therefore reported as an overlap before any use of the
+   spelling is inferred, and no use-site ambiguity can stand in its place.
+2. **A cluster's inference errors come next, and end the cluster.** Every
+   located error raised before finalize step 4 is reported as it is today and
+   the comparison does not run: a Pass 1 tier error, an impl-body error, a body
+   type error, and a use-site no-match or ambiguity, including an ambiguity
+   between the two members of an overlapping pair. The pair is still refused
+   at the next compile in which the cluster infers. This is the one case where
+   a refused pair is reported as something other than an overlap; the
+   ambiguity diagnostic names both declarations.
+3. **The cluster-end overlap comes next.** A cluster that infers reaches
+   step 4, so its pairs are refused whether the spelling is unused, every use
+   is qualified, or a use selected one candidate.
+4. **Everything after step 4 comes last:** the test-function roots, the
+   ambiguity backstop, the declared-bound check, monomorphisation and
+   publication. An overlap therefore precedes a residual-type ambiguity or a
+   declared-bound error in the same cluster, and a refused cluster publishes
+   nothing, so the live table is unchanged and, at the REPL, an earlier
+   declaration still answers.
+
+- **Why step 4.** Multi-signature registration (step 2), the overload and
+  auto-curry drains (step 3) and `regeneralize_only_polymorphic` are the last
+  steps that change a cluster declaration's type. Earlier, a scheme would not
+  be the inferred one §8.6.4 compares; later, an error unrelated to overlap
+  could pre-empt it.
+- **Considered and rejected: parking the use until the cluster end** so that
+  the overlap is reported in place of item 2's ambiguity. An overlap of a
+  cluster definition cannot be decided during settlement, because the
+  definition has no scheme before finalize (§5.2 item 4), so reporting the
+  overlap first means deferring every several-survivor verdict. That costs:
+  - a change at every site that reports a several-candidate verdict, for value
+    and pattern;
+  - a tolerance invariant over every step between body settlement and the
+    comparison (deferred trait re-resolution, multi-signature registration,
+    both drains, the re-generalisations), graded only as asserted with a
+    falsifier;
+  - an exclusion rule for declarations whose type reaches a parked anchor, and
+    a retry rule for parked uses;
+  - weakened constraints, under which a later use can select a candidate the
+    parked choice would have excluded and fail with a consequential
+    diagnostic, which is a worse message than the ambiguity it replaced.
+
+  It buys a different diagnostic for a module that is refused either way, and
+  whose ambiguity message already names both declarations. Reopen if `spec`
+  states that the overlap diagnostic must precede a use-site ambiguity for a
+  pair with a cluster member.
+
+**Asker 2: the installer, through one public function.**
+
+```rust
+pub fn check_exposure_overlap<C, L>(
+    symbol_tables: &SymbolTables<C, L>,
+    module: &ModuleFullPath,
+    prelude_fallback: &PreludeFallback,
+    exposures: &[(Symbol, FQSymbol)],
+    span: Span,
+) -> Result<(), CranelispError>
+where
+    C: CodeStore,
+    L: LinkerStore;
+```
+
+- **What it compares.** Each exposure is a local spelling and the terminal it
+  binds. It is compared against the module's existing candidates of that
+  spelling in its live table, with the prelude's public candidates when the
+  module's fallback bit is set, and against the batch's other exposures of the
+  same spelling. A terminal already present is the same declaration and is
+  skipped. A REPL module's earlier definitions are live, so an import entered
+  after a definition is compared with it.
+- **Published schemes only.** The installer installs only from a module whose
+  generation has published
+  ([int §6.11](../int/int.md#611-module-cycles-at-publication)), so every
+  terminal's scheme is complete. A terminal with no declaration in its home's
+  table is an internal error located at `span`, never a gap.
+- **The refusal** is `CranelispError::TypeError` at `span`, with the wording of
+  the cluster-end refusal. When several pairs overlap it names the least
+  spelling, then the least pair of terminals, in display order. Batch order,
+  which a glob takes from table iteration, never decides which overlap is
+  named.
+- **Caller obligations, for the rustdoc.** Call it before writing any exposure
+  of the batch. Hold no guard on any table across the call. `span` only
+  attributes the refusal. A local spelling is bare, so no alias table is read.
+- **Types reused unchanged.** `CranelispError` is the error the installer
+  already returns. `CheckError` is not used, because its `Gap` arm cannot
+  arise here. The exposure pair uses the published `Symbol` and `FQSymbol`.
+  The installer's own `(local, source, visibility)` record stays private,
+  because visibility does not bear on overlap.
+
+**Neither asker covers the other** (`arch`'s return condition). The installer
+runs before any cluster of the module is inferred, so it cannot see a
+definition's scheme. The cluster end sees only pairs with a cluster member, and
+a module or REPL turn that only imports runs no cluster.
+
+**Cache schema.** A module cached before the check may hold a pair it
+refuses, so `CACHE_SCHEMA_VERSION` steps once (row OV-1). The step is the
+backend's constant and rides S127's one schema step with the backend's wave;
+typecheck takes no step of its own.
+
+**Grade.** Measured, not structural: the table can still hold an overlapping
+pair, and the two askers keep it out.
+
+- **Module tests** in `crates/cranelisp-typecheck/src/overlap/tests.rs`:
+  - *the comparison and asker 2:* a definition beside an import; a
+    constructor beside a function; an accessor beside a trait method; two
+    multi-signature families sharing one clause shape, in either clause
+    order; a prelude name under the fallback; two constrained schemes with
+    different bounds; and, kept, distinct non-unifying types, one terminal
+    reached by two routes, a suppressed prelude, a type beside a function of
+    its spelling. The named overlap does not depend on batch order;
+  - *asker 1, through `check_forms`:* a cluster definition beside an
+    overlapping prelude name; cluster siblings in either order; a family
+    clause beside an inferred scheme; a trait method beside a sibling
+    accessor; and the precedence list above.
+- **The `e2e` cells** are `qa`'s, for spec §8.6.4 (condition 51).
+
+**Not in this design.**
+
+- The definition/export restriction (condition 48) stays the binary's gate.
+- Row IV-1 is carried. The comparison reads a trait method's scheme as
+  published, so when IV-1 changes what a scheme states, the comparison reads
+  the new one.
+- `qa`'s count of refusals in `stdlib/`, `examples/` and `exemplar/` bears on
+  wave planning, not on this design.
+
+### 5.4 Dependency order and binding groups (condition 54)
+
+**Requirement.** Spec §3.5.2 (condition 54): a definition is generalised before
+its users wherever it is written, and a recursive group is one binding group,
+monomorphic inside (§3.10). So `(defn g [x] x)` written after two users at `Int`
+and `Float` is accepted, as it is when written first.
+
+**The order.** `program/order.rs::body_check_groups` returns Pass 2's binding
+groups. `check_forms` and the test driver both iterate them.
+
+- **Nodes** are the cluster's definitions, single- and multi-signature.
+  Forms that are not definitions come first, one per group; Pass 2 does
+  nothing for them.
+- **An edge** runs from a definition to each cluster definition its bodies
+  reference *free*, bare or qualified with the own module. A parameter, a
+  `let` or `ParBind` binding (in sequence), a lambda parameter and a match-arm
+  binder are locals in their scope and add no edge. The graph is syntactic,
+  read from the expanded forms before inference; a spelling that names a
+  cluster definition is an edge whatever it later resolves to.
+- **Why binders matter.** Grouping decides generalisation. A false edge that
+  closes a cycle merges two groups and makes a polymorphic helper monomorphic
+  for its user: `(defn id [use] use)` beside `(defn use [] (if (id true) (id 1) 0))`
+  must stay two groups.
+- **Groups** are the strongly connected components (Tarjan), emitted callees
+  first. Independent definitions keep form order, and a group's members are
+  checked in form order.
+
+**Generalisation per group.**
+
+- **A group of one** is generalised and written back at its body boundary
+  (`program/body.rs::determine_fn_state`), constrained or not
+  (`monomorphisation.md` §5.1). Its own name inside its body stays monomorphic.
+- **A group of two or more** shares one constraint frame: the Pass-1 constraint
+  snapshot is restored once for the group, not per member. `CheckState::binding_group`
+  holds each checked member's function type; no member is written back while
+  the group is open, so every reference among members is monomorphic.
+  `close_binding_group` generalises every member after the last is checked,
+  writes each scheme back, and reports the constrained members.
+- **The re-settle stays.** `resettle_polymorphic_schemes` still runs before
+  each body and skips members of the open group. Dependency order removes the
+  helper-last shape it could not repair; `dev` reports that a recursive group
+  still depends on it. Grade: asserted. Falsifier: with the call removed, the
+  crate's module tests and the e2e cells of condition 54 stay green, and then
+  it is retired.
+
+**Implementations are nodes of the order.** Each `impl` form is one node; its
+method bodies, written and inherited, are checked together in its
+[traits §3](traits.md#registration-pipeline) step 8 when its group comes.
+
+- **Edges out of an implementation:** its bodies' free references to cluster
+  definitions and to trait methods, counted as for a definition. An inherited
+  default body counts with the implementation that inherits it.
+- **Edges into an implementation:** from every node, definition or
+  implementation, whose bodies spell free a method name of the
+  implementation's trait, bare or qualified. Dispatch cannot be resolved
+  syntactically, so the edge goes to every cluster implementation of that
+  trait. It is needed because `infer_apply`'s post-dispatch refinement
+  (`infer.rs`, after `settle_dispatch`) unifies a call's result with the
+  selected implementation method's checked scheme. That scheme exists only
+  once the implementation's body is checked, and a method whose result the
+  trait leaves unannotated (`(deftrait Defaults (value [self] 17))`) has no
+  other source for it, so its caller would be left ambiguous.
+- **Inside a group,** implementations are checked first, in form order, then
+  definitions in form order, and the group closes as before. A group with no
+  implementation is unchanged. Each implementation still starts from the
+  Pass-1 constraint snapshot.
+- **The cost is conservative grouping.** An implementation body that calls a
+  definition which names the trait's method closes a cycle even when the call
+  dispatches elsewhere; the definition is then monomorphic for that body, as
+  any recursive group member is. Sound; over-restrictive only for that shape.
+  Narrowing the in-edge to methods whose trait result is unannotated was
+  considered and not chosen: the refinement reads the checked scheme for every
+  implementation, and a polymorphic target's method scheme is generalised
+  only after its body.
+- **Considered and rejected: refinement from declared types only.** Requiring
+  every trait-method result to be annotated would make legal programs
+  illegal (spec §7.1, §7.1.5); that is a normative change, not this crate's.
+- **What does not move.** Shell staging and the duplicate-pair refusal stay in
+  Pass 1, so a body can dispatch to any implementation of the cluster (spec
+  §5.13.1). Pending overload and auto-curry work still joins the finalize
+  drain (defect 1074). The SH-1 frame holds staged shells from Pass 1 to the
+  implementation's group, and an error anywhere between abandons every
+  implementation not yet checked, as a Pass-1 failure does.
+- **What `dev` changes from the current build (typecheck).**
+  `program/order.rs::body_check_groups` takes `TopLevel::TraitImpl` forms as
+  nodes, with the edges above; an implementation's out-edges read its written
+  method bodies and the default bodies of the trait methods it does not
+  write. The group loop in `check_forms` and in `program/test_driver.rs`
+  checks a group's implementations first, through `check_pending_trait_impls`
+  over just those staged implementations, then its definitions. The
+  after-the-groups sweep is removed. The checked method definitions are still
+  registered once, after the last group, and the error exits still abandon
+  the unchecked pending set.
+- **Falsifier.** A definition whose result depends on a same-cluster
+  implementation checked after it, which shows as an `ambiguous type` at a
+  caller of an unannotated trait method. Measured by the three `spec_07_traits`
+  cells (`default_method_body_resolves_in_trait_defining_module`,
+  `impl_with_no_methods_inherits_every_default`,
+  `s124_default_undefined_override_dispatches`): an inherited default and a
+  written override with unannotated results, called from `main`, are
+  accepted; annotating the trait's result or the caller is the control. The six §19.29 cells
+  ([S127 evidence §19.29](../../tests/plan/s127-evidence-delta.md#1929-two-predictions-from-designtypecheck-as-probes))
+  stay green. `dev` adds module tests in `program/order/tests.rs` for the
+  in-edge (a definition naming a trait method follows that trait's cluster
+  implementations) and for a cycle through dispatch, and in
+  `program/body/tests.rs` for an unannotated inherited result used by a
+  definition, each seen red against the current build.
+
+**Evidence.** `program/order/tests.rs` (callees first, a group in form order,
+locals add no edge), and in `program/body/tests.rs`
+`helper_written_after_its_users_is_generalised_before_them`,
+`recursive_group_generalises_only_after_every_member_is_checked` and
+`a_local_named_like_a_definition_adds_no_dependency`. The e2e
+cells are in [S127 evidence §19.23](../../tests/plan/s127-evidence-delta.md#1923-acceptance-of-1922-two-attributions-and-cells-for-three-review-findings).
 
 ---
 
@@ -743,6 +1140,16 @@ whole-table write lock.
   and never grows a local variant beside it.
 - The checked module's lookup dependencies go to staging once, when the entry
   succeeds ([lookup dependencies](#34-qualified-lookup-dependencies)).
+- **One write leaves staging: an implementation's shell** in its trait's home
+  table (Decision 45; [traits §1.3](traits.md#13-impl-shell-at-the-traits-home-decision-45)).
+  Typecheck never commits it: on `Ok` the cluster frame deposits the token in the
+  staging table for the binary to commit with the cluster's publication, and on
+  `Err` the frame rolls it back ([traits §3](traits.md#registration-pipeline) step 8,
+  defect 1073, row SH-1).
+  Every other write, including one made while a body is rechecked in another
+  module's scope, targets the cluster's staging module
+  ([monomorphisation §3.7](monomorphisation.md#37-cross-module-body-recheck-scoping),
+  defect 1071).
 
 ### 6.4 Staging-versus-live dispatch
 
@@ -776,6 +1183,15 @@ nor waits on them.
 |---|---|---|
 | `ResolutionGap::SymbolTypechecked(fq)` | A qualified value, constructor or pattern reference names a module absent from the session tables, or a member absent from a present module other than the current one (§3.7). | Typecheck that module, then retry the whole cluster; a member still absent from a terminal module is `int`'s "no member" error. |
 | `ResolutionGap::Type(fqt)` | A qualified name in a type position or a stacked trait bound (§3.5) names a module absent from the session tables. | As above. |
+
+**The gap names the module resolution probed** (S127, defect 1082; the approved
+[gap-module row](../arch/interfaces.md#resolution-gaps)). That is the written
+qualifier after one alias substitution (§9.8). `resolve_qualified`'s member-absent
+arm substitutes once, binds the result, and uses that one value both for the
+own-module test and as the gap's module, as the unknown-module arm and the type gap
+do, so `(z/nope)` through `(import [(zz z) …])` names the aliased module, never
+the written alias `z`. The binary's consumer must read that module as probed,
+never as a written qualifier; that half is `src/`'s.
 
 Typecheck asks for `SymbolTypechecked`, not `SymbolInMemory`: it needs a scheme,
 not compiled code, so a gap never waits on codegen. `ResolutionGap` is defined in
@@ -1076,8 +1492,9 @@ recognition only for the built-in scalar types
   - any other head has none. Each route keeps its own classification of those
     heads.
 
-  Any bare name the crate still reads (for the primitive short-circuit or a
-  diagnostic) is this identity's `name`, not a second classification.
+  Any bare name the crate still reads (for a diagnostic) is this identity's
+  `name`, not a second classification. No dispatch decision reads it
+  ([traits §7](traits.md#7-method-resolution) step 5).
 - *Probe.* Impl existence is the binding at
   `trait_impl_key(receiver, trait)` in the trait's home, read through the
   staging-aware keyed probe. It returns the shell, so existence and
@@ -1122,8 +1539,8 @@ the probe:
 the `impl$` key and the mangle grammar. The trait side of the key: every route
 already supplies the trait's resolved home. The renamed-trait lead in §11 is
 unaffected. The bare-name-rooted predicates of §9.1 are test-only.
-The primitive short-circuit's keying and the no-impl renderers stay open
-([traits open items](traits.md#11-open-items); §11).
+The no-impl renderers stay open (§11); the primitive short-circuit is removed
+([traits §7](traits.md#7-method-resolution) step 5).
 
 **Grade.** *An impl satisfies only its own receiver type*: **structural** for
 the routes, because the probe accepts only an `FQTypeName` and has one key
@@ -1194,18 +1611,21 @@ delivered.** It corrects the confirmed defect DB-1
 
 **Why the mint alone does not discharge it.**
 
-- Within one cluster, a constrained definition keeps its un-generalised Pass-1
-  signature. A same-cluster caller therefore pins its parameter variables
-  through the shared substitution (spec §3.5.2;
-  `program/body.rs::determine_fn_state`).
-- When a caller pins a declared-bound variable to a concrete type,
-  generalisation drops the bound, because the variable is no longer
-  quantified. The definition then settles concrete, and no instance is
-  minted, so `verify_constraints` never runs.
+- A caller that instantiates a constrained definition's scheme, in a later
+  cluster or as a later binding group of the same cluster (§5.4), demands an
+  instance, and the mint verifies the instance at the call site. A
+  same-cluster call at a type without an implementation is therefore refused
+  at the call, as a later cluster's is (T-NARROW, `monomorphisation.md` §5.1).
+- Two routes still pin a declared-bound parameter through the shared
+  substitution, with no instance minted: a reference among the members of one
+  recursive binding group ([§5.4](#54-dependency-order-and-binding-groups-condition-54)), which is monomorphic, and a sibling
+  self-call that pins a multi-signature clause (`monomorphisation.md` §11.3.1).
+  Generalisation then drops the bound, because the variable is no longer
+  quantified, and the definition settles concrete, so `verify_constraints`
+  never runs.
 - A bound the body uses is caught by the deferred dispatch at the pinned
-  type, located in the body. An unused bound has no other check.
-- A caller in another cluster instantiates the published template, and the
-  mint verifies its instance at the call site.
+  type, located in the body. An unused bound on a pinned parameter has no
+  other check.
 
 **Rule.**
 
@@ -1272,16 +1692,17 @@ The declared-bound check and `verify_constraints` both call this step.
 
 **Unchanged.**
 
-- Generalisation, and the same-cluster monotype rule.
+- Generalisation, and the monotype rule inside a recursive binding group.
 - Rigid seeding ([inference](inference.md)).
 - Candidate selection's trial constraint filter, and the value-position
   satisfaction check (see §11). Both use the same keyed impl probe (§9.1.1),
   but neither uses this step's head classification.
 
 **Grade.** *A declared parameter bound holds at every concrete type the program
-gives the parameter*: **measured**. The same-cluster route is measured by this
-check, through DB-1 and the module cells with their detection proof. The
-cross-cluster route is measured by the mint verification. Falsifier: a
+gives the parameter*: **measured**. The pinning routes are measured by this
+check, through the multi-signature cells and their detection proof; the
+instantiating routes, same-cluster and cross-cluster, by the mint
+verification. Falsifier: a
 declared bound pinned by a route that is neither in the body ledger nor
 minted. None is known; an impl method checked at Pass 1 with a declared bound
 on its own parameter would be one.
@@ -1294,20 +1715,22 @@ on its own parameter would be one.
 
   | Cell | Subject | Result |
   |---|---|---|
-  | `declared_bound_pinned_in_cluster_without_impl_rejected_at_definition` | `(defn f [:Ts x] 7)` and a same-cluster caller at `U` | Rejected at `f`, naming the FQ trait and type, the parameter and `f` |
-  | `declared_stacked_bound_second_member_unsatisfied_rejected` | Stacked bound, second member unsatisfied | Rejected, naming that member |
+  | `declared_bound_same_cluster_caller_without_impl_rejected_at_the_call` | `(defn f [:Ts x] 7)` and a same-cluster caller at `U` | Rejected at the call by the mint, naming the FQ trait and type |
+  | `declared_stacked_bound_second_member_unsatisfied_rejected` | Stacked bound, second member unsatisfied | Rejected at the call, naming that member |
   | `declared_bound_pinned_in_cluster_with_impls_accepted` | Caller at `Int` with both impls | Accepted |
   | `declared_bound_without_caller_stays_constrained_template` | No caller | A constrained template; nothing rejected |
   | `declared_bound_pinned_to_parametric_adt_without_impl_rejected` | Caller at `(Option Int)`, no `Option` impl | Rejected, rendering the arguments |
   | `declared_bound_pinned_to_function_type_rejected` | Same-cluster caller at a function type | Rejected |
-  | `declared_bound_cross_cluster_caller_rejected_at_call_site` | Discriminating control: `f` in a committed earlier cluster, the caller at `U` in a later one | Rejected by the mint at the call site; GREEN before the fix, so the defect is cluster-local pinning |
+  | `declared_bound_cross_cluster_caller_rejected_at_call_site` | `f` in a committed earlier cluster, the caller at `U` in a later one | Rejected by the mint at the call site, as the same-cluster caller is |
   | `declared_bound_cross_cluster_function_type_rejected_at_call_site` | Cross-cluster call at a function type | Rejected by `verify_constraints` through the shared step |
   | `declared_bound_on_multi_signature_clause_satisfied_in_cluster_accepted` | Sibling self-calls pin two clauses at types satisfying their respective bounds | Accepted; both bounded clauses are concrete |
 
-- Five cells were RED before the change; the accepted, template and control
-  legs were GREEN. Detection proof: discarding the check's result failed the
-  four same-cluster rejection cells, and the accepted, template, control and
-  cross-cluster function-type and multi-signature positive cells stayed silent; reverted.
+- Detection proof, from DB-1's change-set: discarding the check's result
+  failed the same-cluster rejection cells of the time, and the accepted,
+  template, control and positive cells stayed silent. Under T-NARROW the
+  single-signature same-cluster cells are the mint's; the multi-signature
+  clause cell (AD-6, below) is the check's discriminating cell. No cell yet
+  pins a declared bound through a recursive group.
 - RQ-1's multi-signature positive cell is GREEN and joined the silent leg of
   the detection proof. The HKT cell followed its allocated stop rule: no
   supported parameter syntax binds a constructor variable (spec §7.8.3).
@@ -1432,17 +1855,6 @@ are listed in `design/typecheck/AGENTS.md` §"Redirections".
 ## 11. Open design items
 
 - **Principle 26 classification of the remaining producer surface** (§9.7).
-- **Declaration-level forward reference within a cluster.** Spec §5.13.1 and
-  §8.10.4 let non-macro definitions, including impls, reference types declared
-  later in the cluster. Pass 1 registers in form order (§5.2 item 2), and
-  `tests/spec_09_macros.rs::macro_expanded_begin_impl_neg_before_deftype_is_rejected`
-  requires an impl expanded before its `deftype` to be rejected, citing spec §9.6
-  and §8.2. The spec text and that test disagree, and this design takes neither
-  side. `spec` owns the reconciliation and `qa` the intake; typecheck's design
-  follows the ruling. (Source-read and test-read lead; not executed here.) This is
-  the type-declaration face only: an implementation body using a later
-  implementation is ACT-0985, corrected by the impl-body sweep (§5), which leaves
-  declaration-level resolution in form order.
 - **A type position naming a present but non-terminal module** (§7.3.1): a
   cycle or in-flight load through a type-only reference (spec §8.5.4 edges
   6–7). It fails as "unknown type", not as the value path's member-absent gap.
@@ -1455,12 +1867,6 @@ are listed in `design/typecheck/AGENTS.md` §"Redirections".
   failing cell. The repair would project the failure through the §3.5 stacked
   bound's step; no new gap variant is needed, because the `Type` gap only
   requests a load (§7.3.2).
-- **A private qualified member yields a generic miss, not a visibility
-  error.** `resolve_qualified` returns a visibility violation as `Err`, but
-  its only production caller, the §3.5 walk, discards it; only unit tests
-  observe that arm. The behaviour predates §3.6. Decide whether to surface
-  the visibility error or collapse the channel. Source-read (S122 review
-  AD-2), not executed.
 - **One no-impl diagnostic has two type renderers.** The §9.2.1 check renders
   the settled type through `render_type`. The nominal face of
   `verify_constraints`, and the dispatch no-impl error in
@@ -1487,23 +1893,52 @@ are listed in `design/typecheck/AGENTS.md` §"Redirections".
   behaviour.
 - **Some bare type positions do not filter to type candidates.** Spec §8.6.5
   rule 2 keeps only types in a type position, and `resolve.rs` does
-  (`resolve_type_candidate`). `resolve_type`, `concrete_type_for_impl_target`,
-  the two impl-target arity checks in `traits/impl_check.rs` and the
-  scrutinee-in-scope gate of `check_constructor_pattern` instead take the
-  single-terminal scope resolve. A type whose spelling another type's
-  constructor shares is therefore predicted to be ambiguous there, for example
-  as an impl target. The arity checks and the gate discard the error, so they
-  would skip a check or fall through to candidate selection rather than
-  reject. This is a source-read lead (S122, ACT-1002 assessment), not
-  executed. The trigger is a failing cell; the repair would route these
-  readers through the type-filtered candidate resolution.
-- Subject-level open items are in their subject documents: [trait open items](traits.md#11-open-items),
-  `inference.md` §6 and [checked-body open items](checked-body-publication.md#10-open-items),
+  (`resolve_type_candidate`). `resolve_type` and the scrutinee-in-scope gate
+  of `check_constructor_pattern` instead take the single-terminal scope
+  resolve. A type whose spelling another type's constructor shares is
+  therefore predicted to be ambiguous there. The gate discards the error, so
+  it would fall through to candidate selection rather than reject. This is a
+  source-read lead (S122, ACT-1002 assessment), not executed. The trigger is
+  a failing cell; the repair would route these readers through the
+  type-filtered candidate resolution. The impl-target readers
+  (`concrete_type_for_impl_target` and the two arity checks) take the one
+  type-filtered head resolution of [traits §3](traits.md#registration-pipeline)
+  step 2 (S127, T-0985).
+- Subject-level open items are in their subject documents: [trait open items](traits.md#11-open-items)
+  and [checked-body open items](checked-body-publication.md#10-open-items),
   for example.
 
 ---
 
 ## 12. Designed changes not yet in source
+
+Each row below is designed and not yet in source, or in source only in part.
+A row leaves this section when its last part lands; the subject document then
+states it as current design.
+
+| Item | Grade | Element | State |
+|---|---|---|---|
+| 1067 | A | [Stack depth](inference.md#6-stack-depth-s127-defect-1067): a frame budget for inference, pinned by a module test | Not built. The worker stack is `src/`'s and in source; typecheck's frame budget and its module test are owed |
+| 1104 | B | [`Vec` declares one parameter](traits.md#registration-pipeline), step 2 (row VS-1) | In part. The `src/bootstrap.rs` seed declares `(Vec a)`. Owed by `dev`(typecheck): the test mirror in `builtins.rs` declares the same parameter, and the `primitives`/`Vec` carve-out in `crates/cranelisp-typecheck/src/resolve.rs::resolve_named` is deleted |
+| Implementations in the order | B | [§5.4](#54-dependency-order-and-binding-groups-condition-54), "Implementations are nodes of the order" | Not built. The tree holds the superseded after-the-groups sweep, which refuses an unannotated trait-method result's caller; `dev`(typecheck) replaces it |
+| ACT-0985 item 4 | — | [Impl-method rigidity](inference.md#43-realisation) | With `spec`: no legal spelling of the case was found |
+| Constructor-pattern arm | — | Below | Not built |
+
+The S127 wave 4 rows are in source and stated in their subject documents:
+1071 ([recheck scoping](monomorphisation.md#37-cross-module-body-recheck-scoping)),
+1073 ([shells published with the cluster](traits.md#registration-pipeline) step 8),
+1074 (step 8 there), 1075 ([collectors read the verdict](monomorphisation.md#31-components)),
+1076 and 1103 ([method resolution](traits.md#7-method-resolution) steps 2 and 5),
+1080 ([roles in a mismatch](inference.md#21-roles-in-a-mismatch-s127-defect-1080)),
+1082 ([§7.3](#73-gap-return-contract)),
+1097 ([no scalar by spelling](type-expr-resolver-convergence.md#3-ruling--the-never-error-named-fabrication-arms-are-deleted)),
+T-0985 ([traits §3](traits.md#registration-pipeline) step 2),
+T-NARROW and condition 54 ([§5.4](#54-dependency-order-and-binding-groups-condition-54);
+[monomorphisation §5.1](monomorphisation.md#51-generalisation-ordering-debt)),
+the file-loaded scheme ([inference §3](inference.md#3-generalisation-and-instantiation)),
+§8.1 and ACT-0985 items 1–3 ([declaration tiers](#5-pipeline-inside-check_forms);
+traits §3 step 7; [hkt §4](hkt.md#4-declaration-registration)),
+OV-1 (§5.3), TE-1 (§2) and ACT-1098 R2, R4 and R5.
 
 **A constructor-pattern arm in every match (S126).** Spec §6.1, as ruled on
 2026-11-26 (S125-Q6), requires every `match` to contain at least one

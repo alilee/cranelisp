@@ -29,6 +29,10 @@ surviving-quote-head backstop as the structural guard instead. Typecheck's
 direct calls are safe under that contract because the method tail it builds is a
 subtree of a form `build_forms` has already desugared.
 
+The same entries are the gate of the compilation nesting limit: every tree they
+build is counted, and a form that passes the limit is refused before typecheck
+sees it (§9).
+
 There is no batch-versus-REPL split at this boundary. One classifier decides what
 a top-level head is, and the policy difference — the REPL accepts a bare
 expression where batch does not — lives at the rim in int, not in two parallel
@@ -216,11 +220,96 @@ vocabulary matches the definition vocabulary exactly, so a reader who can write 
 The constructor-pattern *head* is a reference, so a qualified or dotted spelling
 there is legal and splits; the binding symbols are binders and reject.
 
+## 9. The nesting gate
+
+The AST build is the gate of spec appendix C §C.7
+([NL-1](../arch/interfaces.md#the-compilation-nesting-limit-row-nl-1)). Every
+form reaches typecheck and the backend through `build_forms`, `build_form` or
+`build_expr`, after macro expansion and after the quote fold, so one count here
+bounds written code, macro-written code and lowered quoted data alike. Typecheck
+and the backend count nothing, because the tree they recurse on cannot be deeper
+than the gate let through. The unit and the levels follow
+[the master design](frontend.md#4-the-compilation-nesting-limit).
+
+### 9.1 What the gate counts
+
+The gate counts **built nesting**: the level of each `Expr`, `Pattern` and
+`TypeExpr` it builds from a list, vector or annotated form. The count is taken at
+the entry of the four recursion primitives — `build_form_inner` for a top-level
+form, `build_expr`, `build_pattern` and `build_type_expr` — because every node
+the builder produces passes through one of them. A builder arm added later that
+recurses through a primitive is counted without doing anything, and that is why
+the count sits at the primitives rather than in each arm (Principle 18). An arm
+that recursed any other way would escape the count, so it must route through a
+primitive. The builder has no arm that turns flat syntax into nested
+nodes (a `let` keeps its bindings in one list), so the count at the primitives is
+the built tree's depth.
+
+On everything the gate builds, bracket nesting and built nesting are one number:
+lowered quoted data arrives as the applications it will become, so its brackets
+are its built levels. The fixed-shape brackets inside a form — a `let` binding
+vector, a parameter list, a `Fn` parameter vector — are descended without a level
+of their own, so there the built count is lower than the written bracket nesting.
+The gate does not count those brackets again. The reader has already held
+written bracket nesting to the limit, and the binary's walks have held
+macro-written nesting to it, so a second bracket count at the gate would refuse
+nothing new. Where a hand-built `Sexp` bypasses both, the uncounted brackets at
+most double the builder's own recursion, which stays bounded.
+
+### 9.2 The count is carried by the descent
+
+The count lives in a thread-scoped counter. A guard at each primitive's entry
+raises it, and the guard's end restores it, including on an early error return
+or an unwind. The count is therefore a function of the current descent alone,
+and every public entry called from rest starts at zero. The public `build_expr`
+is also the builder's internal recursion primitive, so a nested call continues
+the count, which is correct because it builds a subtree.
+
+Threading a depth parameter through the builder's functions was rejected. The
+public `build_expr` keeps its signature, so each of its internal calls (about
+fifteen today) would have to switch to a depth-taking private twin, and every
+helper between two primitives would have to pass the depth on. One missed site
+would restart the count at zero, under-count silently, and leave the descent
+below it unbounded. The thread-scoped guard makes that mistake unwritable. Its
+cost is one piece of thread-local state, which every entry leaves as it found
+it.
+
+### 9.3 Where a refusal is located
+
+The refusal is the error the entry already returns for a malformed form, with
+the one nesting diagnostic the frontend shares between its three bounded walks
+([master design §4](frontend.md#4-the-compilation-nesting-limit)). It is located
+at the **innermost written node** on the path from the form's root to the node
+whose level passes the limit, that node included. A node is written when its
+span is non-empty. The reader gives every node it reads at least one byte, while
+`next_synthetic_span` and `Span::SYNTHETIC` are empty, so the test needs no
+knowledge of the synthetic band's base. The guard of §9.2 carries the innermost
+written span on the current path beside the count.
+
+- **Written code:** the refusal lands on the node itself.
+- **Lowered quoted data:** the lowering gives each container it produces the
+  span of the written list, vector or annotated form the container replaces
+  ([quasiquote fold §8.2](quasiquote-fold.md#82-lowered-containers-carry-their-written-span)).
+  The refusal lands on the innermost written list in the quoted form that holds
+  the node past the limit, or on the quote itself.
+- **Macro-written code:** every node of an expansion has an empty span, so the
+  refusal lands on the innermost written node enclosing the macro call. If the
+  whole form was written by a macro, the refusal carries the empty span of the
+  node itself. The binary's build-site re-anchoring then relocates it to the
+  written form the expansion came from
+  ([macro-route re-anchoring §2](../int/macro-diagnostic-reanchoring.md#2-seam)).
+  The frontend never holds that origin, so naming it is the binary's.
+
+**Falsifier:** a refusal whose reported span is still empty after the binary's
+re-anchoring, or one that names a written node not on the refused path. Either
+would show a producer giving a non-empty span to a node it did not read, or a
+build route the re-anchoring does not cover.
+
 ## Cross-references
 
 - `design/arch/bounded-contexts.md` §1 — invariants 3, 9, 10.
 - `crates/cranelisp-types/src/parsed.rs` — `ParsedEntry` and its variants.
-- `design/frontend/annotation-and-declaration-shape.md` — annotation fold, `deftype` enforcement, the trait tail specified in [trait declarations](../../spec/07-traits.md#71-trait-declaration-testedneg-testsspec07traitsdeftraitdeclarationsucceeds-testsnondispatchabletraitmethod0709nondispatchablemethodrejectedatdeclarationwithoccurrencereason).
+- `design/frontend/annotation-and-declaration-shape.md` — annotation fold, `deftype` enforcement, the trait tail specified in [trait declarations](../../spec/07-traits.md#71-trait-declaration).
 - `design/frontend/binder-head-reject.md` — the binder reject and its sites.
 - `design/frontend/enforcement-matrices.md` — the body seam and the reader rejects.
 - `design/frontend/trait-impl-head-parse.md` — `deftrait`/`impl` head shape.

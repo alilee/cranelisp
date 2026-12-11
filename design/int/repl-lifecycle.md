@@ -88,7 +88,8 @@ that save by atomic rename would lose a per-file watch.
     dependency prologue `register_dep` (an `import` or `export`, a qualified
     reference, a `mod` child, the prelude), the cache-hit restore, which
     already reads and hashes the source it validates against, and the
-    rebuild's read in `reload_module`. A failed read records unreadable.
+    rebuild's read, which the plan's declaration phase makes for
+    `reload_module` (S127; not in source). A failed read records unreadable.
     Regeneration records the state it wrote. Nothing else writes it; a scan
     that reads a file without loading it, such as the static import-closure
     walk or the index worker, does not.
@@ -192,6 +193,12 @@ that save by atomic rename would lose a per-file watch.
   any other is skipped
   ([session transaction §7.3.3](session-transaction.md#733-slot-reuse-and-the-plan-invariant)
   names the residuals).
+  - **Ancestors select, and do not order** (S127, row AC-1; not in
+    source). Reachability also steps from each lookup and failure
+    dependency to its derived proper ancestors, so a save that changes an
+    ancestor's `mod` or `mod-` selects the asker. *Order* below does not
+    take that step
+    ([load drive §5](s127-module-load-drive.md#5-lookup-dependencies-and-failure-records-row-ac-1)).
   - **An absent dependent keeps its generation** (as built S123). A module
     recorded absent has no saved source to rebuild from, so like a missing
     file it is not a change. Attempting it would fail at the read and lock
@@ -246,7 +253,11 @@ that save by atomic rename would lose a per-file watch.
   root sets are finite.
 - **One executor.** Every reload of a saved file runs as a plan through one
   private executor: the watcher poll, `/mod`'s recompile of a cache-installed
-  module (`session-persistence.md` §2.4.5). A redefinition runs none
+  module (`session-persistence.md` §2.4.5). Before it rebuilds any member,
+  the executor reads each root's saved file once, writes its `mod`
+  declarations onto the live table and retires each loaded child the saved
+  source no longer declares (S127; not in source;
+  [load drive §2.5](s127-module-load-drive.md#25-a-child-whose-declaration-a-save-removes)). A redefinition runs none
   ([session transaction §10](session-transaction.md#10-no-reload-follows-a-redefinition)).
   A caller supplies roots; the executor adds dependents, orders, reloads each
   module, runs the order check and returns each module's outcome. The watcher
@@ -262,8 +273,16 @@ that save by atomic rename would lose a per-file watch.
   ([§1.3.1](#131-session-lock), Set sites) notifies `[errors: <file>]` with its own error, after the plan's own
   outcomes (LQ-4, derived from §14.5's naming rule). Only a rebuilt
   outcome counts as success for the order check and `/mod`.
+  - **The save route** (S127, REPL §14.5; not in source). A member whose
+    rebuild an ancestor failure refused
+    ([load drive §2.3](s127-module-load-drive.md#the-save-route-reported-not-locked))
+    is failed but does not join the failed set: it notifies `[errors:
+    <file>]` with the chained diagnostic naming the ancestor, and the
+    ancestor joins the ancestor-failure set (§1.3.1) without its own
+    notification.
 - **Waiting.** A member waits when it depends on a module that stands
-  failed. Two paths reach the one waiting state:
+  failed, or on one the save route left failed without locking (§1.3.1,
+  *State*). Two paths reach the one waiting state:
   - **Before its attempt.** A member that is not one of the caller's roots,
     and that reaches another module standing failed over the reload edges as
     they stand when its turn comes, is not attempted. A member standing
@@ -360,11 +379,16 @@ that save by atomic rename would lose a per-file watch.
 - **Reload.** `reload_module` waits for the module's in-flight pass to
   settle and runs the whole-file rebuild's prologue
   ([session transaction §7.3.1](session-transaction.md#731-the-whole-file-rebuild))
-  before anything that can fail. It then re-reads the file, replaces the
+  before anything that can fail. It then takes the file's text, which the
+  plan's declaration phase read (S127; not in source), replaces the
   module's typecheck product with it, keeping the backing path and recording
   that text for verbatim slices, parses it, captures the preamble onto the
   fresh table, re-registers the module with whole-source provenance, and
-  waits for that module's own outcome (§1.3). Regeneration writes to the recorded path
+  waits for that module's own outcome (§1.3). It then settles, and an
+  ancestor failure found there refuses a rebuilt module and runs the
+  prologue again, so its definitions are unavailable (S127; not in source;
+  [load drive §2.3](s127-module-load-drive.md#23-a-failed-ancestor-fails-the-attempt)).
+  Regeneration writes to the recorded path
   (`session-persistence.md` §3.2), so a reload must not drop it.
 - **Guards (module).**
   - A module whose only edge to the changed module is a recorded edge is
@@ -474,6 +498,13 @@ therefore be recorded where selection can read them.
   - **Macro heads.** The macro-head modules the attempt accumulated
     ([int §7.6.2](int.md#762-lookup-dependencies)).
 
+  Selection also reads the proper ancestors of each module in the set (S127,
+  row AC-1; not in source). They are derived, not recorded, and order does
+  not read them. They hold the module a private-submodule refusal names as
+  `declared_in`, and the parent whose missing declaration refused a child,
+  so a save of either selects A
+  ([load drive §5](s127-module-load-drive.md#5-lookup-dependencies-and-failure-records-row-ac-1)).
+
   The type pass keeps no lookup record on failure, so the exit reads what the
   attempt holds. The checked program is not needed: its qualified references
   are those of the expanded forms. The same exit applies int §6.12's cycle
@@ -525,7 +556,9 @@ therefore be recorded where selection can read them.
 A module whose attempt fails **stands failed**: it joins the session's
 failed set, and the session is **locked** while that set is non-empty
 ([§1.3.1](#131-session-lock); `14-file-watching.md` §14.4–§14.6). A module
-whose attempt waits ([§1.2](#12-poll-and-reload)) does not stand failed.
+whose attempt waits ([§1.2](#12-poll-and-reload)) does not stand failed. The
+save route's failures are the one exception: they leave their modules
+failed without locking (§1.3.1, *State*).
 
 - **No last-known-good.** Every failure cause, a read or parse failure
   included, leaves the module with the fresh table the rebuild prologue
@@ -599,6 +632,15 @@ record and one admission site serve every trigger.
   - **Restart-required** carries the refused type: the reload was refused
     under §14.8 (the guard is
     [session transaction §2.6](session-transaction.md#26-type-re-establishment-repl-185-148)).
+  - **Undeclared** carries the ancestor that does not declare the module,
+    or has no source: the drive's step-5 refusal of a module the session
+    already holds, the entry at startup or a loaded module's rebuild. A
+    `/mod` of an undeclared path registers nothing and records nothing; it
+    is an unknown module (S127; not in source;
+    [load drive §2.1](s127-module-load-drive.md#21-the-readiness-condition)).
+    Its file is the one whose save can clear it: the ancestor's when the
+    ancestor has a source, else the module's own. Its remedy says what to
+    declare or create.
   - **Failed source** is every other failure.
 
   The session is locked exactly when the map is non-empty. No lock flag is
@@ -606,6 +648,27 @@ record and one admission site serve every trigger.
   (Principle 20). The map replaces the former error set, per-module lock map
   and startup failed forms. It is session state and never persisted, so a
   restart compiles the saved source afresh (§14.6).
+- **State: the ancestor-failure set** (S127, the save route, REPL §14.5;
+  not in source). A second crate-private map, of the same shape, holds each
+  module a reload loaded only as an ancestor and that failed
+  ([load drive §2.3](s127-module-load-drive.md#the-save-route-reported-not-locked)):
+  a module the attempt newly left `Failed` that the attempted module does
+  not reach over the attempt's dependency edges. It does not lock. A module
+  is in at most one of the two maps.
+  - The rebuild it refused is held `Failed` in the scheduler with an
+    ancestor refusal, and so waits in the sense below; it is in neither map.
+    Its dependents wait on it.
+  - **It moves to the failed set** when a route that locks reaches it: a
+    `/mod` load (below), or a reload attempt refused by it through a
+    dependency refusal, not an ancestor refusal. A module that imports it,
+    or calls it by a qualified reference, then locks the session as a save
+    newly loading a failing module does (§14.5).
+  - **It is unloaded** at the end of a plan that leaves no waiting module
+    whose chain reaches it
+    ([load drive §2.6](s127-module-load-drive.md#26-unloading-a-module)), so a
+    failure that nothing in the session uses does not stay watched.
+  - Startup and `/mod` never add to it: they classify every failure into
+    the failed set, as §14.5's startup and `/mod` triggers require.
 - **Status is the last attempt.** Each attempt of a module sets its entry.
   Rebuilt removes it, failed replaces it with this attempt's file and cause,
   and waiting removes it. A cause never carries over from an earlier attempt:
@@ -628,21 +691,27 @@ record and one admission site serve every trigger.
   - int §6.11's failed-dependency refusal at publication, once it is
     realised (ACT-1016 Face 1).
 
-  Every registration clears the record, as it clears failure dependencies
-  and the structural refusal record, and a reset carries it out. Cycle
+  The record carries the refusal's kind, typed: a **dependency** refusal at
+  the sites above, or an **ancestor** refusal, from the drive's ancestor
+  step or a reload's settle
+  ([load drive §2.1](s127-module-load-drive.md#21-the-readiness-condition);
+  S127, not in source). Every registration clears the record, as it clears
+  failure dependencies and the structural refusal record, and a reset
+  carries it out. Cycle
   refusals, the publication cycle check, the recurrence stop and every
   failure in the module's own source record none. The record is the typed
   discriminator: nothing reads error text.
   - **A refusal chain must end at a failure.** An attempt waits only when its
-    refusing dependency stands failed, or itself waits on a chain that ends at
-    a module standing failed. A chain that returns to the refused module is a
+    refusing dependency stands failed or is in the ancestor-failure set, or
+    itself waits on a chain that ends at such a module. A chain that returns to the refused module is a
     cycle whose check never ran, because a fail-fast fired first. The module
     then fails with the cycle diagnostic that `scheduler::CycleError::render`
     renders for the chain. A chain that stops at a module that neither
     stands failed nor was refused, or loops without returning to the module,
     is broken: the module stands failed with its own error. So every waiting
-    module reaches a module standing failed, and the lock holds while any
-    module waits.
+    module reaches a module standing failed or an ancestor failure, and the
+    lock holds while any module waits on a chain that ends in the failed
+    set.
 - **Set sites.**
   - `reload_module`'s failure branch, which every executor caller reaches
     (§1.2): failed or waiting, from the dependency refusal record. It first
@@ -657,9 +726,18 @@ record and one admission site serve every trigger.
   - The executor's recurrence stop, and its waiting members that it does not
     attempt.
   - A failed load's record, at startup and for `/mod` (below).
+  - The settle after a `/mod` load: a module that an ancestor load left
+    `Failed`, which no wait of the load reached, runs the failed load's
+    record (S127, not in source;
+    [load drive §2.3](s127-module-load-drive.md#23-a-failed-ancestor-fails-the-attempt);
+    §14.5, the `/mod` trigger). A reload's settle adds to the
+    ancestor-failure set instead (*State*, above).
 
-  A code turn's failure records nothing, including an import turn whose
-  module fails to load: an increment's failure changes nothing (§15.1).
+  A code turn's failure records nothing and locks nothing, including an
+  import turn whose module, or an ancestor of it, fails to load (spec
+  §8.5.4 edge 5; §15.1). It unloads every module it registered since its
+  last passing settle
+  ([load drive §2.3](s127-module-load-drive.md#the-code-turn-refused-as-that-input-only)).
 - **A dependency that fails before it registers (PF-1).** A dependency
   load reads and parses the dependency's file in `register_dep`, inside the
   attempt of the module that loads it and before the scheduler registers
@@ -705,11 +783,11 @@ record and one admission site serve every trigger.
      `Failed` before the load, standing failed or waiting, keeps its
      scheduler record, so a later load that reaches it is still refused.
      Every failed load resets the modules it newly left `Failed`, whether or
-     not it reached a dependency wait: a code turn and a `/mod` load that
-     fail before the wait included, because a pre-registration failure
-     (above) leaves the dependency `Failed` before any wait. The eval
-     thread's dependency retry resets with the same exclusion. A code turn
-     then discards the reset modules; it records nothing.
+     not it reached a dependency wait: a `/mod` load that fails before the
+     wait included, because a pre-registration failure (above) leaves the
+     dependency `Failed` before any wait. A code turn does not run this
+     record: it unloads what it registered since its last passing settle
+     and records nothing (Set sites).
   2. Add each reset module's failure dependencies to the session record
      (§1.2.1).
   3. Classify each reset module by its dependency refusal record and the
@@ -774,7 +852,14 @@ record and one admission site serve every trigger.
   stands failed with the load error, as an unregistered entry does at
   startup. `/mod` reports the target's load error and leaves the active
   module unchanged. A cache-installed module's recompile is a reload plan, so the
-  executor's outcomes apply.
+  executor's outcomes apply. When only an ancestor failed, the load still
+  fails: `/mod` reports, locks and does not switch, and the record unloads
+  the target with the rest of the failed ancestor's subtree (S127;
+  [load drive §2.3](s127-module-load-drive.md#mod-the-lock-stays)). A
+  module in the ancestor-failure set that the
+  load reaches, as its target or an ancestor of it, is refused by its
+  recorded error and moves to the failed set, which locks (§14.5, the
+  `/mod` trigger).
 - **Turn admission.** `process_commands` is the one admission site. Typed
   input, the agent's submit (`submit_clean_form`) and the agent's pulls
   route through it. While the session is locked it refuses, leaving the
@@ -796,16 +881,34 @@ record and one admission site serve every trigger.
     the live generations it calls.
   - The agent's document edits bypass admission, so `run_document_edit` asks
     the lock before asking for consent.
+  - **Unlocked, with the save route's failures** (S127, REPL §14.5; not in
+    source). While the ancestor-failure set is non-empty, admission also
+    refuses a code turn, or a command that runs code, whose current module
+    is held `Failed` in the scheduler or reaches such a module over the
+    selection graph: reload edges and failure dependencies (§1.2,
+    *Reload set*). That reach holds the rebuild the save refused, every
+    module waiting on it, and a REPL module recorded absent that keeps a
+    generation compiled against it. `/run-all-tests` reaches every loaded
+    module and is refused. A module the turn asks for is refused at the
+    drive's step 1 or by the fail-fast, so the turn is refused as that input
+    only. The test runs only while the set is non-empty, so an ordinary
+    session pays nothing. The refusal names the refused rebuild's file and
+    the ancestor's, with the remedy: save a version of the ancestor that
+    compiles, or drop the reference.
 - **Refusal.** The refusal names the file of each module standing failed,
   in the failed set's order and in the notification's file form (§1.4; §7
   gap 1), with each cause's remedy. Failed source: save a version that
   compiles. Restart-required: the type's saved structure takes effect only
-  after a restart; restart, or save the live structure. The refusal is the
+  after a restart; restart, or save the live structure. Undeclared: declare
+  the module in its ancestor's file, or create that file (*State*). The refusal is the
   same in every module. The wording is `dev`'s; as built it begins
   `Cannot evaluate: the session is locked while these files have errors:`
   and lists the files.
 - **Write chokepoint.** `regenerate_backing_file` returns before reading or
-  writing while the session is locked, whatever the current module. This
+  writing while the session is locked, whatever the current module, and,
+  unlocked, for a module that admission's save-route test refuses (S127;
+  not in source), so the fresh table of a refused rebuild never overwrites
+  its file. This
   covers every regeneration caller, including any that admission does not
   enumerate: `main.rs` and `agent/pull.rs`.
   - **Unseen save (review N1).** When the backing file exists and its state on
@@ -860,7 +963,9 @@ record and one admission site serve every trigger.
   the same pass, or in the follow-on when a later member refused it (§1.2);
   the lock cannot release while a module still waits.
   `/reset` and `/mod` leave the failed set unchanged. Process exit ends the
-  session.
+  session. The ancestor-failure set never held the lock; its modules leave
+  it when their own save compiles, when `/mod` or a dependency refusal moves
+  them to the failed set, or when nothing waits on them (*State*).
 - **Exit** (§0.1). `/quit` and EOF exit with status 0 and reprint nothing,
   locked or not.
   - The REPL epilogue returns no error, so nothing at exit reaches `main`'s
@@ -880,10 +985,14 @@ record and one admission site serve every trigger.
     source hash differs from its file.
 - **Invariants.**
   - Locked exactly when a module stands failed: by representation.
-  - Every waiting module reaches a module standing failed, and every module
-    the scheduler keeps `Failed` stands failed or waits: by the
-    classification rules above. Falsifier: an unlocked session holding a
-    module the scheduler keeps `Failed`.
+  - Every waiting module reaches a module standing failed or an ancestor
+    failure, and every module the scheduler keeps `Failed` stands failed, is
+    an ancestor failure or waits: by the classification rules above.
+    Falsifier: an unlocked session holding a module the scheduler keeps
+    `Failed` that waits on no ancestor failure and is not one.
+  - An unlocked session runs no code that reaches a module the scheduler
+    keeps `Failed`: by admission's save-route test. Falsifier: after the save
+    route, a turn that calls the refused rebuild's previous definition.
   - No generation compiled against a failed module stays reachable by name:
     every plan member rebuilds, fails or waits, and each runs the rebuild
     prologue ([session transaction §7.3.3](session-transaction.md#733-slot-reuse-and-the-plan-invariant)).
@@ -967,7 +1076,8 @@ record and one admission site serve every trigger.
   3. Every failed load resets the modules it newly left `Failed`, a code turn
      and a `/mod` load failing before the dependency wait included (A failed
      load's record, step 1). Recorded from `dev`'s report; review is
-     re-checking it.
+     re-checking it. S127 replaces the code turn's part with its discard
+     (Set sites).
   4. Fail-fast refusals keep the dependency's file, and the batch wait
      reports the root failure, least by name (PF-1, Batch).
   5. The refusal's leading sentence (Refusal).
@@ -989,7 +1099,11 @@ module, and scheduler rows with `src/scheduler/tests.rs`.
 | Last attempt | A parse failure after a §14.8 refusal records failed source; a successful reload removes the entry |
 | Dependency refusal record | Each refusing site records its dependency; a registration clears it; a reset carries it; a cycle refusal records none |
 | Load reset | A failed `/mod` load while `math` stands failed resets only the modules the load left `Failed`; `math` stays `Failed` in the scheduler |
-| `/mod` load | A target failing in its own source stands failed, the active module is unchanged and no table remains. A target that imports a module standing failed waits. A code turn importing a failing module, with the session unlocked, records nothing |
+| `/mod` load | A target failing in its own source stands failed, the active module is unchanged and no table remains. A target that imports a module standing failed waits. `/mod p.c` with `p` failing locks, naming `p.cl`; so does `/mod` reaching a module in the ancestor-failure set, which moves to the failed set |
+| Code-turn discard (S127) | A code turn importing a failing module, with the session unlocked, records nothing and leaves the failed set empty. After it, no module it registered has a table, scheduler entry, watcher mapping or recorded source state: the failed module, a compiled dependency of it, and, for an ancestor failure, the ancestor and its loaded child. A module registered before the turn's last passing settle stays |
+| Save route (S127) | A reload of `x` that newly refers to `p.c`, `p` failing: `x` is held `Failed` with an ancestor refusal and a fresh table, `p` is in the ancestor-failure set, no table exists under `p`, and the failed set is empty. On the failure branch, the same split holds for a planted pair of newly failed modules, in both finishing orders |
+| Ancestor-failure moves | A later reload refused by `p` through a dependency refusal moves `p` to the failed set; a plan that leaves nothing waiting on `p` unloads it |
+| Admission, save route | Unlocked with a non-empty ancestor-failure set: a code turn in a module reaching `x`, `x`'s waiting dependent or an absent module compiled against `x` is refused, naming `x`'s and `p`'s files; a turn in a module reaching none is admitted. The chokepoint writes nothing for `x` |
 | Startup | (a) An entry type failure: the entry stands failed, holds no definition (a cache-preloaded scheme included), is terminal and eval-owned, and the report holds `[errors: <file>]` and the error. (b) A parse failure: the entry stands failed with that error, and the file is unchanged after a definition is refused. (c) A failing dependency: it stands failed, the entry waits and holds it as a failure dependency. (d) A startup cycle: the refused member stands failed and the other waits. (e) No restore notice when the entry did not compile |
 | Admission | While any module stands failed, a definition, an expression and a structural turn are refused in a module that does not stand failed. Each `ReplCommand` variant has its expected classification, with `/mem` and `/time` both with and without an expression. The refusal lists every failed file in order with its cause's remedy |
 | Chokepoint | `regenerate_backing_file` writes nothing while any module stands failed, for a current module that does not |
@@ -1022,7 +1136,11 @@ makes the exit status structural.
 Each rebuilt or failed module prints one dim metadata line: `[updated:
 <file>]`, or `[errors: <file>]` followed by the module's own indented error
 (§1.3 Outcome). A waiting module prints nothing (§1.2), nor does a deleted
-backing file. The startup report
+backing file. A rebuild the save route refused prints `[errors: <file>]`
+with the chained diagnostic, and a retired current module adds the
+switch's warning, or the diagnostic of the switch to `user` when the
+retired module is a dotted entry, after the notifications
+([load drive §2.5](s127-module-load-drive.md#25-a-child-whose-declaration-a-save-removes)). The startup report
 and the session-lock refusal use the same file form (§1.3.1). `<file>` is the
 file's bare name (§7, gap 1).
 

@@ -38,8 +38,11 @@ and is kept because it is cited.
   carrying the `deftype`'s visibility. It is not a second callable, adds no
   slot and no compiled function.
 - Same-named constructors of different types coexist as distinct candidates
-  of one spelling. No sentinel is installed, no declaration is refused, and the
-  dotted form is always valid.
+  of one spelling. No sentinel is installed, and the dotted form is always
+  valid. Their result types name different types, so the overlap comparison
+  of spec §8.6.4 never refuses such a pair. A constructor and another value
+  declaration under its bare spelling are compared like any other pair
+  ([typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1)).
 - A **product constructor** keeps its single type-name key with the type
   facet on its origin; it has no dotted key and no bare exposure (§2).
 - Value and pattern positions reach the canonical binding through one member
@@ -212,12 +215,11 @@ and no consumer adds a fourth:
 - A spelling containing `/` is not dotted in this sense. Module-qualified
   `m/T.m` keeps the qualified walk, which selects the parent by its module
   (spec §8.5.3, §8.6.6).
-- A self-qualified dotted member (`cur/T.m`) reaches this core with its
-  parent candidates narrowed to those whose home is the current module, before
-  they are counted
-  ([own-module qualified names](typecheck.md#37-own-module-qualified-names),
-  OwnDotted). A local and an imported `T` therefore leave one parent. With no
-  current-module parent the outcome is a Miss.
+- A self-qualified dotted member (`cur/T.m`) does not reach this core either.
+  It takes the qualified walk like `m/T.m`, and row AC-1's rule 5 in the
+  own-module arm of `cranelisp-types` answers it
+  ([own-module qualified names](typecheck.md#37-own-module-qualified-names)).
+  The core serves bare dotted spellings only.
 
 Its consumers, each taking the outcome above:
 

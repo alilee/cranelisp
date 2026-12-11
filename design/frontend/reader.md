@@ -106,6 +106,26 @@ member-case-agnostic and never splits or rewrites it. Resolution of the dotted
 form is typecheck's. This is distinct from a dotted *module path* (`core.io/pure`),
 which the reader only continues collecting across dots when a `/` follows.
 
+## Nesting bound
+
+The reader bounds its own recursion with `COMPILATION_NESTING_LIMIT`, counting
+levels as [the master design](frontend.md#4-the-compilation-nesting-limit)
+defines them: a list, a vector and an annotated form each take a level, and an
+atom takes none. A sigil reads as the list it becomes (`'x` is `(quote x)`), so
+it takes a level, and `#(…)` takes two. The count therefore covers every way
+`read_form` re-enters itself, not only brackets the user wrote, so a run of
+thousands of stacked quotes or annotations is bounded like a run of parentheses.
+
+The count is a field of the `Reader` cursor, raised when a compound form is
+entered and restored when it closes. Both `parse` and `parse_preserving_comments`
+build the same cursor, so both refuse at the same place, and `parse_type_expr`
+inherits the bound through `parse`.
+
+A form that would open at the level past the limit is refused before it is read,
+as a located parse error on its opening byte: the `(`, `[`, sigil, `#` or `:`.
+Its end has not been read, so the opening byte is the whole of what can be
+located, and it is a written position by construction.
+
 ## Comment preservation
 
 `parse` discards comments; `parse_preserving_comments` emits them as

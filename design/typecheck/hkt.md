@@ -71,7 +71,11 @@ higher-kinded declaration to `register_hkt_trait`:
 3. Each constructor variable gets a fresh `TypeId`.
 4. Each method records `hkt_param_index`: the first parameter whose type applies a
    constructor variable (`spec/03-types.md` §3.7.6). The result is written once onto the stored
-   `TraitMethodSig`; every consumer reads it.
+   `TraitMethodSig`; every consumer reads it. A method with no such parameter, whose
+   constructor variable occurs only in its result, is refused here with a located error
+   at the method (spec §7.2.2, S125-Q3; S127, ACT-0985 item 3). The scan reports absence
+   rather than defaulting to the first parameter, so every stored higher-kinded method
+   carries its index and no consumer supplies one.
 5. Each method scheme quantifies the constructor ids and the method's ordinary
    variables, and constrains each constructor id to the trait's `FQTraitName`.
 6. Methods install through the trait-method funnel with the trait's visibility; the
@@ -184,6 +188,10 @@ the declared kind already answers it.
      2. *Applied type* (`(Functor (Option Int))`): slot 2 must name the bare
         constructor.
      3. *Primitive* (`(Functor Int)`): not a type constructor (`spec/07-traits.md` §7.2.3).
+        The constructor resolves once, qualifier-aware and filtered to type
+        candidates; an intrinsic type record is refused and a defined type goes on to
+        item 4. The written spelling decides nothing, so a user type named `Float` is
+        a constructor ([traits §3 step 2](traits.md#registration-pipeline), T-0985).
      4. *Wrong arity* (`(Functor Pair)` for an arity-1 variable): the constructor's
         declared parameter count must equal the expected arity ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-type_params), item 4).
 
@@ -204,11 +212,10 @@ Neither diagnostic may stand in for the other.
 ## 6. Method resolution
 
 - Dispatch selects the argument at the method's `hkt_param_index`, read from the
-  trait declaration at the trait's home. A method whose declaration is not reachable
-  that way falls back to the shared bulk trait-declaration scan
-  (`traits/dispatch.rs::find_trait_method_decl`), whose not-found result stays
-  distinct from a present method with no index. Conventional methods default to
-  index 0.
+  resolved method's canonical declaration at the trait's home. Every higher-kinded
+  method carries one (§4 item 4); there is no fallback scan and no default index.
+  A conventional method's dispatch type is read from its scheme's `self` binding
+  instead ([method resolution](traits.md#7-method-resolution) step 2).
 - The selected argument must have a concrete nominal head (`concrete_type_name`); a
   still-open variable defers the call ([method resolution](traits.md#7-method-resolution)).
 - A higher-kinded method symbol carries the constructor's home-qualified head only,
@@ -246,12 +253,10 @@ Neither diagnostic may stand in for the other.
 
 ## 10. Open leads
 
-These are source-read leads, not executed reproductions. `qa` owns their intake.
-
-| Lead | Observation | Owner of the next step |
-|---|---|---|
-| Result-only constructor variable | `find_hkt_param_index` falls back to index 0 when no parameter applies the variable, so a method such as `(pure [:a x] (f a))` would dispatch on its first argument's type. Spec §3.7.6 defines dispatch only by the first parameter that applies the constructor. | `spec` to state whether such a method is admissible; `qa` intake |
-| Primitive test by spelling | The Case 2 primitive rejection compares the constructor's written name with `Int`, `Bool`, `String` and `Float` rather than its resolved identity. | `qa` intake |
+None. The two former leads are designed: a result-only constructor variable is
+refused at the declaration (§4 item 4), and the primitive test reads the impl
+target's resolved declaration, not its spelling
+([traits §3 step 2](traits.md#registration-pipeline), T-0985).
 
 ---
 

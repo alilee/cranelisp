@@ -69,7 +69,7 @@ Four `#[repr(C)]` types carry the boundary, all governed by `ABI_VERSION`:
 |---|---|
 | `PlatformManifest` | the platform's name, version, ABI stamp and its array of function descriptors |
 | `PlatformFn` | one function: its cranelisp name, its JIT symbol name, its fully-qualified type signature, parameter names, docstring and scheduling facts |
-| `HostCallbacks` | the two host services a DLL may call — `alloc` and `alloc_with_tag` — and permanently no more (`platform.md` §5, invariant 3) |
+| `HostCallbacks` | the host allocator's entries, and no other service: `alloc`, `alloc_with_tag` and `free` (`platform.md` §4.6, §5 invariant 3) |
 | `EffectOutcome` | a forced thunk's result, or the fault a DLL-local panic catch converted into a value |
 
 Strings ride as raw pointer + length pairs for C compatibility. The manifest and
@@ -104,10 +104,15 @@ and `CLAdt::construct` passes it through (`platform.md` §4.5). All heap `CL*`
 wrappers store base pointers. This is the crate's sharpest trap, and the crate's
 own `AGENTS.md` carries the citation-level detail.
 
-**Why only these two?** Deallocation belongs to the RC system; platform code
-never explicitly frees a cranelisp heap value. Nothing else the boundary needs is
-a host service — and widening the pair is how a closure-callback capability would
-re-enter, which invariant 3 forbids.
+**Why the allocator and nothing else?** A cranelisp heap block is allocated and
+released by the host's allocator, which counts both. The platform crate counts
+references with the atomicity emitted code uses, and when a wrapper's drop takes
+a count to 0 it hands the block to the host's `free` (`platform.md` §4.6;
+[platform interface §6.6](../arch/platform-interface.md#66-host-callbacks-and-retired-surface)).
+No platform code deallocates a block itself; that is row HF-1, built at ABI 12,
+and it closes defect 1018, in which the crate deallocated directly. Nothing else the boundary needs is a host service, and an entry beyond the
+allocator's is how a closure-callback capability would re-enter, which invariant
+3 forbids.
 
 ---
 
@@ -208,7 +213,9 @@ in `crates/cranelisp-platform/src/tests.rs`. Each function's choice between them
 is *asserted*: `own()` on a transferred parameter compiles. Candidate falsifier:
 an M3 alloc/free parity run ([diagnostic modes](../intrinsics/diagnostic-modes.md)
 §3) over a program that calls a capturing platform function repeatedly, showing
-allocations exceeding deallocations by the call count.
+allocations exceeding deallocations by the call count. The run can discriminate
+because the crate releases through the host's `free` (`platform.md` §4.6), so a
+correct capture's release is counted.
 
 **Rejected: `own()` plus an explicit release before return.** It balances, but
 only while every author remembers the release; `into_owned_consuming` makes the
@@ -232,7 +239,7 @@ Each DLL has one static `HostContext` holding the host callbacks. The macro's
 generated entry point initialises it before anything else, which is what makes
 the per-DLL allocator slots valid. Each loaded DLL gets its own copy of those
 slots because it is a separate compilation unit — and that is correct: every
-DLL's allocation goes through the *host* allocator, not its own.
+DLL's allocation and release goes through the *host* allocator, not its own.
 
 `declare_platform!` emits the three exports the boundary needs — the manifest
 entry point, the GOT slab and, where a schema is embedded, the layout hash — from

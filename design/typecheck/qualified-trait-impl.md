@@ -91,7 +91,7 @@ and Principle 26, **Record from settled state**.
 10. Finalization refreshes only those settled names.
 
 Steps 1–7 are registration and steps 8–9 the body check. Steps 1–7 run for every
-`impl` of the cluster in Pass 1 and steps 8–9 in the impl-body sweep that follows it
+`impl` of the cluster in Pass 1 and steps 8–9 in Pass 2 with the implementation's binding group
 ([traits §3](traits.md#registration-pipeline), ACT-0985), so the order within one
 implementation is unchanged and every shell is staged before any body is checked.
 

@@ -37,7 +37,9 @@ The complete interior outcome is:
 5. uniquely forced settlements propagate normally and are revisited to a fixed
    point;
 6. unresolved peers at the fixed point are an ambiguity, not an invitation to
-   try combinations; and
+   try combinations, reported where the use is met; the cluster's overlap
+   comparison runs only for a cluster that settles
+   ([typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1)); and
 7. the selected terminal identity is written into the existing resolved-stage
    carriers before any checked body can be published.
 
@@ -227,7 +229,8 @@ call compatibility as the existing ordinary path:
 
 - exact arity uses ordinary function unification;
 - fewer arguments uses the existing auto-curry prefix rule;
-- overload-group candidates use the existing clause compatibility;
+- a multi-signature family is compatible when one of its clauses is
+  ([§5.5](#55-multi-signature-candidates-s127-t-msig));
 - trait-method candidates use their declaration scheme first, then the existing
   implementation-dispatch step after declaration settlement.
 
@@ -284,6 +287,82 @@ Consequently, name selection does not duplicate trait dispatch, signature
 dispatch, auto-curry, or monomorphisation. It supplies each mechanism the
 canonical declaration that the old unique-name assumption supplied implicitly.
 
+### 5.5 Multi-signature candidates (S127, T-MSIG)
+
+Status: **implemented (S127).** This elaborates §5.2 and §5.4 within the
+approved package; it adds no public item.
+
+- **Requirement.** Spec §8.6.5 rule 3 instantiates each remaining candidate. A
+  multi-signature family declares its clauses (spec §5.1.2), so it is
+  compatible with a use when one of its clauses is. Spec §8.6.4 reads a family
+  the same way at registration: any one unifying pair of constituents overlaps.
+- **One constituent projection.** `candidate_selection.rs::ValueDeclaration`
+  projects a terminal into the value namespace as its constituent signatures:
+  `Single` for a callable or trait method, `Family` with every clause in
+  declaration order. The trial here and the overlap comparison of
+  [typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1) read that
+  one projection, so registration and selection cannot disagree about what a
+  family declares ([Principle 7](../arch/principles/07-single-source-of-truth.md)).
+  No reader answers a family with its first clause. Readers that need one
+  signature, such as constructor-pattern trials and the general lookup, take
+  `single_value_scheme`, which a family does not answer.
+- **The trial.** A family survives when at least one clause passes the §5.3
+  trial against the site's recorded constraints, each clause instantiated
+  trial-locally and tried on its own clone. Clauses are alternatives inside
+  one candidate, never combinations across sites, so §6.2 is unchanged.
+  Several passing clauses keep the family as one survivor; choosing among them
+  is the drain's. A call with fewer arguments than a clause declares is
+  compatible through its prefix (spec §5.1.3), as for any candidate.
+- **The value role.** A family is not a first-class value (the §3 table's
+  overload-value restriction). Each recorded application carries whether its
+  callee is the use itself or a `let` alias of it (§5.2). A site with any
+  alias application excludes a family. A site with recorded applications, all
+  direct, tries its clauses. A site with none keeps the family only until the
+  final pass, which excludes it: a use that never acquires a call is a value
+  use.
+- **A sole family survivor waits for its call.** `infer_apply` infers the
+  callee, then the arguments, then attaches the application. Argument
+  inference can run settlement, through a contested call or a `match` inside
+  an argument, while the callee's site has no application yet. A family
+  replayed in that window would have no call shape to bind and no call to
+  enqueue, and the later application would find no pending site. So a site
+  whose only survivor is a family and which has no application is not
+  replayed; the settlement at its own application replays it. This is the
+  Principle 26 deferral: the replay is recorded once the call it reads exists.
+  Considered and not chosen: attaching the call shape before the arguments
+  are inferred, which removes the window for every contested callee but moves
+  the attachment point for single-signature candidates too.
+- **Replay commits no clause.** A selected family binds the anchor to its
+  direct application's call shape, as `infer_apply` does for an uncontested
+  family callee, enqueues the application to the one overload drain
+  (`enqueue_selected_overload_application`), and records `VarRef::Global` for
+  the family. The drain selects the clause by its existing rule and unifies
+  that clause's parameters and result. Selection and the uncontested call
+  share every step after the declaration is chosen.
+- **Every family call reaches the overload queue.** A family is called through
+  the uncontested family callee of `infer_apply` or through this replay; the
+  general lookup (`lookup`, `lookup_declared` and the qualified walk) returns
+  no scheme for a family. `infer_var` therefore refuses a family in value
+  position ("cannot be used as a value") before it reports a missing scheme as
+  `undefined variable`, so the family keeps its own diagnostic.
+- **Grade.** The trial and the value role are measured by the module cells
+  below. *A family call never reaches the general lookup*: asserted with a
+  named falsifier, a call of a family reported as `undefined variable`. *The
+  sole-survivor wait is needed and sufficient*: asserted with a named
+  falsifier, a family that is the only value candidate of a contested spelling,
+  called with an argument that settles (a contested call or a `match`), whose
+  call is typed without entering the overload drain or is refused.
+- **Refuted if** a build whose trial covers every clause still refuses
+  `(f 0 0)` against families `m/f` (`[Int]`, `[Int Int]`) and `n/f`
+  (`[Bool]`, `[Bool Bool]`); if reversing either family's clause order changes
+  the selected declaration or acceptance; or if a family survives a value use.
+- **Evidence.** Module cells in
+  `crates/cranelisp-typecheck/src/program/body/tests.rs`:
+  `contested_family_survives_by_any_clause_in_either_order`,
+  `selected_family_replay_commits_no_clause` and
+  `contested_family_is_no_candidate_as_a_value`. The e2e cells are `qa`'s
+  ([S127 evidence delta §8.7](../../tests/plan/s127-evidence-delta.md#87-third-intake-tests-delivery-and-the-design-returns)).
+
 ## 6. Fixed-point settlement without overload search
 
 The body-run settlement wrapper alternates candidate filtering with the
@@ -305,6 +384,13 @@ until not changed
 if any use remains unsettled
     report ambiguity from that use's surviving canonical identities
 ```
+
+Row OV-1 leaves this step unchanged. A pair of imports, exports or the
+prelude is refused by the installer before any use is inferred, so it never
+reaches this step. A use ambiguous between a pair with a cluster member is
+reported where it is met, even when the pair also overlaps, and the
+cluster-end overlap comparison runs only for a cluster that settles
+([typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1)).
 
 Survivor sets only shrink, and a settled site is never reconsidered. A normal
 later constraint conflicting with a settled choice is an ordinary type error;
@@ -515,6 +601,7 @@ type” continue to route through existing single sources such as
 | a selected identity is re-derived incorrectly | final carriers consume the stored canonical identity | renamed/imported candidate records the local spelling or wrong home |
 | patterns remain order-sensitive | provisional binder anchors plus post-settlement exhaustiveness | swapping match arms changes constructor selection |
 | diagnostics omit a declaration category | diagnostics read the survivor identity set | accessor + trait-method ambiguity lists only the accessor |
+| a family is judged by one clause | one constituent projection shared with the overlap comparison (§5.5) | the clause-order pair of §5.5 changes acceptance |
 | a body publishes with pending uses | shared body-run settlement wrapper; existing strict view gate remains a backstop | a successful checked/codegen view lacks a real-span Var/Apply/pattern verdict |
 
 The carrier and fixed point are constructive controls for a material

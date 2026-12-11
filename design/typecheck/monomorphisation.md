@@ -58,9 +58,16 @@ Numbers 6–8 and 10 are unused so that the cited numbers stay stable.
   empty constraints once slotted such definitions, and the residual variable reached
   heap classification as a segfault. Only the concreteness predicate decides
   realisation.
-- **Consequence.** A type variable cannot reach codegen as a callable value. A reached
-  use of a template with no instance is a missing-slot failure, never a silent fallback.
+- **Consequence.** A type variable cannot reach codegen as a callable value.
   Monomorphisation from roots (§3) supplies the instances.
+- **A missed instance is not yet a located failure.** A reached use of a template with
+  no instance must fail, never fall back. The backend's direct-call tail still
+  answers a slot-less entry by its written spelling, so a missed instance can call
+  another function of that spelling (§3.1, the wrong-callee face; backend, S127 wave 5).
+  Grade: asserted, with a named falsifier: defect 1075's `--run` subject returns a value
+  other than 2. The backend owns the repair. A typecheck publication check for the same
+  fact was considered and rejected: it would duplicate the refusal the backend's keyed
+  read already states.
 
 ## 2. Settlement through the funnel
 
@@ -113,11 +120,30 @@ enter the same core. A second instantiation entry point is rejected (Principle 7
 the selected canonical identity ([candidate selection §8](use-site-candidate-selection.md#8-final-identity-writeback);
 [Principle 24](../arch/principles/24-resolve-once.md)). Re-resolving the written spelling
 re-derives it, and when several declarations share the spelling (spec §8.6.4) it misses
-the selected one. In source at `951622cf`, the cluster scan's constrained-call, local,
-imported and fn-value collectors and the instance's free-function hop require a global
-verdict but then re-resolve the spelling for the identity. A polymorphic candidate
-selected from a shared spelling is therefore never minted (ACT-1075, failing cells
-committed). The instance's function-value step reads the verdict.
+the selected one.
+
+- **One reader returns the identity** (S127, defect 1075; ACT-1098 R2). Every
+  collector (the constrained-call, local, imported and fn-value collectors) and the
+  instance's free-function hop (`parametric_hop_successors`) take the verdict's
+  `FQSymbol`, carry it through collection, and read the entry by key
+  (`probe_module_entry_owned`). Self-exclusion compares the full identity, so a local
+  definition and an import of one spelling stay distinct. No collector holds a
+  spelling path, so a candidate selected from a shared spelling, including a user
+  `bind` beside the prelude's, or a qualified `(test/f 0 1)` beside an imported `f`,
+  is the one minted. Grade: structural.
+- **The wrong-callee face is the backend's.** Before this reader, a collector that
+  re-resolved a contested spelling collected no demand, and the backend's direct-call
+  tail then answered the slot-less template entry by its written spelling, calling a
+  same-unit definition of that name. Typecheck's reader removes the trigger. The
+  tail's name-keyed fallback is forbidden by
+  [backend keyed consumption](../arch/backend-keyed-consumer.md) §1.2 and is
+  `design`(backend)'s; typecheck adds no second refusal for it (§1).
+- **Reach under spec §8.6.4.** The any-overlap rule refuses a pair whose generalised
+  schemes unify, such as `(Fn [a] Int)` beside `(Fn [Int] Int)`; those pairs become
+  registration refusals under [row OV-1](typecheck.md#53-overlap-at-registration-row-ov-1).
+  It leaves disjoint pairs legal: a type head the peer lacks (`(Vec a)` beside `Int`) or
+  a different arity (`[x y]` beside `[:Int x]`). For those, only reading the verdict's
+  identity mints the selected template; the overlap rule alone would not.
 
 ### 3.2 Roots
 
@@ -138,8 +164,11 @@ the driver:
 1. `regeneralize_defn_schemes`, then re-resolution of deferred trait calls;
 2. multi-signature registration (`resolve_multi_sig_overloads`);
 3. the top-level overload drain (`resolve_pending_overloads`), then the final auto-curry
-   drain;
-4. `regeneralize_only_polymorphic`, then test-function roots;
+   drain, then the settlement of every held implementation method from the drained
+   substitution ([traits §3](traits.md#registration-pipeline) step 8, defect 1074);
+4. `regeneralize_only_polymorphic`, then the cluster-end overlap comparison
+   ([typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1); asker 1), then
+   test-function roots;
 5. the ambiguity scan (§4) and the unresolved-dispatch signal;
 6. `finalize_multi_sig_variant_types` (§11.3), then the declared-bound check
    ([typecheck §9.2.1](typecheck.md#921-declared-bounds-are-discharged-at-settlement));
@@ -216,8 +245,36 @@ the **caller's** module, with its own slot. Its body is rechecked with the defin
 module as `home`. Three facts are load-bearing. Getting one wrong produces a spurious
 `no impl of trait T for type X`:
 
-1. **The recheck switches `state.current_module` to `home`,** so the body's bare
-   references resolve in the defining module's imports.
+1. **The recheck resolves in `home` and writes to the instantiating module.** The body's
+   bare references resolve in the defining module's imports, so the recheck's resolution
+   scope is `home`. Every write it causes, an instance or an arm minted by the overload
+   drain inside the recheck, and every dispatch target it records, goes to the cluster's
+   staging module, the instantiating module, which is the one write target of a cluster
+   (`typecheck.md` §6.2). The two are distinct facts held in distinct places: the
+   resolution scope is what `state.current_module` names during the recheck, and the
+   write funnel and the dispatch recorders read the instantiating module, never
+   `current_module` (S127, defect 1071; Principles 07 and 24). Grade: structural when the
+   write funnel cannot be handed the resolution scope.
+   - **Why the write target matters.** An imported implementation's instance whose body
+     calls a polymorphic overload arm mints that arm during the recheck. Written to
+     `home`, the arm was never compiled under `--run` or the REPL, where `home` is
+     emitted once before the importer, and the instance called through a null slot;
+     under `--link` it was compiled only when `home`'s emission happened to follow the
+     recheck. Written to the instantiating module, the arm is compiled in that module's
+     own object in every mode, and no outcome depends on when `home` is emitted.
+   - **Recursion inside a scoped recheck.** A recursive generic overload rechecked from
+     another module records its same-instantiation self-dispatch against the write
+     module, where the instance is installed, not against `current_module`
+     (`infer.rs`, the recursion branch; §11.3.4).
+   - **Overload keys under a scope switch.** The overload queue belongs to the writer's
+     cluster. While the resolution scope differs from the write module (an imported
+     recheck, or an inherited default checked in its trait's home), a callee spelling
+     is resolved once in the body's scope, and its queue key is its canonical identity
+     (`infer.rs::scoped_overload_key`): the writer's own group keeps its bare name, a
+     group of another module is keyed by its full `home/symbol`, and a spelling that
+     selects no overload group in that scope has no key. A bare call in the writer's
+     module therefore never reaches another module's group, and an inherited default
+     never reaches the writer's (spec §8.6; Principle 24).
 2. **Constraint verification resolves through the instantiation's original→fresh
    variable map**, never through raw scheme variable identifiers. Across modules those
    are stale and can collide with a caller variable.
@@ -479,7 +536,7 @@ not terminate is a type error. Monomorphic recursion for functions is unchanged
   instantiates the member's scheme freshly at the site. `(size (Yep 0))`,
   `(size (Yep o))`, a sibling at `(Opt Int)`, a default method's re-entry, a method used
   as a value and a partial application all check as any other dispatch does. The
-  impl-body sweep ([traits §3](traits.md#registration-pipeline) step 8) runs no
+  implementation body check ([traits §3](traits.md#registration-pipeline) step 8) runs no
   recursion judgment.
 - **Termination is a property of instantiation, so it is judged where instantiation
   happens:** in the finalize window that mints the demand, by the in-progress chain
@@ -608,7 +665,7 @@ and 128 method instances, and it mints.
   kept out of line; 6.4 KB per level, and the 128-element chain passes on a 2 MiB
   thread. The boundary rows run on such a thread (§3.10.5), so a change that grows
   those frames fails them. The worker's actual stack size is `int`'s; a source
-  expression deep enough to exhaust it is a separate defect (ACT-1067).
+  expression deep enough to exhaust it is defect 1067 ([inference §6](inference.md#6-stack-depth-s127-defect-1067)).
 
 **The diagnostic.** One constructor, so the class cannot differ by route (Principle 7). It
 is a located `TypeError`, raised by typecheck before any instance on the chain is
@@ -753,22 +810,44 @@ as an unpinned `let` binding is.
 
 ### 5.1 Generalisation-ordering debt
 
-- **Root cause.** A function's scheme is generalised when its own body check ends, which
-  can be before a forward-referenced helper's body has tied the shared variables. The
-  scheme is then over-generalised.
-- **Compensation.** `resettle_polymorphic_schemes`, called at each form boundary from
-  `crates/cranelisp-typecheck/src/program/body.rs`, compensates by re-running the
-  idempotent generalisation. It is sound: it moves only toward more-tied schemes, and no
-  over-tie shape exists.
-- **Its cost is a named debt.** It is O(forms × definitions), and it helps only when the
-  tie-completing helper is checked first. With the helper defined last, the scheme still
-  under-ties. No current program is known to reproduce that shape.
-- **The cures.** Each is linear and complete for every order:
-  - generalise in callee-first order over the harvested call edges; or
-  - defer the writeback to finalization, once every body in the cluster has run.
+Pass 2 checks bodies in dependency order, one binding group at a time
+(`typecheck.md` [§5.4](typecheck.md#54-dependency-order-and-binding-groups-condition-54);
+spec §3.5.2, condition 54). A helper is checked and generalised before its users
+wherever it is written, so a user instantiates the helper's settled scheme. This is
+the callee-first cure; the alternative, one writeback at finalization, would make the
+whole cluster one monomorphic binding group and refuse at least four example helpers
+used at two types (`07-polymorphism`'s `id` and `first-of`, `14-vecs`'
+`get-or-default` and `apply2`), so the spec ruled for dependency order.
 
-  Either retires the re-settle. Take one when this seam is next opened for another
-  reason.
+- **One writeback rule.** A scheme is written back when its binding group closes:
+  at its body boundary for a group of one, after the last member for a recursive
+  group. Constrained and unconstrained schemes take the same rule (T-NARROW), so a
+  constrained function is not narrowed by its first concrete use in a later sibling;
+  each use instantiates a fresh copy, and same-cluster demands come from each use
+  site's type, as for an imported constrained scheme. A same-cluster call at a type
+  with no implementation is refused at the call, by the mint
+  ([typecheck §9.2.1](typecheck.md#921-declared-bounds-are-discharged-at-settlement)).
+  No settlement window is added (ACT-1098 R4).
+- **The re-settle remains, narrowed.** `resettle_polymorphic_schemes` still re-runs the
+  idempotent generalisation before each body. It is sound: it moves only toward
+  more-tied schemes. It skips members of the open recursive group, which stay
+  monomorphic until the group closes. Its retirement is triggered as `typecheck.md`
+  §5.4 states.
+- **Implementations are nodes of the order.** An implementation is checked after the
+  helpers its bodies use and before the bodies that name its trait's methods
+  (`typecheck.md` §5.4).
+- **Evidence.** The smallest helper-last program,
+
+  ```clojure
+  (defn int-use [] (g 3))
+  (defn main [] (primitives/pure (if (primitives/eq-f64 (g 1.5) 1.5) 0 1)))
+  (defn g [x] x)
+  ```
+
+  exits 0 in either order. Module cells: `program/body/tests.rs`
+  `helper_written_after_its_users_is_generalised_before_them` and the recursive-group
+  cells; the e2e cells of condition 54 are `qa`'s
+  ([S127 evidence §19.23](../../tests/plan/s127-evidence-delta.md#1923-acceptance-of-1922-two-attributions-and-cells-for-three-review-findings)).
 
 ---
 
@@ -952,9 +1031,11 @@ arguments with that clause's parameters, pinning them. There is no independence 
 
 - Every name-scanning mono collector treats the callee name only as a candidate.
   Identity is the per-span resolution carrier.
-- `program::support::callee_has_keyed_carrier` is the one guard. It proceeds only for a
-  `VarRef::Global` at the callee span. The top-level collectors read the state's
-  `var_refs`, and the recheck consumers read the recheck's harvested `var_refs`.
+- One reader of the callee span's `var_refs` verdict decides: it proceeds only for a
+  `VarRef::Global` and returns that identity (§3.1; in source today the boolean
+  `program::support::callee_has_keyed_carrier`, after which the collectors re-resolve the
+  spelling). The top-level collectors read the state's `var_refs`, and the recheck
+  consumers read the recheck's harvested `var_refs`.
 - A callee with no carrier resolved to a local, and dispatching it by name would
   wrong-value the shadow (Principle 24).
 

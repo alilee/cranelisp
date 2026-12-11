@@ -54,7 +54,9 @@ The standing gate is structural: zero resolver entry points under `compiler/`.
 value read is a hard, located codegen error — never a fallback, never a
 re-resolution. The `Option`-and-fallback convention was replaced by exhaustive
 matches on the closed carrier sums, which makes "unresolved" unconstructable at
-this boundary rather than merely rejected.
+this boundary rather than merely rejected. A direct call matches the fetched
+entry's life exhaustively and never looks a function up by its written name
+([compile-to-module](compile-to-module.md) §19; designed S127, not yet built).
 
 **Why it is structural, not stylistic.** A second resolver has to agree with
 typecheck's, and repeatedly did not — the recurring "two resolvers, one name"
@@ -103,7 +105,7 @@ duplication families of the S75-era audit (the arity-cloned extern-call ladder,
 the cloned COW skeletons, the twin symbol-table walkers) are single
 parameterised helpers. `compiler/fn_compiler.rs` and `compiler/apply.rs`
 remain the crate's largest files, and `FnCompiler` carries many fields of
-ownership state. The S122 audit (`audits/cranelisp-backend-s122.md` F4)
+ownership state. The S122 audit ([`audits/cranelisp-backend-s122.md`](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md) F4, at 66561a42)
 judged that file size is not the issue; the many separate answers to "who owns
 this reference" were. [Uniform counting](uniform-counting.md) §5 deleted those
 deciders at the S123 W2 cutover, and §0 of

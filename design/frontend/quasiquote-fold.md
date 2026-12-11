@@ -65,10 +65,15 @@ Four facts hold it up, and each is worth an assertion:
 3. Auto-gensym (`x#`) and synthetic spans are minted **only** while rewriting a
    template. A second pass finds no template, mints nothing, and returns a
    bit-identical tree. This is what makes the fixpoint hold including spans
-   rather than merely up to structure.
+   rather than merely up to structure. The written spans that lowered containers
+   carry (§8.2) are copied from the template once and are untouched by a second
+   pass.
 4. `unquote` and `unquote-splicing` are meaningful only inside a template. A
-   depth-0 `(unquote e)` splices `e` verbatim and the walk then recurses into the
-   result, so a template nested inside an unquote is desugared in the same pass.
+   depth-0 `(unquote e)` or `(unquote-splicing e)` folds `e` in place, at the
+   position it was written, so a template nested inside an unquote is desugared
+   in the same pass. The lowering never re-walks its own output: everything it
+   emits is either constructor applications it built or an unquoted expression
+   already folded.
 
 The practical consequence: int's macro-clause synthesis path already calls
 `expand_quasiquotes` on the tree it hand-builds, and the fold desugars it again.
@@ -119,15 +124,14 @@ quote head. If `cranelisp-types` ever widened recognition — a qualified head, 
 suffix match, another arity — the fold would silently change meaning. That is the
 standing falsifier, and it is why the unit tier keeps the equivalence pins.
 
-Four sites consume the classifier, and two of them carry **negative** facts a
+Three sites consume the classifier, and two of them carry **negative** facts a
 careless rewrite loses:
 
 | Site | Decision | Must preserve |
 |---|---|---|
-| `expand_quasiquotes` list arm | `Quasiquote` → template expansion; `Quote` → structural quotation | `Unquote` and `UnquoteSplicing` **fall through to ordinary child recursion**; §3, not this arm, reports them |
+| The fold's list arm | `Quasiquote` → template expansion; `Quote` → structural quotation | `Unquote` and `UnquoteSplicing` **fall through to ordinary child recursion**; §3, not this arm, reports them |
 | `expand_qq_list`, `macros/SexpList` branch | `Unquote` → depth-0 splice / depth-n re-quote; `UnquoteSplicing` → depth-0 error / depth-n re-quote; `Quasiquote` → depth increment | `Quote` is **not** tested here and must not become tested: a `(quote …)` inside a template is re-quoted structurally like any other list |
-| `expand_qq_children` splice detection | `UnquoteSplicing` at depth 0 | the depth-0 guard stays outside the classifier |
-| `expand_qq_spliced` segment loop | `UnquoteSplicing` at depth 0 | same |
+| Splice detection for a template's children | `UnquoteSplicing` at depth 0 | the depth-0 guard stays outside the classifier |
 
 The bracket branch keeps its own guard: special heads are recognised only under
 `macros/SexpList`, because a bracket cannot carry one. That is a *position* rule
@@ -184,10 +188,123 @@ classes of assertion discriminate different failures:
   and a standalone unquote still reaches the backstop. A wrong-arity control
   (`(quote a b)`) and a qualified-head control (`(macros/quote x)`) must both
   remain ordinary lists.
+- **Nesting** (§8) — a quoted form whose lowered depth is exactly the limit
+  lowers, and one level more is refused at its written list's span; the same
+  pair for a template whose written nesting is at the limit; each lowered
+  container's span equals the written node it replaced and occurs once in the
+  output; a list far past the limit is refused without its chain being built;
+  an unquoted or spliced expression adds no emitted depth, so a form the gate
+  builds is not refused by the lowering.
+
+## 8. Nesting
+
+The fold and the lowering run between the binary's expand loop and the gate, on
+a tree no walk has counted since expansion. They bound themselves with
+`COMPILATION_NESTING_LIMIT`, in the unit and with the location rule of
+[the master design](frontend.md#4-the-compilation-nesting-limit).
+
+### 8.1 Two bounds: what the walk descends, and what it emits
+
+- **The descent.** The fold and the template walks count the levels of the
+  input they descend, from the form's root through the quote into the template,
+  and on into an unquoted or spliced expression from the position it was
+  written. Written input has already been held to the limit by the reader and
+  macro-written input by the binary's walks. The count bounds the fold's own
+  recursion for any caller, including one that hands `expand_quasiquotes` a
+  hand-built tree. This count is a nesting level; it is separate from the
+  quasiquote level the template walk carries for unquote resolution.
+- **The emitted tree.** The lowering computes the depth of what it emits, in the
+  levels the gate will count. That is one for the container's constructor, one
+  for each cons cell or `sconcat` before an element, and the element's own
+  emitted depth; a lowered atom is one level, and an unquoted or spliced
+  expression is none, because the lowering emits it as written. When a lowered container's depth passes the
+  limit, the lowering refuses at that container's written span (§8.2). The
+  innermost such container is found first, because depth is computed as each
+  container is completed.
+- **Depth is checked before the chain is built.** A container's depth follows
+  from its elements' depths alone, so the lowering refuses before it allocates
+  the cons chain. Building first and refusing after would leave a chain n deep
+  for a flat list of n elements, and dropping it would recurse n deep, so a long
+  enough list would exhaust the stack instead of being refused.
+- **No second pass.** An unquoted or spliced expression is folded in place
+  (§2), so the lowering's output is never walked again inside the frontend. A
+  re-walk of the output would be one more recursion on the emitted tree and
+  would need its own bound.
+
+The emitted bound counts only what the lowering itself emits — constructors,
+cons cells, `sconcat` joins and lowered atoms — so an unquoted or spliced
+expression adds no emitted depth. Its own nesting is held by the descent bound,
+and the whole tree by the gate. Counting it in bracket levels would refuse forms
+the gate builds, because the gate does not count the fixed-shape brackets
+(`let` binding vectors, parameter vectors, `match` arm vectors) such code may
+hold. Neither bound therefore refuses a form the gate would build
+([row NL-1](../arch/interfaces.md#the-compilation-nesting-limit-row-nl-1)).
+
+### 8.2 Lowered containers carry their written span
+
+Each container the lowering emits in place of a written list, vector or
+annotated form — the `macros/SexpList`, `macros/SexpBracket` or
+`macros/SexpAnnotated` application — carries that form's span. The root of a
+lowered quote carries the span of the `(quote …)` or `(quasiquote …)` form it
+replaces. Cons cells, `sconcat` joins, constructor heads and lowered atoms keep
+fresh synthetic spans.
+
+- **Spans stay unique.** Each replacement is one-for-one, and the written node
+  leaves the tree as its container enters it. The reader's sigil list and its
+  head symbol share one span, and both leave the tree, so their span appears
+  only on the root that replaces them. The span-keyed consumers that depend on
+  uniqueness ([backend-keyed consumer §1.1](../arch/backend-keyed-consumer.md))
+  therefore see no duplicate.
+- **Any diagnostic inside quoted data is better placed.** Every error located at
+  a lowered container now names the written list rather than a synthetic
+  position. One example is a missing `macros` constructor under an empty
+  prelude.
+- **A template that a macro wrote has empty spans.** Its containers carry empty
+  spans in turn, and the binary re-anchors them like any expansion output.
+- **Falsifier:** a span-keyed consumer that finds two nodes with one span in a
+  lowered tree.
+
+### 8.3 A flatter lowering for long lists
+
+**Potential extension.** A quoted list of n elements lowers to a cons chain n deep, so a flat list of
+about 510 elements is refused although the user wrote no nesting. The user
+ruled on 2026-12-07 not to change this in S127; the design is carried as
+[ACT-1126](../../sprints/actions/ACT-1126-chunked-quote-lowering.md). Its
+trigger is a user or corpus program that meets the limit through a flat quoted
+list. The longest quoted or quasiquoted list in `stdlib/`, `examples/`,
+`exemplar/` and `repl/demos/` has 7 elements (measured 2026-12-07).
+
+- **The rule.** Split a run of n consecutive elements into chunks of length
+  c = max(16, ⌈√n⌉). Each chunk lowers to the cons chain it lowers to today, and
+  the chunks join by right-nested `macros/sconcat`, the join the splice path
+  already uses for its segments. A run of 16 or fewer elements is unchanged.
+- **Depth.** A flat list costs about 2√n levels instead of n, and passes the
+  limit at about 65,000 elements.
+- **Cost.** `sconcat` copies its left argument, so a right-nested join copies
+  each chunk once and building stays linear in n
+  ([Principle 27](../arch/principles/27-dev-tier-optimises-only-against-blow-up.md)).
+- **Surface.** No public item, schema, ABI or specification changes: `sconcat`
+  is a public `macros` primitive (spec §9.7.3), and spec §9.4.4 promises only
+  ordinary applications of that module.
+- **Not changed by it.** Nested quoted data still costs three levels per written
+  level (`'(a (a …))` is refused past about 170 written levels).
+
+**Rejected alternatives.**
+
+- *A balanced `sconcat` tree.* It gives logarithmic depth but copies each
+  element once per level, which is n log n and changes the growth rate.
+- *Quoted data as a constant.* Lowering a quoted form to one static value would
+  remove nesting cost entirely. It needs a new expression form crossing types,
+  typecheck and the backend, so it belongs to `arch`. Its trigger is quoted
+  nesting depth, not breadth, meeting a user.
+- *A vector literal passed to a list builder.* The vector literal is flat, but
+  the builder would be a new `macros` primitive, a change to the surface spec
+  §9.7 defines.
 
 ## Cross-references
 
 - `spec/09-macros.md` §9.4 — quasiquote semantics and the expansion rules.
+- `spec/appendix-c-nfr.md` §C.7 — the nesting limit that section 8 above bounds; [row NL-1](../arch/interfaces.md#the-compilation-nesting-limit-row-nl-1) sets its value and gate.
 - `design/arch/interfaces.md` §"Reader-quote structural predicate" — the `QuoteHead`/`quote_head` contract.
 - [Pass-1 quote shield](../int/int.md#66-pass-1-quote-shield) — the paired int-side obligation.
 - `design/frontend/defmacro-synthesis.md` — the sibling synthetic surface.

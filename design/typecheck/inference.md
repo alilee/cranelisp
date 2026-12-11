@@ -70,6 +70,31 @@ kind-confused signature a located error rather than a silent acquire.
 
 Lookup follows the substitution transitively until it reaches a non-variable.
 
+### 2.1 Roles in a mismatch (S127, defect 1080)
+
+A mismatch reports `expected <E>, got <A>`. The expected type is what a site
+requires (a return annotation, a value annotation, `Bool` for a condition, the
+callee's parameter); the actual type is what the expression produced. With two
+unlabelled operands, callers passed them in either order and the return
+annotation, the `if` condition and the value annotation reported the roles
+exchanged.
+
+- **The roles are typed at the seam.** `TypeCheckEnv::unify` takes
+  `Expected` and `Actual` operands (`checker.rs`), distinct wrapper types, so
+  every call site names each role and an exchange is visible where it is
+  written (Principle 18).
+- **A pattern's requirement is the scrutinee.** A constructor or variable
+  pattern is checked against the scrutinee's type: the scrutinee is `Expected`
+  and the pattern's type is `Actual` (`infer.rs`, the pattern sites).
+- **The free `unify_with_rigid` keeps a positional form** whose first operand
+  is expected. Its direct callers, inside `unify.rs` and the trait modules,
+  follow that rule. Asserted, with a named falsifier: a cell whose message
+  names the two roles exchanged.
+- **Roles do not flip under a constructor.** Inside `Fn` and `ADT` the expected
+  side stays expected; there is no subtyping to reverse them.
+- Unification's result is unchanged; only which operand is rendered as which
+  role.
+
 ## 3. Generalisation and instantiation
 
 - **Instantiation** replaces each quantified variable with a fresh one, so every
@@ -80,11 +105,29 @@ Lookup follows the substitution transitively until it reaches a non-variable.
 - **Generalisation** applies the substitution, quantifies the variables not free in
   the environment, and lifts trait constraints from `active_constraints` onto the
   quantified variables they resolve to ([`traits.md` §6](traits.md#6-constrained-polymorphism)).
-- **Writeback order.** A body's unconstrained scheme is written back as soon as its
-  check ends, so a later sibling instantiates a fresh copy (`typecheck.md` §5.2
-  item 4). A caller checked before its callee can still generalise too early; the
-  compensation and the linear cures are the generalisation-ordering debt in
-  [`monomorphisation.md` §5.1](monomorphisation.md#51-generalisation-ordering-debt).
+- **Each body keeps its own constraints** (S127, the file-loaded scheme defect).
+  Every binding group, and every implementation method, starts from the Pass-1
+  constraint snapshot, so one body's instantiation residue cannot reach the next
+  (`typecheck.md` §5.2 item 3). The constraints of a definition's own generalised
+  scheme are kept past that reset in one cluster-wide set,
+  `CheckState::body_constraints`, which finalize's generalisation reads with the
+  active set. Each entry is keyed by one of that body's quantified variables,
+  which no later body unifies, because a later body instantiates the written-back
+  scheme with fresh variables. One set therefore keeps the bodies apart without a
+  per-body record. Without it, a file's `(defn add2 [a b] (combine a b))`
+  followed by any other form published its scheme without `Combine` (Principle 26).
+  - Considered: keeping each body's constraints on its ledger record. Not
+    chosen: the record would be read only to union the records back into the
+    set finalize already reads, and the key already separates the bodies.
+    Falsifier for the keying: a later body that unifies an earlier body's
+    quantified variable, which would let its constraint leak; a recursive group
+    generalises its members together for that reason (`typecheck.md` §5.4).
+- **Writeback order.** A scheme, constrained or not, is written back when its
+  binding group closes, and groups are checked callee-first
+  (`typecheck.md` [§5.4](typecheck.md#54-dependency-order-and-binding-groups-condition-54);
+  `monomorphisation.md` §5.1). A later group instantiates a fresh copy. Until a
+  group closes, a reference to a member unifies into that member's registration
+  variables: ordinary monomorphic binding-group behaviour.
 - **Recursion is monomorphic.** A definition's own name is bound to its
   monomorphic function type inside its body (`spec/03-types.md` §3.10). Considered: making the
   self-reference polymorphic to relieve the over-restriction above. Rejected:
@@ -130,9 +173,23 @@ constraint and not on the name.
 - **Transient.** Rigidity and the written-variable scope live on the body frame for
   one body check and are never serialised. No `cranelisp-types` type carries
   rigidity.
-- **Explicit-type bodies.** `check_defn_body_with_types`, used for impl-method
-  bodies and monomorphisation rechecks, receives concrete parameter types and
-  installs an empty frame: no co-reference and no rigidity (see §6).
+- **Explicit-type bodies.** `check_defn_body_with_types` serves two callers
+  with different frames:
+  - **A monomorphisation recheck** receives concrete parameter types and
+    installs an empty frame: no co-reference and no rigidity, because there is
+    no variable left to hold abstract.
+  - **An implementation method body** (S127, ACT-0985 item 4) is checked
+    against the trait method's signature with `Self` seeded to the target
+    ([traits §3](traits.md#registration-pipeline) step 8). A variable of that signature other than `Self`
+    that carries a constraint written in the trait declaration (`:C x`) is at
+    a quantified position: the caller of the method chooses it. It is seeded
+    rigid, exactly as `check_defn_body` seeds a constrained parameter, so the
+    body may use it only through `C` and narrowing it is a skolem escape
+    (spec §3.3.2). The frame is built from the resolved method signature the
+    sweep already holds; the target's own type arguments (§3.2 of `traits.md`)
+    are not trait-method variables and stay as the impl binds them.
+
+  The caller states which frame it needs; the body checker does not infer it.
 
 Considered and rejected, so neither is reintroduced:
 
@@ -190,18 +247,43 @@ A residual variable in a concrete view is refused by the ambiguity backstop
 unless the defaulting licence applies ([`non-concrete-producer-obligations.md`
 §3.2](non-concrete-producer-obligations.md)).
 
-## 6. Open item — constraint rigidity in impl-method bodies
+## 6. Stack depth (S127, defect 1067)
 
-`check_defn_body_with_types` installs an empty frame, so a constraint on a
-non-`Self` type variable of a trait-method signature is not held abstract inside
-an impl-method body. Whether spec §3.3.2 requires it to be held abstract there is
-unsettled.
+Inference recurses once per nested expression. The spec states no nesting
+limit, and a legal program nested about 57 applications deep exhausts the
+compile worker's stack: `infer_apply`'s debug frame is large, and the worker
+runs on the default thread stack. The frontend's builder and the binary's
+expander recurse per level too, so the depth a program can reach is the
+minimum over every stage that walks it.
 
-The parse gap that used to keep the question unreachable has closed:
-`build_impl_method` now accepts a `:Type body` ascription (the frontend's
-`build_body_to_end`). No test covers the cell. The question belongs to `spec`
-and the evidence to `qa`; this design will follow the ruling. This is a
-source-read lead that has not been executed.
+- **Typecheck's element is a frame budget.** `infer_apply`'s rarely taken
+  arms move out of line, so the frame each nesting level costs is small, as
+  the instance engine's recursion already did (`monomorphisation.md` §3.10).
+  A module test checks a cluster with a nest of fixed depth on a thread of
+  fixed stack size; that test is the measured grade, and it is the falsifier
+  for a later change that grows the frame.
+- **The quoted-list shape is the same recursion.** Typecheck has no walker of
+  its own for quoted data. The frontend lowers a quoted or quasiquoted list
+  before typecheck sees it (`crates/cranelisp-frontend/src/quasiquote.rs`),
+  into nested constructor applications, `(SList (SCons e0 (SCons e1 …
+  SNil)))`, about three applications per quoted level. Typecheck infers them
+  through `infer_expr` and `infer_apply` like any other application. `arch`'s
+  reading of about 104 KiB of stack per quoted level against about 36 KiB per
+  application fits that ratio. So the frame budget for `infer_apply` covers
+  the quoted shape in typecheck, and the module test includes a quoted nest
+  beside the plain one. The quote lowering and the AST builder's per-form
+  recursion are the frontend's walkers, and their budget is the frontend's.
+- **The guarantee is not typecheck's.** Which depth a program may reach is
+  decided once, outside this crate: a worker stack size set where the worker
+  is spawned (`src/`), or a nesting limit ruled by `spec` and diagnosed once
+  at the reader. Typecheck adds no limit of its own (Principle 12).
+- **Considered: an explicit worklist for inference.** Rejected. Settlement,
+  demand collection, the callee harvest, ownership, the codegen view and the
+  backend also recurse per level; one iterative walk moves the limit to the
+  next walk at high cost (Principle 6).
+- **Limit.** The frame budget alone is not shown to make the depth-64 cell
+  pass; the cells close when the outside decision lands. The fixed depth and
+  stack size of the module test follow that decision.
 
 ---
 
@@ -216,7 +298,7 @@ source-read lead that has not been executed.
 | Structural hardening of the rigid-model invariants (FIXME 0595) | §1 (frame restore) and §2 (head binds). Both are landed |
 | Rank-1 polymorphic returns | §4.4 |
 | Value-position annotations | §4.5 |
-| Open design note — constraint-path rigidity in trait-impl method bodies | §6 |
+| Open design note — constraint-path rigidity in trait-impl method bodies; §6 "Open item — constraint rigidity in impl-method bodies" | §4.3, explicit-type bodies (ruled by spec §3.3.2) |
 | Unification | §2 |
 | Scheme Operations | §3 |
 | Expression Type Recording; Polymorphic Type Variables in expr_types | §5, §5.1 |

@@ -1434,8 +1434,17 @@ driven by `process_form/macro_resolution.rs::try_expand_sexp`) keeps these rules
   never holds check state or staging.
 - **Unloaded qualified head.** A `mod/macro` head whose module is not loaded
   aborts the walk as blocked. The cluster core turns that into a dependency gap
-  through `drive_module_dep` (§6.3) and commits no partial expansion. A
+  through `drive_module_dep` (§6.3) and commits no partial expansion of the
+  form. The form is expanded again after the wait. That repeat is
+  unobservable, and the rule and its premises are stated once in
+  [S127 load drive §2.7, *Re-running expression calls*](s127-module-load-drive.md#27-one-walk-of-a-form-and-its-calls-output).
+  Spliced top-level output is never re-run. A
   `:`-prefixed symbol is a type annotation, never a macro head or load candidate.
+- **Top-level output is walked, not expanded whole.** A call at a top-level
+  position expands one call at a time. Its output's forms then join the
+  form walk of [S127 load drive §2.7](s127-module-load-drive.md#27-one-walk-of-a-form-and-its-calls-output),
+  which is the same in every mode. Calls in expression positions expand
+  recursively.
 - **Hygiene.** Recognition records each foreign defining module. Post-expansion
   qualification then uses them (`expansion-qualification-scope.md`).
 - **Lookup-dependency producer.** When the cluster recogniser recognises a
@@ -1806,9 +1815,10 @@ a pool cluster fails its module, and a rebuild fails and locks it.
     session must end the same way (ACT-1014).
   - An increment is exempt. Its live table holds earlier generations, whose
     edges were checked when they published. An increment runs only while
-    the session is unlocked, when no module stands failed or waits
-    ([REPL lifecycle §1.3.1](repl-lifecycle.md#131-session-lock)), so those
-    edges reach no failed module.
+    the session is unlocked, and admission refuses it when its module
+    reaches a module held `Failed`
+    ([REPL lifecycle §1.3.1](repl-lifecycle.md#131-session-lock), *Turn
+    admission*; S127), so those edges reach no failed module.
 - **Refusal.** A path from a new-edge target back to `M` refuses the cluster
   with `circular dependency detected: M -> X -> … -> M`, rendered by
   `scheduler::CycleError::render`, the format every cycle diagnostic shares.
@@ -2720,11 +2730,23 @@ asks, for a module `A` with the bit on, whether the prelude reaches `A`:
   The save ends with the prelude failed and locked, the cycle named, and `x`
   compiled. The save that restores the null import rebuilds `x` without the
   edge and then the prelude, and both are accepted.
-- **Restart parity.** A restart on the saved files ends each module as the
-  session does. The prelude is refused and names the cycle. `x` compiles
-  unless it names a prelude name, because at a fresh load it publishes before
-  the prelude's edges are live (§6.11, Exactness). QA's restart probe
-  confirms `x/one` compiles (ACT-1014).
+- **Restart parity.** A restart is a REPL start on the saved files, the
+  entry's backing file included, and it ends each module as the session
+  does. The session's `import` of `x` was a turn, which regeneration wrote
+  into the entry's file, so the restart loads `x` through the entry at
+  startup, inside the whole-world wait, and the failed load's record
+  classifies what fails. The prelude is refused and names the cycle. `x`
+  compiles unless it names a prelude name, because at a fresh load it
+  publishes before the prelude's edges are live (§6.11, Exactness). QA's
+  restart probe confirms `x/one` compiles (ACT-1014).
+  - **Not a code turn after startup.** A restart modelled as startup
+    followed by an importing turn is not a restart since S127-Q3: a refused
+    turn unloads every module it registered, `x` included, so it ends with
+    both modules refused where the session keeps `x` compiled
+    ([load drive §2.3](s127-module-load-drive.md#the-code-turn-refused-as-that-input-only)).
+    The helper end's restart leg starts on an entry file that holds the
+    import. Falsifier: that startup refusing `x` too, which returns the
+    parity to `design`(int).
 - **With `x` null-importing the prelude** and naming no prelude name, the
   session and the restart accept every form of reach.
 
@@ -2807,7 +2829,9 @@ seam exists.
   - Its `export` variant was RED on `d056842f…` in both directions, for the
     unresolved name. All four legs are GREEN on `f0d1006f…`. Each closing save
     names `x -> prelude -> x` and ends with `x` compiled and the prelude
-    refused, which matches an in-process `no_cache` restart.
+    refused, which matches an in-process `no_cache` restart. Its restart leg
+    is re-fixtured in S127 to start on an entry file that holds the import
+    (*Restart parity* above).
   - The kept-bit plant turns it RED, and so does the fail-fast planted
     absent.
   - ACT-1014 assigns the staged-edge plant to the seam row
@@ -3306,7 +3330,7 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
     | `import` (`dependency::handle_import`) | covered | covered |
     | Qualified-reference autoload (`dependency::drive_module_dep`) | covered | covered |
     | `export` target (`dependency::handle_export`) | covered | covered |
-    | `mod` and declared children (`dependency::enrol_declared_submodule`) | covered | covered |
+    | `mod` and declared children (`dependency::drive_submodules`) | covered | covered |
     | Implicit prelude (`dependency::inject_prelude_if_needed`) | covered | covered |
     | Walk-nested restore (`cache_restore::register_cached_dependency`) | covered | covered |
     | Trait-home restore (`cache_restore::prepare_cached_trait_homes`) | covered | covered |
@@ -3665,6 +3689,200 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
     once. Negative legs: a fresh registration and a module whose load has
     ended settle at once. Neither row shows that a real session reaches the
     window.
+- **A pass completes only its own registration; a re-registration gets its
+  own pass** (S127 wave 6; `qa` §19.52, grade C; FA-1's typecheck face).
+  Verified against source on 2026-12-10. The fault is plain in source:
+  - `requeue_for_typecheck` returns `false` without acting when the module
+    is `TypecheckWorking` or `TypecheckBlocked` ("next poll will catch
+    it"). Nothing does.
+  - The rebuild (`lifecycle.rs`) then falls back to
+    `register_module_continuation`, which returns at once for a registered
+    module. The saved source's continuation is dropped.
+  - The rebuild then waits for `wait_module_inmem_complete_blocking`, which
+    the stale pass satisfies, and so it reports "[updated: …]" for a module
+    that holds the old pass's result.
+  - The pass carries only the module name (`PriorityWork::Typecheck`), and
+    every report it makes is keyed by name: blocked, continuation, source
+    pass ready, typecheck done, failed.
+
+  The rule:
+  1. **A registration has an identity.** `ModuleState` gains a
+     `registration: u64`, drawn from a scheduler-wide counter at every
+     registration and re-registration. `PriorityWork::Typecheck` carries
+     it, and so does every report the pass makes, including the prepared
+     generation it publishes. The §7.7 generation cannot serve: a pass's
+     own live publications and hash recordings bump it, so it changes
+     during the pass. The object claim belongs to another pass. The
+     registration is a third identity, and it changes only at
+     registration.
+  2. **A report counts only for its registration.** The scheduler
+     discards a report whose registration is not current: there is no
+     pool transition, no waiter sweep and no in-memory mark.
+  3. **Re-registration never skips.**
+     - On a `TypecheckBlocked` module, the worker has freed the module, so
+       it replaces the continuation, draws a new registration and
+       requeues, as for a queued module.
+     - On a `TypecheckWorking` module, it draws a new registration and
+       stores the new continuation as pending. The stale pass's next
+       report is then discarded under rule 2. That report dispatches the
+       module afresh with the pending continuation at `TypecheckFirst`.
+     - `requeue_for_typecheck` stops returning `false` for a registered
+       module, so the rebuild's fallback to the idempotent `register`
+       cannot drop the continuation.
+  4. **The stale pass publishes nothing.** `publish_prepared_generation_with`
+     checks the prepared generation's registration under the target's
+     write guard. If it is not current, it ends unpublished, as a refused
+     target does: SH-1's owner rolls back, and §7.7's bracket restores the
+     state it found. The table stays as the rebuild's prologue left it,
+     and the fresh pass publishes the whole saved source. The registration
+     is not stamped on claims instead, the alternative rejected under *A
+     claim ends inside its registration*. That rejection was for a stamp
+     with no publication check, and rule 4 adds the check.
+
+  **Why step 1 of the reduction matters** (a hypothesis, not confirmed).
+  The refused save in step 1 leaves the dotted entry `text.str` with a
+  scheduler entry that has failed and is held with its undeclared cause.
+  The recovery save then admits it twice:
+  - the rebuild's ancestor step loads `text`, whose `(mod str)` drive
+    finds the child re-drivable and dispatches a worker pass;
+  - the rebuild itself re-registers the child.
+
+  Without step 1, the entry's startup registration stands and is owned by
+  the eval thread. The parent's drive finds it registered and leaves it
+  alone, so there is one admission and no race. **Falsifier:** in a
+  failing run's scheduler trace (`RegisterModuleRegister`,
+  `ReRegisterModule`, `ModuleStateTypechecking` for `text.str`), two
+  admissions with step 1 and one without. If the trace shows otherwise, the
+  rule still closes the fault, because it does not depend on how the
+  second admission arises.
+
+  **Seam for `dev`'s red-first scheduler test** (`src/scheduler/tests.rs`).
+  No hook is needed, because the window is the scheduler's own state:
+  1. register `M`;
+  2. take its work, which carries registration `r1`;
+  3. re-register `M` with continuation `C2`;
+  4. report `M`'s source pass ready under `r1`.
+
+  `M` must not be `TypecheckDone`, and the next take must yield
+  `Typecheck { M, C2, r2 }`. Today the re-registration returns `false` and
+  the completion marks `M` done, so the row is RED. A second row: a
+  prepared generation stamped `r1` and published after the
+  re-registration ends unpublished. Negative legs: a report under the
+  current registration proceeds as today, and a re-registration of a
+  queued module behaves as today.
+
+  5. **A rebuild takes the registration first** (2026-12-10, after the
+     cell51 loop observed the order once in 2,000 runs, at the
+     `displace_table` assert). Today `rebuild_from_file` does these in
+     order:
+     1. `wait_module_typecheck_settled`;
+     2. `establish_dotted_ancestors`, with no wait;
+     3. `install_fresh_generation`, which opens and displaces;
+     4. reads the saved source;
+     5. re-registers.
+
+     Step 2 loads `text`, whose `(mod str)` drive admits `text.str` on a
+     worker while the eval thread rebuilds it. That is the double
+     admission `qa`'s step-1 hypothesis named, now confirmed in the
+     summaries. The worker's pass runs under a registration that is still
+     current, so rule 4 admits its publication. It opens, mutates and
+     closes `text.str` between the eval thread's open and displacement,
+     which is §7.7's finding. It can also publish between the
+     displacement and the re-registration, which is the second finding.
+
+     The rule: the rebuild's first act after the settle wait, before its
+     ancestors are established, is to take the module's registration. It
+     re-registers the module with no continuation, holds it for the
+     rebuild so that no pass can be dispatched, and draws a new
+     registration `r`. The rebuild then establishes the ancestors, opens
+     and displaces, reads the source, and installs the continuation under
+     `r`, which releases the module to `TypecheckFirst`. A failure at any
+     of those steps fails registration `r`.
+
+     Taking the registration first closes both findings:
+     - a drive that meets the held module finds it registered, which the
+       idempotent `register_module_continuation` already treats as done.
+       It starts no pass and records no source hash;
+     - a pass dispatched before the hold now runs under a stale
+       registration. Rule 4 refuses its publication under the write guard,
+       before it mutates, whenever it lands, including between the
+       displacement and the release. Rule 2 discards its reports.
+
+     So a module has one writer at a time, the owner of its current
+     registration (§7.7, *One writer per module*). The hold is a
+     scheduler mark that dispatch skips. `dev` chooses the representation.
+     A parent waiting on the held child waits as it waits on any
+     unfinished child. The rebuild does not wait on its ancestors, so the
+     wait cannot become a cycle.
+
+     **When `release_rebuild` answers that `r` is no longer current**
+     (ACT-1132 residual; verified against source 2026-12-10). Today
+     `rebuild_from_file` ignores the answer, waits with
+     `wait_module_inmem_complete_blocking`, and reports whatever that wait
+     sees as this save's outcome. A `false` means that something has
+     superseded the hold since the rebuild took it: a newer registration of
+     the module, or the module leaving the scheduler. The rebuild no longer
+     owns the module, so the caller must:
+     - **not wait or report as the owner.** It returns the save as
+       superseded, neither updated nor failed, and leaves the outcome to
+       the current registration's owner, who reports its own;
+     - **drop the table it installed, if the module is no longer
+       registered.** No pass will fill the placeholder its prologue
+       displaced in, so it removes it with §2.6's table step, under an
+       `OpenGeneration`. If a newer registration owns the module, that
+       owner's prologue replaces the table, and the rebuild touches
+       nothing.
+
+     The eval thread runs rebuilds one at a time. A worker's drive finds
+     the held module registered, and a restore claims only an unregistered
+     module. So no supersession is known to be reachable inside the hold,
+     except the restore case `qa` is splitting against ACT-1132. A
+     scheduler row forces one, re-registering or unregistering between the
+     hold and the release, and requires the superseded answer, no wait,
+     and no table left for an unregistered module.
+
+     **The review's two interleavings** (re-check, 2026-12-10;
+     `lifecycle.rs` `install_fresh_generation` and `displace_table`,
+     `worker.rs` `publish_under_guard`) are both covered:
+     - *A worker opens, publishes and closes between the rebuild's open and
+       its displacement.* The rebuild took the registration before it
+       opened, so a worker's pass in that window carries a stale
+       registration. Its publication is refused under the write guard
+       before it mutates, and it ends in `restore`, never `close`. A
+       `restore` whose open met an already open generation closes
+       nothing. One whose open preceded the rebuild's is no longer
+       current, so the compare-and-set `restore` does nothing. The
+       generation stays open through the displacement.
+     - *The worker reaches its publication's `holds` assert before the
+       stale-registration rejection.* The rebuild's open has made the
+       worker's token stale, so today's `holds` fails there first. Under
+       §7.7's *One writer per module*, `holds` checks only that the
+       generation is open, so the assert passes and the registration check
+       refuses. Both asserts, the publication's and `displace_table`'s, use
+       that open-generation `holds`.
+
+     **Evidence, red first, deterministic.** The rebuild gets a
+     `#[cfg(test)]` hook between taking the registration and establishing
+     the ancestors (`hooks::reach`, as `REBUILD_OPENED` uses). At the hook,
+     the test drives the parent's declared-child admission of the module,
+     then lets the rebuild run on. It requires that:
+     - the drive registered nothing and dispatched no pass;
+     - a prepared generation stamped with the earlier registration, and
+       published after the hook, ends unpublished;
+     - the module's generation was not closed between the rebuild's open
+       and its displacement. A close counter in the scheduler's test hooks
+       reads this.
+
+     Today the drive dispatches a pass and the publication lands, so the
+     row is RED. The negative leg is a rebuild with no concurrent drive,
+     which proceeds as today. The cell51 loop at 0 failures in 2,000 runs
+     is supporting measurement, not the proof.
+  **Bounded.** The repair touches the scheduler's state and its six report
+  entries, the work packet, the prepared generation, one publication check
+  and the rebuild's fallback. There are thirteen report call sites in
+  `src/`. All of it is inside `src/`, so the public-API delta is +0.
+  If `dev` finds a report path outside that set, `qa` files an action for
+  it rather than widening this change.
 - **Fresh dependency of a restored module.** `M.o` embeds slot indices from
   the build that wrote it, and nothing shows that a fresh rebuild of unchanged
   source assigns the same ones. The slot-layout key closes that
@@ -3998,7 +4216,14 @@ The nice worker stamps `SymbolTable.schema_version` with backend's
 `CACHE_SCHEMA_VERSION` on every write. On load, a version or build-id mismatch is a
 `CacheStale` reason like any other: the entry is treated as missing, the module is
 rebuilt fresh and the next write replaces the stale files. Staleness produces no
-user-visible message. Backend owns the constant and its bump policy.
+user-visible message. Backend owns the constant. When it steps is `arch`'s
+obligation ([public-API discipline](../arch/AGENTS.md#public-api-discipline)):
+a change after which a cached artifact would be wrong to serve steps it in the
+same change-set. That covers a persisted-shape change, a change to which
+programs the compiler accepts, and emitted code that behaves differently or
+meets the runtime differently for an unchanged program. The build identity is
+the package version and the commit, so two builds of one commit share it, as
+do two builds made without git. It does not stand in for a step.
 
 Per-module validity is backend's manifest check: the global keys, then the
 module's own source hash, then its dependency record
@@ -4035,10 +4260,63 @@ returns `Result<bool, CranelispError>`:
 - **`Err`, never downgraded to a miss.** This covers conflicting live state,
   such as a trait-impl record that diverges from its home's live occupant, and
   a failure in a dependency registration the restore recurses into.
+- **The coherence refusal on restore is a program error** (spec §7.3, *Impl
+  coherence and declaring module*; user ruling 3 (b), S127 wave 6). The
+  types crate decides it with one predicate at the pair's shell key, which
+  `stage_trait_impl_shell` and `enrol_written_trait_impl` share.
+  - **A divergent occupant from a different `impl_module`** is the
+    coherence refusal. `enrol_cached_written_impls`
+    (`process_form/cache_restore.rs`) returns it with `?` from
+    `walk_restored_module`, so the restore ends failed and the error is the
+    writer's load error.
+  - **A divergent occupant from the same module** keeps the types crate's
+    cache-staleness error, which is also an `Err` and not a miss.
+
+  A miss would rebuild the writer from source, and the rebuild would stage
+  the same pair against the same occupant and meet the same refusal. So a
+  miss would only add a compile, and it would put a cache layer between the
+  user and the language's diagnostic.
+
+  Verified 2026-12-09: no site in `src/` turns an
+  `enrol_written_trait_impl` error into "stale, rebuild". The only misses
+  before enrolment are `prepare_cached_trait_homes`'s `Ok(false)`, for
+  malformed provenance and for a trait home not yet published, and none
+  of them reads the occupant. No change is needed in `src/`.
+  - **Location.** A `WrittenTraitImpl` carries no span, so the restored
+    refusal locates at the writer module, where a source build locates it
+    at the `impl` form. The message is the predicate's in both. A span on
+    the record would be a types-crate carrier change for `arch`. Spec §7.3
+    requires the declaring module to be named, not a location.
+  - **Which module the message names.** When two files meet, the module
+    that enrolled first is the holder, and parallel loading can change
+    that order. If the refusal names only the holder as the declaring
+    module, its content then depends on load order. This goes to `arch`,
+    as the predicate's owner: the meeting case should name both modules,
+    holder and proposer, so a source run and a cache-restored run report
+    the same pair of modules.
+  - **The REPL's save and restart paths** need nothing new.
+    - A refused turn publishes nothing, so regeneration writes nothing of
+      it (REPL §15.6).
+    - Restart and reload re-meet persisted impls through these same two
+      writers, so §18.8's "impl coherence on reload and restart is
+      governed by §7.3" holds by construction.
+    - Unloading or rebuilding a module removes the shells it wrote into
+      foreign homes (`reset_module_session_state`, `written_here`). So
+      reloading it never meets its own earlier shell as staleness.
+
+    A session saved before S127 can hold an implementation in a
+    non-declaring module, which the old behaviour accepted. On restart it
+    is refused as a program error under §7.3, which is the ruled outcome.
+    `docs` may want to note it for users carrying such sessions.
+  - **Falsifiers:**
+    - a restored writer whose coherence refusal is reported as a cache
+      diagnostic, or followed by a source rebuild;
+    - a cache-restored run whose refusal names a different pair of modules
+      from the source run's.
 
 | Relationship | Fresh path | Restore rule |
 |---|---|---|
-| Declared children | `dependency.rs::enrol_declared_submodule` after the parent's cluster commits | The same registrar, over the persisted `submodules`, after the parent table installs, so a child's `super` import sees it. Private and public children take one path, and an existing child is a no-op. The restored parent is published, not terminal, until those children complete, as a fresh parent is ([§6.11](#611-module-cycles-at-publication), *A restored parent*; built at `a205a29f`). |
+| Declared children | `dependency.rs::drive_submodules` after the parent's cluster commits, each child through the load drive (`drive_load`) | The same drive, over the persisted `submodules` (`cache_restore.rs::register_cached_submodules`), after the parent table installs, so a child's `super` import sees it. Private and public children take one path, and an existing child is a no-op. The restored parent is published, not terminal, until those children complete, as a fresh parent is ([§6.11](#611-module-cycles-at-publication), *A restored parent*; built at `a205a29f`). |
 | Trait impls the module wrote | The typecheck producer appends `WrittenTraitImpl` records (`design/arch/trait-impl-cache-carrier.md`) | Restore each foreign trait home first. After the writer table installs, re-enrol every record through the types-owned `enrol_written_trait_impl`. `Enrolled` and `AlreadyEnrolled` succeed; a divergence is an error, never a silent pick. An empty record vector is trusted as written: never default it, rescan the trait home or rebuild it from mangled names. |
 | Module aliases | Session `ModuleAliases`, keyed by `cranelisp_types::module_alias_key` (`design/arch/module-alias-scoped-lookup.md`) | Rebuilt from the persisted `imports` and `submodules` by the same writers. The resolver in [§6.9](#69-bare-module-names-in-import-and-export) resolves each import alias's target. The map is unserialized session state, so aliases add no cache field. |
 | Import and re-export targets | The resolver in [§6.9](#69-bare-module-names-in-import-and-export), over the cluster's declared children | The same resolver, over the restored table's `submodules`. The restore walk never reads a persisted bare spelling as an absolute module. |
@@ -4397,7 +4675,11 @@ producer, consumers and lifecycle within them.
   - **One table-recorded edge set.** A table's recorded edges are its
     callee modules plus its lookup dependencies, filtered by the same edge
     rule as every other edge (own module and compiler-owned modules
-    excluded). `ModuleEdges::of_table` takes this one union (Principle 7). Recording is unfiltered
+    excluded). `ModuleEdges::of_table` takes this one union (Principle 7).
+    S127 adds the derived proper ancestors of the lookup dependencies to
+    `of_table` alone, for row AC-1; the stored set and every other reader
+    are unchanged (designed, not in source;
+    [load drive §5](s127-module-load-drive.md#5-lookup-dependencies-and-failure-records-row-ac-1)). Recording is unfiltered
     apart from the types recorder's own-module rule, so a clause body records
     the compiler-owned `macros`; the filter belongs to the consumer.
   - **Not a load, link or restore edge.** The restore walk, the object load
@@ -4408,7 +4690,12 @@ producer, consumers and lifecycle within them.
   - **Not a redefinition blocker.** Blocking-dependent detection still reads
     `callees` only.
 - **Table lifecycle.** Census of 2026-09-26 (production `src/`):
-  - The session never removes or swaps a live module table.
+  - The session never removes or swaps a live module table. S127 adds one
+    remover, designed and not in source: the unload operation
+    ([load drive §2.6](s127-module-load-drive.md#26-unloading-a-module)).
+    Its callers are the retirement of a child whose declaration its
+    parent's save removes, a refused code turn's discard of what it loaded,
+    and the save route's unloading of a failed ancestor's subtree.
   - A table starts in one of three ways:
     - empty, at first fresh registration, followed by a full compile;
     - decoded by a cache restore, carrying the persisted set of the compile
@@ -5132,7 +5419,7 @@ No caller branches on mode or on which module is the entry
 
 **Why declared children are not covered.** A declared child is not an
 import. A fresh parent enrols its children only after its own cluster
-commits (`process_form/dependency.rs::enrol_declared_submodule`), so a child
+commits (`process_form/dependency.rs::drive_submodules`), so a child
 can have no table at the parent's batch, and B10 makes a listed module with
 no table a codegen error.
 
@@ -5638,8 +5925,11 @@ as the refusal's location states.
     backend's format and goes to `arch` and the user. Int writes its own
     helper rather than reach the backend's, which is private to that crate.
   - A partial object left by a compiler built before this change is never
-    keyed. A new compiler binary fails the manifest's global keys and the
-    `.meta`'s build identity, so its first run misses on every entry (§7.3).
+    keyed. A compiler built at another commit or version fails the
+    manifest's global keys and the `.meta`'s build identity, so its first
+    run misses on every entry. Two builds of one commit share that identity
+    (§7.3); the schema step at `d9f9515a`, after this change, makes every
+    earlier entry miss as well.
 - **Every outcome leaves one generation or a miss:**
 
   | Outcome of the object pass | Files left | Entry |
@@ -5815,6 +6105,340 @@ as the refusal's location states.
   private directory, and leaves the project's cache files byte for byte as
   they were. The row must turn RED when the lock is removed. Negative: after
   the first session ends, a new session uses the project's cache.
+- **An object pass persists the generation it claimed, or nothing**
+  (S127 wave 6; `qa` §19.47; the review of `dev`'s ACT-1127 fix, finding
+  1). Verified against source on 2026-12-09.
+  - **What is wrong today.** The claim is a module name
+    (`try_take_object_codegen`). The pass reads the live table and the
+    source hash when it writes them (`write_module_meta`,
+    `record_loaded_module`). Completion compares the shared
+    `object_claimed_gen` with `object_gen`, and the next claim overwrites
+    `object_claimed_gen`. Re-registration bumps the generation and clears
+    `object_working` (`scheduler.rs`), but the bump comes after
+    `displace_table` has installed an empty table (`lifecycle.rs`). So a
+    pass can persist one of two things:
+    - an empty displaced table under the saved source's hash (`qa`'s case);
+    - a stale snapshot over a newer pass's correct metadata, which a
+      completion check against fields the newer claim rewrote then accepts
+      (the review's case).
+
+    The ACT-1127 fix (`drop_table` removes the table in one step, and
+    `MetaWrite::Unloaded`) closes only the unload instance.
+  - **The rule:** every artifact a pass writes comes from one generation,
+    the one its claim names. These are the `.meta.json`, the `.o` with its
+    appended path, and the manifest entry with its source hash. Otherwise
+    the pass writes nothing. It is stated once here, and the writer is not
+    patched per case.
+    1. **The pass owns its claim.** The claim returns `ObjectClaim { module,
+       generation }`, and the pass carries it through every write and into
+       completion. The carrier is the existing `object_gen`, read into the
+       claim. Completion sets `object_done` only when the claim's
+       generation is still current. `object_claimed_gen` stops being the
+       authority, so a later claim cannot vouch for an earlier pass.
+    2. **A generation is opened before its state changes and closed when
+       it is settled** (amended 2026-12-09 after review's re-review). Two
+       scheduler operations bracket every change to a module's table or
+       source hash.
+       - **Open** draws a new generation from the scheduler-wide counter.
+         It is the existing `bump_object_generation`, and it now also
+         excludes the module from the object-claim scan.
+       - **Close** marks the current generation settled and queues it for
+         a claim (`mark_object_stale` becomes this).
+
+       A module is claimable only when its current generation is closed,
+       which the scheduler records as `closed_gen == object_gen` (Principle
+       26). Because open draws a new generation, any later open reopens it,
+       so there is no counter to unbalance.
+
+       A module is claimable when its generation is closed and its pool is
+       terminal (`TypecheckDone`). The claim scan already requires the
+       terminal pool, so a close inside a pass that is still running makes
+       nothing claimable.
+
+       **Close sites** (ratified 2026-12-09):
+       - **`typecheck_done_locked`**, which is the source pass's
+         `notify_source_pass_ready`, `notify_typecheck_done`, and a settled
+         restoration. Added by `dev` after run47 stalled on generations
+         that opened and never closed. It is sound because `TypecheckDone`
+         is reached only by a pass that has published, or by a restore
+         that installed its cached table. A failed generation goes to
+         `Failed` through `notify_module_failed_locked` without closing. A
+         rebuild re-registers to `TypecheckFirst` before its pass, so its
+         placeholder table sits inside an open generation whose only way to
+         `TypecheckDone` is its own pass's publication;
+       - **the end of a live publication** (`mark_object_stale` in
+         `publish_prepared_generation_with`). A publication that ends
+         unpublished restores the state it found;
+       - **regeneration's `mark_object_stale`**, right after its open.
+
+       **Each opener and what closes it.** "Never" is intentional where
+       stated.
+
+       | Opener | Closed by |
+       |---|---|
+       | Re-registration (`scheduler.rs`) | Its pass's `typecheck_done_locked`; never if the pass fails |
+       | `displace_table` in the whole-file rebuild (`install_fresh_generation`) | The rebuild pass's `typecheck_done_locked`; never if the rebuild fails, which is the rule's "or nothing" |
+       | `displace_table` in `restart_entry_empty` | The empty pass's `typecheck_done_locked`, which closes, but the write must be nothing (below) |
+       | The startup entry's source hash (`lifecycle.rs`) | The entry's `typecheck_done_locked`; never if the entry fails |
+       | A dependency load's source hash (`dependency.rs`) | That load's `typecheck_done_locked` or settled restoration; never if the load fails |
+       | Regeneration's new hash (`lifecycle.rs`) | The `mark_object_stale` that follows it |
+       | A live publication's open (`worker.rs`) | The end of that publication |
+       | `drop_table` (`settle.rs`) | Never: the module leaves the session |
+
+       **`restart_entry_empty` must write nothing.** It gives an entry that
+       failed at startup an empty table and registers it again with empty
+       source. Its pass reaches `TypecheckDone` and closes. The recorded
+       hash is still that of the failing file, so the pass would persist an
+       empty table as a valid hit for that source. The next session would
+       then restore an empty entry instead of reporting the failure. That
+       is ACT-1127's class, derived from source and not reproduced. The
+       existing carrier fixes it: `restart_entry_empty` calls
+       `ObjectCache::record_divergence` for the entry when it opens. That
+       makes `write_meta` return `MetaWrite::Diverged`, so nothing is
+       written until a regeneration or reload brings the table and the file
+       back into agreement. This is a change for `dev`(`src/`), red-first.
+       The row starts the session on a failing entry, lets its object pass
+       run, and requires that the entry's `.meta.json` is absent. Removing
+       the divergence call turns the row red.
+       **The opener is structural: a token** (S127 wave 6; `qa` §19.49;
+       the review's re-check). The rows above show that claims are
+       excluded while a generation is open. They do not show that the
+       opener runs before the mutation. ACT-1127 was a late opener, and a
+       late opener compiles today, so the ordering is made unconstructable:
+       - **The type.** `OpenGeneration` is `pub(crate)`, `#[must_use]`, and
+         neither `Clone` nor `Copy`. Its fields are private: the module and
+         the generation drawn. Its only constructor is the scheduler's
+         opener, `open_object_generation(&ModuleFullPath) -> OpenGeneration`,
+         which `bump_object_generation` becomes.
+       - **What it proves.** Holding it proves that the module's generation
+         was opened before this point, so no pass can be claimed against
+         what follows until a close. Each mutation reads the module from
+         the token and takes no separate module argument, so opening one
+         module and mutating another cannot be written.
+       - **The mutations that require it.** Each changes a module's table or
+         its recorded hash:
+         - `displace_table(&OpenGeneration)`, from `install_fresh_generation`
+           and `restart_entry_empty`;
+         - `drop_table`'s removal, which goes through
+           `remove_table(OpenGeneration)`;
+         - the live publication's write, where `publish_under_guard` takes
+           the token;
+         - `ObjectCache::record_source_hash(&OpenGeneration, hash)` and
+           `record_regenerated_source`, at the startup entry, at a
+           dependency load and at regeneration. They become `pub(crate)`.
+       - **Its relation to the bracket.** The token proves open-before-
+         mutation. It does not carry the close, because most closes happen
+         on another thread when the pass ends (`typecheck_done_locked`).
+         Where open and close fall in one function, the close consumes the
+         token. Those are the live publication, through
+         `OpenGeneration::close(self)`, which is today's
+         `mark_object_stale` or its restore when the publication ends
+         unpublished, and regeneration. Elsewhere the token is dropped
+         after its mutation, and the drop does nothing.
+
+         A token kept until after a close would mutate a closed generation,
+         which is the late-ordering hole again. So each mutation
+         `debug_assert`s that the token's generation is still current and
+         open. The token never outlives the function that opened it.
+       - **Sites where the token does not fit, each under another
+         mechanism.**
+         - **Re-registration** opens and resets the module's state in one
+           critical section under the scheduler lock, and it mutates no
+           table. The ordering is structural by the lock.
+         - **A cache restore's install into a vacant entry** creates the
+           module's first generation. Nothing is claimable until its
+           restoration settles and the pool turns terminal, so the
+           terminal-pool gate covers it.
+         - **Writes into a foreign trait home's table:** SH-1's shell
+           staging, commit and rollback, and `reset_module_session_state`'s
+           removal of written shells. `dev` found that a home's `.meta.json`
+           persists its whole `symbols` map, foreign shells included. As
+           built, rollback and removal therefore take the home's token.
+           `arch` then ruled, in a row beside IC-1 in
+           [interfaces](../arch/interfaces.md), that no `Decl::ImplShell`
+           is persisted. The writer's `WrittenTraitImpl` is the only
+           persistence authority, and restore re-enrols every shell from
+           the writer's records (trait-impl carrier §5 and §7). `dev` of
+           `cranelisp-types` omits shells from the persisted form at the
+           schema step from 42 to 43. Once that lands:
+           - **staging needs no home token.** `stage_trait_impl_shell`, in
+             the types crate, cannot take one, and it changes no content a
+             snapshot persists;
+           - **rollback and removal need none either.** Verified against
+             source on 2026-12-10. `rollback_trait_impl_shell` writes only
+             the shell's key in `symbols`: it restores the prior binding,
+             which `stage_trait_impl_shell` admits only when it is itself a
+             shell, or removes the key. Its revision count lives in the
+             transaction registry, which is not persisted.
+             `remove_written_shell` removes only that key. Neither touches
+             snapshot content, so neither can make a pass persist a stale
+             table. `dev`(`src/`) drops the home's token, and the open and
+             close of the home's generation that came with it, in the same
+             change-set as the omission and not before. Until then the
+             shells are persisted and the token is needed. Dropping it also
+             ends a rewrite of the home's `.meta.json` after every foreign
+             removal.
+
+           **Falsifier:** a trait home's `.meta.json` whose bytes differ
+           according to whether a foreign shell was staged, rolled back or
+           removed before the pass.
+       - **A close settles only its own generation** (the review's
+         re-check, finding 1, 2026-12-10). Today `OpenGeneration::close`
+         and `restore` call `mark_object_stale`, which closes whatever
+         generation is current. When two opens of one module overlap, A's
+         close can therefore close B's generation before B mutates.
+         - **The home rollbacks dissolve.** Concurrent shell rollbacks
+           opening one trait home (`impl_shells.rs`) is the overlap the
+           review found. Once IS-1 stops persisting shells, rollback and
+           removal take no home token (*Writes into a foreign trait home's
+           table*, above), so they open nothing and cannot overlap.
+         - **The general rule: close compares and sets.** Under the
+           scheduler lock, `close` and `restore` set `object_closed_gen` to
+           the token's generation only if that generation is still current.
+           Otherwise they do nothing: a later open has superseded the
+           token, and its own close will settle the module. This is the fix
+           for any overlap, and it costs one comparison.
+         - **One writer per module** (revised 2026-12-10: the order this
+           bullet judged unknown was observed in cell51). The order is: A
+           opens, B opens, mutates and closes, and only then A mutates. It
+           arose because the eval thread's rebuild and a worker's drive both
+           wrote `text.str`. §7.1 rule 5 closes it. The rebuild takes the
+           registration first, so only the owner of a module's current
+           registration publishes, and so closes, it. Any other opener's
+           publication ends unpublished, and its `restore` closes nothing,
+           because the generation was already open when it opened.
+
+           The mutation assert therefore checks what the safety needs: that
+           the module's generation is open (`object_closed_gen !=
+           object_gen`). Today `holds` also requires that the token's own
+           generation is current. A non-owner's open that changed nothing
+           can make the owner's token stale while leaving the generation
+           open, and that is safe.
+           The assert is the measurement. Its detection proof is a module
+           row that interleaves two tokens of one module in that order.
+       - **Edits of persisted fields take the bracket** (the review's
+         re-check, finding 2; verified against source 2026-12-10). The
+         `.meta.json` serialises the whole table, so both of these change
+         snapshot content:
+         - `module_preamble`, a serialised field of `SymbolTable` with no
+           `serde(skip)`;
+         - a callable's docstring.
+
+         Their edits are `save::apply_preamble_edit` and
+         `set_plain_callable_docstring` in `agent/pull.rs`, which run
+         before `regenerate_backing_file` opens. An outstanding claim could
+         therefore persist the edited table under the old source hash. If
+         regeneration is then skipped, for example because the session is
+         locked and `regenerate_backing_file` returns early, the next
+         session restores a docstring or preamble that the file does not
+         hold.
+
+         **The fix** (corrected 2026-12-10 after the review's re-check,
+         which found that the first version could hang the object wait).
+         Each edit opens, mutates through the token, records the module as
+         diverged from its file (`ObjectCache::record_divergence`), and then
+         closes. `leave_open` is deleted.
+
+         The first version left the generation open until regeneration
+         closed it. If regeneration declined to write, nothing closed it.
+         This happens when the session is locked, or when the
+         inline-module preservation guard refuses. A claim outstanding
+         from before the edit then completed against an older generation
+         and left `object_done` false (`complete_object_claim`). The claim
+         scan skips open generations, but `wait_object_complete` waits on
+         `object_done`, so `/quit` could hang with no failed module.
+
+         The divergence carrier gives both properties without an open that
+         nobody closes:
+         - **Persistence exclusion.** `record_divergence` deletes the
+           module's stored `.meta.json` and `.o`. While the module diverges,
+           `write_meta` answers `MetaWrite::Diverged` and writes nothing.
+           The next session therefore finds no metadata to validate.
+           `cache_validity_check` returns nothing, `try_cache_hit_load`
+           answers `Miss`, and the module is rebuilt from its file, which
+           lacks the edit. Verified against source 2026-12-10. A
+           regeneration that does write ends the divergence, because
+           recording the written file's hash (`record_regenerated_source`)
+           clears it (`a_recorded_source_ends_the_divergence`). Its own
+           open and close then queue the write of the edited table under
+           the new hash.
+         - **Termination.** The close leaves the module claimable at a
+           current generation. A claim outstanding from before is
+           superseded and re-queued, and the next pass answers `Diverged`
+           and settles. `complete_object_claim` then sets `object_done`,
+           because the generation matches, so the wait returns.
+
+         **Evidence, red first; it runs the completion wait.** The row:
+         1. takes an object claim on the current module;
+         2. applies an agent docstring edit while that claim is
+            outstanding;
+         3. makes regeneration decline, through the preservation guard;
+         4. completes the old claim, then runs `wait_object_complete` with
+            a bounded timeout on the test thread.
+
+         The wait must return, and no `.meta.json` may hold the edit:
+         `record_divergence` has deleted it, so it is absent or unchanged. Today the wait times out, so the row is
+         RED. The negative leg is the same edit with a regeneration that
+         writes: the wait returns and the `.meta.json` holds the edited
+         docstring.
+         The same applies to any later edit of a serialised table field
+         outside a publication: it opens first.
+       - **Still +0.** Every type and function named is inside `src/`,
+         which has no public-API baseline. Nothing goes to `arch`.
+       - **Evidence.** The token is structural, so the ordering legs need
+         no detection proof beyond compiling. The `debug_assert` is a
+         measured check: a planted mutation after a close turns a module
+         row red, and the suite stays silent without the plant. The claim-
+         exclusion rows stay as they are.
+
+    3. **The snapshot is checked.** The pass clones the table and reads the
+       source hash, then reads the current generation. If it differs from
+       the claim, the pass writes nothing (`MetaWrite::Superseded`). A
+       snapshot that passes belongs to a closed generation, so it is a
+       published table and the hash of the source that compiled it. It is
+       never a displaced placeholder, because a placeholder's generation
+       is open and was never claimable.
+    4. **The commit is serialised and monotone.** Under the cache owner's
+       existing lock (`ObjectCache`'s state mutex, which `write_meta`
+       already takes), the pass writes only when its generation is at least
+       the highest generation committed for the module, and then records
+       its own. An old pass that resumes after a newer pass wrote is
+       refused there, so it writes nothing.
+
+       A pass that passed its check but committed after a bump, with no
+       newer pass committing, leaves its own generation's pair: its source
+       hash and its table. That pair is consistent. Its hash no longer
+       matches the saved source, so the next session misses and rebuilds.
+       The scheduler lock is never taken while the cache lock is held.
+  - **No public-API change.** The scheduler, the cache owner and the nice
+    worker are all inside `src/`, so nothing goes to `arch`.
+  - **Seams for the interleaving tests** (review findings 2 and 3). Each
+    test must pause the production operation itself, not resume after it
+    returns. `dev` adds `#[cfg(test)]` hooks in the style of
+    `cache_restore`'s `hooks::load_released`:
+    - **In the rebuild, after `displace_table`'s open and before
+      re-registration** (`install_fresh_generation`). At the hook, the test
+      attempts a claim; it must get none. The test then makes the saved
+      source fail. No `.meta.json`, `.o` or manifest entry may be written
+      for the generation. Removing the claim exclusion turns the row red.
+    - **In a live publication, between its open and its close.** At the
+      hook, a claim must get none. After the close, a claim gets the
+      published generation, and its snapshot passes.
+    - **In `compile_module_object`, between the snapshot check (step 3)
+      and the commit (step 4).** The test pauses an old pass there,
+      rebuilds, lets a new pass commit, then resumes the old one. The
+      metadata must hold the new generation, and the old pass must report
+      `Superseded`. Removing step 4's monotone check turns the row red.
+
+    Each hook gets a negative leg: with the hook armed but no interleaving,
+    the write lands as today.
+  - **Falsifiers:**
+    - a `.meta.json` whose table is not the one compiled from the source
+      its hash names;
+    - a module marked object-done whose newest generation was never
+      written;
+    - any write that carries no claim;
+    - a claim granted while the module's generation is open.
 
 ---
 
@@ -6008,8 +6632,11 @@ to the entry module.
    for `eval.rs` and `/mod`; do not add another inline construction. A
    cache hit takes step 2's recompile. On success, switch; `sync_watcher`
    after the turn watches the file (REPL §14.1). On failure, report the load
-   error, the chained §8.5.4 edge-5 diagnostic, and do not switch. The
-   failed load's record
+   error, the chained §8.5.4 edge-5 diagnostic, and do not switch. A
+   failing ancestor is found by the settle after the wait
+   ([load drive §2.3](s127-module-load-drive.md#23-a-failed-ancestor-fails-the-attempt);
+   S127, not in source). That is a failed load although the target
+   compiled: `/mod` does not switch (REPL §3.9). The failed load's record
    ([REPL lifecycle §1.3.1](repl-lifecycle.md#131-session-lock)) then
    resets only the modules this load left `Failed`, records each one that
    failed in its own source in the failed set, which locks the session
@@ -6018,7 +6645,11 @@ to the entry module.
 
 **Structure.** `set_current_module` no longer creates a table: `/mod` is its
 only production caller and reaches it only with a loaded module, so the
-current module always has a table without a create-if-absent. The
+current module always has a table without a create-if-absent. The one
+other caller is the switch after a save retires a dotted entry, which
+first loads `user` or registers it empty and then switches
+([load drive §2.5](s127-module-load-drive.md#25-a-child-whose-declaration-a-save-removes);
+REPL §14.2; S127, not in source). `/mod user` never creates it. The
 `install_module_session_env` call in `handle_mod` existed for the blank table;
 a loaded module already carries its session environment from its load or
 restore, so the call is removed once the rows below show that environment
@@ -6388,6 +7019,18 @@ dispositions never executed, and on files since deleted.
 The S121 C6 visit delivered most of its bundles; these obligations remain open
 in source. Each owning filing stays the tracker; this list is the design intent.
 
+- **S127: the module-load drive and the REPL's load-failure routes
+  (designed 2026-12-05 to 2026-12-07; not in source).** One drive serves
+  every route to a module, refusing an undeclared or parentless child
+  (row SM-1). A settle finds a failed ancestor: a code turn is refused as
+  that input only and unloads what it loaded, `/mod` locks, and a save's
+  rebuild is reported failed without locking. A save that retires the
+  current module switches to the entry module with a warning, or to
+  `user`, created empty when absent, when it retires a dotted entry
+  ([load drive](s127-module-load-drive.md) §1–§2;
+  [REPL lifecycle §1.3.1](repl-lifecycle.md#131-session-lock)). No
+  inter-crate public-API change.
+
 - **S126: R-MACRO-WARM, load before clause execution (designed 2026-12-03;
   built in S126 Phase 5, uncommitted; `review` pending).** Before a macro
   clause runs, the cluster recogniser claims or
@@ -6709,8 +7352,11 @@ in source. Each owning filing stays the tracker; this list is the design intent.
        refuter of the attribution and would lose its subject if the fix came
        first. It lands before the zero read, and so before close step 2,
        which would refuse the subject. It is independent of items 1 to 5 and
-       needs no cache-schema bump, because a build-id change already
-       invalidates cached objects (§7.3). Emission acceptance: an attributed
+       landed without a cache-schema step. The reason recorded then, that a
+       build-id change invalidates cached objects, does not hold between two
+       builds of one commit (§7.3). The S126 step from 37 to 42
+       (`d9f9515a`) invalidates every object cached before it, so no object
+       holding the pre-fix code is restored. Emission acceptance: an attributed
        re-baseline limited to functions with a rewritten sequential step.
        Each such continuation's symbol takes the `fn` form's span, and an
        unused heap parameter gains its release. Any other diff is a defect.

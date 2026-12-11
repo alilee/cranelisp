@@ -395,7 +395,7 @@ last-use alias map in `heap.rs` has nothing to record.
 
 Every row is a counting decision that the plan subsumes, and all are deleted
 from source. The first thirteen are the audit's deciders
-([audit](../../audits/cranelisp-backend-s122.md) F4). The table maps an old
+([audit](https://github.com/alilee/cranelisp/blob/66561a42/audits/cranelisp-backend-s122.md) F4). The table maps an old
 name met in a record or comment to what replaced it.
 
 | Decider or mechanism | Replaced by |

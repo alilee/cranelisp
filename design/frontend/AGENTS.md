@@ -21,19 +21,21 @@ current: a document whose subject is delivered states the delivered shape and
 the judgments that hold it, not the migration that produced it.
 
 - [frontend.md](frontend.md) — the master design: what the surface is, its
-  public shape, its interior modules, and the form-classification chain.
+  public shape, its interior modules, the form-classification chain, and the
+  compilation nesting limit's shared unit.
 - [reader.md](reader.md) — source bytes to `Sexp`: precedence, reader macros,
-  name lexing, comment preservation.
+  name lexing, comment preservation, the nesting bound.
 - [ast-builder.md](ast-builder.md) — `Sexp` to AST: entry points, `build_form`,
-  head classification, type expressions, `deftype`, patterns.
+  head classification, type expressions, `deftype`, patterns, the nesting
+  gate.
 - [modules.md](modules.md) — structural-declaration extraction, import and
   export entry classification, and `super` normalisation.
 - [module-preamble.md](module-preamble.md) — leading comment-block capture and
   its round-trip contract.
 - [defmacro-synthesis.md](defmacro-synthesis.md) — `defmacro` shape parse and
   per-clause definition synthesis.
-- [quasiquote-fold.md](quasiquote-fold.md) — quote-family desugaring and its
-  fold into the AST chokepoints.
+- [quasiquote-fold.md](quasiquote-fold.md) — quote-family desugaring, its
+  fold into the AST chokepoints, and the nesting bounds of the lowering.
 - [annotation-and-declaration-shape.md](annotation-and-declaration-shape.md) —
   the read-time annotation fold, `deftype` declaration-shape enforcement and
   the §7.1 trait-method tail.

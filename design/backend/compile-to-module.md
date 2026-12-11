@@ -4,7 +4,8 @@
 > **Status**: current design, verified against source 2026-09-25; §2.6 at
 > `441e31ea`, 2026-11-18; §1, §10, §12 and §14 at `1e4b0ce4`, 2026-11-18,
 > with §12.1 built at `777412a7`; §12.1 and §15 at `044bd8da`, and §12.2 at
-> `39db1bb1`, 2026-11-20. §2.1, §3, §8, §9.1.2, §9.1.3, §11 and §13.1 (row
+> `39db1bb1`, 2026-11-20. §19 is the S127 Phase 3 design for direct calls,
+> read against `66561a42` and not yet built. §2.1, §3, §8, §9.1.2, §9.1.3, §11 and §13.1 (row
 > PF-1, in its amended shape) verified against the uncommitted S126 Phase 5
 > working tree, 2026-12-03. §8, §11 and §13.2 state row PF-2, approved by
 > `arch` 2026-12-03 and not yet built.
@@ -252,7 +253,8 @@ before any target is declared.
 ## 7. Function labels and linkage
 
 Each target is declared under its executable label with `Linkage::Local`,
-uniformly across modules.
+uniformly across modules. Once §19.4 is built, the module-level name is the
+label's reserved spelling, so no import can bind it.
 
 - **Why local suffices.** Every call is GOT-indirect, including calls within a
   module (redefinition correctness), so no function symbol is referenced across
@@ -527,8 +529,9 @@ Two residuals remain. Each is asserted, not structural or measured.
 A function used as a value becomes a closure over a generated wrapper body. The
 wrapper's call follows the first applicable rule:
 
-1. **target in this compilation** — a GOT-indirect call through the
-   target's own slot (§12.2);
+1. **target in this compilation** — the carrier's module is the compiling
+   module — a GOT-indirect call through the target's own slot, found under
+   the carrier's symbol (§12.2, §19.3);
 2. **constructor** — construct inline (§2.6.2);
 3. **inline Vec primitive** — emit the operation inline, since it has no slot;
 4. **host-promised primitive** — lower the call exactly as direct application
@@ -672,8 +675,8 @@ call is GOT-indirect, including calls within a module").
   constructor body with a real slot, so it is called through that slot like
   any other target (§2.6.2). A constructor with no callable body is still
   constructed inline (rule 2).
-- **Not a second site.** The direct-application tail in `compiler/apply.rs`
-  is reached only for an entry with no slot.
+- **Not a second site.** Direct application calls a unit function only
+  through its slot. Its by-name tail is deleted by §19.
 - **Cost.** One load per call through a value, a constant factor the dev
   tier does not keep (Principle 27). No public item, persisted shape or
   schema version changed. An object built under the old rule stays valid: it
@@ -1007,3 +1010,305 @@ address and stores it in a poll node
     call to it.
 - **No backend public item changes**; the backend's `public-api.txt` moves
   +0.
+
+## 19. Direct calls
+
+**Status:** S127 Phase 3 design, not built. Read against `66561a42`, not run.
+§19.1–§19.3 were approved by `arch`; §19.4 (imports) answers `arch`'s return
+of the same review
+([keyed consumption](../arch/backend-keyed-consumer.md) §1.3, §3). It closes
+the wrong-callee face of defect 1075 in this crate
+([S127 evidence delta §8.7](../../tests/plan/s127-evidence-delta.md#87-third-intake-tests-delivery-and-the-design-returns)).
+Typecheck owns the missed instance itself
+([monomorphisation §3.1](../typecheck/monomorphisation.md#31-components)).
+
+**Rule.** A call reaches the function its carrier names, or it is refused.
+The recorded storage identity is the only key the call's emission reads
+(keyed consumption §1.1, §1.2). The written spelling appears only in an error
+message. Neither a lookup by spelling nor a declaration by name can reach a
+function the carrier does not name.
+
+### 19.1 The faults
+
+Two name-keyed routes let a call reach a function its carrier does not name.
+
+**The direct-call tail.** `compile_direct_call` (`compiler/apply.rs`) fetches
+the carrier's entry once, then tries three arms: a poll-shape platform effect,
+a GOT slot and a host-promised primitive. An entry that matches none falls to
+a tail that looks up the **written** name in the unit's function map and emits
+a direct call.
+
+- **Wrong callee.** Monomorphisation leaves a selected template uninstantiated,
+  so the carrier names `m/f`, a template with no slot. Under `--run`, `main`'s
+  own `f` is in the unit, so the tail calls it on the vector's address (exit 20,
+  where 2 is required). At the REPL that `f` was compiled by an earlier input,
+  so the lookup misses (`undefined function: f`). The modes disagree because
+  the tail's answer depends on what the unit holds.
+- **Or an intrinsic.** The map is seeded with every catalog intrinsic before
+  the unit's functions (§6), so the tail can also answer a spelling with an
+  intrinsic. Deleting the tail closes both.
+- **Not a resolver, still a fallback.** The tail walks no import chain, but it
+  answers a keyed miss with a different key, which keyed consumption §1.2
+  forbids. It checks neither the carrier's module nor its symbol.
+- **No legitimate production reach.** Every target of a unit is a
+  `Life::Concrete` arm with a slot (§4), so every call into the unit already
+  takes the slot arm. The tail serves only test fixtures that declare a
+  callee without settling it (`test_support::insert_user_fn_stub`,
+  `compile_defns_in_module`'s declare-only set) and defects. *Asserted;
+  falsifier:* an e2e cell turns RED with the §19.2 refusal once the tail is
+  gone.
+
+**The module's declaration table.** A unit function is declared in the
+Cranelift module under its bare label (§7). A by-name import is declared in the
+same namespace (`compile_extern_call`), and Cranelift merges a redeclaration of
+an existing name into that function. An import whose name a unit function
+already holds is therefore a call to the unit function (keyed consumption
+§1.3).
+
+- **Observed by `arch`** (REPL, `66561a42`):
+  `(defn discover-tests [v] (primitives/discover-tests v))` calls itself and
+  exhausts the stack. The same body named `wrapper-dt` imports the host symbol
+  and returns 0.
+- **Every by-name function import shares the mechanism, by reading.** The
+  host-promised arm, the slotless extern-primitive arm, the vec-op
+  fallthrough and the platform direct-extern arm all lower through
+  `compile_extern_call`. `qa`'s sweep of the `primitives` functions found only
+  `discover-tests` bound inside the unit, and only at the REPL, because that
+  primitive is refused outside it
+  ([S127 evidence delta §8.8](../../tests/plan/s127-evidence-delta.md#88-fourth-intake-the-1075-chain-a-host-import-by-name-and-two-cells-that-passed)).
+  The other arms have no program face found, and the platform arm was not
+  probed.
+- **The reverse order refuses a legal program (observed, §8.8).** Intrinsics
+  are declared as imports before the unit (§3). A unit function labelled
+  `vec-push-grow` with the intrinsic's signature is refused under `--run` by
+  the intrinsic call's linkage check, and runs at the REPL. With another
+  signature, the declaration fails in both modes. No user code ran in the
+  intrinsic's place, but the modes disagree.
+- **Local names collide with each other (observed, §8.8).** A unit function
+  spelled like `f`'s synthesised wrapper name is refused as a duplicate
+  definition. It is a refusal, never a wrong call.
+
+### 19.2 The call's arms
+
+The fetched entry's life is a closed sum (`cranelisp_types::Life`). The call
+matches it exhaustively, with no wildcard arm, so a new life does not compile
+until it decides how a call reaches it.
+
+| Fetched entry | Emission |
+|---|---|
+| `Concrete`, poll-shape platform effect | poll node over the slot's poll function, as built |
+| `Concrete`, any other | GOT-indirect call through the entry's slot, with the platform stamp for an effect, as built (§5.1) |
+| `HostPromised` primitive | import by entry key (§12.1), through the §19.4 import declaration |
+| `Template` | refused: the recorded callee reached a call with no instance |
+| `Declared` | refused: the recorded callee is not settled |
+| `Inline` | refused: an inline primitive reached slot dispatch, so its intercept was missed |
+| not callable | refused: the recorded callee is not a function |
+
+- **Every refusal is a located codegen error** about the recorded callee. It
+  is the call-position twin of the value-position template backstop (keyed
+  consumption §7 leg 2). It names the callee as the user wrote it qualified,
+  never an instance key
+  ([REPL §5.5](../../repl/spec/05-error-presentation.md#55-compiler-stage-diagnostics-name-user-facing-subjects)),
+  and states an internal failure, not a user mistake. The exact text is
+  `dev`'s.
+- **The tail is deleted, not narrowed.** A tail keyed by storage identity
+  (same module, symbol in the unit's map) was considered and rejected. It
+  would keep a production branch that only fixtures reach, it would call an
+  unsettled entry, and it would emit a direct call into the unit, which §12.2
+  forbids.
+- **The function map leaves the body compiler.** With the tail gone, nothing
+  under `compiler/` reads the unit's function map by name. It is removed from
+  `CompileContext`, and so is the per-name arity map (§19.3). `lib.rs` keeps
+  both for declaration, GOT data emission and publication.
+
+### 19.3 Paths that share the tail
+
+Every call path that ends in `compile_direct_call` reached the tail:
+
+- **Bare-name application** (`compile_var_apply`): the 1075 subject and its
+  arity variant (`Verifier errors`).
+- **Trait-method and single-binding signature dispatch**
+  (`compile_moded_user_call`): the tail looked up the mangled or owner symbol
+  in the unit's map without checking the module.
+- **The inline drift arm** (`compile_inline_ring0_call`): when the inline table
+  declines a name it lists, the call goes to `compile_direct_call`. A slotless
+  carrier then reached the tail by the primitive's spelling. It now takes the
+  slot arm or is refused (`Inline` row).
+- **The extern-primitive and platform arms** call `compile_direct_call` only
+  when the entry has a slot, so they never reached the tail. Their slotless
+  arms are imports, which §19.4 covers.
+
+The value position has the same keying fault in three reads, all in
+`compiler/control_flow/fn_as_value.rs`. Each now uses the carrier:
+
+- **The callable gate** (`is_known_function`) first asks whether the written
+  name is in the unit's map. In the 1075 value form, `f` passes because of
+  `main`'s `f`, and the template backstop (keyed consumption §7) is skipped.
+  The gate becomes the keyed read alone.
+- **The arity** comes from the per-name map before the carrier, so the wrapper
+  is built at the local function's arity. It becomes `arity_at` on the carrier.
+- **Rule 1 of §12** treats a missing carrier as in the unit and then looks up
+  the written name in the unit's slots. A target is in the unit when the
+  carrier's module is the compiling module, and its slot is found under the
+  carrier's symbol. A missing carrier is refused.
+
+Today each value-position read ends in a loud refusal, but the message names the
+wrong fault. After the change a template value use reaches the §7 backstop.
+
+### 19.4 Imports cannot bind a unit function
+
+**Rule.** The names the backend defines in a Cranelift module and the names it
+imports are disjoint. Every local name comes from one naming function, and no
+two local bodies share a name. An import declaration that resolves to anything
+but an import is refused.
+
+- **One naming function, injective across kinds.** One function in
+  `compiler/resolution.rs` (keyed consumption §1.4) produces every local
+  function name the backend declares. Its input is a closed sum of kinds:
+  a unit function's label, and each synthesised body (function-value and
+  partial-application wrappers, lambda bodies, spark and continuation bodies,
+  and the capture, poll-state and Vec glue bodies). Today these are separate
+  `format!` spellings across `compiler/`. A shared prefix alone is not enough.
+  A user function literally named `__wrap_f_…__` would collide with `f`'s
+  wrapper (`fn_as_value.rs`).
+  - Each name is the marker, then a tag for its kind, then the kind's
+    components, each length-prefixed. Decoding is unambiguous whatever a
+    label contains, so two distinct inputs never yield one name. The exact
+    encoding is `dev`'s.
+  - The function declaration of §7 and cache restore's symbol read (§10) both
+    call it, so they cannot drift.
+  - Labels stay what §4 and §7 describe everywhere else, including
+    `current_fn_name` and the self-call predicate. Those compare labels and
+    storage symbols, never module-level names. Labels are backend-private
+    (§7), so no other crate sees the change.
+- **Exported glue keeps its name.** Drop glue is exported under the
+  types-owned per-module name (§7). That grammar does not begin with the
+  marker, so it cannot equal a local name.
+- **How we know no import carries the marker.** It depends on who chooses the
+  import name.
+  - **In-tree names:** catalog intrinsics, primitive keys, the trace accessors
+    and `runtime/dealloc` are fixed in source. A census test reads each of
+    them and finds no marker.
+  - **Platform names:** the platform direct-extern arm imports a name the
+    platform author chooses. A symbol name may contain almost any byte, so no
+    marker is guaranteed to lie outside it. The import declaration therefore
+    refuses a name that carries the marker, before declaring it, with a located
+    error naming the import. A platform that used the marker would be
+    refused, never bound to a unit function.
+  - Together these make disjointness hold for every import that passes
+    through the one declaration.
+- **One import declaration.** Every by-name function import goes through one
+  crate-private declaration. That covers `compile_extern_call`, the curry
+  wrapper's import (`fn_as_value.rs`), the drop-glue `dealloc` imports and the
+  JIT's imported-function declarations.
+  - It refuses a marked name, as above.
+  - After declaring, it checks that the declaration's linkage is `Import`, as
+    the intrinsic call already does (`intrinsic_call.rs`), and refuses
+    otherwise.
+  - On a correct build neither check fires. The linkage check is kept because
+    it is one comparison. It catches a local name declared without the naming
+    function, which the marker alone cannot rule out.
+- **Rejected: refusing the clash.** Refusing a unit function whose label
+  equals an import name would refuse a legal program: a user may name a
+  function `discover-tests`. Rejected: renaming the import, since the host
+  symbol's name is fixed by its provider.
+
+*Grade after the build:*
+
+- **Injectivity of local names: structural.** It follows from the encoding,
+  given that every local declaration calls the naming function.
+- **Disjointness from imports: structural for every import through the one
+  declaration.** The in-tree census confirms the in-tree names. The marked-name
+  refusal covers names the platform author chooses.
+- **"Every declaration goes through the two functions": asserted.**
+  Cranelift's `Module` cannot be narrowed to forbid a direct
+  `declare_function`. *Falsifier:* a `declare_function` call under `src/` other
+  than those two, found when `review` re-runs the keyed-consumption §3 grep. The
+  linkage check catches a bypassing local that collides with an import.
+  A collision between two bypassing locals is caught only by that grep.
+
+### 19.5 Evidence
+
+- **The call (§19.2): structural after the build.** The arms are an
+  exhaustive match on the closed `Life` sum and the body compiler holds no
+  name-keyed function map. A by-name module declaration is the remaining
+  route, and §19.4 holds it.
+- **The value position (§19.3): measured.**
+- **The names (§19.4): structural for injectivity, and for disjointness
+  through the one import declaration. That every declaration takes those
+  routes is asserted, and §19.4 names its falsifier.**
+
+Unit cells `dev` writes, each seen RED first where it pins a defect:
+
+- `compiler/apply/keyed_miss_tests.rs`: a unit compiles a concrete `f` beside
+  a caller whose call carrier names a template `m/f` in another module. The
+  call is refused, the message names `m/f`, and no direct call to the unit's
+  `f` is emitted. RED at `66561a42`, which is its detection proof.
+  - Control: the same call with its carrier naming the unit's `f` goes through
+    `f`'s slot.
+  - Cells for the `Declared`, `Inline` and not-callable arms, one each
+    ([Principle 23](../arch/principles/23-tests-mirror-module-composition.md)).
+- `fn_as_value/keyed_miss_tests.rs`: the value form of the same pair reaches
+  the template backstop, not the GOT refusal. A wrapper for a carrier in
+  another module never takes the arity of a same-named unit function.
+- **Import capture.** The arms no program was found to reach, each as a
+  subject and a renamed control: a slotless extern primitive and a vec-op
+  fallthrough. The emitted call is an import of the host symbol, not a call to
+  the unit's function. A unit function under each catalog intrinsic name keeps
+  the intrinsic's declaration an import.
+- **Injective naming.** The naming function, given a unit label spelled
+  exactly like a synthesised wrapper's name and one spelled like a lambda
+  body's name, returns names distinct from those bodies'. Control: an
+  ordinary label. This is a unit cell, not a program, because a program
+  fixture must embed another form's byte offsets and would break when its own
+  source is edited (§8.8 records the wrapper face, refused at `66561a42`).
+- **Import names.** A census over the in-tree import catalog (intrinsics,
+  primitive keys, trace accessors, `dealloc`) finds no marker. A planted
+  platform name carrying the marker is refused at the import declaration and
+  names the import.
+- **The linkage check's detection proof.** A local function planted under an
+  import's name before the import is declared makes the declaration refuse.
+  The negative leg: every import in a normal unit passes.
+- **Cache restore.** A unit compiled to an object and restored through cache
+  restore publishes every target's address under the reserved spelling.
+
+End to end, for `qa` to allocate:
+
+- The 1075 wrong-callee subject never exits 20, and the arity variant never
+  fails with `Verifier errors`. Until typecheck mints the instance, `--run`,
+  `--link` and the REPL each refuse it at the call; afterwards each exits 2.
+  The existing 1075 cells stay RED until then, and their locus is typecheck's.
+- `arch`'s `discover-tests` repro returns 0 at the REPL, with `wrapper-dt`
+  as its control. It has no `--run` or `--link` leg, because that primitive is
+  refused outside the REPL.
+- The three modes are carried by a unit function named after the intrinsic
+  `vec-push-grow`, with the intrinsic's signature and with another, beside the
+  renamed control `wrapper-ctl`. Each program yields its value with no
+  diagnostic, in every mode. The fixture name must be a catalog intrinsic with
+  the catalog's first signature, or the cell passes without meeting the
+  defect.
+- The full suite after the build is the falsifier of §19.1's *no legitimate
+  production reach*: an e2e cell newly RED with the §19.2 refusal refutes it.
+
+### 19.6 Cost and boundary
+
+- **No public item changes.** `CompileContext`, `FnCompiler`, the naming
+  function and the import declaration are crate-private, so `public-api.txt`
+  moves +0. Labels are not persisted, and no persisted shape changes.
+- **The cache schema steps.** The change alters which programs the compiler
+  accepts: the 1075 subject is refused under `--run` and `--link` where it ran,
+  and the `discover-tests` program runs where it exhausted the stack. It also
+  changes the object's function symbol names, which cache restore reads
+  (§10). The standing obligation in [arch](../arch/AGENTS.md) therefore applies:
+  the backend change-set steps `CACHE_SCHEMA_VERSION` by one. If it lands in the
+  same change-set as S127's existing step, it rides that step.
+- **Fixture migration is the cost.** About sixteen test files compile a
+  caller against a declared-only callee through the tail. A callee that is
+  only declared is now refused. Each fixture gives its callee a `Concrete`
+  entry with a slot. An executing fixture also publishes that slot, as the
+  production entry does (§9.1.3). Where a fixture asserts a direct `call` in
+  CLIF, it now sees the GOT load, which is the production shape. A fixture
+  that reads a function symbol by its bare label reads it through the naming
+  function.
+- **No crate boundary moves.** Typecheck still owns the instance. The backend
+  refuses where it would otherwise run the wrong function.

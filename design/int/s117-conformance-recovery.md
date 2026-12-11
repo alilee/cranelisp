@@ -603,6 +603,240 @@ with `Plain` generated clauses must regenerate. These are ordinary production
 guards and require no allocator, fault injection, or cross-module rollback
 instrument.
 
+### 2.4 Where int commits and discards a staging table (for row SH-1)
+
+Status: a reading of source at `66561a42` plus the working tree
+(2026-12-05), for `arch` to state row SH-1's delta
+([interfaces](../arch/interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1)).
+§2.4.1 designs the binary's part. Nothing here is in source.
+
+**Every `check_forms` call in the binary checks into a staging table the
+binary allocates and owns until it publishes the table or drops it.** The
+table is the one value present on every exit, so it is where the shell
+tokens can ride.
+
+| Caller | Staging owner | Commit | Discard |
+|---|---|---|---|
+| A cluster with a session: `src/process_form.rs::finalize_cluster` → `src/worker.rs::prepare_cluster_commit_with_demands` → `PreparedCommit` (§1.1) | `PreparedCommit`, in `ProcessedCluster.prepared` | `src/worker.rs::publish_prepared_generation_with`, when `publish_and_retain` returns `Ok`. The target module's write guard is held, and the staging is consumed into the live table | Every exit that drops the `PreparedCommit` unpublished: a refused codegen target, a codegen error from `compile_under_swapped_slab`, the target table missing, or a `ProcessedCluster` dropped with `prepared` set by a later failure of its attempt |
+| A macro checkpoint (§2.1): `src/process_form/macro_clause.rs::compile_macro_checkpoint` | A scratch `clause_staging`. A separately assembled table is what publishes | That separate publication. The scratch table is never published and holds no tokens, because a `defmacro` stages no shell (§2.4.1); the types drop check measures that | Always, for the scratch table. On any failure, for the assembled table |
+| `/type`, through `src/process_form/type_query.rs` and `check_cluster_to_staging` | The returned `PreparedCheck` | Never | Always |
+| The agent's dry run, `src/worker.rs::validate_forms_dry_run` | A local | Never | Always |
+| A session-less cluster, `src/worker.rs::process_cluster_with_staging`: unit harnesses only ([int §7.6.2](int.md#762-lookup-dependencies)) | A local | `commit_staging_to_live` on `Ok` | Every `Err` |
+| The background index worker, `src/session_v4/index_worker.rs` | Its isolated tables (R13) | Into those private tables only | Not live state |
+
+#### 2.4.1 The staging owner (row SH-1's binary interior; designed 2026-12-05, built S127 as `src/worker/impl_shells.rs`)
+
+Row SH-1 puts the shell tokens on the staging table
+(`SymbolTable::hold_staged_impl_shell` and `take_staged_impl_shells`).
+This subsection is how the binary meets SH-1's binary contract.
+
+**One owner type**, `ImplShells`. It holds the tokens that a staging table
+received when `check_forms` returned `Ok` into it, together with a weak
+reference to the session (`SharedState::this`), which it rolls back
+through. A borrow of the live map was the 2026-12-05 design. It would have
+put a lifetime on the `pub` types `ProcessedCluster` and `ClusterOnce`, so
+the weak reference replaced it (agreed 2026-12-09).
+
+The owner is constructed in one place, the `Ok` arm after every
+`check_forms` call in the table above. If a staging table is dropped with
+tokens still on it, the types crate's holder asserts in debug builds; see
+the last bullet.
+
+- **Publish.** Publication consumes the owner. It takes the tokens
+  (`take_staged_impl_shells`) before the staging table is drained into the
+  live table, and commits each once `publish_and_retain` has returned `Ok`.
+  Commit touches no table, so it may run under the target's write guard.
+  - For `PreparedCommit`, the owner replaces the bare `staging` field.
+  - **A macro checkpoint's scratch table holds no tokens, so there is no
+    transfer.** Option (a), chosen 2026-12-09 on `qa` §19.20. Only a
+    cluster's `impl` forms stage a shell (`close_impl_shell_frame`, from
+    `impl_check`). A checkpoint checks a `defmacro` alone, whose clause
+    bodies are expressions: an `impl` there is refused by the AST builder,
+    and a quoted one is data. Code that moved tokens which can never exist
+    would never run, and code that never runs cannot be proved to detect
+    anything. `dev` deletes the transfer. The measurement is the types
+    crate's drop check on a staging table (last bullet): a scratch table
+    dropped with tokens fires it in every debug run.
+  - The session-less unit path commits on `Ok` through the same owner.
+- **Discard.** The owner's `Drop` takes the tokens and rolls each back,
+  latest first. A caller that holds the tables calls `discard_in` instead.
+  Each rollback is `SymbolTable::rollback_trait_impl_shell`, on the live
+  table of the token's `trait_home`, taken through the map one table at a
+  time. Two ends are not refusals, because no live table holds the shell:
+  - an owner whose session has been dropped. Its tables went with it;
+  - a trait home that has been unloaded (§2.6 of the S127 load drive),
+    whose shell went with its table.
+
+  An owner built without a session and dropped holding tokens is a
+  refusal, because the caller should have discarded explicitly.
+  - Every exit discards the same way: an `Err`, a `?`, a panic unwind, or a
+    `ProcessedCluster` dropped with its prepared generation unpublished. None
+    of them calls a discard function.
+  - `/type` (`PreparedCheck`) and the agent's dry run hold an owner and
+    never publish, so they always roll back.
+- **No other write guard while rolling back.** The owner rolls back only
+  where it can prove no module write guard is held.
+  - In `publish_prepared_generation_with`, the target's guard is released
+    by an explicit `drop` before any early return that drops the owner. This
+    replaces the reliance on declaration order.
+  - The owner is never dropped while a caller holds a `get_mut` on any
+    table. `review` checks every owner's scope for a live guard.
+  - **A held table defers the rollback; nothing waits** (revised
+    2026-12-09 after the review of the built owner withdrew the 5 s bound).
+    Codegen holds a module's write guard for the whole compile, and a
+    `DashMap` shard can be held by an unrelated module. A bounded wait
+    therefore abandoned a transaction under legitimate contention, leaving
+    a live shell whose methods never published. It also accumulated per
+    token.
+
+    The policy:
+    - each rollback first tries the home table without waiting
+      (`try_get_mut`);
+    - if the table is held, the token goes to a queue of pending rollbacks
+      on the session (`SharedState`), in the owner's latest-first order;
+    - the queue drains, latest first (`drain_pending_rollbacks`), at the
+      sites below, without waiting: each token whose home table is free
+      rolls back. Each token whose home is held stays queued, in order,
+      for the next site. This is `dev`'s build, agreed 2026-12-09, with one
+      revision: only tokens of the same home stay behind a held one,
+      because latest-first order matters only within one home, and tokens
+      of a free home roll back past it. A blocking drain at a turn's end or
+      at a settle cannot be proved finite. The negative-leg row's holder,
+      for one, is not a compile.
+
+      The drain sites:
+      1. `settle_loads`, after `wait_no_load_in_flight`;
+      2. the end of `run_reload_plan`, the save route's plan;
+      3. the end of every code turn, on the eval thread, before the answer
+         is returned. A turn settles only at a dependency gap;
+      4. a compile worker's start of a cluster pass, before it checks. This
+         covers a retry after a gap, and every load under `--run` and
+         `--link`, which no settle reaches;
+      5. before `main` runs. This is the return of `wait_inmem_complete`,
+         for `--run` and the test child, and both returns of
+         `wait_object_complete`, for `--link`. Placement agreed 2026-12-09:
+         `--run` never calls `wait_execution_ready`. The REPL relies on
+         site 3.
+
+    **A held shard, not only a held home** (`qa` §19.59; verified against
+    source 2026-12-10). The session's table map is a `DashMap` with 64
+    shards, and a guard on one module's table holds its whole shard, read
+    guards included. The drain and the drop path both *try* the lock
+    (`roll_back_free`, `try_get_mut`). `Locked` covers a shard-mate's
+    guard, so a token can be deferred because an unrelated module in the
+    same shard is held. For about one module pair in 64 the rollback
+    therefore waits for the next drain site at which the shard is free.
+    That is a later rollback, not a blocked thread: no path in the session
+    waits on a home's table to roll back. The only waiting rollback is
+    `ImplShells::discard_in`, for a caller with no session, whose tables
+    no other thread shares. So a held table cannot block an unrelated
+    module's progress, and the drain cannot deadlock with the holder.
+
+    The cost of shard sharing falls on the residual hazard below: a
+    deferral can now come from a shard-mate as well as from the home. The
+    falsifiers below measure it. The held-home row's claim that "a held
+    home holds back only its own rollbacks" is false, and it is stated as
+    "a held shard defers its rollbacks". The row must hold a shard-mate,
+    not only the home, to show it.
+
+    **Not reopened, under sustained contention.** A token stays queued only
+    while its home table is held at every site the session passes through.
+    It is not abandoned, as it was under the 5 s bound: it rolls back at
+    the first site that finds its home free. While it is queued it cannot
+    be observed silently:
+    - any reader of its shell must take the home table, which is the
+      moment a drain would succeed;
+    - a pass that restages the same key is refused by the types crate's
+      typed staging-token check ("already has an active staging token"),
+      not bound to the stale shell.
+
+    That refusal is the residual hazard: a gap retry whose home is held at
+    its pass start, and then freed before its check stages the key. It is
+    nondeterministic but loud, and it is the falsifier below.
+
+    **The bound is a teardown check, not a block.** When the session is
+    dropped, it runs a last non-blocking drain. By then no compile exists.
+    It then `debug_assert`s that the queue is empty, skipping while
+    panicking. Every debug test session therefore measures that no token
+    outlives its session. The detection proof is a planted holder kept past
+    teardown, which turns a module row red. Taking the drain under the
+    guard that already holds the home would bound the queue structurally,
+    but that guard is taken in the typecheck crate. That would mean an
+    inter-crate change for `arch`, and the residual does not justify it
+    while the falsifier stays silent.
+
+    So the transaction is never abandoned: a token leaves the owner only by
+    commit, by rollback, or onto the queue. An owner dropped on its own
+    thread under its own guard queues the token instead of deadlocking.
+
+    The window between the queueing and the drain is the transaction's
+    existing window, in which a shell is live and uncommitted, extended to
+    the next drain site.
+
+    Taking the rollback under publication's guard was not chosen: it covers
+    only the exits at publication, not an `Err` before it, `/type` or the
+    dry run. An unbounded wait at the drop was not chosen either: no
+    structure can prove that a `DashMap` guard is absent on the dropping
+    thread.
+  - **Falsifiers:**
+    - a deadlock or a `DashMap` re-entrancy panic in a rollback;
+    - a pending rollback still queued after a drain site that found its home
+      free;
+    - an "already has an active staging token" refusal for a key whose token
+      is queued, observed in the suite or reported by a user. If it is
+      observed, the drain moves under the home guard through `arch`;
+    - a non-empty queue at session teardown in a debug run;
+    - a cluster published after the settle that binds to a shell whose
+      methods never published;
+    - the module row for a held home table: hold the table on another
+      thread, drop the owner, release it and settle, then read the home
+      table. The shell must be absent, and a planted drain that skips the
+      queue must turn the row red.
+- **A refused rollback is reported** on stderr as
+  `error: internal: impl shell rollback refused: …`, and module tests
+  capture it per thread. The 2026-12-05 design named a "session diagnostic
+  sink", but the session has none, so that claim was wrong. A `Drop` cannot
+  return an error, and a compiler fault is not a user diagnostic, so stderr
+  is the channel (agreed 2026-12-09). The refusal is never dropped
+  silently. Publication's error, if any, still leads.
+- **A dropped staging table is checked** (recommended 2026-12-09; owner
+  `dev` of `cranelisp-types`, private, no public-API change). The private
+  holder `HeldImplShells` has a `debug_assert` in its `Drop` that fires
+  when it still holds tokens, and it skips while the thread is panicking.
+  It catches a `check_forms` caller that has no owner, including a future
+  caller, in every debug test run. That makes it measured, not asserted,
+  once its detection proof lands in the same change-set:
+  - a planted caller that skips `ImplShells::take` turns a module test
+    red;
+  - the full suite stays silent without the plant.
+- **Index worker.** The index worker keeps its private tables and its own
+  owner shape. Its tokens commit into those private tables (row SH-1,
+  *Producers and consumers*). No live table is touched.
+- **Grade.** Asserted, with the falsifier of the table above. `dev` adds
+  module rows for each exit:
+  - codegen failure;
+  - a refused target;
+  - an owner dropped unpublished;
+  - `/type`;
+  - the dry run;
+  - a refused rollback.
+
+  Each row reads the trait home's live table after a settle, and each has a
+  planted control that skips the rollback, which turns the row red.
+
+  - **Observable for every row under the queue.** After the route returns
+    and the session settles:
+    - the pending-rollback queue is empty;
+    - the home table holds no shell for the key;
+    - no refusal was reported.
+
+    Nothing is timed. The 5 s wait is gone, so "returns well inside the
+    rollback wait" is not an observable.
+  - **The refused target** (`publish_prepared_generation_with`'s early
+    return) also requires the key to take a fresh `impl` after the settle.
+  - **A guard still held when the owner drops** shows as a token queued
+    before the settle and drained by it. It is never a refusal.
+
 ## 3. Failed-unit diagnostic attribution (0817, separate cell)
 
 Rollback and naming are independent obligations. The codegen error wrapper
