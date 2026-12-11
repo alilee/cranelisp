@@ -351,6 +351,27 @@ Error: type error at 23..35: ambiguous dispatch for 'amb': the 1-arg arity claus
 **Fix:** annotate a clause so the written signatures no longer overlap — see the
 [functions guide](../guide/functions.md#same-arity-clauses-must-be-distinguishable-for-dispatch).
 
+## Registration and default-body diagnostics
+
+An overlap diagnostic names a shared spelling and the two declarations whose
+inferred types overlap, and says registration is prevented. It can appear before
+you call either name. Renaming an import or declaration removes the conflicting
+exposure; qualifying a call afterward cannot repair it. Trait bounds alone do
+not distinguish overlapping types. See
+[registration](../guide/modules.md#keep-internals-private-re-export-a-public-facade).
+
+An undefined name in a trait's default body is reported when the trait's module
+or REPL turn finishes. Check the spelling and the **trait module's** imports,
+not the implementing module's imports. An inherited default that cannot satisfy
+its type requirements is instead refused when checked for the impl target.
+Add the needed generic bound or supply an override. See
+[default-body names](../guide/traits.md#names-in-a-default-belong-to-the-traits-module).
+
+A second module's impl of an already-held `(trait, type)` pair is refused even
+when you load the two modules separately at the REPL. To replace an impl, enter
+it in its declaring module; to change which module owns it, correct the source
+and restart. See [impl redefinition](../guide/live-development.md#other-definitions).
+
 ## Dispatch diagnostics
 
 ### No impl of the trait for the dispatch type

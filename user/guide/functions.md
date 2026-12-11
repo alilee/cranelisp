@@ -145,6 +145,29 @@ named), not silently resolved by clause order. The remedy is to annotate a claus
 so the written signatures no longer overlap. This constrains dispatch
 *ambiguity*, not the presence of polymorphism.
 
+## Call a helper defined later
+
+Non-macro definitions in one module can call helpers written later. The compiler
+infers dependencies before their callers, so a helper's own generic type can be
+used independently at different types:
+
+<!-- sample: {"kind":"definition"} -->
+```clojure
+(begin
+  (defn number [] (later-id 7))
+  (defn word [] (later-id "seven"))
+  (defn later-id [x] x))
+```
+
+The `begin` submits these definitions together at the REPL; in a module file,
+write them as separate top-level definitions. This also applies to ordinary
+helpers used by implementation methods. Macros
+still need to be available before use. A remaining limitation affects a plain
+function result inferred from an overloaded call; pin that result with a type
+annotation if inference stays ambiguous. See
+[dependency-ordered inference](../../spec/03-types.md#352-two-pass-checking)
+and [macro availability](macros.md#put-expansion-helpers-in-dependencies).
+
 ## See also
 
 - [`spec/04-expressions.md §4.5`](../../spec/04-expressions.md) — the lambda `fn`:

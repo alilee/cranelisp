@@ -137,7 +137,7 @@ $ CRANELISP_PLATFORM_PATH=/path/to/cranelisp/target/debug cranelisp --run hello.
 hello world
 ```
 
-The worked IO example [`examples/21-hello-io.cl`](../examples/21-hello-io.cl)
+The worked IO example [`examples/29-hello-io.cl`](../examples/29-hello-io.cl)
 teaches sequencing actions with `pure` and `bind`, including a recursive
 countdown. It is part of the learning sequence and runs with the platform setup
 above.
@@ -342,7 +342,7 @@ the source. It applies in two places:
   effects do not depend on one another, it schedules them at the same time. You write
   straight-line effectful code and the parallelism comes for free — even a server's
   per-connection handlers fan out with **no `spawn` in the source**. See
-  [`examples/28-parallel.cl`](../examples/28-parallel.cl) and the
+  [`examples/37-parallel.cl`](../examples/37-parallel.cl) and the
   [concurrency guide](guide/concurrency.md). The one honest scope: effects that share
   one resource are bounded by that resource's **capacity** — a ceiling the platform
   declares, not the program — so a connection pool of *N* admits up to *N*
@@ -355,7 +355,7 @@ the source. It applies in two places:
   `collections.parallel` module) — ordinary functions that map/reduce element-wise in
   parallel and return exactly what their sequential twins do. See
   [`guide/parallel-collections.md`](guide/parallel-collections.md) for how to use them
-  and [`examples/30-parallel-map-reduce.cl`](../examples/30-parallel-map-reduce.cl) for
+  and [`examples/39-parallel-map-reduce.cl`](../examples/39-parallel-map-reduce.cl) for
   the worked divide-and-conquer case.
 
 **Measure your workload.** Historical compute-bound map-reduce measurements
@@ -388,6 +388,8 @@ in [`spec/12-runtime.md §12.4.3`](../spec/12-runtime.md) (lenient evaluation) a
     cranelisp --run exemplar/user.cl
   ```
 
+- **Write everyday expressions.** [Expressions](guide/expressions.md) covers
+  local bindings, branches, matching, function values and vectors.
 - **Write functions and data.** Start with [functions](guide/functions.md), then
   [constructors](guide/constructors.md) and [field accessors](guide/field-accessors.md).
   [Traits](guide/traits.md) builds on those ideas, including parametric

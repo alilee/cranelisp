@@ -153,6 +153,21 @@ depends on `forms`. Qualified macro calls such as `(forms/seven)` also reach
 dependency modules. See [availability and order](../../spec/09-macros.md#934-macro-availability-and-definition-order)
 and [bootstrapping](../../spec/09-macros.md#912-bootstrapping-order).
 
+## Keep generated nesting finite
+
+The compiler accepts at most **512 levels of form nesting**, counting the whole
+top-level form. The same limit covers written source and expanded code, including
+a macro result that the reader never saw. An over-deep form is refused with a
+located compilation-nesting diagnostic. Split deeply generated expressions into
+smaller definitions rather than nesting them indefinitely.
+
+This is separate from the **100 macro expansion depth** limit (expansion
+that keeps invoking macros) and the **64 trait instantiation levels** limit
+(ever-growing types). It does not limit how many elements a flat vector contains or ordinary
+runtime recursion. See [compilation nesting](../../spec/appendix-c-nfr.md#c7-compilation-nesting-limit),
+[macro divergence](../../spec/09-macros.md#933-re-expansion-and-fixed-point), and
+[trait instantiation](traits.md#implementing-a-family-of-types).
+
 ## Preserve reader annotations
 
 The reader folds `:Type form` into **one** annotated source value before the

@@ -74,9 +74,11 @@ visibility is rejected; choose a new name or restart with revised source.
 - **Traits:** re-establish only the same interface. A changed default body
   affects future implementation materializations; re-enter an implementation,
   reload, or restart when existing materialization needs the new body.
-- **Implementations:** a re-`impl` replaces the entire `(trait, type)` pair
-  atomically. It must stand on its own; an omitted required method or other
-  rejected replacement leaves the previous pair dispatching.
+- **Implementations:** a re-`impl` in the pair's declaring module replaces the
+  entire `(trait, type)` pair atomically. A different module's implementation of
+  that pair is refused, including when the two modules are loaded separately
+  into one REPL session. A replacement must stand on its own; an omitted required
+  method or other rejected replacement leaves the previous pair dispatching.
 
 ## Inspect the code that is running
 
@@ -177,8 +179,9 @@ The rules are [`repl/spec/14-file-watching.md`](../../repl/spec/14-file-watching
 
 ### When a saved file does not compile
 
-If a saved file does not parse or typecheck, the REPL reports the error instead
-of `[updated: …]`, and the **session locks**:
+An ordinary failed reload reports the error instead of `[updated: …]`, and the
+**session locks**. The exception is a rebuild that first loads a failing parent,
+described below:
 
 - expressions and definitions in every module are refused until the error is
   fixed — there is no fallback to the previous version;
@@ -208,6 +211,12 @@ user> /sh printf '%s\n' '(defn sq [x] (* x 10))' > math.cl
 user> (f)
 :primitives/Int 30
 ```
+
+If a rebuild first loads a parent module and that parent fails, the REPL
+reports the failed rebuild and leaves its definitions unavailable, but unrelated
+code can continue. Fix and save the parent, or remove the reference that requires
+it. This exception does not cover a direct import of a failing module. See
+[REPL §14.5](../../repl/spec/14-file-watching.md#145-module-state-on-error).
 
 A compiling save rebuilds the waiting dependents and releases the lock when
 no module remains failed. Restarting the REPL does not get around a failure: the new session
@@ -294,10 +303,26 @@ user> /mod nowhere
 Error: Module 'nowhere' not found.
 ```
 
+A save that removes a child declaration retires the child and its descendants.
+If your current module is retired, the REPL warns and moves to the entry module.
+If the dotted entry itself is retired, it moves to `user`, loading `user.cl` or
+creating an empty live `user` when neither a file nor a loaded module exists.
+A failing `user.cl` leaves `user` current and locks the session until repaired.
+Bare `/mod` still attempts the original entry; if it is retired, the command
+reports it unavailable and leaves the current module unchanged. See
+[retirement on save](../../repl/spec/14-file-watching.md#142-eager-recompilation).
+
 The name is resolved exactly as a module name in source is. See
 [`repl/spec/03-slash-commands.md` §3.9](../../repl/spec/03-slash-commands.md#39-mod--namespace-switch-and-turn-environment-parity).
 
 ## Persistence and failed turns
+
+An `import` or qualified reference that fails while loading its requested module
+or a parent refuses that input alone. It does not lock the session: correct the
+source and retry, or continue unrelated work. Earlier successfully completed
+forms of a `begin` stay; processing stops at the refused form. `/mod` load failures,
+startup failures and ordinary failed saves follow the locking rules instead.
+See [input-only refusal](../../spec/08-modules.md#854-auto-loading).
 
 The REPL saves successful definitions to the module's backing file (`user.cl`
 for the default entry module). A multi-signature function is saved as one
@@ -309,7 +334,9 @@ while a macro call owns all the definitions it generates. The file keeps the
 macro call once, rather than writing its expanded definitions. To change a
 generated definition, edit its owning call in the file and reload; re-entering
 that same call is allowed only while it still produces every name it previously
-owned. See [macro-generated definitions](../../spec/09-macros.md#961-redefinition-of-macro-generated-definitions).
+owned. If a shrinking re-entry is refused, existing non-macro definitions stay,
+but macros that already took effect during expansion stay changed too. The
+diagnostic calls this out; correct the generating call before retrying. See [macro-generated definitions](../../spec/09-macros.md#961-redefinition-of-macro-generated-definitions).
 
 A hand-written top-level `begin` at the prompt splits into separate saved
 entries for its members. A multi-module import similarly saves one entry per

@@ -41,15 +41,22 @@ it: `mathx/square`. A type or trait member uses a dot after its parent name:
 `mathx/Shade.Red`. See [spec §8.1](../../spec/08-modules.md#81-file-to-module-mapping).
 
 A dotted CLI entry uses that same path mapping. In a separate empty directory,
-create `a/b.cl` with this complete program:
+create both the parent file and its declared child:
 
-<!-- sample: {"kind":"definition"} -->
-```clojure
-;; a/b.cl
-(defn main [] (primitives/pure 7))
+- `a.cl` contains `(mod b)`.
+- `a/b.cl` contains `(defn main [] (primitives/pure 7))`.
+
+`cranelisp --run a.b` resolves `a/b.cl`, produces no output and exits `7`:
+
+<!-- sample: {"kind":"argv","args":["--run","a.b"],"exit":7,"files":{"a.cl":"(mod b)\n","a/b.cl":"(defn main [] (primitives/pure 7))\n"}} -->
+```
 ```
 
-`cranelisp --run a.b` resolves `a/b.cl` and exits `7`. A filesystem target such
+Each dotted step needs its parent's `mod` or `mod-` declaration; merely creating
+`a/b.cl` is not enough.
+Loading the child also compiles its parent, so an error in `a.cl` can prevent
+`a.b` from running. See [parent declarations](../../spec/08-modules.md#811-naming-rules).
+A filesystem target such
 as `cranelisp --run a/b.cl` also works, but chooses its project root from the
 path argument. Use the [CLI target reference](../cli-reference.md#choosing-what-to-compile-the-target)
 when selecting the root for a larger project.
@@ -106,11 +113,13 @@ and rewrites the declaration to `(mod child)`; use it when you want the REPL to
 extract a new module for you, rather than as a permanent in-file namespace.
 See [spec §8.2](../../spec/08-modules.md#82-module-declaration).
 
-A child can import its parent through `super`. Avoid a cycle in which the parent
-imports names from a child that imports `super`: the current compiler can hang
-on this configuration. Test submodules do not need a reverse import for the
-compiler's runner to discover them. See the [testing guide](testing.md) and the
-[documented cycle limitation](../../spec/08-modules.md#838-super-import).
+A child can import its parent's definitions through `super`, including private
+ones. It does not inherit the parent's imports: import dependencies explicitly
+in each module that uses them. A parent that imports from its child while that
+child imports `super` creates a dependency cycle and is refused. Test submodules
+do not need a reverse import for discovery. See the [testing guide](testing.md),
+[`super` imports](../../spec/08-modules.md#838-super-import), and
+[dependency cycles](../../spec/08-modules.md#8102-circular-dependencies).
 
 ## Choose bare or qualified access
 
@@ -169,17 +178,14 @@ user> Blue
 See [renamed imports](../../spec/08-modules.md#835-renamed-import) and
 [member accessibility](../../spec/08-modules.md#8311-accessibility-after-import).
 
-**Alias limitation (ACT-1082):** a missing member reached through an alias can
-be reported against the alias instead of the real module; some REPL load orders
-also refuse a valid aliased reference. Use the canonical module path when
-investigating such a refusal.
-
 ## Keep internals private; re-export a public facade
 
-`defn` defines a public function; `defn-` defines a private one. Private names do
-not become accessible through either a glob or full module qualification. In
-the original project, `(mathx/secret)` reports that `secret` is private to
-`mathx`. The corresponding private definition forms include `deftype-`,
+`defn` defines a public function; `defn-` defines a private one. A glob carries
+only public names, and qualification does not bypass privacy. In the original
+project, `(mathx/secret)` from an unrelated module reports that `secret` is
+private to `mathx`. A child can reach its ancestors' own private definitions;
+it still cannot use another module's imports as if they were definitions. The corresponding private definition forms
+include `deftype-`,
 `deftrait-`, and `defmacro-`; see [spec §8.7](../../spec/08-modules.md#87-visibility).
 
 Add `api.cl` to the original project, then open a fresh REPL there:
@@ -194,6 +200,13 @@ Add `api.cl` to the original project, then open a fresh REPL there:
 those names usable inside `api` and public to downstream importers. An ordinary
 `import` keeps its local exposures private; importing something is not itself a
 re-export. There is no need to import a name first and then export it.
+
+You can explicitly re-export a private name that your module is allowed to
+import, including a parent's private definition or a public definition reached
+through a private child. The downstream reader uses the public facade; direct
+access to the private origin remains restricted. A glob never selects private
+names. Use `mod-` to restrict direct access to a subtree, and choose the facade's
+explicit exports deliberately. See [visibility exceptions](../../spec/08-modules.md#873-private-name-semantics).
 
 An export mount adds a public module route. Replace `api.cl` with this file:
 
@@ -219,9 +232,18 @@ use the same `(original local)` entry shape as imports. See
 Chained mounts also load their owners on demand. See
 [qualified-name loading](../../spec/08-modules.md#854-auto-loading).
 
-Distinct declarations can share a bare spelling. A call may select among them
-by context and type; if it remains ambiguous, qualify the declaration you mean.
-See [candidate selection](../../spec/08-modules.md#864-module-scope-candidate-registration) and the
+Before any call is checked, the compiler refuses distinct value declarations
+under one spelling when their inferred types can overlap. Different trait bounds
+do not distinguish them, and one overlapping clause is enough for a
+multi-signature declaration. The error names the spelling and both declarations.
+Rename an import with `(original local)`, rename a declaration, or remove the
+conflicting exposure; qualifying a later call cannot repair registration.
+
+For declarations admitted together by the
+[registration rules](../../spec/08-modules.md#864-module-scope-candidate-registration),
+a call may select among shared bare spellings by context and type; if it remains
+ambiguous, qualify the declaration you mean. Qualification does not make an
+overlapping registration valid. See [candidate selection](../../spec/08-modules.md#865-use-site-selection-and-ambiguity) and the
 [traits guide](traits.md#importing-trait-methods-a-method-reference-is-enough).
 
 ## Finding and editing modules

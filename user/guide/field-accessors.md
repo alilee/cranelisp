@@ -15,7 +15,8 @@ and knowing which is which saves you a confusing error later.
 
 The accessor's real, canonical name is the **qualified** `Type.field` form —
 `Point.x`, `Point.y`. This is the name the language displays when it reports an
-accessor, and it is **always** valid wherever the type is in scope:
+accessor. Once the declarations have registered successfully, use it wherever
+the type is in scope:
 
 <!-- sample: {"kind":"repl","group":"fields"} -->
 ```
@@ -53,7 +54,7 @@ Two product types may use the same field name:
 ```
 
 Their canonical accessors `Box.v` and `Cup.v` are distinct functions, and each
-always works. Bare `v` now has two candidates, and Cranelisp picks one from the
+selects its accessor. Bare `v` now has two candidates, and Cranelisp picks one from the
 types at each use. Here the argument decides:
 
 <!-- sample: {"kind":"repl","group":"fields"} -->
@@ -78,9 +79,12 @@ user> (Cup.v (Cup 9))
 :primitives/Int 9
 ```
 
-The rule of thumb: bare `field` is the convenient form, and `Type.field` is the
-form that *always* works. The precise selection rules are in the specification
-(see below).
+Use bare `field` for convenience and `Type.field` to select a particular
+registered accessor. Qualification cannot rescue a declaration or import already
+refused for overlap: for example, a trait method whose type overlaps a same-named
+accessor must be renamed or exposed under a different spelling. See
+[registration before selection](modules.md#keep-internals-private-re-export-a-public-facade)
+and the precise selection rules below.
 
 ## Only product fields get accessors
 

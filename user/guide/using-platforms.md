@@ -97,7 +97,7 @@ hello world
 `main` must return an `IO` action; `print` does, so this is a well-formed IO program.
 For the wider IO model (why effects have type `(IO a)`, how `main` is forced), see
 [getting-started § Platforms and IO](../getting-started.md#platforms-and-io) and the
-worked [`examples/21-hello-io.cl`](../../examples/21-hello-io.cl).
+worked [`examples/29-hello-io.cl`](../../examples/29-hello-io.cl).
 
 ## Finding the DLL — the platform search path
 

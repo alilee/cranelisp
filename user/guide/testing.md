@@ -158,6 +158,56 @@ after exhaustion or a defect ends a test child. The programmatic discovery inter
 refuse a program that references it
 ([CLI reference](../cli-reference.md#test-discovery-is-repl-only)).
 
+## Use the in-language runner from an isolated module
+
+Use `test-runner` when you want outcomes as values at the REPL. Keep it outside
+your entry module's import closure: importing any name from it compiles its
+REPL-only discovery functions, so an entry reaching it is refused by `--run`,
+`--link` and `--test`, even if `main` never calls discovery.
+
+In a fresh directory, create these **two separate files**, including the empty
+backing file for the scratch module before attempting `/mod`:
+
+- `entry.cl` contains `(defn main [] (primitives/pure 37))`.
+- `scratch.cl` is initially empty.
+
+Start `cranelisp entry` with the standard library available. Then:
+
+<!-- sample: {"kind":"illustrative","reason":"Session and restart procedure; focused evidence: tests/stdlib_conformance.rs::runner_from_an_isolated_root_module_leaves_the_entry_runnable"} -->
+```
+entry> /mod scratch
+scratch> (import [test-runner [run-all report]])
+scratch> (defn test-scratch [] :(Option String) None)
+scratch> (report (run-all))
+:primitives/String "scratch/test-scratch ... ok
+"
+scratch> /mod
+entry> /quit
+```
+
+`run-all` discovers the **current module's** tests; switching to `scratch`
+means it discovers `scratch/test-scratch`, not the entry's tests. `report` returns
+a string rather than printing it. These functions run in the calling process;
+use the compiler's supervised runner when you need process isolation.
+
+The REPL saves the import and test to `scratch.cl`. Restart with
+`cranelisp entry`, switch with `/mod scratch`, and call `(report (run-all))`
+again. The saved scratch module reloads its runner import. Back at the shell,
+`cranelisp --run entry` still produces no output and exits `37`, with the
+runner import and test saved in `scratch.cl`:
+
+<!-- sample: {"kind":"argv","args":["--run","entry"],"exit":37,"files":{"entry.cl":"(defn main [] (primitives/pure 37))\n","scratch.cl":"(import [test-runner [run-all report]])\n(defn test-scratch [] :(Option String) None)\n"}} -->
+```
+```
+
+`cranelisp --link entry` can build the entry too, because it never imports
+`scratch` or `test-runner`. The session, persistence and link checks are covered by
+[`runner_from_an_isolated_root_module_leaves_the_entry_runnable`](../../tests/stdlib_conformance.rs).
+
+Keep ordinary assertions in `testing.assertions`, which batch programs may
+import. See [REPL-only discovery](../../repl/spec/16-test-discovery.md#166-availability-by-invocation-mode)
+and the [runner source](../../stdlib/test-runner.cl).
+
 ## See also
 
 - [`cli-reference.md`](../cli-reference.md#test---test) — the `--test` mode.

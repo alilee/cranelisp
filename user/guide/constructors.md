@@ -23,8 +23,8 @@ each one.
 
 A constructor's real, canonical name is the **qualified** `Type.Ctor` form —
 `Shape.Circle`, `Shape.Dot`. This is the name the language displays when it
-reports a constructed value, and it is **always** valid wherever the type is in
-scope:
+reports a constructed value. Once the declarations have registered successfully,
+use it wherever the type is in scope:
 
 <!-- sample: {"kind":"repl","group":"ctors"} -->
 ```
@@ -75,7 +75,7 @@ as soon as you define your own optional type, because the standard prelude's
 ```
 
 Each `Some` is a member of a distinct type, so each keeps its own canonical name.
-`Maybe.Some` and `Option.Some` name one constructor each and always work. The
+`Maybe.Some` and `Option.Some` each select a registered constructor. The
 bare spelling `Some` now has two candidates, and so does `None`. Typing the bare
 name at the prompt lists every candidate; looking a name up never reports an
 ambiguity:
@@ -157,8 +157,8 @@ Error: type error at 22..30: ambiguous constructor 'Some'; surviving declaration
 
 Use a dotted pattern to say which type you mean. A data-constructor pattern is
 parenthesised with its field bindings (`(Maybe.Some x)`). A nullary pattern is
-the bare dotted name (`Maybe.None`). The dotted pattern always resolves,
-whatever the scrutinee:
+the bare dotted name (`Maybe.None`). The dotted pattern selects the constructor
+and constrains the scrutinee to its type:
 
 <!-- sample: {"kind":"repl","group":"ctors"} -->
 ```
@@ -170,18 +170,22 @@ user> (f (Maybe.Some 3))
 
 ## Rule of thumb
 
-Bare `Ctor` is the convenient form. `Type.Ctor` always works, in both value and
-pattern position. When another type shares a constructor name, a `match` on a
-value whose type is known can keep its bare patterns. Qualify a construction
+Bare `Ctor` is the convenient form. `Type.Ctor` selects a registered constructor
+in both value and pattern position. When another type shares a constructor name,
+a `match` on a value whose type is known can keep its bare patterns. Qualify a construction
 (or annotate its type), and qualify a pattern whose scrutinee type is not known.
+
+Qualification cannot rescue a declaration or import already refused for overlap.
+Rename the conflicting declaration or expose it under a different spelling; see
+[registration before selection](modules.md#keep-internals-private-re-export-a-public-facade).
 
 ## See also
 
 - [`spec/05-definitions.md §5.2.2`](../../spec/05-definitions.md) — sum types and
   their constructors (nullary vs data constructors, their types).
 - [`spec/08-modules.md §8.5.2`](../../spec/08-modules.md) — dotted names; the
-  canonical `Type.Ctor` constructor as a member of the type, always valid wherever
-  the type is in bare scope.
+  canonical `Type.Ctor` constructor as a member of the type. See also
+  [§8.6.4](../../spec/08-modules.md#864-module-scope-candidate-registration) for registration.
 - [`spec/06-pattern-matching.md §6.2.1`](../../spec/06-pattern-matching.md) —
   constructor patterns, including how the scrutinee type selects a contested
   bare pattern.

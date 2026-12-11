@@ -100,7 +100,7 @@ Both are documented in
 
 - [Automatic parallelism](../getting-started.md#automatic-parallelism) — the model
   these functions build on.
-- [`examples/30-parallel-map-reduce.cl`](../../examples/30-parallel-map-reduce.cl) —
+- [`examples/39-parallel-map-reduce.cl`](../../examples/39-parallel-map-reduce.cl) —
   the worked divide-and-conquer map-reduce.
 - [`spec/12-runtime.md §12.4.3`](../../spec/12-runtime.md) — lenient evaluation
   (normative).

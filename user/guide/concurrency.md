@@ -241,7 +241,7 @@ cranelisp --run timeout-inline.cl   # exit code 99 — work overran, was cancell
 ```
 
 The worked teaching example is
-[`examples/32-concurrency-combinators.cl`](../../examples/32-concurrency-combinators.cl).
+[`examples/40-concurrency-combinators.cl`](../../examples/40-concurrency-combinators.cl).
 
 ---
 
@@ -363,7 +363,7 @@ state them plainly rather than imply production-unattended readiness.
 - [`writing-platforms.md`](writing-platforms.md) — the companion guide for authoring
   a platform DLL: poll-shape leaves, the poll-in / wake-out reactor boundary, the
   connection/handle model. Everything the runtime does *behind* this page.
-- [`examples/32-concurrency-combinators.cl`](../../examples/32-concurrency-combinators.cl)
+- [`examples/40-concurrency-combinators.cl`](../../examples/40-concurrency-combinators.cl)
   — the free-standing teaching example for `sleep` / `race` / `select` + the inline
   timeout pattern.
 - [`exemplar/main.cl`](../../exemplar/main.cl) — the showcase web server with no

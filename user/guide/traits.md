@@ -19,18 +19,6 @@ them at the edges.
 > `default` explicitly; the higher-kinded group uses the prelude's `Option`,
 > `Some`, `None` and `+` alongside the `Functor` declared in that group.
 
-> **Current dispatch limitation (ACT-1076).** Conventional methods with an
-> argument dispatch from the first argument today. A signature putting `self`
-> later, or only in the result while accepting other arguments, can be refused,
-> run the wrong implementation or crash. Keep the implementing value first in
-> methods you use today. Zero-argument return-type dispatch works as shown
-> below; this limitation does not change [spec §7.1.4](../../spec/07-traits.md#714-type-expressions-in-signatures).
->
-> With an empty prelude, import scalar types explicitly in trait signatures.
-> The compiler currently accepts some unimported bare scalar names there
-> (ACT-1097); do not rely on that acceptance. The import rule is
-> [spec §3.1](../../spec/03-types.md#31-primitive-types).
-
 ## Declaring a trait — `deftrait`
 
 A trait is a bare (uppercase) name followed by one or more **method signatures**.
@@ -57,13 +45,15 @@ A trait may declare several methods:
 
 <!-- sample: {"kind":"definition"} -->
 ```clojure
-(deftrait Eq
-  (= [a b] Bool)
-  (!= [a b] Bool))
+(deftrait SameValue
+  (same-value? [a b] Bool)
+  (different-value? [a b] Bool))
 ```
 
 Here the bare params `a` and `b` both take the implementing type, so for
-`(impl Eq Int …)` the methods are `Int -> Int -> Bool`.
+`(impl SameValue Int …)` the methods are `Int -> Int -> Bool`.
+The trait and method names here are distinct from the prelude's `Eq`, `=` and
+`!=`, so you can declare them with the default prelude loaded.
 
 ### The return type is written without a colon
 
@@ -215,12 +205,16 @@ and [§7.3](../../spec/07-traits.md#73-trait-implementation).
 
 An impl MUST provide every method the trait declares, except those with a
 [default body](#default-methods--a-body-instead-of-a-return-type).
-Re-entering an `impl` for the same (trait, type) pair **replaces** it — see
+Re-entering an `impl` for the same (trait, type) pair in its declaring module
+**replaces** it. A second module cannot replace that pair; all implementations
+loaded into a REPL session meet the same coherence check, even without a common
+importer. See [impl coherence](../../spec/07-traits.md#73-trait-implementation) and
 [live development](live-development.md#other-definitions).
-A trait method and a field accessor may share a bare spelling. Qualify the
-parent to select one explicitly: `Trait.method` or `Type.field`. See
-[candidate selection, spec §8.6.4–§8.6.5](../../spec/08-modules.md#864-module-scope-candidate-registration)
-and the [field-accessor guide](field-accessors.md).
+Choose trait method names that do not collide with field accessors in scope.
+Before relying on a shared bare spelling, check the
+[registration and selection rules, spec §8.6.4–§8.6.5](../../spec/08-modules.md#864-module-scope-candidate-registration);
+qualifying calls does not make an overlapping pair valid. See also the
+[field-accessor guide](field-accessors.md).
 
 ### Impl declaration needs a resolvable trait reference
 
@@ -281,13 +275,17 @@ instantiation exceeds the depth limit of `64`. It wraps `o` again instead of
 recursing on the smaller `x`. This is a compile-time refusal, not a runtime
 stack limit. See [spec §3.10](../../spec/03-types.md#310-rank-1-hindley-milner).
 
-Keep the supported dispatch above separate from carried limitations:
-imported implementation instances that call multi-signature functions
-(ACT-1071), calls to such a function in the same definition cluster (ACT-1074),
-and selection of a polymorphic function from several candidates (ACT-1075)
-still have failing reproductions. A refused cluster can also leave a registered
-implementation shell (ACT-1073); restart from corrected source after such a
-failure.
+A remaining inference limitation affects a plain function whose result comes
+from an overloaded call. If the result stays ambiguous, add an explicit result
+type or constrain the call's type; see [ambiguous types](../../spec/03-types.md#311-ambiguous-types).
+
+## Specified but unavailable: impl-fixed trait variables
+
+The bracketed head `(deftrait (Lookup [a]) …)` is specified but not implemented.
+It describes a variable fixed by each implementing type, unlike the
+higher-kinded `(Functor f)` form. Do not use it in programs yet; see
+[spec §7.3.6](../../spec/07-traits.md#736-inline-constraints-on-type-arguments) for the
+specified form.
 
 ## Numeric operators and integer division
 
@@ -399,6 +397,19 @@ the ordinary `:Type` annotation, the same one you would use anywhere else:
 That is the governing idea, and it is worth carrying around: **types are
 inferred; annotations add constraints.** A default method is not a special form
 of signature — it is a parameter list and an expression.
+
+### Names in a default belong to the trait's module
+
+A default body's module-scope names use the trait's declaring module, including
+its imports and aliases. A helper in the implementing module with the same
+spelling does not redirect that body. An undefined name is reported when the
+trait's declaring module or REPL turn completes; declaring the trait does not
+defer a typo until somebody inherits the default.
+
+For a generic impl, an inherited default is checked against the declared target
+and bounds. Add the needed bound or override the method; one successful concrete
+call cannot justify an otherwise unconstrained generic implementation. See
+[default templates](../../spec/07-traits.md#715-default-method-implementations).
 
 ### An impl inherits the default, or overrides it
 
@@ -661,11 +672,11 @@ Two consequences worth knowing:
 - **Diagnostics still name the trait.** If there is no impl for the dispatch type,
   the error names the owning trait even though you never imported it — e.g.
   `no impl of trait shapes/Area for type Int`.
-- **Same-named methods form candidates.** Importing `area` from two traits can
-  expose both declarations. Argument and result context can select one; if
-  several remain applicable, use the module/trait-qualified reference you mean.
-  See [spec §8.6.4–§8.6.5](../../spec/08-modules.md#864-module-scope-candidate-registration) and the
-  [constructor ambiguity examples](constructors.md).
+- **Use distinct local names for methods from different traits.** If two
+  imported methods share a spelling, use an
+  [import rename](modules.md#choose-bare-or-qualified-access).
+  A qualified call alone does not avoid a collision during registration; see
+  [spec §8.6.4–§8.6.5](../../spec/08-modules.md#864-module-scope-candidate-registration).
 
 Remember the one asymmetry from above: this covers **dispatch**. To **declare**
 an `(impl Area …)` you still need the trait `Area` itself in scope.

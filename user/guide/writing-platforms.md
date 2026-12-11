@@ -31,8 +31,9 @@ elaboration rather than first contact.
 
 ## The boundary: poll-in / wake-out only
 
-The single most important fact about the platform boundary: **exactly two functions
-cross it, and a cranelisp closure is not one of them.**
+Effect scheduling has two directions: **poll-in and wake-out**. A Cranelisp
+closure never crosses this scheduling boundary. Allocation and release use
+separate host callbacks, described below.
 
 - **poll-in** — the host calls your platform's **poll function**. You try your
   non-blocking syscall and return either `Ready(result)` (you have a value) or
@@ -43,7 +44,7 @@ cross it, and a cranelisp closure is not one of them.**
   host-provided vtable, handing it a **waker**. This is the *when*: the host's single
   reactor owns it.
 
-That is the whole boundary. **A platform never calls back into a cranelisp closure.**
+**A platform never calls back into a Cranelisp closure.**
 There is no host-mediated "invoke this cranelisp handler" capability — a continuation
 is the trampoline's own suspended state, held host-side; it is never a handle your
 platform holds and calls. Your platform returns `Ready`/`Pending` and signals a
@@ -51,8 +52,9 @@ waker, and the host resumes the continuation. This is a firm architectural rulin
 ([`effect-concurrency.md §12.1`](../../design/arch/effect-concurrency.md), S98), and it
 is what keeps every platform a thin, stateless C-ABI leaf:
 
-- A platform owns only its domain protocol and holds **no** cranelisp state — no RC,
-  no error-slot ferrying, no scheduling logic pushed down into it.
+- A platform owns its domain protocol. Use the platform crate's wrappers for
+  value ownership; keep runtime RC internals, error-slot handling and scheduling
+  logic in the host.
 - The one case that *looks* like it needs a callback — a C library that demands a
   synchronous callback (a `qsort` comparator, a GUI `run()` loop) — is served by
   writing that callback **in Rust, inside your platform**, and exposing only a
@@ -254,7 +256,8 @@ You declare effects with the `declare_platform!` macro (each effect names its
 descriptor / role / poll-vs-blocking); the macro emits the GOT and manifest together in
 one declared order. Platforms **do not declare ADTs** — the types your signatures
 reference are ordinary importable `.cl` modules, and the backend generates the schema
-from them.
+from them. Check the [current ADT limitations](#current-adt-limitations) before
+choosing parameter and result types.
 
 **The two-module rule.** When a platform's effect signatures reference `.cl` ADTs in a
 module `M`, the loader typechecks `M` *before* registering the platform. Therefore `M`
@@ -277,6 +280,40 @@ own effects must live in a **different** module
    ```
 
 ---
+
+## Build against ABI 12 and use host-owned release
+
+The current platform ABI is **12**. Rebuild platform DLLs and static artifacts
+against the matching `cranelisp-platform` crate when upgrading; an older binary
+is not compatible merely because its exported effect signatures are unchanged.
+The host checks ABI and layout compatibility when loading. See
+[the platform ABI](../../design/arch/platform-interface.md) and
+[the version constant](../../crates/cranelisp-platform/src/lib.rs).
+
+Use the `CL*` wrappers' ownership operations rather than freeing a Cranelisp
+allocation with Rust's allocator. `into_owned_consuming` transfers the argument's
+existing reference into an owned wrapper without adding a reference; dropping
+that owner decrements it. When the count reaches zero, the wrapper calls
+`HostCallbacks.free` with the allocation's base pointer. The host then frees the
+block through its allocator, including its accounting and diagnostic modes.
+Initialize callbacks through the normal platform loading path before allocating
+or releasing values. A borrowed wrapper does not own a reference to release.
+
+Follow the [ownership API](../../crates/cranelisp-platform/src/lib.rs) for the
+wrapper you use, subject to the current limitations below.
+
+### Current ADT limitations
+
+- **Variants with no fields crash at the platform boundary.** A platform
+  function that takes or returns a sum type crashes when a variant with no
+  fields crosses that boundary. For now, keep those variants inside Cranelisp:
+  use scalar codes across the boundary and convert them in a `.cl` wrapper.
+- **Releasing an ADT can leak its heap-valued fields.** When a platform
+  function receives the last reference to an ADT containing strings or other
+  heap values, releasing it frees the outer block but leaves those values
+  allocated. For now, keep ADTs with heap-valued fields inside Cranelisp;
+  pass the needed strings or scalar fields as separate arguments, and use
+  scalar-only handles for resources.
 
 ## See also
 
