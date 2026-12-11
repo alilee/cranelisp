@@ -25,9 +25,12 @@ govern; this contract adds no language rule.
   describe it as a scoping level with its own rules.
 - One spelling may denote several canonical declarations: a local declaration,
   imports, re-exports, prelude names and derived members. Paths reaching one
-  terminal identity deduplicate; distinct terminals remain candidates, and none
-  takes precedence by origin, visibility, import shape or arrival order. A use
-  is valid when ordinary context leaves exactly one.
+  terminal identity deduplicate. Two distinct value declarations whose inferred
+  schemes overlap refuse the module at registration (spec §8.6.4;
+  [row OV-1](interfaces.md#overlap-at-registration-row-ov-1), not in source).
+  Distinct terminals that do not overlap remain candidates, and none takes
+  precedence by origin, visibility, import shape or arrival order. A use is
+  valid when ordinary context leaves exactly one.
 - Only `let`, `fn` and `match` bindings shadow, and they shadow the whole
   module-scope set.
 - A module that names `prelude` in an `import` or `export` form receives no
@@ -132,10 +135,10 @@ spelling's candidates; it never selects among them.
 and [the `/sig` rule](../../repl/spec/03-slash-commands.md) §3.8 govern: every
 in-scope canonical candidate is reported, each under its fully-qualified name,
 with no ambiguity error or warning and no comparison of candidate types. A
-*use* of the spelling still resolves under §8.6.5 unchanged. Whether an import
-may introduce a conflicting name at all is deferred to
-[ACT-0961](../../sprints/actions/ACT-0961-revisit-conflicting-import-rule.md);
-this contract takes no position on it.
+*use* of the spelling still resolves under §8.6.5 unchanged. Which declarations
+may share a spelling at all is spec §8.6.4's registration rule, settled as
+[appendix D S127-Q1](../../spec/appendix-d-open-questions.md#s127-q1-when-should-overlapping-declarations-be-refused-and-what-may-a-module-expose).
+Introspection reports the set registration accepted and compares nothing itself.
 
 Obligations to resolution:
 

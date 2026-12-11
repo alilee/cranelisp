@@ -39,7 +39,7 @@ checkpoint inside the same loop, before later forms expand
 ### Per-context obligations
 
 - **Frontend** — syntactic only: `parse`, quasiquote desugaring
-  (`expand_quasiquotes`, `expand_quote_template`, `next_synthetic_span`) and
+  (`expand_quasiquotes`, `next_synthetic_span`) and
   `Sexp` → AST building (`build_form`, `build_forms`,
   `synthesize_macro_clause_defn`). It consults no symbol table, recognises no
   macro head and calls no compiled clause (BC §1 invariant 2). There is no

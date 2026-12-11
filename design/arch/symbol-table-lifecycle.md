@@ -309,9 +309,22 @@ remain distinct responsibilities. Their current contract is
 [the trait-impl carrier](trait-impl-cache-carrier.md).
 
 Fresh registration retains method priors, stages the shell, checks every method,
-then upserts the writer record as its final fallible table act before committing
-the tokens. Failure restores methods and then the shell; the old writer record
-has not been changed. Cache restoration uses conflict-checked enrollment instead
+then upserts the writer record as its final fallible table act. Failure restores
+methods and then the shell; the old writer record has not been changed.
+
+**Only the declaring module replaces a pair's shell.** Staging and restore
+enrolment both refuse a candidate whose pair is held by another module, before
+they write or reserve anything at the key
+([row IC-1](interfaces.md#impl-coherence-at-the-shell-key-row-ic-1)).
+
+**A shell is published with its cluster.** Typecheck does not commit a shell
+token. On success it leaves each token held by the staging table it checked
+into, and whoever publishes that table commits them; whoever discards it rolls
+each back in the trait home's live table, latest first. A shell is therefore
+live but uncommitted from its staging until its cluster's publication or
+discard, codegen included, and a second staging of its key is refused in that
+time. Contract:
+[row SH-1](interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1). Cache restoration uses conflict-checked enrollment instead
 of the provisional staging operation. Mono bodies settle concrete; generic/HKT
 bodies remain templates until their concrete demand settles.
 

@@ -4,16 +4,16 @@ target: /examples
 filed_by: /examples
 filed_at: 2026-07-02
 sprint_filed: 99
-refers_to: examples/plan-examples.md, examples/34-async-io-leaf.cl, examples/32-concurrency-combinators.cl, tests/examples.rs, exemplar/platforms/web/src/lib.rs, platforms/poll-pool/src/lib.rs
+refers_to: examples/plan-examples.md, examples/41-async-io-leaf.cl, examples/40-concurrency-combinators.cl, tests/examples.rs, exemplar/platforms/web/src/lib.rs, platforms/poll-pool/src/lib.rs
 status: open
 ---
 
 # Add a poll-shape network leaf example to the learning sequence
 
-## Current state (verified 2026-09-24)
+## Current state (verified 2026-09-24; example numbers re-read 2026-12-10)
 
-- The sequence teaches the concurrency combinators (example 32) and the
-  async poll-leaf mechanism (example 34), but not the network
+- The sequence teaches the concurrency combinators (example 40) and the
+  async poll-leaf mechanism (example 41), but not the network
   `accept` → `read` → `send` leaf shape. That shape exists only in the exemplar
   web platform, which examples must not depend on (the stdlib-separation
   design principle in root `AGENTS.md`).

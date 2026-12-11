@@ -23,29 +23,12 @@ pub cranelisp_typecheck::SymbolTableAccess::Live::modules: &'a dashmap::DashMap<
 impl<'a, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore> cranelisp_typecheck::SymbolTableAccess<'a, C, L>
 pub fn cranelisp_typecheck::SymbolTableAccess<'a, C, L>::cluster(&'a dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>, &'a mut cranelisp_types::module::SymbolTable<C, L>, cranelisp_types::newtype::ModuleFullPath) -> Self
 pub fn cranelisp_typecheck::SymbolTableAccess<'a, C, L>::current_module(&self) -> &cranelisp_types::newtype::ModuleFullPath
-pub fn cranelisp_typecheck::SymbolTableAccess<'a, C, L>::current_symbol_table<'b>(&'b self) -> cranelisp_typecheck::SymbolTableRead<'b, 'a, C, L>
-pub fn cranelisp_typecheck::SymbolTableAccess<'a, C, L>::current_symbol_table_mut<'b>(&'b mut self) -> cranelisp_typecheck::SymbolTableMut<'b, 'a, C, L>
 pub fn cranelisp_typecheck::SymbolTableAccess<'a, C, L>::live(&'a dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>, cranelisp_types::newtype::ModuleFullPath) -> Self
 pub enum cranelisp_typecheck::SymbolTableEnsureOutcome
 pub cranelisp_typecheck::SymbolTableEnsureOutcome::AlreadyPresent
 pub cranelisp_typecheck::SymbolTableEnsureOutcome::Created
 impl cranelisp_typecheck::SymbolTableEnsureOutcome
 pub fn cranelisp_typecheck::SymbolTableEnsureOutcome::as_u8(self) -> u8
-pub enum cranelisp_typecheck::SymbolTableMut<'a, 'b, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore>
-pub cranelisp_typecheck::SymbolTableMut::Live(dashmap::mapref::one::RefMut<'a, cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>)
-pub cranelisp_typecheck::SymbolTableMut::Staging(core::cell::RefMut<'a, &'b mut cranelisp_types::module::SymbolTable<C, L>>)
-impl<'a, 'b, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore> core::ops::deref::Deref for cranelisp_typecheck::SymbolTableMut<'a, 'b, C, L>
-pub type cranelisp_typecheck::SymbolTableMut<'a, 'b, C, L>::Target = cranelisp_types::module::SymbolTable<C, L>
-pub fn cranelisp_typecheck::SymbolTableMut<'a, 'b, C, L>::deref(&self) -> &Self::Target
-impl<'a, 'b, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore> core::ops::deref::DerefMut for cranelisp_typecheck::SymbolTableMut<'a, 'b, C, L>
-pub fn cranelisp_typecheck::SymbolTableMut<'a, 'b, C, L>::deref_mut(&mut self) -> &mut Self::Target
-pub enum cranelisp_typecheck::SymbolTableRead<'a, 'b, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore>
-pub cranelisp_typecheck::SymbolTableRead::Cluster
-pub cranelisp_typecheck::SymbolTableRead::Cluster::live: dashmap::mapref::one::Ref<'a, cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>
-pub cranelisp_typecheck::SymbolTableRead::Cluster::staging: core::cell::Ref<'a, &'b mut cranelisp_types::module::SymbolTable<C, L>>
-pub cranelisp_typecheck::SymbolTableRead::Live(dashmap::mapref::one::Ref<'a, cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>)
-impl<'a, 'b, C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore> cranelisp_typecheck::SymbolTableRead<'a, 'b, C, L>
-pub fn cranelisp_typecheck::SymbolTableRead<'a, 'b, C, L>::view(&self) -> cranelisp_types::view::View<'_, C, L>
 pub struct cranelisp_typecheck::CheckResult
 pub cranelisp_typecheck::CheckResult::display: core::option::Option<cranelisp_types::check::DisplayInfo>
 pub cranelisp_typecheck::CheckResult::unresolved_dispatch: alloc::vec::Vec<cranelisp_typecheck::UnresolvedDispatchSite>
@@ -56,8 +39,6 @@ pub fn cranelisp_typecheck::CheckState::current_module(&self) -> &cranelisp_type
 pub fn cranelisp_typecheck::CheckState::new(cranelisp_types::newtype::ModuleFullPath) -> Self
 pub struct cranelisp_typecheck::TypeCheckEnv<'a, C, L> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
 impl<'a, C, L> cranelisp_typecheck::TypeCheckEnv<'a, C, L> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
-pub fn cranelisp_typecheck::TypeCheckEnv<'a, C, L>::current_symbol_table<'b>(&'b self, &cranelisp_typecheck::CheckState) -> cranelisp_typecheck::SymbolTableRead<'b, 'a, C, L>
-pub fn cranelisp_typecheck::TypeCheckEnv<'a, C, L>::current_symbol_table_mut<'b>(&'b self, &cranelisp_typecheck::CheckState) -> cranelisp_typecheck::SymbolTableMut<'b, 'a, C, L>
 pub fn cranelisp_typecheck::TypeCheckEnv<'a, C, L>::new(&'a dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>, &'a core::sync::atomic::AtomicU32, &'a cranelisp_types::module::ModuleAliases, &'a cranelisp_typecheck::PreludeFallback) -> Self
 pub fn cranelisp_typecheck::TypeCheckEnv<'a, C, L>::next_type_id(&mut self) -> cranelisp_types::types::TypeId
 pub struct cranelisp_typecheck::UnresolvedDispatchSite
@@ -65,6 +46,7 @@ pub cranelisp_typecheck::UnresolvedDispatchSite::gap: cranelisp_typecheck::Dispa
 pub cranelisp_typecheck::UnresolvedDispatchSite::method: cranelisp_types::newtype::Symbol
 pub cranelisp_typecheck::UnresolvedDispatchSite::span: cranelisp_types::span::Span
 pub fn cranelisp_typecheck::advance_next_id_past_table<C, L>(&core::sync::atomic::AtomicU32, &cranelisp_types::module::SymbolTable<C, L>) where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
+pub fn cranelisp_typecheck::check_exposure_overlap<C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore>(&cranelisp_types::module::SymbolTables<C, L>, &cranelisp_types::newtype::ModuleFullPath, &cranelisp_typecheck::PreludeFallback, &[(cranelisp_types::newtype::Symbol, cranelisp_types::newtype::FQSymbol)], cranelisp_types::span::Span) -> core::result::Result<(), cranelisp_types::error::CranelispError>
 pub fn cranelisp_typecheck::check_forms<C, L>(alloc::vec::Vec<cranelisp_types::parsed::ParsedEntry>, &mut cranelisp_typecheck::SymbolTableAccess<'_, C, L>, &cranelisp_types::module::SymbolTables<C, L>, &cranelisp_types::module::ModuleAliases, &cranelisp_typecheck::PreludeFallback) -> core::result::Result<cranelisp_typecheck::CheckResult, cranelisp_typecheck::CheckError> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
 pub fn cranelisp_typecheck::check_type_expr<C, L>(&cranelisp_types::ast::TypeExpr, &mut cranelisp_typecheck::SymbolTableAccess<'_, C, L>, &cranelisp_types::module::SymbolTables<C, L>, &cranelisp_types::module::ModuleAliases, &cranelisp_typecheck::PreludeFallback, &cranelisp_types::newtype::ModuleFullPath, cranelisp_types::span::Span) -> core::result::Result<cranelisp_types::types::Type, cranelisp_typecheck::CheckError> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore
 pub fn cranelisp_typecheck::emit_symbol_table_ensure(&cranelisp_types::newtype::ModuleFullPath, cranelisp_typecheck::SymbolTableEnsureOutcome)

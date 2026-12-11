@@ -363,7 +363,7 @@ Re-entry trigger: the memory-model implementation sprint that reactivates these 
   reverse edges — but the S103 module-grain cure should note the T1 route cannot fire for macro targets
   today). **Wave-5 addenda:** (4) startup-load exception pin — `recover_startup_failure` (CS-0489)
   drains `pending_cascade_reports`; a load is not a user redefinition turn so `stale:`/cascade sections
-  are suppressed (to be recorded in the downgrade section, since removed). (5) `design/int/s102-defect-wave.md` §5.2 correction — "today `error_modules` gates nothing" is wrong; the [file-watching error-blocking gate](../../../repl/spec/14-file-watching.md#144-error-blocking-tested-testsrepl_watchwatch_errors_block_evaluation_no_last_known_good) WAS wired in
+  are suppressed (to be recorded in the downgrade section, since removed). (5) `design/int/s102-defect-wave.md` §5.2 correction — "today `error_modules` gates nothing" is wrong; the [file-watching error-blocking gate, section 14.4](../../../repl/spec/14-file-watching.md) WAS wired in
   `process_commands`, the actual Wave-5 change was the [startup load failure, section 15.2.3](../../../repl/spec/15-session-persistence.md) definition carve-out
   (`is_repair_definition_turn`, watcher-path included). **Wave-5 review addenda:** (6) I-1 repair
   carve-out taxonomy — `is_repair_definition_turn` allowlists only special-form heads so macro-mediated
@@ -451,3 +451,35 @@ Recorded here so it re-enters with the perf track.
   reuse-token/R5 seam introduces come back into scope.
 - **Reversibility** — pure test-authorship growth (corpus extension, no compiler change); the guards
   it extends are already green. Additive.
+
+### §6 — Trait-method dispatch to a primitive's impl
+
+1. **Origin.** S127 wave 4, defect 1103, reported by `dev` (typecheck) and
+   ruled by `arch` on 2026-12-09. No filing preceded it.
+2. **`refers_to`.** [Backend keyed consumption §1.1](../backend-keyed-consumer.md#11-semantics--whichever-storage-key-hit)
+   for the carrier a remedy would read;
+   [Principle 19](../principles/19-no-module-privileged-by-name.md) and
+   [Principle 27](../principles/27-dev-tier-optimises-only-against-blow-up.md).
+3. **Pinned analysis.**
+   - Defect 1103's correction removed typecheck's short-circuit that answered a
+     trait method on a primitive type with the primitive itself. Every trait
+     method now dispatches to its impl, so `+` on `Int` is a call to the impl
+     whose body applies the inline primitive.
+   - **One measurement, by `dev`, not reproduced:** a 50M-iteration `+`/`-` loop
+     takes 0.11 s against 0.04 s before, about 3x. Build profile, mode and
+     machine were not recorded.
+   - It is a constant factor on arithmetic through a trait, so the dev tier
+     does not keep an optimisation for it (Principle 27).
+   - **Typecheck must not regain the short-circuit.** It selected by which
+     trait or primitive was named (Principle 19), and it is what 1103 removed.
+   - **The remedy is at the typecheck/backend boundary:** the backend lowers a
+     call whose resolved target is the impl of an inline primitive as that
+     primitive, read off the call's carrier. It needs a fact on the fetched
+     entry that says the impl's body is one inline primitive applied to its
+     parameters in order, which is a types change `arch` states when the item
+     is scheduled. Nothing here approves it.
+4. **Re-entry trigger.** Release-tier work on call overhead; or a measured,
+   reproduced regression of a user-facing workload or the exemplar that
+   traces to this dispatch.
+5. **Reversibility.** Ignoring it is sound: the dispatch is correct and only
+   slower.

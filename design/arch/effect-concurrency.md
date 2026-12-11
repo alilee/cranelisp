@@ -1637,8 +1637,8 @@ trampoline (host-side) resumes the continuation. Three grounds:
    workload both needs the native library's performance and requires its inner callback to
    be cranelisp.
 
-**Consequence.** The `HostCallbacks` table stays the two-pointer allocator surface
-(`alloc` + `alloc_with_tag`); it is **not** widened with `invoke_closure` / `rc_inc` /
+**Consequence.** The `HostCallbacks` table stays the host allocator's surface
+(`platform-interface.md` §6.6); it is **not** widened with `invoke_closure` / `rc_inc` /
 `rc_dec`. No `CLClosure` / `CLFn` wrapper type is introduced. The "escape hatch, build on
 demand" disposition once parked against this gap is **retired**: the reactor (for
 concurrency) plus Rust-side platform-interior callback wrapping (for synchronous

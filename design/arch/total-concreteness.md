@@ -387,7 +387,7 @@ otherwise            ⇒ no write                          # degrades like a nul
 ```
 
 - The `Pure` arm is the **adoption stamp**: the DLL cannot name a glue address
-  (`HostCallbacks` is permanently two fields) and writes `0`; the backend knows
+  (`HostCallbacks` carries allocator entries only) and writes `0`; the backend knows
   `T` from the entry's `(Fn […] (IO T))` scheme and overwrites it with the
   canonical `drop<T>` (`DropGlueRegistry::request_if_owning`; `iconst 0` when
   the request declines; a residual `T` is a located refusal — R18). The store

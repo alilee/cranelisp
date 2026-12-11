@@ -12,6 +12,11 @@ invariant 13 (producer) and
 [BC 3](bounded-contexts.md#3-backend-cratescranelisp-backend) invariant 10
 (consumer). Section numbers are stable: tests and source cite them.
 
+**Approved, not built at `66561a42` (S127).** The direct call and three
+function-value reads still answer from a unit-local map under the written
+name. §1.2 states the rule they breach and names the sites; the build is
+[compile-to-module §19](../backend/compile-to-module.md#19-direct-calls).
+
 The wave-by-wave delivery record (S110 W0–W3, the S1–S24 site inventory, the
 pinned diffs and gating verdicts) is in Git history.
 
@@ -57,6 +62,7 @@ actually resolved. Per kind:
 | Trait-method / sig-dispatch leg | the module-bearing FQ of the selected mangled entry (`m/Trait.method$Type`, `m/f$Int+Int`); storage module per §1.1.1 | the concrete-fn arm |
 | Local variable / lambda parameter | `VarRef::Local { binder, binding_span }` — not table-resolved | the backend's scope stack; a binder absent from it is a producer breach and fails hard with the binder named |
 | Slot-less polymorphic template referenced as a value | the template's storage key | `is_slotless_template_at` → the §7 loud backstop, never a silent leak |
+| Entry with no call mechanism reached as a direct callee — a slot-less template, an unsettled declaration, an inline primitive past its intercept, a non-callable binding | the recorded storage key | refused with a located `CodegenError` about the recorded callee (§1.2, §7); not built at `66561a42` |
 
 **Producer chokepoints (typecheck).** Recording happens where resolution
 happens (Principle 24) — never a second post-hoc pass:
@@ -182,12 +188,46 @@ A codegen site reads its carrier and hard-fails on a miss with a precise
 `CodegenError` naming the reference and the missing carrier. There is no
 keyed-read-else-resolve hybrid: it would mask producer gaps and reintroduce an
 arbitrary-order scan as a shadow path
-([Principle 08](principles/08-no-interim-implementations.md)). `review` rejects
-any change-set containing a carrier-miss fallback to a name resolver. The
-negative cells are `crates/cranelisp-backend/src/compiler/apply/keyed_miss_tests.rs`
-(call seam) and
+([Principle 08](principles/08-no-interim-implementations.md)).
+
+**The fetched entry is the only answer.** Three misses are one class, and each
+is refused: no carrier, no entry under the carrier, and a fetched entry that
+offers no mechanism for the position. A second read under any other key is a
+fallback, whether or not it walks a resolver. That includes the written
+spelling in a map local to the compilation unit: its answer depends on what
+the unit holds, so one program compiles differently by mode
+([Principle 11](principles/11-single-pipeline-mode-parameters.md),
+[Principle 24](principles/24-resolve-once.md)). `review` rejects a change-set
+containing either form.
+
+**Sites that breach this at `66561a42`.** All four are closed by
+[compile-to-module §19](../backend/compile-to-module.md#19-direct-calls)
+(S127, approved, not built).
+
+- `compile_direct_call` (`crates/cranelisp-backend/src/compiler/apply.rs`):
+  an entry with no slot that is not host-promised falls to a direct call
+  through the unit's function map under the written name. A carrier naming a
+  template in another module reaches a same-named function of the unit
+  (defect 1075: exit 20 under `--run`, `undefined function` at the REPL).
+- `is_known_function` and the wrapper arity in `compile_fn_as_value`
+  (`crates/cranelisp-backend/src/compiler/control_flow/fn_as_value.rs`):
+  each consults a unit map under the written name before the carrier, so a
+  template value use is admitted past the §7 backstop.
+- `emit_wrapper_call` (same file): a missing carrier counts as in the unit.
+
+**Evidence.** The negative cells are
+`crates/cranelisp-backend/src/compiler/apply/keyed_miss_tests.rs` (call seam)
+and
 `crates/cranelisp-backend/src/compiler/control_flow/fn_as_value/keyed_miss_tests.rs`
-(value seam); the pattern seam's two arms are unpinned — ACT-0968.
+(value seam). They pin the carrier miss and the entry miss.
+
+- *Not built (S127):* the no-mechanism cells of compile-to-module §19.5. In
+  the call file: the wrong-callee cell with its same-unit control, and one
+  cell each for the unsettled, inline and non-callable entries. In the value
+  file: the template value use reaching the §7 backstop, and a wrapper never
+  taking the arity of a same-named unit function. The wrong-callee cell is RED
+  at `66561a42`, which is its detection proof.
+- The pattern seam's two arms are unpinned — ACT-0968.
 
 ### 1.3 The backend reader
 
@@ -204,7 +244,41 @@ arm. A carrier miss or an entry miss is a hard `CodegenError`.
 One deliberate non-keyed remainder: the int-hosted extern intrinsics (the trace
 field accessors), which are not symbol-table entries. They keep the by-name
 `Linkage::Import` lowering in `compile_extern_call` against a fixed catalog —
-no scan and no precedence walk. The two remaining soft arms
+no scan and no precedence walk.
+
+**An import by name must not bind a function of the unit.** A host import is
+declared in the Cranelift module under a bare name, and so is each function
+of the unit. Cranelift merges a redeclaration of matching signature into the
+existing function, so the module's declaration table is a name-keyed map of
+the unit that every emitter can reach. *Open at `66561a42`:* at the REPL,
+`(defn discover-tests [v] (primitives/discover-tests v))` compiles to a call
+to itself and exhausts the stack, where the same body under any other name
+imports the host symbol and runs. The carrier names
+`primitives/discover-tests`; the call reaches the unit's own
+`discover-tests`, which is the §1.2 breach by a second route. Observed by probe on the `66561a42` build;
+no committed test holds it yet. By reading, every other by-name function
+import shares the fault, and so does the reverse order, where a unit function
+labelled like an already-declared import defines that import's symbol.
+
+The cure is
+[compile-to-module §19.4](../backend/compile-to-module.md#194-imports-cannot-bind-a-unit-function)
+(S127, approved, not built), and two properties of it are architecture's:
+
+- **Disjoint names.** Every name the backend defines in a module comes from
+  one naming function (§1.4) and carries a marker no imported name can carry.
+  The naming function is injective across kinds: a unit label never yields
+  the name of a synthesised wrapper, lambda or glue body.
+- **One checked import.** Every by-name function import goes through one
+  declaration that refuses a result whose linkage is not `Import`.
+
+The module-level spelling stays backend-private. No other crate reads a unit
+function's symbol: cache restore returns addresses keyed by `CallableTarget`,
+the link stub imports an alias that integration defines itself, and
+integration's one read of an object symbol by name is the types-owned
+drop-glue name, which does not change. The spelling is in the cached object,
+so the change steps `CACHE_SCHEMA_VERSION`.
+
+The two remaining soft arms
 (`constructor_metas`, `concrete_field_types`) and why neither is a resolver
 are recorded in [backend design §2](../backend/backend.md#2-the-reading-discipline--a-pure-keyed-consumer).
 
@@ -218,6 +292,8 @@ are recorded in [backend design §2](../backend/backend.md#2-the-reading-discipl
   *composition*: `got_data_symbol_name` (a forward to the types-owned mint),
   `inner_fn_discriminator_for` and the closure/curry glue names. Composition
   is not resolution.
+- *Not built (S127):* the same file owns the one function that spells a
+  module-level name for anything the backend defines (§1.3).
 
 ---
 
@@ -254,7 +330,22 @@ calling a resolver is invisible to the gate and is counted here deliberately:
 |---|---|---|
 | The TCO self-call gate — `is_self_call` (`crates/cranelisp-backend/src/compiler/fn_compiler.rs`), consumed by `compile_tail_self_call`, the stack-allocation gate and the spark classifier | self-call identity | the callee's `VarRef::Global` storage FQ compared, module and symbol, against `{ctx.current_module, current_fn_name}` |
 
-Its predecessor decided self-call by bare written-name equality before
+| A function value over a target of this unit — `emit_wrapper_call` (`crates/cranelisp-backend/src/compiler/control_flow/fn_as_value.rs`) | the unit's own slot for the target | `unit_slots`, read when the carrier's module is the compiling module. At `66561a42` the read is under the written name and a missing carrier counts as in the unit (§1.2) |
+
+**The gate's second miss.** The direct call's by-name tail is the same class
+as the self-call predecessor below: a map read, so neither a `resolve_*` call
+nor a scan, and its source comment records it as compliant. A grep for
+resolver names cannot count a by-name read of unit-local state. The closure
+is structural, not a wider grep: once
+[compile-to-module §19](../backend/compile-to-module.md#19-direct-calls) is
+built, `CompileContext` holds neither the unit's function map nor its
+per-name arity map, and the call matches the closed `Life` sum with no
+wildcard arm
+([Principle 18](principles/18-enforce-invariants-structurally.md)). Two
+name-keyed routes remain: `unit_slots`, the row above, and the Cranelift
+module's own declaration table, which §1.3 closes by disjoint names.
+
+The self-call gate's predecessor decided self-call by bare written-name equality before
 consulting the carrier and survived the S110 excision because it was neither a
 `resolve_*` call nor a scan (FIXME 0652, S113). The bare-name match was
 deleted, not demoted to a fallback (§1.2); a callee that is not a global falls
@@ -353,7 +444,7 @@ registration entry set, consumed by both writers —
 
 ## 7. The value-position guard
 
-Three legs, all landed:
+Three legs, all landed for the value position:
 
 1. **One enumeration.** Minting a mono instance for a parametric fn value and
    the ambiguity check share `for_each_child_expr`
@@ -367,6 +458,19 @@ Three legs, all landed:
    walk and is minted, or dies loudly at the keyed read.
 3. **Evidence.** The value-position keyed-miss cells in
    `crates/cranelisp-backend/src/compiler/control_flow/fn_as_value/keyed_miss_tests.rs`.
+
+**Leg 2 does not hold for every value use at `66561a42`.** A template whose
+written name is also a function of the compiling unit passes the callable
+gate by that name and never reaches the keyed read (§1.2).
+
+**The call-position twin (S127, approved, not built).** A direct call whose
+fetched entry is a slot-less template is refused the same way: a located
+`CodegenError` about the recorded callee, stating an internal failure. The
+producer owns the missing instance
+([monomorphisation §3.1](../typecheck/monomorphisation.md#31-components));
+the backend refuses where it would otherwise call a different function. The
+arms and the message contract are
+[compile-to-module §19.2](../backend/compile-to-module.md#192-the-calls-arms).
 
 ---
 

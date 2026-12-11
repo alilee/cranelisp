@@ -108,6 +108,14 @@ recognition and execution live elsewhere.
     grammar and one entry type, and the frontend derives each entry's bound
     local name once so that no consumer reads a written spelling
     ([import and export entries](interfaces.md#import-and-export-entries)).
+12. **The frontend owns the compilation nesting limit, and the AST build is
+    its gate** (spec appendix C §C.7). `COMPILATION_NESTING_LIMIT` is the one
+    number. The form builders count the tree they build, after expansion and
+    quote lowering, and refuse past it with a located parse error, so code a
+    macro wrote is held with written code. The reader and the quote lowering
+    bound their own recursion with the same constant and refuse no form the
+    gate would build. No later stage counts. Value, counting rule and grade:
+    [row NL-1](interfaces.md#the-compilation-nesting-limit-row-nl-1).
 
 ---
 
@@ -831,8 +839,14 @@ referenced by qualified name.
   trampoline-owned and cancellation never re-enters the poll function. Resource
   role is a compile-time fact. Resource handles are opaque to the trampoline and
   ordinary ADTs to the program.
-- **`HostCallbacks` is permanently the two allocator entries.** It is built by
-  the single `cranelisp_intrinsics::host_callbacks()` for every host mode.
+- **`HostCallbacks` is the host allocator's surface and nothing else:** two
+  allocation entries and a free of one block by its base. It is built by the
+  single `cranelisp_intrinsics::host_callbacks()` for every host mode.
+- **The host frees every heap block.** The platform crate decrements a count
+  itself and hands a block whose count it took to 0 back through the free
+  entry, so the allocator's ledger sees every release. The platform does not
+  assume it shares the host's allocator
+  ([platform interface §6.6](platform-interface.md#66-host-callbacks-and-retired-surface)).
 
 **Invariants.**
 
@@ -845,7 +859,8 @@ referenced by qualified name.
    mismatched `ABI_VERSION`.
 3. **No closure crosses the boundary.** The boundary is poll-in, wake-out. There
    is no host-mediated closure call and `HostCallbacks` will not grow
-   reference-count entries. An uninvertible synchronous C dispatcher is handled
+   reference-count entries: the free entry releases a block and counts
+   nothing. An uninvertible synchronous C dispatcher is handled
    inside the platform in its own language.
 4. **One word representation per wrapper type**, agreed with intrinsics; strings
    are intrinsics-allocated.
@@ -1081,6 +1096,49 @@ and primitives (§4b, §4a); the platform ABI (§5).
   constant this context cannot see, so a change that does either returns to
   `arch` first. Asserted, with a named falsifier
   ([safety invariants](safety-invariants.md) R23).
+- **The binary sets the stack a compile walk runs on** (S127, defect 1067; not in
+  source). The frontend, typecheck and the backend recurse once per nesting level
+  of a program. The frontend bounds that nesting (§1 invariant 12); typecheck
+  and the backend set no limit of their own. Every thread that runs
+  such a walk is spawned with one explicit stack size, a constant of this context,
+  in place of the host's default. A stack size is not a guard size and the stack
+  is still the host's, so the bullet above holds.
+  - The constant is 64 MiB of reserved address space per thread. In the debug
+    build it carries a nested application 1,800 deep and a quoted list 600 deep,
+    against 49 in `stdlib/`, `examples/` and `exemplar/`
+    ([binary concurrency §2.11](../int/concurrency-architecture.md#211-the-stack-a-compile-walk-runs-on-s127-defect-1067-not-in-source)).
+    The release build is not measured and the constant does not wait for it:
+    defect 1067's cells are its falsifier in whichever profile runs them.
+  - The threads are the priority workers, the nice workers and the session's
+    evaluating thread, which leaves the process's main thread for a spawned one.
+    Rust's runtime gives that thread its alternate signal stack, so the
+    exhaustion report of §4b holds; the `s125_stack_exhaustion_*` cells measure
+    it.
+  - **Language code gains nothing from the constant across modes.** A linked
+    executable runs a program on its own main thread, with the host's stack. If
+    the moved thread also runs a `--run` program, that program can recurse deeper
+    than its linked twin, which is a divergence between modes. `design`(int)
+    states which thread runs the program driver and the test child before the
+    move is built, and the move returns to `arch` if that thread's stack grows.
+  - Each other context keeps its frame per level small and pins it with a module
+    test on a thread of a stated size
+    ([typecheck inference §6](../typecheck/inference.md#6-stack-depth-s127-defect-1067)).
+  - The constant and the compilation nesting limit are one decision (spec
+    appendix C §C.7;
+    [row NL-1](interfaces.md#the-compilation-nesting-limit-row-nl-1)). The
+    limit is the depth the constant carries with measured headroom, so a form
+    past it is refused with a located error before a walk exhausts the stack.
+    A thread that runs the reader, the expand loop or the AST build on another
+    stack is outside that bound.
+  - **The binary's two walks before the gate read the frontend's constant**
+    (not in source): the expand loop's descent and the conversion of a macro's
+    result bound their own recursion with it and hold no second number.
+  - **A refused result is released by intrinsics, at any depth.** A macro
+    result past the limit is still a runtime value the binary must release.
+    The releaser is intrinsics' `consume_sexp` and `consume_slist`, which must
+    use stack independent of the value's nesting (built 2026-12-09,
+    uncommitted and under review). The binary interprets no tag and walks no field to
+    release a value ([Principle 07](principles/07-single-source-of-truth.md)).
 - **Every file the compiler writes is replaced atomically.** A panic on one
   thread can end the process while another writes, such as a background
   cache write, as `SIGKILL` already can. Named falsifier: a truncated or

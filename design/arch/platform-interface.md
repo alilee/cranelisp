@@ -103,6 +103,65 @@ is the generated type-layout artifact.
   consume sides; only the manifest name has a shared helper (§5.5.5). Adding
   sibling helpers is an optional consolidation and a public-API change under the
   [gate](AGENTS.md#public-api-discipline). It is not owed.
+- **Two limits of the ADT wrapper, with a proposed contract. Not approved, not
+  built** (`arch`, 2026-12-11, revised the same day on the user's challenge;
+  both go to the user, because each changes what a platform author compiles
+  against). `qa` measured both on the `adt-probe` fixture
+  ([S127 evidence delta §19.67](../../tests/plan/s127-evidence-delta.md#1967-audit-leads-r1-and-r2-reproduced-attribution));
+  five failing cells in `tests/s127_platform_adt_boundary.rs` carry them. No
+  shipped platform reaches either.
+  - **A variant with no fields crashes the wrapper.** The language passes it
+    as a bare tag (spec §12.1.4). Nothing is lost in transit: the word says
+    which it is, by `cranelisp_types::NULLARY_TAG_THRESHOLD`, as emitted code
+    reads it. The loss is in the wrapper's type. `CLAdt<T>` has one case, "a
+    block's base", and implements `CLHeap` on that footing, so `read_tag`, the
+    count operations and the field readers dereference a tag, and `construct`
+    with no fields allocates a block where the program expects a tag.
+    - *Proposed: the wrapper's type carries both cases.* A `CLAdt` is a tag
+      or a block, and its public surface says so: a view with two variants,
+      where only the block variant offers the field readers. A field read on
+      a tag then does not compile, and `read_tag` and ownership work on
+      either. `construct` with no fields returns the tag. This is the shape
+      the typed intrinsics took (`crates/cranelisp-intrinsics/src/catalog.rs`,
+      `vec_runtime.rs`'s scalar and counted entries, and the handles of
+      `handle.rs`; [row B18](interfaces.md#the-typed-intrinsics-batch-row-b18)).
+    - *Delta, in gate terms, when scheduled:* platform additions (the view
+      and its block type, one method on `CLAdt`), the two field readers move
+      from `CLAdt` to the block type, and `construct` changes meaning. Each
+      platform that reads a field changes source: `shapes`, `shapes-badabi`,
+      `adt-probe` and the exemplar's web platform today. `arch` states the
+      exact lines then.
+    - *Withdrawn: a threshold test inside the existing methods.* It stops the
+      crash but leaves a field read on a tag as a runtime refusal.
+    - *Declined: the host converts at the crossing.* It would give a value a
+      second representation, and it cannot reach a field-less variant held in
+      a field of the value that crosses.
+  - **A released parent leaks what it refers to.** The platform's decrement
+    hands one block to `free` (§6.6, *One block*). A last-owned value holding
+    a string or another value leaks those.
+    - *Proposed: a typed release entry in the host.* The platform keeps its
+      decrement. When it takes a value's count to zero it calls the host with
+      the block and its type, and the host runs that type's generated release:
+      it releases what the block refers to and frees it. The host owns the one
+      releaser and the type knowledge; the platform supplies which type, which
+      its marker already names. `free` stays for strings.
+    - *It counts nothing for the block it is given,* so
+      [bounded contexts §5](bounded-contexts.md#5-platform-cratescranelisp-platform)
+      invariant 3 keeps its reason: no reference-count entry and no closure
+      call. Its sentence that `HostCallbacks` is the allocator's surface and
+      nothing else changes, which is the user's to approve. Generated release
+      code runs no program closure and does not re-enter the platform.
+    - *Delta, in gate terms, when scheduled:* one field on `HostCallbacks`,
+      so platform +1 and `ABI_VERSION` steps; the host builds a release for
+      each type a platform's schema names, at load and in a linked executable.
+    - *Open before a delta exists:* how a type is named when it has type
+      arguments, since a marker carries the bare key; whether the backend's
+      generated release can be entered after the count is already zero; and
+      the entry's behaviour before a host is installed.
+    - *Declined: the platform walks its schema.* A second releaser beside the
+      host's ([Principle 07](principles/07-single-source-of-truth.md)).
+    - *Declined: the author releases the fields.* Every platform would repeat
+      it by hand, and a missed field is a silent leak.
 - **Lazy reactor construction** is a workload-triggered refinement, not an
   obligation (§6.8.0a).
 
@@ -498,13 +557,49 @@ removed field.
 
 ### 6.6 Host callbacks and retired surface
 
-- **`HostCallbacks` is permanently the two allocator entries**, `alloc` and
-  `alloc_with_tag`, built for every host mode by
+- **`HostCallbacks` is the host allocator's surface and nothing else:** `alloc`,
+  `alloc_with_tag` and `free`, built for every host mode by
   `crates/cranelisp-intrinsics/src/lib.rs::host_callbacks`. `alloc_with_tag`
   stays because constructing an ADT across the boundary needs the host
-  allocator; it is orthogonal to the schema. New capability rides exported
-  symbols, so the struct does not grow; layout changes bump `ABI_VERSION`
-  freely, with no reserved-slot hedging.
+  allocator; it is orthogonal to the schema. Any other capability rides exported
+  symbols, so the struct does not grow for one; layout changes bump
+  `ABI_VERSION` freely, with no reserved-slot hedging.
+- **`free` is the third field, at `ABI_VERSION` 12.** The user approved it on
+  2026-12-05 ([row HF-1](interfaces.md#the-host-free-callback-row-hf-1)) for
+  defect 1018, and it is built. Before a platform is initialised the field's
+  fallback panics.
+- **The host frees every block; the platform only counts.** A block of the
+  cranelisp heap is released by the allocator that made it, through that
+  allocator's one counted free. The platform crate decrements a reference
+  count itself, with the atomicity emitted code uses, and calls `free` when
+  its decrement takes the count from 1 to 0. No code in the platform crate or
+  in a platform deallocates a host block directly.
+  - **Caller's obligation.** The argument is the block's allocation base, the
+    pointer every `CL*` wrapper stores, not the payload pointer `alloc`
+    returns. The block came from this host and its header is intact. The
+    caller's decrement took its count to 0, the caller calls `free` once for
+    it and does not read or write the block afterwards.
+  - **Host's guarantee.** The block leaves the heap by the same path as a
+    free made by emitted code: it is counted, it leaves the debug live set,
+    and the quarantine and scrub modes apply to it. The call returns nothing
+    and does not re-enter the platform. It is safe from any thread on which a
+    wrapper is dropped.
+  - **One block.** `free` releases the block named and nothing the block
+    refers to. Row HF-1 does not change what a wrapper's drop does about a
+    block's referents.
+  - **Before a host is installed** the slot holds a fallback, as the
+    allocation entries' slots do. Its behaviour is the platform crate's
+    interior ([platform design](../platform/platform.md)). Once a host has
+    called the manifest entry point, every free goes to that host.
+  - **Why the decrement stays in the platform.** A callback performing the
+    whole decrement would move the count's ownership across the boundary and
+    is the reference-count entry [effect concurrency](effect-concurrency.md)
+    §12.1 retired. The defect needs only the free.
+  - **Grade: measured.** The balance cells of defect 1018 and a
+    `CRANELISP_ALLOC_PARITY` run read the host's ledger after a platform
+    function has dropped the last reference. They fail on a direct
+    deallocation and pass on a block the host itself frees
+    ([S126 evidence plan §2](../../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform)).
 - **Retired, and not to be reintroduced:** the schema declaration dialect with
   its DLL-side marker and lookup plumbing; the host schema-validation callback
   (superseded by the layout-hash gate); per-function exported names and

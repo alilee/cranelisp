@@ -94,9 +94,13 @@ carriers ([Principle 26](principles/26-record-from-settled-state.md)).
 - The record rides the shell's staging transaction. Fresh registration retains
   the writer's method entries and stages the candidate shell; the writer
   record is upserted only after every method has checked and settled, as the
-  last fallible act before the method and shell tokens commit. On failure,
-  methods and shell roll back and the prior writer record is untouched.
-- **Invariant: record ⟺ shell.** At every commit boundary the writer's
+  last fallible act of registration. On failure, methods and shell roll back
+  and the prior writer record is untouched.
+- The shell token commits with its cluster's publication, not with
+  registration: typecheck deposits it on the staging table, and the binary
+  commits it after publishing or rolls it back on a discard
+  ([row SH-1](interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1)).
+- **Invariant: record ⟺ shell.** At every publication boundary the writer's
   records and the shells its registration wrote are in bijection. A record
   without a committed shell, or a committed shell whose writer holds no
   record, is a defect.
@@ -119,19 +123,36 @@ provisionally exposes a same-key re-implementation.
    restore enrolment over the trait home's table. Absent: insert the shell
    (`Enrolled`). Present and identical: no-op (`AlreadyEnrolled`), which
    carries idempotence when several dependency paths restore the writer.
-   Present and divergent: a hard error naming both payloads — never a silent
-   choice.
+   Present and divergent, from the same module: a hard error naming both
+   payloads — never a silent choice.
 3. **Fresh registration** uses `stage_trait_impl_shell`, which returns an
    opaque `StagedImplShell` committed by `StagedImplShell::commit` or undone by
-   `rollback_trait_impl_shell`, together with `upsert_written_trait_impl`. The
+   `rollback_trait_impl_shell`, together with `upsert_written_trait_impl`.
+   A same-module re-implementation replaces the prior shell.
+   Between staging and its cluster's publication the token is held by the
+   staging table (`hold_staged_impl_shell`, `take_staged_impl_shells`), and
+   `trait_home` names the table it rolls back in. The
    token retains any prior same-key shell and verifies the staged candidate
    before restoring or removing it. Upsert validates writer ownership and a
    non-empty method list, then replaces in place or appends once per key.
    Method entries use the sibling `RetainedCallables` token, whose contract is
    its rustdoc.
+4. **Both writers ask one coherence check first.** A shell already at the key
+   from a different `impl_module` refuses the candidate, on fresh staging and
+   on restore alike, before anything is written or reserved (spec §7.3, "Impl
+   coherence and declaring module"). The message names both modules in path
+   order, so it does not depend on which enrolled first. The check is the
+   crate-private `check_impl_coherence`; its contract and its one open
+   question are
+   [row IC-1](interfaces.md#impl-coherence-at-the-shell-key-row-ic-1).
 
 ## 5. Restore-time contract (int)
 
+- **No shell is snapshot content.** A table's persisted `symbols` omit every
+  `Decl::ImplShell`, a module's own included, so a restored table holds no
+  shell until enrolment writes it from a writer's record. An uncommitted
+  staged shell and a shell whose writer has since changed therefore cannot be
+  restored ([row IS-1](interfaces.md#impl-shells-are-not-snapshot-content-row-is-1)).
 - Restoration extracts the writer's records before installing its table,
   rejects malformed provenance as a cache miss, restores each foreign trait
   home first, installs the writer, then enrols every record. Both the object
@@ -163,15 +184,17 @@ one derivation and one reconciliation seam:
 - in a live session the trait-home shell is the sole discovery authority, and
   dispatch never reads the record;
 - across sessions the writer's record is the sole persistence authority for
-  the implementations it wrote (§1);
+  the implementations it wrote (§1). No table persists a shell (§5), so no
+  second copy exists on disk to disagree with it;
 - both are written from one derivation at one seam (§3), and restore
   enrolment's conflict rule (§4) makes a divergent pairing a hard error.
 
 Rejected alternatives, each of which a reasonable contributor might propose:
 
-- **Re-snapshot the trait home after sibling writes** — couples cache-write
-  timing across modules and still loses on a trait-home hit with a fresh
-  writer.
+- **Re-snapshot the trait home after sibling writes**, or persist the home's
+  shells at all — couples cache-write timing across modules, still loses on a
+  trait-home hit with a fresh writer, and can persist a shell whose cluster
+  never published.
 - **Parse mangled method names in the writer's table at restore** — a second
   resolver over a spelling (Principle 24).
 - **Scan foreign tables for orphaned method families** — an ambient scan as an

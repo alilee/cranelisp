@@ -35,7 +35,7 @@ set. It is available only in the REPL.
 
 Everything a program builds over it — selection, filtering, iteration, result
 interpretation, reporting, timing via `trace` — is in-language code, such as
-the stdlib's `stdlib/testing/runner.cl`.
+the stdlib's `stdlib/test-runner.cl`.
 
 Separately, the compiler owns **one test runner**. `/run-tests`,
 `/run-all-tests` and `--test` are argument adapters to it
@@ -76,7 +76,7 @@ contributor would otherwise be tempted to undo it.
   no-argument or single-`String` shape of the primitive and no overloads: the
   multi-signature machinery serves typed in-language bodies monomorphised per
   call site; a host-promised extern with one body and one return type does not
-  fit (Principle 6). `stdlib/testing/runner.cl` provides the optional variadic
+  fit (Principle 6). `stdlib/test-runner.cl` provides the optional variadic
   `discover-here` macro: its no-argument form emits
   `(primitives/discover-tests [])`; named arguments become a vector of paths.
   The empty vector means the session's current module, not the caller's
@@ -219,7 +219,8 @@ it still run.
 
 The runnable in-language runner (`run-all`, `run-matching`) is specified once,
 in [REPL §16.5](../../repl/spec/16-test-discovery.md#165-programmatic-use);
-`stdlib/testing/runner.cl` is the shipped runner. The architecture facts it
+`stdlib/test-runner.cl` is the shipped runner: the top-level module
+`test-runner`, which importing `testing` does not reach. The architecture facts it
 rests on:
 
 - The test's own `(Option String)` is the pass/fail outcome.

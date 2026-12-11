@@ -201,6 +201,7 @@ pub cranelisp_platform::Field::name: alloc::string::String
 #[repr(C)] pub struct cranelisp_platform::HostCallbacks
 pub cranelisp_platform::HostCallbacks::alloc: fn(i64) -> i64
 pub cranelisp_platform::HostCallbacks::alloc_with_tag: fn(u32, u32, *const i64) -> i64
+pub cranelisp_platform::HostCallbacks::free: fn(i64)
 pub struct cranelisp_platform::HostContext
 impl cranelisp_platform::HostContext
 pub unsafe fn cranelisp_platform::HostContext::init(&self, *const cranelisp_platform::HostCallbacks)

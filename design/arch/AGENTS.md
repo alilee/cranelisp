@@ -180,6 +180,15 @@ states it exactly and approves that one. Where it would be a larger change,
 - A persisted or ABI shape changes with its schema or ABI version, in the
   same change-set
   ([Principle 14](principles/14-ffi-layout-discipline.md)).
+- A change after which a cached artifact would be wrong to serve steps
+  `CACHE_SCHEMA_VERSION` in the same change-set, though no persisted shape
+  changes. That is a change to which programs the compiler accepts, and a
+  change to the code it emits for an unchanged program when that code behaves
+  differently or meets the runtime differently, such as an entry's signature
+  or a stack probe. An emission change with the same behaviour and the same
+  runtime contract needs no step. The build identity does not stand in for
+  the step: it is the package version and the commit, so two builds of one
+  commit share it, as do two builds made without git.
 - A change that needs a specification change, or behaviour the specification
   does not already require, waits for the user's ruling
   ([root delivery rule](../../AGENTS.md#delivery)).
