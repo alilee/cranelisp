@@ -226,7 +226,7 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 ///
 /// # The single ABI
 ///
-/// [`crate::ABI_VERSION`] is now **11**. The v6/v7 dual-channel split was
+/// Since [`crate::ABI_VERSION`] 8 the v6/v7 dual-channel split has been
 /// collapsed into one ABI (`design/arch/platform-interface.md` §6.8.0): one macro
 /// (`declare_concurrent_platform!` is **deleted**), one manifest type, one GOT
 /// export, ONE loader path. A platform may freely mix blocking effects
@@ -794,6 +794,7 @@ mod tests {
         let cb = crate::HostCallbacks {
             alloc: t_alloc,
             alloc_with_tag: crate::null_alloc_with_tag,
+            free: crate::null_free,
         };
         // SAFETY: `cb` is a valid HostCallbacks; the macro reads it via init.
         let manifest = unsafe { cranelisp_platform_manifest(&cb) };

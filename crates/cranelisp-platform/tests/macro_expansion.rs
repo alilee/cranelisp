@@ -70,12 +70,18 @@ extern "C" fn test_alloc(_size: i64) -> i64 {
     0
 }
 
+// No block is allocated through `test_alloc`, so no last reference is dropped.
+extern "C" fn unreached_free(_base: i64) {
+    unreachable!("no heap block is released in this test binary")
+}
+
 /// Call the macro-emitted manifest entry point exactly as the host would, so
 /// the GOT-populate + schema-install side effects run.
 fn invoke_manifest() -> cranelisp_platform::PlatformManifest {
     let callbacks = cranelisp_platform::HostCallbacks {
         alloc: test_alloc,
         alloc_with_tag: cranelisp_platform::null_alloc_with_tag,
+        free: unreached_free,
     };
     unsafe { cranelisp_platform_manifest(&callbacks) }
 }

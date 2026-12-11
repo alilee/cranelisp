@@ -128,6 +128,11 @@ extern "C" fn test_alloc(_size: i64) -> i64 {
     0
 }
 
+// No block is allocated through `test_alloc`, so no last reference is dropped.
+extern "C" fn unreached_free(_base: i64) {
+    unreachable!("no heap block is released in this test binary")
+}
+
 static INSTALL: Once = Once::new();
 
 /// Invoke the macro-emitted manifest entry once, as the host would — this
@@ -137,6 +142,7 @@ fn install() {
         let cb = HostCallbacks {
             alloc: test_alloc,
             alloc_with_tag: cranelisp_platform::null_alloc_with_tag,
+            free: unreached_free,
         };
         let _ = unsafe { cranelisp_platform_manifest(&cb) };
     });

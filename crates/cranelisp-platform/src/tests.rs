@@ -175,6 +175,19 @@ fn mock_heap_alloc(payload_size: usize) -> i64 {
     }
 }
 
+// The inverse of the mock allocators: release a block through the size its
+// header records. Wired as `HostCallbacks::free` in every test whose drops may
+// reach a last reference, so the crate's release route is the one exercised.
+extern "C" fn test_free(base: i64) {
+    // SAFETY: `base` is a block from one of this module's mock allocators,
+    // whose header records the allocation's total size at base+0.
+    unsafe {
+        let total_size = *(base as *const i64) as usize;
+        let layout = std::alloc::Layout::from_size_align_unchecked(total_size, 8);
+        std::alloc::dealloc(base as *mut u8, layout);
+    }
+}
+
 // Read the current RC from a mock allocation.
 fn read_rc(base: i64) -> i64 {
     unsafe {
@@ -183,12 +196,72 @@ fn read_rc(base: i64) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------
+// Release through the host (row HF-1) — design/platform/platform.md §4.6.
+// ---------------------------------------------------------------------
+
+static RELEASED: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn recording_free(base: i64) {
+    RELEASED.lock().unwrap().push(base);
+    test_free(base);
+}
+
+fn wire_recording_free() {
+    let cb = HostCallbacks {
+        alloc: effect_force_test_alloc,
+        alloc_with_tag: null_alloc_with_tag,
+        free: recording_free,
+    };
+    let host = HostContext::new();
+    // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
+    unsafe { host.init(&cb) };
+}
+
+fn releases_of(base: i64) -> usize {
+    RELEASED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&b| b == base)
+        .count()
+}
+
+// spec: design/platform/platform.md §4.6 — a last-reference drop calls the
+// installed free once, with the base the wrapper holds.
+#[test]
+fn last_reference_drop_releases_through_the_host_free_once() {
+    wire_recording_free();
+    let base = mock_heap_alloc(8);
+    drop(CLString(base).into_owned_consuming());
+    assert_eq!(
+        releases_of(base),
+        1,
+        "the host frees the block exactly once"
+    );
+}
+
+// spec: design/platform/platform.md §4.6 — a drop above a count of 1 only
+// decrements; the host is not asked to free a block still referenced.
+#[test]
+fn drop_above_count_one_does_not_release() {
+    wire_recording_free();
+    let base = mock_heap_alloc(8);
+    let s = CLString(base);
+    drop(s.own());
+    assert_eq!(read_rc(base), 1, "the caller's reference survives");
+    assert_eq!(releases_of(base), 0, "no free while a reference remains");
+    drop(s.into_owned_consuming());
+    assert_eq!(releases_of(base), 1, "the last reference releases it");
+}
+
 // spec: design/platform/platform-dlls.md §4 — `into_owned_consuming` must NOT
 // inc RC on wrap (it takes the caller's transferred ref as-is) and MUST
 // dec on drop — so the net RC change is exactly -1 over the wrap+drop
 // pair, symmetric with the caller's +1 transfer.
 #[test]
 fn into_owned_consuming_does_not_inc_on_wrap() {
+    wire_test_host();
     let base = mock_heap_alloc(0);
     let s = CLString(base);
     assert_eq!(
@@ -243,6 +316,7 @@ fn own_vs_into_owned_consuming_rc_semantics_differ() {
 // (caller), 1 dealloc (CLOwned drop when closure drops).
 #[test]
 fn decision24_capture_effect_pattern_balanced() {
+    wire_test_host();
     // Simulate the caller's alloc + transfer. RC starts at 1 (caller's
     // single ref); caller immediately transfers ownership to the extern
     // (no further inc — the caller's ref becomes the extern's parameter).
@@ -269,7 +343,7 @@ fn decision24_capture_effect_pattern_balanced() {
     let rc_during_call = boxed();
     assert_eq!(rc_during_call, 1, "RC stays at 1 through the capture");
     // After boxed() consumed itself, `owned` was dropped inside boxed's scope;
-    // CLOwned::drop → dec_rc → rc 0 → std::alloc::dealloc.
+    // CLOwned::drop → dec_rc → rc 0 → HostCallbacks::free.
     // Cannot read_rc(base) here — allocation is freed.
 }
 
@@ -278,13 +352,13 @@ fn decision24_capture_effect_pattern_balanced() {
 // `tests/plan/PLAN.md` §Platform structural and crossing evidence.
 // ---------------------------------------------------------------------
 
-// ABI_VERSION is 11 because the Effect node's thunk word now denotes a
-// repeatable, borrowed thunk. A v10 DLL's single-shot box must be rejected
-// before the host forces it by reference.
-// spec: design/platform/platform.md §4.3; total-concreteness.md §3.4
+// ABI_VERSION is 12 because `HostCallbacks` gained `free` (row HF-1). A v11
+// DLL reads a two-field table and frees with its own allocator, so it must be
+// refused at load.
+// spec: design/platform/platform.md §4.3, §4.6
 #[test]
-fn abi_version_is_11() {
-    assert_eq!(ABI_VERSION, 11);
+fn abi_version_is_12() {
+    assert_eq!(ABI_VERSION, 12);
 }
 
 // The macro's `concat!("cranelisp_platform_manifest_", name)` export-name
@@ -339,10 +413,11 @@ extern "C" fn effect_force_test_alloc(size: i64) -> i64 {
     }
 }
 
-fn wire_effect_force_alloc() {
+fn wire_test_host() {
     let cb = HostCallbacks {
         alloc: effect_force_test_alloc,
         alloc_with_tag: null_alloc_with_tag,
+        free: test_free,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -351,7 +426,7 @@ fn wire_effect_force_alloc() {
 
 #[test]
 fn effect_thunk_panic_yields_fault_cause() {
-    wire_effect_force_alloc();
+    wire_test_host();
     // Faulting closure → non-null fault_cause carrying the message.
     let io: CLIO<CLInt> = CLIO::effect(|| -> CLInt { panic!("device exploded") });
     let base: i64 = io.into();
@@ -382,7 +457,7 @@ fn effect_thunk_panic_yields_fault_cause() {
 // closure's value. Host-runtime caveat as above.
 #[test]
 fn effect_thunk_clean_yields_null_fault_cause() {
-    wire_effect_force_alloc();
+    wire_test_host();
     let io: CLIO<CLInt> = CLIO::effect(|| CLInt::from(4242i64));
     let base: i64 = io.into();
     let thunk_ptr = unsafe { *((base + HEAP_HEADER_SIZE + 8) as *const i64) };
@@ -438,7 +513,7 @@ fn free_node(base: i64) {
 // captures survive the force (T1, the discriminating red).
 #[test]
 fn effect_force_does_not_consume_thunk() {
-    wire_effect_force_alloc();
+    wire_test_host();
     let (sentinel, drops) = drop_counter();
     let io: CLIO<CLInt> = CLIO::effect(move || {
         let _held = &sentinel;
@@ -462,7 +537,7 @@ fn effect_force_does_not_consume_thunk() {
 // closure twice and destroys its captures once, only at discharge (T2).
 #[test]
 fn effect_forced_twice_destroys_captures_once_at_discharge() {
-    wire_effect_force_alloc();
+    wire_test_host();
     let (sentinel, drops) = drop_counter();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls_in = calls.clone();
@@ -498,7 +573,7 @@ fn effect_forced_twice_destroys_captures_once_at_discharge() {
 // destroyed by discharge (T3; the negative leg for T4).
 #[test]
 fn effect_never_forced_discharge_destroys_captures() {
-    wire_effect_force_alloc();
+    wire_test_host();
     let (sentinel, drops) = drop_counter();
     let io: CLIO<CLInt> = CLIO::effect(move || {
         let _held = &sentinel;
@@ -523,7 +598,7 @@ fn effect_discharge_contains_panicking_capture_destructor() {
             panic!("capture destructor exploded");
         }
     }
-    wire_effect_force_alloc();
+    wire_test_host();
     let (sentinel, drops) = drop_counter();
     let bomb = PanicsOnDrop;
     let io: CLIO<CLInt> = CLIO::effect(move || {
@@ -579,6 +654,7 @@ fn effect_node_is_40_bytes_with_null_fn_name_and_capacity_1() {
     let cb = HostCallbacks {
         alloc: recording_alloc,
         alloc_with_tag: null_alloc_with_tag,
+        free: test_free,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -686,6 +762,7 @@ fn effect_on_resource_with_capacity_appends_capacity_at_offset_32_byte_identical
     let cb = HostCallbacks {
         alloc: rec_alloc,
         alloc_with_tag: null_alloc_with_tag,
+        free: test_free,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -827,6 +904,7 @@ fn wire_alloc(cb_alloc: extern "C" fn(i64) -> i64) {
     let cb = HostCallbacks {
         alloc: cb_alloc,
         alloc_with_tag: null_alloc_with_tag,
+        free: test_free,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -1103,10 +1181,9 @@ fn t25_null_alloc_with_tag_panic_message_contract() {
     );
 }
 
-// T27 — HostCallbacks carries the two fn-pointer fields (ABI v11, FIXME
-// 0288 — `validate_schema` removed; schema validation superseded by the
-// layout-hash gate, platform-interface.md §5.5.4).
-// spec: bounded-contexts.md §5 — HostCallbacks { alloc, alloc_with_tag }
+// T27 — HostCallbacks carries the three allocator fn-pointer fields (ABI v12,
+// row HF-1; `validate_schema` was removed by FIXME 0288).
+// spec: bounded-contexts.md §5 — HostCallbacks { alloc, alloc_with_tag, free }
 //
 // Structural construction site — confirms the fields exist with the
 // chosen extern "C" fn signatures.
@@ -1118,6 +1195,7 @@ fn t27_host_callbacks_carries_new_fn_pointer_fields() {
     let cb = HostCallbacks {
         alloc: dummy_alloc,
         alloc_with_tag: null_alloc_with_tag,
+        free: test_free,
     };
     // Field-existence verified by the struct literal; assert one
     // pointer-equal sanity check.
@@ -1263,6 +1341,7 @@ fn resource_serial_token_lands_on_effect_node() {
     let cb = HostCallbacks {
         alloc: token_test_alloc,
         alloc_with_tag: null_alloc_with_tag,
+        free: test_free,
     };
     let host = HostContext::new();
     // SAFETY: `&cb` is a valid HostCallbacks for the duration of init.
@@ -1389,14 +1468,15 @@ fn platform_manifest_repr_c_field_order_v11() {
 // design: platform.md §4.3 — the host builds `HostCallbacks` and the DLL
 // reads it by byte offset.
 #[test]
-fn host_callbacks_repr_c_field_order_v11() {
+fn host_callbacks_repr_c_field_order_v12() {
     use core::mem::offset_of;
     assert_declaration_order_frozen(
         "HostCallbacks",
-        11,
+        12,
         &[
             offset_of!(HostCallbacks, alloc),
             offset_of!(HostCallbacks, alloc_with_tag),
+            offset_of!(HostCallbacks, free),
         ],
     );
 }

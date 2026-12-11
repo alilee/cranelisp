@@ -65,8 +65,9 @@
 //!   to match Cranelift's `atomic_rmw` semantics — `Relaxed` is unsound
 //!   because it allows the dec to be reordered before object-field reads
 //!   (potential read-after-free).
-//! - Drop with old RC = 1 calls `std::alloc::dealloc` against the base
-//!   pointer using the recorded `alloc_size` at offset 0.
+//! - Drop with old RC = 1 hands the base pointer to the host's
+//!   [`HostCallbacks::free`]; the host allocated the block and the host
+//!   releases and counts it. The crate holds no other release path.
 //!
 //! # ABI versioning
 //!
@@ -303,7 +304,12 @@ pub use std::sync::atomic::AtomicPtr as MacroAtomicPtr;
 /// any number of times, and [`drop_effect_thunk`] discharges it once, when the
 /// node is freed. The layout is unchanged; the pointer's contract is not
 /// (rule (i)): a v10 DLL's single-shot box cannot be called by reference.
-pub const ABI_VERSION: u32 = 11;
+/// v12 (Sprint 127, defect 1018, row HF-1) — [`HostCallbacks`] appends a third
+/// field, `free`, and [`CLHeap::dec_rc`] releases a last reference through it
+/// instead of Rust's deallocator, so every platform free is counted by the host
+/// allocator. A v11 DLL reads a two-field table and frees with its own
+/// allocator, bypassing the host's ledger (rule (i)).
+pub const ABI_VERSION: u32 = 12;
 
 /// The exported-symbol name of a platform's manifest entry point, namespaced by
 /// the platform's raw `name:` literal (`cranelisp_platform_manifest_<name>`).
@@ -597,11 +603,14 @@ unsafe impl Sync for PlatformFn {}
 /// `cranelisp_platform_manifest` entry point; [`HostContext::init`]
 /// stores it for the DLL's lifetime.
 ///
-/// # Current shape (ABI v11)
+/// # Current shape (ABI v12)
 ///
-/// The struct permanently carries two fields: `alloc` and `alloc_with_tag`
-/// (consumed by [`CLAdt::construct`], because ADT construction across the FFI
-/// needs the host allocator). `alloc_with_tag` is wired to the host intrinsic. The
+/// The struct is the host allocator's surface and nothing else: `alloc`,
+/// `alloc_with_tag` (consumed by [`CLAdt::construct`], because ADT construction
+/// across the FFI needs the host allocator) and `free` (consumed by
+/// [`CLHeap::dec_rc`], so the host that allocated a block releases and counts
+/// it). The production table is built by one host function,
+/// `cranelisp_intrinsics::host_callbacks`. The
 /// former `validate_schema` channel is **gone** (FIXME 0288): schema validation
 /// is superseded by the layout-hash gate (platform-interface.md §5.5.4) — the
 /// host regenerates the schema from its live tables and compares the canonical
@@ -631,6 +640,17 @@ pub struct HostCallbacks {
     /// call. Install a synthetic callback via `HostContext::init` to exercise
     /// construction without a real host.
     pub alloc_with_tag: extern "C" fn(tag: u32, field_count: u32, fields_ptr: *const i64) -> i64,
+
+    /// Release a heap block whose reference count has reached zero.
+    ///
+    /// Receives the block's **alloc base pointer** — the same base every
+    /// heap `CL*` wrapper holds — and returns nothing. The host reads the
+    /// block's size from its header and frees it through its own allocator,
+    /// so the free is counted, leaves the host's live set and passes through
+    /// its diagnostic modes. [`CLHeap::dec_rc`] calls it exactly once per
+    /// block, when its decrement takes the count from 1 to 0, and touches the
+    /// block no further.
+    pub free: extern "C" fn(base: i64),
 }
 
 /// Permanent uninitialized-host fallback for `HostCallbacks::alloc_with_tag`.
@@ -1200,6 +1220,37 @@ static GLOBAL_ALLOC: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 /// to `null_alloc_with_tag` (R1 wired-or-panic gate) when no init has run.
 static GLOBAL_ALLOC_WITH_TAG: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
+/// The host's free, set by `HostContext::init()` from `HostCallbacks::free`.
+/// Reads as [`null_free`] until a host is installed.
+static GLOBAL_FREE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Uninitialized-host fallback for `HostCallbacks::free`.
+///
+/// Reached only when a last reference is dropped before any host has called
+/// [`HostContext::init`] — in practice a crate unit test that did not wire a
+/// free. `extern "C"`, so the panic ends the process instead of unwinding
+/// through the dropping wrapper.
+pub(crate) extern "C" fn null_free(_base: i64) {
+    panic!(
+        "releasing a cranelisp heap block requires HostCallbacks::free, but no \
+         host has called HostContext::init to wire it (uninitialized-host \
+         fallback).\n\
+         \n\
+         If you are running tests inside cranelisp-platform, install a test \
+         free via HostContext::init in test setup."
+    )
+}
+
+fn get_host_free() -> extern "C" fn(i64) {
+    let ptr = GLOBAL_FREE.load(Ordering::SeqCst);
+    if ptr.is_null() {
+        return null_free;
+    }
+    // SAFETY: pointer set by `HostContext::init()` from `HostCallbacks::free`,
+    // which is the canonical `extern "C" fn(i64)`.
+    unsafe { std::mem::transmute(ptr) }
+}
+
 /// Get the global allocator function. Panics if not initialized.
 fn get_global_alloc() -> extern "C" fn(i64) -> i64 {
     let ptr = GLOBAL_ALLOC.load(Ordering::SeqCst);
@@ -1361,7 +1412,8 @@ pub trait CLHeap: CLType + Copy {
     }
 
     /// Atomically decrement the reference count.
-    /// If the old RC was 1 (now 0), frees the allocation.
+    /// If the old RC was 1 (now 0), hands the block to the host's
+    /// [`HostCallbacks::free`] and touches it no further.
     ///
     /// Uses `Ordering::SeqCst` -- `Relaxed` for dec is unsound because it
     /// allows the dec to be reordered before reads of object fields,
@@ -1377,16 +1429,7 @@ pub trait CLHeap: CLType + Copy {
             atomic.fetch_sub(1, Ordering::SeqCst)
         };
         if old_rc == 1 {
-            // RC reached 0 -- free the allocation
-            // SAFETY: `base` points to the start of a global-allocator allocation.
-            // `alloc_size` at base+0 records the total allocation size that was
-            // used in the original `alloc` call. Alignment is 8 (matching the
-            // host allocator). No other references exist (RC was 1, now 0).
-            let total_size = unsafe { *(base as *const i64) } as usize;
-            unsafe {
-                let layout = std::alloc::Layout::from_size_align_unchecked(total_size, 8);
-                std::alloc::dealloc(base as *mut u8, layout);
-            }
+            get_host_free()(base);
         }
     }
 
@@ -1553,6 +1596,9 @@ impl HostContext {
         // called init.
         let alloc_with_tag_fn = unsafe { (*raw).alloc_with_tag };
         GLOBAL_ALLOC_WITH_TAG.store(alloc_with_tag_fn as *mut (), Ordering::SeqCst);
+
+        let free_fn = unsafe { (*raw).free };
+        GLOBAL_FREE.store(free_fn as *mut (), Ordering::SeqCst);
     }
 }
 

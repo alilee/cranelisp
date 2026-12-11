@@ -8,8 +8,8 @@ DLL open/retention is `int`-side). Owned by `/dev` when narrow-deployed here.
 
 ## Two host allocators, TWO DIFFERENT return conventions (marshalling trap)
 
-`HostCallbacks` carries two allocators (`lib.rs:597`), and they do NOT agree on
-what they return:
+`HostCallbacks` is the host allocator's surface: two allocators and one free.
+The two allocators do NOT agree on what they return:
 
 - **`alloc(size) -> i64`** returns the **payload pointer** (`base + 16`). Every
   scalar/string/IO constructor subtracts `HEAP_HEADER_SIZE` to recover the base
@@ -20,6 +20,13 @@ what they return:
   straight into `from_raw` with **no subtraction** — the local is misleadingly named
   `payload_ptr` but is the base. Do not "fix" it by subtracting 16; that double-offsets.
 
+- **`free(base)`** takes the **alloc base** and returns nothing. `CLHeap::dec_rc`
+  calls it once, at the 1→0 decrement, so the host counts every release
+  (`design/platform/platform.md` §4.6). Never release a cranelisp heap block with
+  Rust's deallocator in this crate: it bypasses the host's ledger (defect 1018).
+  Unit tests that drop a last reference wire a test free through
+  `HostContext::init`; unwired, the slot's `null_free` fallback aborts.
+
 All heap `CL*` wrappers store **base pointers** (address of the
 `[total_size i64][rc i64][payload…]` header), never payload pointers (Decision 0013;
 `CLHeap` rustdoc `lib.rs:1216`). `inc_rc`/`dec_rc` read RC at `base + 8`; `as_str`/
@@ -27,7 +34,7 @@ All heap `CL*` wrappers store **base pointers** (address of the
 
 ## ABI_VERSION is the single layout-discipline gate (Principle 14)
 
-`ABI_VERSION` (currently **11**) is the only host↔DLL compatibility
+`ABI_VERSION` (currently **12**) is the only host↔DLL compatibility
 mechanism — there is no `#[non_exhaustive]` on any `#[repr(C)]`/`#[repr(transparent)]`
 boundary type (they are exempt; a field change IS a breaking change → bump). The
 bump-rule enumeration lives in the `ABI_VERSION` rustdoc; read it before touching any
@@ -133,10 +140,10 @@ read. Only `CLAdt::construct` touches host state (`alloc_with_tag`).
 
 ## Uninitialized-host fallbacks are permanent gates, not scaffolds
 
-`get_global_alloc` **panics** if `HostContext::init` hasn't run (`lib.rs:1126`);
-`get_host_alloc_with_tag` returns `null_alloc_with_tag` which panics on call
-(`lib.rs:638`). These fire only in `cranelisp-platform` unit tests that exercise a
-construction path without a wired host — such a test installs a synthetic callback via
+`get_global_alloc` **panics** if `HostContext::init` hasn't run;
+`get_host_alloc_with_tag` returns `null_alloc_with_tag` and `get_host_free` returns
+the crate-private `null_free`, each of which panics on call. These fire only in
+`cranelisp-platform` unit tests that construct or release without a wired host — such a test installs a synthetic callback via
 `HostContext::init` first (see `declare.rs:571` for the pattern). Do not treat these as
 migration TODOs.
 
