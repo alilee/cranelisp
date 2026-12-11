@@ -123,6 +123,36 @@ you get `platform 'stdio' not found` — that is a search-path problem (step-1 l
 distinct from the `undefined variable`/`module not found` scope problems above
 (step 2).
 
+## Platform compatibility
+
+Use a platform built for the compiler's current ABI, **13**. A prebuilt `cdylib`
+can come from a separate build for your host target; loading it in the REPL or
+with `--run` needs no Rust toolchain. `--link` currently accepts only platforms
+built in the compiler's own Cargo build, with its executable bundle. A separately
+built `rlib` is insufficient even when its ABI stamp matches. See
+[the author guide](writing-platforms.md) for that build constraint.
+
+The loader checks the exported ABI stamp before passing host callbacks or reading
+the manifest. At linked startup it checks the archive's stamp before entering the
+platform and running `main`. Typical refusals are:
+
+| Diagnostic | Recovery |
+|---|---|
+| `exports no ABI stamp` | Rebuild the platform against the current `cranelisp-platform` crate. ABI 12 and earlier do not export this stamp. |
+| `ABI version … does not match expected 13` | The DLL and compiler differ. Rebuild the platform for the compiler you are running. |
+| `ABI version … does not match the executable's 13 — rebuild the platform and relink` | The linked archive differs. Rebuild it with the compiler and relink; startup aborts before `main`. |
+| Undefined `__cranelisp_abi_version_<name>` when linking | The archive lacks a stamp. Rebuild the platform and relink. |
+
+A **layout-hash mismatch** is separate: the platform's embedded ADT schema no
+longer matches the `.cl` types. Ask its author to
+[regenerate the schema and rebuild](writing-platforms.md#regenerate-the-schema-after-changing-types).
+`--run` and `--link` refuse this mismatch. The REPL warns and loads so an author
+can regenerate the schema; this exception does not apply to an ABI mismatch.
+
+The precise checks are defined in the
+[platform contract](../../design/arch/platform-interface.md#58-version-alignment-before-any-exchange)
+and its [layout-hash section](../../design/arch/platform-interface.md#554-the-layout-hash-bind-the-artifact-to-the-live-tables).
+
 ## Checklist when `print` won't resolve
 
 1. **`undefined variable: print`** → you declared `(platform stdio)` but did not

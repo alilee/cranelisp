@@ -7,17 +7,27 @@ performs is provided by a platform it declares with `(platform <name>)`. `stdio`
 
 This is the *platform author's* view. If you only want to **use** concurrency and I/O
 from cranelisp, you are on the wrong page — read
-[concurrency.md](concurrency.md) (the control combinators and inferred fan-out) and
-[getting-started § Platforms and IO](../getting-started.md#platforms-and-io) instead.
+[using platforms](using-platforms.md) first, then
+[concurrency.md](concurrency.md) for the control combinators and inferred fan-out.
 Nothing on this page — tokens, capacity, poll functions, the reactor vtable — is
 visible to a program author, by design.
 
-Platforms are written in **Rust** and compiled to a binary (a `cdylib` for
-REPL/`--run`, an `rlib` for `--link`) that ships alongside bundled `.cl` modules on
-the platform search path. Authoring one needs a Rust toolchain; a *user* of your
-platform needs none. The exact Rust API surface is normative in the design docs cited
-throughout — this guide gives you the model and the shape so those docs read as
-elaboration rather than first contact.
+Platforms are written in **Rust**. For REPL and `--run`, distribute a `cdylib`
+with its bundled `.cl` modules on the platform search path. A user loading that
+prebuilt library needs no Rust toolchain.
+
+**`--link` currently requires a platform built in the compiler's own Cargo build.**
+It needs both the `cdylib` for compilation and the `rlib` for static linking;
+the archive must share that build with the executable bundle. Shipping an `rlib`
+built in another workspace beside your modules is insufficient, even with a
+matching ABI version. To support `--link` today, include your platform in the
+compiler workspace and build them together with a Rust toolchain. Packaging and
+linking independently built platforms is future work, with no scheduled date.
+See [the deployment model](../../design/arch/platform-interface.md#1-overview)
+and [the link constraint](../../design/arch/platform-interface.md#21-open-points).
+
+The exact Rust API lives in the platform crate's rustdoc; the
+[platform contract](../../design/arch/platform-interface.md) defines the boundary.
 
 > **Status.** The poll-shape / `ctx`-vtable model described here is the shipped model
 > for the in-tree `web` platform (see `exemplar/platforms/web/` and `exemplar/web.cl`).
@@ -63,12 +73,16 @@ is what keeps every platform a thin, stateless C-ABI leaf:
 - No function value crosses the boundary in either direction: a platform
   function's parameter and result types must not contain a function type
   ([`spec/10-io.md §10.10.1`](../../spec/10-io.md#10101-calling-convention)).
-  The compiler does not reject such a declaration yet, so keep to the rule
-  yourself.
+  The compiler rejects such a declaration, including function types reached
+  through type arguments or ADT fields.
 
 Returning `Pending` lets the host stop polling and drop suspended state on
-cancellation. Release your platform-owned resources when that state is dropped;
-a pending operation must not leave a blocking syscall occupying the caller.
+cancellation. Keep resources for a suspended operation in its owned captures so
+they are released when the host drops those captures. ABI 13 has no `drop_state:` macro
+key or `PlatformFn::drop_state` hook; cancellation never calls a separate
+platform teardown function. A pending operation must not leave a blocking
+syscall occupying the caller. See the
+[poll-function contract](../../crates/cranelisp-platform/src/concurrency.rs).
 
 ---
 
@@ -140,11 +154,12 @@ Two rules matter:
   returns `Acquired` without double-counting. So your skeleton needs no "have I
   already acquired?" flag. On `Parked`, return `Pending` **before** the syscall — an
   op must never start without a permit (that is the backpressure / pool bound).
-- **Release is host-owned. There is no `release`.** The host releases a held permit
-  automatically when the poll completes (`Ready`) *or* when the effect is cancelled
+- **Permit release is host-owned. There is no `release` in `ctx`.** The host
+  releases a held permit automatically when the poll completes (`Ready`) *or* when the effect is cancelled
   (its future drops) — and **cancel never re-enters your poll function**. You express
   *intent* (`acquire`); the host owns *lifecycle*. You could not soundly release on a
-  cancel you never see, which is exactly why `release` is absent from the vtable.
+  cancel you never see, which is why `release` is absent from the reactor vtable.
+  This is separate from the heap-value release callback described below.
 
 ---
 
@@ -240,8 +255,9 @@ effect kind. The static descriptor fields are defaults + documentation.
 
 ## Packaging: the manifest and the two-module rule
 
-A platform ships as a directory on the platform search path containing the binary plus
-bundled `.cl` modules, and exports three things the loader reads
+For dynamic loading, a platform ships its `cdylib` plus bundled `.cl` modules on
+the platform search path. It exports an **ABI version stamp**, read before the
+manifest is entered, plus three pieces of boundary data
 ([`design/arch/platform-interface.md`](../../design/arch/platform-interface.md)):
 
 - the **GOT** — the linker-fixed-up table of effect function pointers (your poll
@@ -256,8 +272,8 @@ You declare effects with the `declare_platform!` macro (each effect names its
 descriptor / role / poll-vs-blocking); the macro emits the GOT and manifest together in
 one declared order. Platforms **do not declare ADTs** — the types your signatures
 reference are ordinary importable `.cl` modules, and the backend generates the schema
-from them. Check the [current ADT limitations](#current-adt-limitations) before
-choosing parameter and result types.
+from them. Use the [tag-or-block view](#read-an-adt-as-a-tag-or-a-block) to inspect
+ADT arguments.
 
 **The two-module rule.** When a platform's effect signatures reference `.cl` ADTs in a
 module `M`, the loader typechecks `M` *before* registering the platform. Therefore `M`
@@ -281,39 +297,98 @@ own effects must live in a **different** module
 
 ---
 
-## Build against ABI 12 and use host-owned release
+## Build against ABI 13
 
-The current platform ABI is **12**. Rebuild platform DLLs and static artifacts
-against the matching `cranelisp-platform` crate when upgrading; an older binary
-is not compatible merely because its exported effect signatures are unchanged.
-The host checks ABI and layout compatibility when loading. See
-[the platform ABI](../../design/arch/platform-interface.md) and
-[the version constant](../../crates/cranelisp-platform/src/lib.rs).
+The current platform ABI is **13**. Rebuild platform libraries against the matching
+`cranelisp-platform` crate when upgrading. Matching effect signatures alone do
+not make an older binary compatible.
 
-Use the `CL*` wrappers' ownership operations rather than freeing a Cranelisp
-allocation with Rust's allocator. `into_owned_consuming` transfers the argument's
-existing reference into an owned wrapper without adding a reference; dropping
-that owner decrements it. When the count reaches zero, the wrapper calls
-`HostCallbacks.free` with the allocation's base pointer. The host then frees the
-block through its allocator, including its accounting and diagnostic modes.
+`declare_platform!` exports the stamp `__cranelisp_abi_version_<name>` automatically.
+The host checks it before passing callbacks or entering the manifest. A library
+built at ABI 12 or earlier has no stamp and is refused with rebuild guidance.
+A stamped library at another version is also refused. The same check runs at
+linked startup before `main`; an unstamped archive fails to link. For diagnostic
+wording and recovery, see [platform compatibility](using-platforms.md#platform-compatibility).
+The exact order is in the
+[version-alignment contract](../../design/arch/platform-interface.md#58-version-alignment-before-any-exchange).
+
+### Read an ADT as a tag or a block
+
+Call `value.view()` before reading fields. It returns one of two cases:
+
+- `CLAdtView::Tag(tag)` represents a variant with no fields. No allocation or
+  reference count is involved.
+- `CLAdtView::Block(block)` gives you the receiver for `read_field` and `own_field`.
+
+`CLAdt` itself has no field-reading methods, so a field read on a tag does not
+compile. Handle both cases where you know the concrete ADT's constructors;
+keep the owner alive while using a block view or a borrowed field.
+
+For example, for `probe/Shade` defined as
+`(deftype Shade Red (Tint [:primitives/Int v]))`, with a `Shade` marker for that
+schema key, an effect can return zero for `Red` and the field for `Tint`:
+
+<!-- sample: {"kind":"illustrative","reason":"Rust platform fragment; requires imports, generated Shade marker and embedded probe schema"} -->
+```rust
+pub extern "C" fn shade_value(s: CLAdt<Shade>) -> CLIO<CLInt> {
+    let owned = s.into_owned_consuming();
+    CLIO::effect(move || match owned.view() {
+        CLAdtView::Tag(_) => CLInt::from(0),
+        CLAdtView::Block(tint) => tint.read_field::<CLInt>("Tint.v"),
+    })
+}
+```
+
+`read_tag()` works on either case. `CLAdt::<Shade>::construct(0, &[])` builds the
+field-less `Red` without allocating; `construct(1, &[word])` builds a `Tint` block.
+Use the generated schema's constructor order and field names, rather than pointer
+arithmetic. Field reads check the constructor and requested field type;
+an ADT field's marker must match its whole concrete schema key, including type
+arguments. The macro's `adts:` list creates markers for bare keys; applied keys
+need a handwritten `CLAdtType` marker. See the
+[schema-key contract](../../design/arch/platform-interface.md#556-a-schema-key-names-one-concrete-type)
+and the [ADT API](../../crates/cranelisp-platform/src/adt.rs).
+
+### Own values and let the host release them
+
+Use the `CL*` wrappers rather than Rust's allocator to manage Cranelisp values:
+
+- Receive a counted argument with `into_owned_consuming()`. This adopts its
+  transferred reference without incrementing it. Capture the owner in an effect
+  when the argument must survive until that effect runs.
+- Use `own()` on a borrowed heap value, or `block.own_field(...)` on a counted
+  field, when you need an independent reference that outlives its current owner.
+  `read_field` alone borrows; it does not retain the field.
+- Drop a `CLOwned` to give up its reference. At the last reference, a string goes
+  through `HostCallbacks.free`; an ADT block goes through `HostCallbacks.release`
+  with its concrete schema key. The host releases its heap-valued children and
+  frees the block through the same allocator and diagnostics as program code.
+  Tags need no release.
+- Return a constructed owned value with `CLOwned::into_raw()` to transfer its
+  reference to the program. Do not free its block or release its fields by hand.
+
 Initialize callbacks through the normal platform loading path before allocating
-or releasing values. A borrowed wrapper does not own a reference to release.
+or releasing values. A missing release key ends the process with a report naming
+that key; it does not fall back to freeing only the outer block. Check the marker,
+embedded schema and live type definitions if that happens. See the
+[ownership contract](../../design/arch/platform-interface.md#57-ownership-and-release-who-does-what),
+[host callback contract](../../design/arch/platform-interface.md#66-host-callbacks-and-retired-surface)
+and [wrapper ownership API](../../crates/cranelisp-platform/src/lib.rs).
 
-Follow the [ownership API](../../crates/cranelisp-platform/src/lib.rs) for the
-wrapper you use, subject to the current limitations below.
+### Regenerate the schema after changing types
 
-### Current ADT limitations
+When a signature or a reachable ADT changes shape:
 
-- **Variants with no fields crash at the platform boundary.** A platform
-  function that takes or returns a sum type crashes when a variant with no
-  fields crosses that boundary. For now, keep those variants inside Cranelisp:
-  use scalar codes across the boundary and convert them in a `.cl` wrapper.
-- **Releasing an ADT can leak its heap-valued fields.** When a platform
-  function receives the last reference to an ADT containing strings or other
-  heap values, releasing it frees the outer block but leaves those values
-  allocated. For now, keep ADTs with heap-valued fields inside Cranelisp;
-  pass the needed strings or scalar fields as separate arguments, and use
-  scalar-only handles for resources.
+1. Build the platform with its current embedded schema.
+2. Load it in the REPL and run `/platform-schema <name>`.
+3. Save the printed artifact as the file named by `schema: include_str!(...)`.
+4. Rebuild the platform, then run or link the program again.
+
+The REPL warns and loads on a layout-hash mismatch to permit this regeneration.
+`--run` and `--link` refuse the mismatch; linked startup also checks the archive's
+hash. An ABI stamp mismatch is refused in every mode, including the REPL, so
+rebuild against ABI 13 before trying to regenerate. See the
+[layout-hash contract](../../design/arch/platform-interface.md#554-the-layout-hash-bind-the-artifact-to-the-live-tables).
 
 ## See also
 
@@ -331,6 +406,6 @@ wrapper you use, subject to the current limitations below.
   reactor interior: the mio loop, the C-ABI waker projection, the `HostCtx` vtable, the
   token-capacity permit pool.
 - [`design/arch/platform-interface.md`](../../design/arch/platform-interface.md) — the
-  three-exports deployment model (GOT + manifest + schema), the loader, and `ABI_VERSION`.
+  deployment model (ABI stamp, GOT, manifest and schema), the loader, and `ABI_VERSION`.
 - `exemplar/web.cl`, `exemplar/serve.cl`, `exemplar/platforms/web/` — the in-tree
   worked platform.

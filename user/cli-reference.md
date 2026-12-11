@@ -268,6 +268,12 @@ output. It does not execute any code and writes nothing to stdout (beyond a
 Linux and aarch64 macOS hosts; on any other host `--link` reports that
 executable generation is unsupported.
 
+For a program using platforms, `--link` needs the platform's dynamic library
+for compilation and its static archive for linking. The platform and executable
+bundle currently have to come from the compiler's own Cargo build; a platform
+archive built elsewhere is insufficient. See
+[platform compatibility](guide/using-platforms.md#platform-compatibility).
+
 A program that references `discover-tests` is refused before the system linker
 runs; see [Test discovery is REPL-only](#test-discovery-is-repl-only).
 
@@ -607,17 +613,13 @@ retain memory, so leave them off for normal use.
 | `CRANELISP_QUARANTINE_FREED=1` | **No reuse after free.** Freed blocks are retained instead of returned to the allocator, so a stale pointer cannot land on reused memory while the block remains quarantined. |
 | `CRANELISP_QUARANTINE_MAX_BYTES=N` | Caps quarantine retention at `N` bytes (oldest freed blocks released first). Use for long-running sessions where unbounded retention would exhaust memory; unset = unbounded (the strongest signal, best for short repros). |
 | `CRANELISP_SCRUB_FREED=1` | **Poison freed memory.** Overwrites each freed block with a sentinel pattern, so a use-after-free reads obvious garbage (or faults immediately) instead of stale-but-plausible data. Strongest combined with quarantine. |
-| `CRANELISP_ALLOC_PARITY=1` | **Balance check.** At process exit, asserts the number of allocations equals the number of frees, reporting an imbalance to investigate. Defect 1018 can produce false parity failures (see below). |
+| `CRANELISP_ALLOC_PARITY=1` | **Balance check.** At process exit, asserts the number of allocations equals the number of frees, reporting an imbalance to investigate. |
 | `CRANELISP_ALLOC_PARITY_DUMP=1` | Prints the current allocation/free ledger mid-run (print-and-continue) rather than only at exit. |
 | `CRANELISP_RC_DEC_CHECK=1` | **Check at the seam.** Arms the reference-count/allocator seam checks — a decrement of an already-freed pointer, an underflowing release, an implausible block header — so the run stops at the offending operation with a located message instead of continuing on corrupt state. Some of these checks are always active in a debug build; this variable arms the full set, including in release and `--link` builds. |
 
-**Current limitation — defect 1018 (scheduled for S127).** Frees performed
-through the platform heap bypass the allocator ledger, quarantine and scrub.
-An allocation that was freed can therefore still look live to the ledger,
-producing a false parity failure. Quarantine and scrub also do not protect
-those platform frees. Treat a parity failure as a lead to investigate, rather
-than proof that your program leaks. See the
-[S126 attribution](../tests/plan/s126-evidence-delta.md#2-attribution-of-1018-cranelisp-platform).
+Platform-owned strings and ADTs are freed through the host callbacks, so their
+frees participate in the allocator ledger, quarantine and scrub too. See
+[platform value ownership](guide/writing-platforms.md#own-values-and-let-the-host-release-them).
 
 The modes compose freely; quarantine + scrub + parity together is the strongest
 configuration, and `CRANELISP_RC_DEC_CHECK=1` adds the point-of-fault report. These are debugging aids, not a language feature — their design home is
