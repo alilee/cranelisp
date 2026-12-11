@@ -12,7 +12,7 @@
 ;; With closed stdin, all five reads are empty: stdout is hello, / an
 ;; empty line / no input received / no input received, and exit is 1.
 ;; read-line returns "" on exhaustion; an empty line has the same value.
-;; test-capture (22) instead needs its host to queue input; its queue
+;; test-capture (30) instead needs its host to queue input; its queue
 ;; utilities are not callable Cranelisp platform functions.
 
 (platform stdio)

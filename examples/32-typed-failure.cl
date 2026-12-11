@@ -1,6 +1,6 @@
 ;; 32-typed-failure.cl -- Carry absence to the response boundary
 ;;
-;; Run after 24, before 25:
+;; Run after 31's input lesson:
 ;;   printf '4\nnot-a-number\n0\n' | \
 ;;     ./target/debug/cranelisp --run examples/32-typed-failure.cl
 ;; Stdout, one line each: quotient: 30 / no quotient / no quotient

@@ -58,8 +58,8 @@ behavior belongs to [the specification](../spec/index.md).
 
 ## 3. Standing assessment
 
-**S127 Phase 6b, 2026-12-10.** The whole sequence now follows prerequisites
-rather than delivery order. New reader and pattern-boundary lessons fill two
+**S128 Phase 6a, 2026-12-12.** The whole sequence follows prerequisites
+rather than delivery order. The reader and pattern-boundary lessons fill two
 missing bridges. The module project teaches child access to a private parent
 name, deliberate re-export and `mod-` containment. Constructors distinguish
 registration from type-context selection and unresolved ambiguity. The
@@ -72,6 +72,15 @@ boilerplate, duplicated trait declarations in later lessons, and a late
 miscellaneous tail. The library's `operators` and `display` modules recap
 material already earned. Existing macro ownership and trace inspection
 exercises move with their lessons; none is dropped.
+
+Lessons 29–32 consume blocking platforms; 41 consumes a poll-shape platform.
+They teach language-side effects, not platform authoring or ADT exchange.
+Their signatures cross strings and integers, not named ADTs; 32's Option
+values stay inside the language. The [ABI 13 platform contract](../design/arch/platform-interface.md)
+therefore needs no new worked lesson in this increment. The existing IO and
+data prerequisites remain sufficient. All 41 lessons replay at their documented
+exits in cold/warm cache × run/link; the platform lessons' stdout, 31/32's
+closed-input behavior and 19's four program tests also match their claims.
 
 **Verdict:** this is a coherent progression through the delivered core, with
 boundaries taught alongside success. It is not comprehensive. The remaining
@@ -103,8 +112,8 @@ to 40/41 also needs its source references updated outside this surface.
 
 Run every entry from an isolated copy under `--run` after editing it.
 The [verification recipe](AGENTS.md#verification) describes the complete
-cold/warm × run/link replay. S127's coordinator schedules that replay after
-`test` reconciles every rename, exit and input path. Do not credit a single
+cold/warm × run/link replay. Coordinate any rename, exit or input change with
+`test` before that replay. Do not credit a single
 `--run` replay as that four-cell matrix.
 
 The learner table and each program record current exits. Scripted input,
