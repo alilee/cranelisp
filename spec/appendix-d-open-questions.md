@@ -993,7 +993,7 @@ fourth-round ruling now replaces that registration permission. Introspection
 remains a separate surface for QA to reassess; this ruling adds no new REPL
 requirement. The retired filing's question and costs are retained in the study.
 
-The [Phase 2 architecture review](../sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module)
+The [Phase 2 architecture review](https://github.com/alilee/cranelisp/blob/7f59af952124f45094b9024c5a3baae0de0f599e/sprints/s127-architecture-review.md#1-where-names-are-resolved-through-a-module)
 and [QA evidence delta](../tests/plan/s127-evidence-delta.md#3-import-and-qualified-reference-two-rules)
 report the import/qualified divergences discussed below. Their observations
 are implementation evidence, not authority for deciding an open rule.
@@ -1497,3 +1497,53 @@ obligation to `qa` for evidence reassessment and `test` for evidence, then to
 the owning design and implementation roles. The coverage annotation band is
 unchanged under the dispatch constraint; it still describes the superseded
 reporting rule and requires QA reconciliation.
+
+## S128-Q1: Should the platform ABI state an ADT representation?
+
+**Closed — user ruling, 2026-12-11**, at the Phase 3 → 4 checkpoint,
+“decisions approved - move forwards”, recorded in
+[Sprint 128 Notes](../sprints/archive/sprint-128.md#notes). This replaces the earlier
+same-day “Q1 - B” ruling; no normative ADT boundary encoding is adopted.
+
+The language specification does not aim at platform compatibility between
+implementations. The calling convention and per-type encodings, including ADT
+and `Float`, belong to this implementation's
+[platform contract](../design/arch/platform-interface.md).
+[§10.10.1](10-io.md#10101-calling-convention) removes the C/`i64` requirements
+and per-type encodings; [§10.10.4](10-io.md#10104-implementation-defined-details)
+points to that contract. [§12.1](12-runtime.md#121-value-representation)'s
+representation freedom and no-stable-ABI statement remain unchanged.
+
+## S128-Q2: Does a post-zero release violate the callback prohibition?
+
+**Closed — user ruling, 2026-12-11**, at the Phase 3 → 4 checkpoint,
+“decisions approved - move forwards”, recorded in
+[Sprint 128 Notes](../sprints/archive/sprint-128.md#notes).
+
+[§10.10.1](10-io.md#10101-calling-convention) removes the sentence prohibiting
+closure-invocation or reference-count callback entries. The existing transitive
+function-containment rule remains: no function value crosses the boundary.
+Allocation/free/release callbacks belong to the implementation's
+[platform contract](../design/arch/platform-interface.md), referenced from
+[§10.10.4](10-io.md#10104-implementation-defined-details).
+[§10.10.3](10-io.md#10103-ownership) replaces the allocation-callback requirement
+with the approved ownership responsibility:
+
+> A platform function receives ownership of its arguments and gives ownership
+> of its result. When the platform gives up a value it owns, the implementation
+> reclaims that value and everything it holds; how the platform hands it back
+> is implementation-defined (§10.10.4).
+
+The unconditional IO-return rule in §10.10.2 remains unchanged. Changed
+requirements in §10.10, §10.10.1, §10.10.3 and §10.10.4 have their coverage
+annotations invalidated at S128; only `qa` restores them after reassessment.
+
+**Consistency handoff to `sprint`.** Sources opened: §10.10, §12.1,
+[§12.8](12-runtime.md#128-platform-abi), and the sprint's recorded ruling.
+The Sprint 128 Phase 5 Wave 0 follow-up applies this ruling to §12.8's
+duplicate C-call, `i64` parameter/result and allocation-callback requirements.
+§12.8 now points to §10.10's ownership requirements and the platform contract;
+its discovery and unconditional IO-return requirements remain unchanged.
+Its coverage annotation is invalidated at S128. Route the changed claim to
+`qa` for evidence reassessment and `test` for affected backlinks, and platform
+contract alignment to `arch` through `sprint`.
