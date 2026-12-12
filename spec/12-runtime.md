@@ -50,9 +50,9 @@ ptr -> [alloc_size: i64 | rc: i64 | code_ptr: i64 | drop_glue_ptr: i64 | capture
 Captures occupy successive 64-bit slots starting at offset 32. The drop-glue pointer describes capture disposal. Non-capturing function values have the same prefix and no captures.
 
 ### 12.1.4 Algebraic Data Types
-<!-- coverage: [Tested tests/spec_12_runtime::adt_sum_some_alloc_and_match] -->
+<!-- coverage: [Tested tests/spec_12_runtime::adt_sum_some_alloc_and_match, tests/generic_ctor_tag_threshold::unfit_type_fieldless_values_balance_run, tests/generic_ctor_tag_threshold::fieldless_at_1023_of_fitting_type_does_not_allocate — a constructor with a field is a block, matched and freed; every value of a type whose nullary tags do not fit is a block and balances; a nullary constructor at tag 1,023 of a type that fits allocates nothing] -->
 
-**Nullary constructors** (constructors with no fields) are represented as bare integer tags, NOT heap-allocated:
+**Nullary constructors** (constructors with no fields) are represented as bare integer tags when all constructors of their sum type are nullary, or when the type also has constructors with fields and every nullary tag fits the inline range ([§C.6.2](appendix-c-nfr.md#c62-allocation-pressure)). The bare-tag cases do not allocate:
 
 ```
 None  -> 0
@@ -73,7 +73,14 @@ ptr -> [alloc_size: i64 | rc: i64 | tag: i64 | field_0: i64 | field_1: i64 | ...
 - `tag` (offset 16): Integer tag identifying the constructor variant
 - `field_0..field_n`: Field values, each stored as an i64
 
-For sum types mixing nullary and data constructors, tags are assigned to ALL constructors (nullary and data) in definition order.
+For sum types mixing nullary and data constructors, tags are assigned to ALL constructors (nullary and data) in definition order. If any nullary tag falls outside the inline range, every value of that type is a heap block. A nullary constructor then has the same header and stored tag as a data constructor, with no field slots:
+
+```
+ptr -> [alloc_size: i64 | rc: i64 | tag: i64]
+       offset 0          offset 8  offset 16
+```
+
+This choice does not renumber tags. All-nullary sum types remain bare tags regardless of the inline range.
 
 Example: `(deftype (Option a) None (Some [:a val]))` assigns tag 0 to `None` and tag 1 to `Some`. At runtime, `None` is the bare integer `0`, and `(Some 42)` is a heap pointer to `[alloc_size, rc, 1, 42]`.
 

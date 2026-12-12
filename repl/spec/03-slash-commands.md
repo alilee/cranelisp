@@ -23,12 +23,12 @@ While the session is locked, a command that evaluates code is refused; the other
 | `/clif <name>` | — | MUST show the current Cranelift IR only for exactly one concrete compiled body, selected by name or type qualifier (§3.10). After a redefinition or recompile, this is the new compile, not a superseded one. | 0 | [Tested+Neg tests/repl_introspection::s126_clif_redefinition_neg_no_superseded_body, tests/repl_introspection::s126_clif_single_definition_control — the new compile after a redefinition] [Tested+Neg tests/trace::s126_clif_current_neg_no_superseded_recompile, tests/trace::s126_clif_current_prelude_control — the running compile after the drain's recompile] [Tested+Neg tests/repl_introspection::s126_intro_per_fn_neg_no_batch_aggregate, tests/repl_introspection::s126_intro_per_fn_single_function_control — one member of a multi-function compile shows only itself] [Tested+Neg tests/repl_introspection::s126_body_selection_overloads_neg_no_implicit_arm, tests/repl_introspection::s126_body_selection_neg_unmatched_and_nonconcrete_types — exactly one concrete body, selected by type qualifier; §3.10 bands the remaining selection rules] |
 | `/disasm <name>` | — | MUST show the current disassembled native code only for exactly one concrete compiled body, selected by name or type qualifier (§3.10). After a redefinition or recompile, this is the new compile, not a superseded one. | 0 | [Tested+Neg tests/trace::s126_disasm_whole_neg_not_truncated_at_inline_literal, tests/trace::s126_disasm_whole_scalar_control — the whole function through inline data (aarch64 only)] [Tested+Neg tests/repl_introspection::s126_intro_per_fn_neg_no_batch_aggregate, tests/repl_introspection::s126_intro_per_fn_single_function_control — one member of a multi-function compile shows only itself] [Tested+Neg tests/repl_introspection::s126_disasm_qualified_neg_no_wrong_scope, tests/repl_introspection::s126_disasm_qualified_bare_and_clif_controls — a module-qualified name (§3.10)]. Limit: no e2e cell runs `/disasm` after a redefinition or recompile; `src/code_facts/tests.rs::a_stale_piece_is_refused_by_every_command` pins that a superseded record is refused rather than read [Tested+Neg tests/repl_introspection::s126_body_selection_overloads_neg_no_implicit_arm, tests/repl_introspection::s126_body_selection_neg_unmatched_and_nonconcrete_types — exactly one concrete body, selected by type qualifier; §3.10 bands the remaining selection rules] [Tested+Neg crates/cranelisp-backend/src/jit/disasm_tests.rs::two_overload_arms_both_disassemble, crates/cranelisp-backend/src/jit/disasm_tests.rs::a_recompiled_arms_old_artifact_is_refused — module, PF-2: each overload arm of one compile disassembles from its own slot; a recompiled arm's superseded artifact is refused while its sibling still disassembles] |
 | `/list [prefix]` | `/l` | List definitions in current module | 0 | [Tested tests/repl_introspection::sig_shows_type_signature] |
-| `/time <expr>` | — | Evaluate with timing breakdown | 0 | [Tested tests/repl_introspection::sig_shows_type_signature] |
+| `/time <expr>` | — | Evaluate an expression with timing breakdown; refuse a definition form (see below) | 0 | [Tested+Neg tests/repl_introspection::time_shows_expression_timing_in_ms, tests/repl_introspection::s129_measure_neg_time_refuses_definition_form] |
 | `/expand <form>` | `/e` | Macro-expand a form | 3 | [R3 S16] |
 | `/mod [name]` | — | Switch module namespace | 2 | [R4 S10] |
 | `/imports [module]` | — | Show imports and special forms; filter by source module | 0 | [Tested+Neg tests/repl_introspection::imports_lists_special_forms, tests/repl_introspection::imports_neg_no_primitives_leak_on_fresh_session] |
 | `/exports <module>` | — | List a module's importable public symbols | 2 | [Tested tests/repl_introspection::sig_shows_type_signature] |
-| `/mem [expr]` | `/m` | Show allocation statistics (see §3.7) | 4 | [Tested tests/repl_introspection::sig_shows_type_signature] |
+| `/mem [expr]` | `/m` | Show allocation statistics, optionally measuring an expression; refuse a definition form (see below and §3.7) | 4 | [Tested+Neg tests/repl_introspection::mem_with_expr_emits_signed_delta_line, tests/repl_introspection::s129_measure_neg_mem_refuses_definition_form] |
 | `/run-tests [module]` | `/rt` | Discover and run test functions (see §16) | 4 | [R4] |
 | `/run-all-tests` | — | Run all tests in project (see §16) | 4 | [R4] |
 | `/sh <cmd>` | — | Run a shell command (see §13) | 4 | [R4 S52] |
@@ -42,6 +42,17 @@ While the session is locked, a command that evaluates code is refused; the other
 | `/quit` | `/q` | Exit REPL with status 0 (§0.1) | 0 | [Tested+Neg tests/repl_persist::persist_function_replacement_persists_through_restart, tests/repl_persist::quit_while_locked_exits_zero_without_reprinting_errors — status 0 unlocked and while locked, with no reprint of the failure] |
 
 `/type` MUST NOT evaluate a non-pure form. [Tested+Neg tests/repl_introspection::s124_type_pure_io_not_evaluated, tests/repl_introspection::s124_type_pure_impl_not_installed, tests/repl_introspection::s124_type_pure_deftype_not_defined, tests/repl_introspection::s124_type_pure_deftrait_not_defined, tests/repl_introspection::s124_type_pure_import_not_installed, tests/repl_introspection::s124_type_pure_macro_not_installed, tests/repl_introspection::s124_type_expr_fresh_some_remains_evaluable, tests/repl_introspection::s124_type_expr_fresh_box_remains_evaluable, tests/repl_introspection::s124_type_expr_evaluated_constructor_control — an `IO` expression is not performed; an `impl`, `deftype`, `deftrait`, `import` and `defmacro` take no effect on the session; a constructor expression queried before its first evaluation still evaluates afterwards]
+
+`/time` and `/mem` accept only an expression as their measurement argument.
+Given a definition form ([language §5](../../spec/05-definitions.md)), either
+command MUST refuse it with a diagnostic under [§5.1](05-error-presentation.md#51-error-format).
+This refusal applies to the argument after macro expansion, including a
+definition emitted by a macro and any top-level definition inside a `begin`
+cluster, whether that cluster is user-authored or macro-emitted
+([language §5.5.2](../../spec/05-definitions.md#552-multi-form-expansion-begin),
+[§5.13.2](../../spec/05-definitions.md#5132-repl-input-boundary-and-begin-clusters)).
+The refused form MUST NOT be evaluated, installed in the session or written to
+the module file. [Tested+Neg tests/repl_introspection::s129_measure_neg_time_refuses_definition_form, tests/repl_introspection::s129_measure_neg_mem_refuses_definition_form, tests/repl_introspection::s129_measure_neg_failed_expansion_installs_nothing, src/repl/commands.rs::measuring_commands_refuse_definitions_and_measure_expressions — e2e: a `defn`, an `import` and a written `begin` given to `/time`, and a `deftype` and a macro-emitted definition given to `/mem`, each show an error and no definition, leave the name unknown and are absent from the file after a later definition; a `begin` whose later member fails to expand installs nothing; an expression is measured by each command. Unit: every definition form for both commands, and the failed expansion in both member orders (S129 evidence delta §19.2, condition 70)]
 
 `/type` given a definition form ([language §5](../../spec/05-definitions.md))
 MUST report an error. It MUST NOT evaluate the form or define anything in the
@@ -289,7 +300,7 @@ user> /mem
 
 The two fields between `allocs:` and `deallocs:` are separated by two spaces. The `(<live-allocs> allocations)` group is singular or plural depending on count (the implementation MAY always use `allocations` for simplicity).
 
-**Delta — `/mem <expr>`** — MUST evaluate the expression, display its result per §1.2 (for an IO expression, after the §1.2.1 notice and the action's platform output), then emit one comment delta line:
+**Delta — `/mem <expr>`** — accepts an expression subject to §3.1's definition-form refusal after macro expansion, including definitions inside a `begin` cluster. It MUST evaluate the accepted expression, display its result per §1.2 (for an IO expression, after the §1.2.1 notice and the action's platform output), then emit one comment delta line:
 
 ```
 user> /mem (list 1 2 3)

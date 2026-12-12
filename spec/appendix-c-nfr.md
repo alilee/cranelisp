@@ -282,7 +282,7 @@ The architecture MUST NOT preclude targeting compilation platforms beyond the ho
 **Activation**: Post-Ring 4. No WASM targeting is required during the ring sequence, but architectural decisions during Rings 1–4 MUST NOT foreclose it.
 
 ## C.6 Performance Targets
-<!-- coverage: [Tested] -->
+<!-- coverage: [S129 — partial rollup: §C.6.2's copy-on-write rule has no cell, carried; see the subsection] -->
 
 ### C.6.1 Compilation Latency
 <!-- coverage: [Tested tests/build_confidence::perf_simple_eval_latency_under_2000ms] -->
@@ -290,12 +290,20 @@ The architecture MUST NOT preclude targeting compilation platforms beyond the ho
 REPL expressions SHOULD compile and execute in under 10ms for simple expressions and under 100ms for module-sized compilation units. This is not a hard requirement but guides architectural decisions — e.g., preferring Cranelift (fast compilation) over LLVM (slow compilation, faster output) for the JIT tier.
 
 ### C.6.2 Allocation Pressure
-<!-- coverage: [Tested tests/spec_12_runtime::adt_sum_none_no_heap_alloc] -->
+<!-- coverage: [S129 — partial. Tested tests/generic_ctor_tag_threshold::fieldless_at_1023_of_fitting_type_does_not_allocate, tests/generic_ctor_tag_threshold::data_constructor_of_fitting_type_allocates, tests/generic_ctor_tag_threshold::scalar_operations_do_not_allocate — a nullary constructor held as a tag allocates nothing, with a constructor that has a field as the counter's control; scalar operations allocate nothing. **No cell, carried:** "RC=1 COW operations MUST NOT allocate when the reference count is 1" (user, S129 Phase 3 → 4 checkpoint; S129 evidence delta §9.3 and §14.4)] -->
 
 The implementation SHOULD minimize allocation pressure for common patterns:
+
 - Scalar operations (arithmetic, comparison, boolean logic) MUST NOT allocate.
 - Function calls with no heap-typed arguments SHOULD NOT allocate.
-- Nullary ADT constructors MUST NOT allocate (bare tag representation).
+- Nullary ADT constructors held as bare tags MUST NOT allocate. An all-nullary
+  sum type holds every constructor as a bare tag, without an inline-range bound.
+  For a sum type with both nullary constructors and constructors with fields,
+  the inline range is implementation-defined and MUST include at least tags 0
+  through 1,023. If every nullary constructor's tag fits that range, nullary
+  constructors are held as bare tags; otherwise, every constructor of the type
+  is held as a block, including each nullary constructor as a block with no
+  fields. Nullary constructors in this block representation MAY allocate.
 - RC=1 COW operations MUST NOT allocate when the reference count is 1.
 
 ### C.6.3 Test Suite Performance

@@ -1547,3 +1547,16 @@ its discovery and unconditional IO-return requirements remain unchanged.
 Its coverage annotation is invalidated at S128. Route the changed claim to
 `qa` for evidence reassessment and `test` for affected backlinks, and platform
 contract alignment to `arch` through `sprint`.
+
+## S129-D1: Nullary constructors outside the inline range
+
+**Closed — user ruling, 2026-12-12:** “D1 - agreed update the spec”, approving
+[D1](../sprints/s129-architecture-review.md#d1-a-type-with-both-kinds-whose-field-less-tags-do-not-fit)
+and the review's [§2 representation contract](../sprints/s129-architecture-review.md#2-the-representation)
+at the [Phase 2 → 3 checkpoint](../sprints/archive/sprint-129.md#phase-approvals).
+The normative allocation rule is [§C.6.2](appendix-c-nfr.md#c62-allocation-pressure).
+[§4.2.1](04-expressions.md#421-constructor-references),
+[§5.2.3](05-definitions.md#523-enum-all-nullary) and the descriptive reference
+layout in [§12.1.4](12-runtime.md#1214-algebraic-data-types) carry the corresponding
+qualification. Their invalidated coverage annotations return through `sprint`
+to `qa` for reassessment and `test` for evidence changes.

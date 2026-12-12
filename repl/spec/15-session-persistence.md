@@ -106,6 +106,12 @@ one owning entry:
 
 A hand-written top-level `begin` entered at the REPL is not an entry: it
 dissolves into its members, each a written form or macro-call entry as above.
+If a member fails, earlier members that completed successfully MUST stay in
+effect, whatever the failure kind, including a module-load failure, a
+macro-expansion error, or any other per-member refusal; later members MUST NOT
+be processed (language
+[§5.13.2](../../spec/05-definitions.md#5132-repl-input-boundary-and-begin-clusters)).
+Persistence of retained definitions is governed by [§15.1](#151-source-regeneration).
 A hand-written top-level `begin` MUST NOT appear in batch (file) source
 (language [§9.6](../../spec/09-macros.md#96-multi-form-expansion-begin)). A `begin`
 produced by macro expansion belongs to that macro call's entry. Regeneration

@@ -96,11 +96,11 @@ E |- x => error         when x is not bound
 ```
 
 ### 4.2.1 Constructor References
-<!-- coverage: [Tested+Neg tests/spec_05_definitions::single_ctor_product_constructor_as_first_class_value, tests/spec_04_expressions::data_constructor_undefined_error_names_constructor_strict] -->
+<!-- coverage: [Tested+Neg tests/spec_05_definitions::single_ctor_product_constructor_as_first_class_value, tests/spec_04_expressions::data_constructor_undefined_error_names_constructor_strict, tests/generic_ctor_tag_threshold::nullary_constructor_at_1024_matches_run, tests/generic_ctor_tag_threshold::unfit_type_low_constructor_matches_run — a constructor is a value and an undefined one is refused by name; a nullary constructor of a type whose nullary tags do not fit the inline range is written and matched the same way, at tag 1,024 and at tag 3] -->
 
 Constructor names are resolved through the module system like any other name.
 
-**Nullary constructors** (constructors with no fields) evaluate directly to their integer tag value. No function call is involved:
+**Nullary constructors** (constructors with no fields) evaluate to constructor values, without a function call. Under the bare-tag representation they evaluate directly to their integer tag value, as in these examples. For a sum type with both nullary constructors and constructors with fields whose nullary tags do not all fit the inline range, they instead evaluate to blocks with no fields ([§C.6.2](appendix-c-nfr.md#c62-allocation-pressure)); their value syntax is unchanged:
 
 ```
 E |- None => 0 : (Option a)

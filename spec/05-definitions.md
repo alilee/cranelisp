@@ -339,7 +339,7 @@ A nullary constructor sharing the name of some *other* type is unaffected; the r
 > **Implementation note (non-normative).** The definition-position and arm-shape rejects in this subsection are not yet live. The implementation at S115 **accepts** `(deftype Flag (Flag))`, `(deftype Color (Red) Green Blue)`, `(deftype (Maybe a) (Nothing) (Just [:a val]))`, `(deftype Flag Flag)`, the documented same-name `(deftype Flag (Flag "a documented nullary"))`, and the empty-arm-field-list `(deftype Something (Unit []))` / `(deftype Flag (Flag []))`; it already rejects `(deftype Flag ())` (`empty constructor`), `(deftype Unit)` (`deftype missing constructors`), and the standalone truncated `(deftype None "…")` (`deftype missing constructors`), and already accepts `(deftype Unit [])`. Enforcement of the new rejects is scheduled for **S116**. In pattern position the implementation likewise accepts `(Red)` / `(None)` today; in value position `(None)` / `(Unit)` are already rejected (a non-`Fn` value is not callable — a type error). Until the definition/pattern enforcement lands, a program using a now-illegal form will compile — that is a known implementation gap, not a licence.
 
 ### 5.2.3 Enum (All Nullary)
-<!-- coverage: [Tested crates/cranelisp-typecheck/src/adt/tests.rs::test_register_enum_type, tests/repl_introspection.rs::deftype_display_enum, tests/spec_05_definitions.rs::deftype_enum_construct_and_match, tests/examples.rs::every_example_runs_with_documented_exit] -->
+<!-- coverage: [Tested crates/cranelisp-typecheck/src/adt/tests.rs::test_register_enum_type, tests/repl_introspection.rs::deftype_display_enum, tests/spec_05_definitions.rs::deftype_enum_construct_and_match, tests/examples.rs::every_example_runs_with_documented_exit, tests/generic_ctor_tag_threshold::fieldless_generic_constructor_at_1024_displays_repl, tests/generic_ctor_tag_threshold::fieldless_only_type_at_1024_matched_and_dropped_in_parent — an all-nullary type has no inline-range bound: its constructor at tag 1,024 is displayed, matched and dropped inside a parent] -->
 
 An enum is a sum type where all constructors are nullary.
 
@@ -347,7 +347,7 @@ An enum is a sum type where all constructors are nullary.
 (deftype Color Red Green Blue)
 ```
 
-This is syntactically a sum type with no field lists. Enum values are represented as bare integer tags at runtime (see [Section 12: Runtime Model](12-runtime.md)).
+This is syntactically a sum type with no field lists. Enum values are represented as bare integer tags at runtime, without the inline-range bound that applies to sum types mixing nullary constructors and constructors with fields ([§C.6.2](appendix-c-nfr.md#c62-allocation-pressure); reference layout in [§12.1.4](12-runtime.md#1214-algebraic-data-types)).
 
 Each variant is a **bare** name — the empty-paren spelling `(deftype Color (Red) Green Blue)` is a parse error (§5.2.2), and no variant may repeat the type's own name, so `(deftype Flag Flag)` is illegal; a type with one valueless inhabitant is the unit type `(deftype Unit [])` (§5.2.1). [S115]
 
@@ -1003,7 +1003,7 @@ its checkpoint succeeds.
 ```
 
 ### 5.13.2 REPL Input Boundary and `begin` Clusters
-<!-- coverage: [Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, tests/process_form_dispatch::process_form_dispatch_bare_forward_ref_errors_clearly — the cluster's forward reference and the bare forward reference's refusal. The per-form refusal of a module-load failure and the refusal of a module-phase declaration inside a `begin` are tested on their rows (green from S127 wave 3; S127 evidence delta §15.5)] -->
+<!-- coverage: [S129 — partial: Tested+Neg tests/process_form_dispatch::process_form_dispatch_begin_cluster_resolves_mutual_forward_ref, tests/process_form_dispatch::process_form_dispatch_bare_forward_ref_errors_clearly — the cluster's forward reference and the bare forward reference's refusal. The per-form refusal of a module-load failure and the refusal of a module-phase declaration inside a `begin` are tested on their rows (green from S127 wave 3; S127 evidence delta §15.5). Retention of completed members after a failure other than a module load is partial on its row (S129 evidence delta §20.6)] -->
 
 In the REPL, **each input is a single top-level form**. Forward references to definitions defined in subsequent REPL inputs are NOT supported -- non-`begin`-grouped forms are processed in source order, one per eval. A reference in a REPL input to a name that has not yet been defined is an error, with the same diagnostic shape as a reference to a non-existent identifier.
 
@@ -1017,13 +1017,15 @@ across its non-macro forms. This is the REPL analogue of the file-scope
 two-pass behaviour. A `defmacro` is instead a source-ordered checkpoint
 governed by §9.12.1.
 
-For a module-load failure under [§8.5.4 edge 5](08-modules.md#854-auto-loading),
-the refusal applies per top-level form inside the `begin`; that section
-governs retention of forms that completed successfully before the refused
-form. For example, in `(begin (defn h [] 1) (p.c/f))`, if the definition
+If a member of a REPL `begin` fails, members that completed successfully before
+it MUST stay in effect, whatever the failure kind, including a module-load
+failure, a macro-expansion error, or any other per-member refusal. Members
+after the failing member MUST NOT be processed. For a module-load failure,
+[§8.5.4 edge 5](08-modules.md#854-auto-loading) also applies.
+For example, in `(begin (defn h [] 1) (p.c/f))`, if the definition
 succeeds and loading `p.c` for the later expression fails, `h` remains
 available. This does not permit partial publication of a failed non-macro
-definition cluster. [Tested+Neg tests/s127_module_rules::begin_refusal_is_per_form, tests/s127_module_rules::begin_successful_definition_survives_later_refusal, tests/s127_module_rules::begin_refusal_control, tests/s127_module_rules::begin_four_members_expression_refused, tests/s127_module_rules::begin_four_members_definition_refused, tests/s127_module_rules::begin_annotation_load_refused_before_later_definition — a module-load failure inside a `begin` is refused per top-level form: a completed macro stays, a refused cluster publishes nothing, and a definition that succeeded before a refused expression stays callable; a type named only in an annotation is found before a later definition publishes (green from S127 wave 3; S127 evidence delta §15.5, §19.7)]
+definition cluster. [S129 — partial: for a module-load failure, Tested+Neg tests/s127_module_rules::begin_refusal_is_per_form, tests/s127_module_rules::begin_successful_definition_survives_later_refusal, tests/s127_module_rules::begin_refusal_control, tests/s127_module_rules::begin_four_members_expression_refused, tests/s127_module_rules::begin_four_members_definition_refused, tests/s127_module_rules::begin_annotation_load_refused_before_later_definition — a module-load failure inside a `begin` is refused per top-level form: a completed macro stays, a refused cluster publishes nothing, and a definition that succeeded before a refused expression stays callable; a type named only in an annotation is found before a later definition publishes (green from S127 wave 3; S127 evidence delta §15.5, §19.7). For a failure other than a module load: retention after a type error is read by the leg 3 session clause of tests/repl_persist::s129_mixed_begin_definitions_reach_the_backing_file, a known-defect cell that is red on its file clauses (condition 72); retention after a macro-expansion error, and that members after the failing member are not processed, have no cell (S129 evidence delta §20.6, §21.4)]
 
 ```clojure
 ;; REPL: forward reference within a single cluster -- OK
