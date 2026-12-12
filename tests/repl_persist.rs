@@ -2328,6 +2328,132 @@ fn transcript(out: &e2e::CrOutput) -> String {
     )
 }
 
+// spec: repl/spec/15-session-persistence.md §15.1, §15.4 — a definition a REPL begin installs is written as its own entry; spec/05-definitions.md §5.13.2 — a member completed before a failing member stays
+// defect: class=partial-record-update locus=src/main.rs::handle_compile_result found=S129 owner=/dev
+#[test]
+fn s129_mixed_begin_definitions_reach_the_backing_file() {
+    let sessions = [
+        ("control", "(begin (defn a [] 1))\n"),
+        ("leg 1", "(begin (defn a [] 1) (a))\n(a)\n"),
+        (
+            "leg 2",
+            "(defmacro mdef [] (quote (defn leaked [] 7)))\n\
+             (defmacro one [x] x)\n(begin (mdef) (one 1))\n(leaked)\n",
+        ),
+        (
+            "leg 3",
+            "(begin (defn a [] 1) (primitives/add-i64 true 1))\n(a)\n",
+        ),
+    ]
+    .map(|(label, input)| {
+        let session = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .user("(defn seed [] 1)\n");
+        assert_eq!(
+            std::fs::read_to_string(session.tmpdir_path().join("user.cl"))
+                .expect("read seed file before session"),
+            "(defn seed [] 1)\n",
+            "precondition: {label} starts with the seed file"
+        );
+        let out = session.stdin(input).output();
+        let saved = out.read_tmp("user.cl");
+        assert!(
+            saved.lines().any(|line| line.starts_with("(defn seed ")),
+            "precondition: {label} retains the seed file entry\n{}\nsaved:\n{saved}",
+            transcript(&out)
+        );
+        (out, saved)
+    });
+    let [(control, control_saved), (success, success_saved), (macros, macro_saved), (error, error_saved)] =
+        sessions;
+    assert!(
+        control.status.success()
+            && !transcript(&control).contains("Error:")
+            && control_saved.lines().any(|line| line.starts_with("(defn a ")),
+        "precondition: definition-only begin writes a standalone defn a\n{}\nsaved:\n{control_saved}",
+        transcript(&control)
+    );
+
+    let success_turns = turns(&success.stdout);
+    let macro_turns = turns(&macros.stdout);
+    let error_turns = turns(&error.stdout);
+    let mut legs = Legs::default();
+    legs.check(
+        success.status.success()
+            && [1, 2].iter().all(|&i| {
+                success_turns.get(i).is_some_and(|turn| {
+                    turn.contains(":primitives/Int 1") && !turn.contains("Error:")
+                })
+            }),
+        "leg 1 session: mixed begin answers 1 and a remains callable as 1",
+    );
+    legs.check(
+        success_saved
+            .lines()
+            .any(|line| line.starts_with("(defn a ")),
+        "leg 1 file: holds a standalone defn a entry",
+    );
+    legs.check(
+        !success_saved.contains("(begin")
+            && !success_saved.lines().any(|line| line.trim() == "(a)"),
+        "leg 1 file: no begin or top-level expression member (a)",
+    );
+    legs.check(
+        macros.status.success()
+            && macro_turns
+                .get(3)
+                .is_some_and(|turn| turn.contains(":primitives/Int 1") && !turn.contains("Error:"))
+            && macro_turns
+                .get(4)
+                .is_some_and(|turn| turn.contains(":primitives/Int 7") && !turn.contains("Error:")),
+        "leg 2 session: mixed begin answers 1 and leaked remains callable as 7",
+    );
+    legs.check(
+        macro_saved
+            .lines()
+            .any(|line| line.starts_with("(defmacro mdef "))
+            && macro_saved
+                .lines()
+                .any(|line| line.starts_with("(defmacro one "))
+            && macro_saved.lines().filter(|line| *line == "(mdef)").count() == 1,
+        "leg 2 file: holds both defmacros and exactly one top-level (mdef) entry",
+    );
+    legs.check(
+        !macro_saved.contains("(begin")
+            && !macro_saved.lines().any(|line| line.trim() == "(one 1)"),
+        "leg 2 file: no begin or top-level expression member (one 1)",
+    );
+    legs.check(
+        error.status.success()
+            && error_turns.get(1).is_some_and(|turn| {
+                turn.contains("Error:") && turn.to_lowercase().contains("type")
+            })
+            && error_turns
+                .get(2)
+                .is_some_and(|turn| turn.contains(":primitives/Int 1") && !turn.contains("Error:")),
+        "leg 3 session: mixed begin reports a type error and a remains callable as 1",
+    );
+    legs.check(
+        error_saved.lines().any(|line| line.starts_with("(defn a ")),
+        "leg 3 file: holds a standalone defn a entry",
+    );
+    legs.check(
+        !error_saved.contains("(begin")
+            && !error_saved
+                .lines()
+                .any(|line| line.trim() == "(primitives/add-i64 true 1)"),
+        "leg 3 file: no begin or top-level failing expression member",
+    );
+    legs.assert_all(&format!(
+        "control:\n{}\nsaved:\n{control_saved}\nleg 1:\n{}\nsaved:\n{success_saved}\n\
+         leg 2:\n{}\nsaved:\n{macro_saved}\nleg 3:\n{}\nsaved:\n{error_saved}",
+        transcript(&control),
+        transcript(&success),
+        transcript(&macros),
+        transcript(&error)
+    ));
+}
+
 /// Load `seed` from `user.cl`, overwrite the file externally with the one-line
 /// `edited` source, then evaluate `probe`. The reload MUST succeed and `probe`
 /// MUST yield `value` from the edited source.

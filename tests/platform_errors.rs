@@ -957,3 +957,59 @@ fn unstamped_archive_under_stamped_library_fails_the_link() {
     );
     assert!(!out.tmp_exists("user"), "must write no executable");
 }
+
+fn stale_schema_builder() -> Cranelisp {
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .use_workspace_platforms()
+        .file(
+            "stale.cl",
+            include_str!("../platforms/schema-stale/stale.cl"),
+        )
+        .env("CRANELISP_NO_LENIENT", "1")
+}
+
+// spec: design/arch/bounded-contexts.md §5 — stale schema regeneration at the REPL.
+#[test]
+fn unparseable_schema_platform_loads_at_repl() {
+    let out = stale_schema_builder()
+        .stdin("(platform schema-stale)\n/platform-schema schema-stale\n")
+        .output();
+    println!("status: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("hash") && out.stderr.contains("/platform-schema schema-stale"),
+        "layout-hash warning and remedy absent: {}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains(";; layout-hash:"),
+        "schema not regenerated: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("(stale/Token"),
+        "type entry absent: {}",
+        out.stdout
+    );
+    out.assert_ok();
+}
+
+// spec: design/arch/bounded-contexts.md §5 — stale schemas do not pass the batch layout gate.
+#[test]
+fn unparseable_schema_platform_refused_under_run() {
+    let out = stale_schema_builder()
+        .user("(platform schema-stale)\n(import [platform.schema-stale [inspect]])\n(import [stale [Empty]])\n(defn main [] (inspect Empty))\n")
+        .run("user.cl").output();
+    println!("status: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    assert!(
+        out.status.code().is_some() && !out.status.success(),
+        "clean refusal required: {:?}",
+        out.status
+    );
+    assert_ne!(out.status.code(), Some(7), "stale platform executed");
+    assert!(
+        out.stderr.contains("schema-stale") && out.stderr.contains("hash"),
+        "platform and layout hash absent: {}",
+        out.stderr
+    );
+}

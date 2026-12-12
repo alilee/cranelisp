@@ -1036,3 +1036,65 @@ fn s125_io2_twice_forced_fixture_control() {
     );
     measured.assert_balanced("fixture executes both forces and releases its heap payload");
 }
+
+fn reused_sum_pure(linked: bool, tag: bool, block: bool) {
+    use helpers::marginal::{Child, Instrument, MarginalPair};
+    let common = r#"(deftype (Opt a) Non (Som [:a v]))
+(defn tell [:(Opt primitives/String) x] (match x [Non 3 (Som s) (primitives/str-len s)]))
+(defn twice [:(primitives/IO (Opt primitives/String)) io]
+  (primitives/bind io (fn [a] (primitives/bind io (fn [b]
+    (primitives/pure (primitives/add-i64 (tell a) (tell b))))))))
+"#;
+    let expected = i32::from(tag) * 6 + i32::from(block) * 8;
+    let block_body = r#"(twice (primitives/pure (Som (primitives/str-concat "he" "ap"))))"#;
+    let body = match (tag, block) {
+        (true, false) => "(twice (primitives/pure Non))".to_string(),
+        (false, true) => block_body.to_string(),
+        (true, true) => format!(
+            "(primitives/bind (twice (primitives/pure Non)) (fn [n] (primitives/bind {} (fn [m] (primitives/pure (primitives/add-i64 n m))))))",
+            block_body
+        ),
+        _ => unreachable!(),
+    };
+    let control = format!("{common}(defn main [] (primitives/pure {expected}))\n");
+    let subject = format!("{common}(defn main [] {body})\n");
+    let child = |program: &str| {
+        let c = Child::new(program).env("CRANELISP_NO_LENIENT", "1");
+        if linked { c.link_then_run() } else { c }
+    };
+    let pair = MarginalPair::new("reused Pure sum payload", child(&control), child(&subject))
+        .instrument(Instrument::RcStats)
+        .measure();
+    println!("{}", pair.report());
+    assert_eq!(
+        pair.control().exit_code(),
+        Some(expected),
+        "{}",
+        pair.report()
+    );
+    assert_eq!(
+        pair.subject().exit_code(),
+        Some(expected),
+        "{}",
+        pair.report()
+    );
+    pair.assert_balanced("each force owns its sum result and heap child");
+}
+
+// spec: spec/12-runtime.md §12.3.1; spec/10-io.md §10.8.1
+#[test]
+fn pure_tag_payload_forced_twice_balances() {
+    reused_sum_pure(false, true, false);
+}
+
+// spec: spec/12-runtime.md §12.3.1; spec/10-io.md §10.8.1
+#[test]
+fn pure_block_payload_forced_twice_balances() {
+    reused_sum_pure(false, false, true);
+}
+
+// spec: spec/12-runtime.md §12.3.1; spec/10-io.md §10.8.1
+#[test]
+fn pure_payloads_forced_twice_balance_link() {
+    reused_sum_pure(true, true, true);
+}

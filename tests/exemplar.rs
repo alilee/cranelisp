@@ -190,7 +190,7 @@ fn s124_exemplar_runner(serial: bool) {
     if serial {
         b = b.env("CRANELISP_NO_LENIENT", "1");
     }
-    b.run("tests.cl").output().assert_exit(46);
+    b.run("tests.cl").output().assert_exit(47);
 }
 
 // spec: exemplar/AGENTS.md — T-EXEMPLAR-TESTS maintenance check, default lenient runner

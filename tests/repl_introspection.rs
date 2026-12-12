@@ -6934,3 +6934,222 @@ fn s126_own_home_without_import_control() {
         .assert_exit(18)
         .assert_stderr_empty();
 }
+
+fn s129_measure_turn(out: &helpers::e2e::CrOutput, index: usize) -> &str {
+    regex::Regex::new(r"\d+\+\d+ms; \S+> ")
+        .unwrap()
+        .split(&out.stdout)
+        .nth(index + 1)
+        .unwrap_or_else(|| panic!("missing turn {index}: {}{}", out.stdout, out.stderr))
+}
+
+fn s129_measure_refused(out: &helpers::e2e::CrOutput, index: usize, label: &str) {
+    let response = repl_output_lines(s129_measure_turn(out, index));
+    assert!(
+        response
+            .iter()
+            .any(|line| s124_definition_error_pattern().is_match(line))
+            && !response
+                .iter()
+                .any(|line| line.trim_start().starts_with(':')),
+        "{label}: must show an error category and message without a value or definition echo: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "refusal belongs on stdout: {}",
+        out.stderr
+    );
+}
+
+fn s129_measure_unknown(out: &helpers::e2e::CrOutput, index: usize, name: &str) {
+    let response = s129_measure_turn(out, index).to_lowercase();
+    assert!(
+        (response.contains("undefined") || response.contains("unknown"))
+            && response.contains(&name.to_lowercase()),
+        "{name} must remain undefined or unknown: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1 — /time and /mem accept only an expression
+// defect: class=silent-accept locus=src/repl/commands.rs::handle_time found=S129 owner=/dev
+#[test]
+fn s129_measure_neg_time_refuses_definition_form() {
+    let cl = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user("(defn seed [] 1)\n");
+    assert_eq!(
+        std::fs::read_to_string(cl.tmpdir_path().join("user.cl")).unwrap(),
+        "(defn seed [] 1)\n",
+        "precondition: seed file present before session"
+    );
+    let out = cl
+        .stdin(
+            "/time (defn sneaky [] 7)\n/sig sneaky\n\
+        /time (import [primitives [add-i64]])\n(add-i64 1 1)\n\
+        /time (begin (defn bb [] 2) (bb))\n/sig bb\n\
+        /time (primitives/add-i64 1 2)\n(defn plain2 [] 9)\n",
+        )
+        .output()
+        .assert_ok();
+    s129_measure_refused(&out, 0, "/time defn");
+    s129_measure_unknown(&out, 1, "sneaky");
+    s129_measure_refused(&out, 2, "/time import");
+    s129_measure_unknown(&out, 3, "add-i64");
+    s129_measure_refused(&out, 4, "/time begin containing defn and call");
+    s129_measure_unknown(&out, 5, "bb");
+    assert!(
+        regex::Regex::new(r":primitives/Int 3 \(\d+ms\)")
+            .unwrap()
+            .is_match(s129_measure_turn(&out, 6)),
+        "expression control: value 3 with elapsed time: {}",
+        out.stdout
+    );
+    let saved = std::fs::read_to_string(out.tmpdir.join("user.cl")).unwrap();
+    assert!(
+        saved.contains("(defn seed [] 1)") && saved.contains("(defn plain2 [] 9)"),
+        "regeneration retains seed and plain2: {saved}"
+    );
+    for forbidden in ["sneaky", "bb", "import"] {
+        assert!(
+            !saved.contains(forbidden),
+            "refused {forbidden} must not reach file after regeneration: {saved}"
+        );
+    }
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1, §3.7 — /time and /mem accept only an expression
+// defect: class=silent-accept locus=src/repl/commands.rs::handle_mem found=S129 owner=/dev
+#[test]
+fn s129_measure_neg_mem_refuses_definition_form() {
+    let cl = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user("(defn seed [] 1)\n");
+    assert_eq!(
+        std::fs::read_to_string(cl.tmpdir_path().join("user.cl")).unwrap(),
+        "(defn seed [] 1)\n",
+        "precondition: seed file present before session"
+    );
+    let out = cl
+        .stdin(
+            "(defmacro mk [] (quote (defn k [] 1)))\n\
+        /mem (deftype T A B)\nA\n/mem (mk)\n(k)\n\
+        /mem (primitives/add-i64 1 2)\n(defn plain2 [] 9)\n",
+        )
+        .output()
+        .assert_ok();
+    s129_measure_refused(&out, 1, "/mem deftype");
+    s129_measure_unknown(&out, 2, "A");
+    s129_measure_refused(&out, 3, "/mem macro-emitted defn");
+    s129_measure_unknown(&out, 4, "k");
+    let control = s129_measure_turn(&out, 5);
+    assert!(
+        control
+            .lines()
+            .any(|line| line.trim() == ":primitives/Int 3")
+            && control.contains("; delta:"),
+        "expression control: value 3 with delta line: {}",
+        out.stdout
+    );
+    let saved = std::fs::read_to_string(out.tmpdir.join("user.cl")).unwrap();
+    assert!(
+        saved.contains("(defn seed [] 1)")
+            && saved.contains("(defn plain2 [] 9)")
+            && saved.contains("(defmacro mk"),
+        "regeneration retains seed, plain2 and macro: {saved}"
+    );
+    assert!(
+        !saved.contains("(deftype T")
+            && !saved
+                .lines()
+                .any(|line| line.trim_start().starts_with("(defn k ") || line.trim() == "(mk)"),
+        "refused type and macro-emitted definition must not reach file: {saved}"
+    );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.1 — /time and /mem accept only an expression
+// defect: class=failure-collapse locus=src/repl/commands.rs::refuse_measured_definition found=S129 owner=/dev
+#[test]
+fn s129_measure_neg_failed_expansion_installs_nothing() {
+    let cl = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user("(defn seed [] 1)\n");
+    assert_eq!(
+        std::fs::read_to_string(cl.tmpdir_path().join("user.cl")).unwrap(),
+        "(defn seed [] 1)\n",
+        "precondition: seed file present before session"
+    );
+    let out = cl
+        .stdin(
+            "(defmacro mdef [] (quote (defn leaked [] 7)))\n\
+        (defmacro one [x] x)\n\
+        /time (begin (mdef) (one))\n/sig leaked\n(defn plain2 [] 9)\n",
+        )
+        .output()
+        .assert_ok();
+    assert!(
+        s129_measure_turn(&out, 0).contains("user/mdef ; defmacro"),
+        "precondition: mdef definition echoed: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        s129_measure_turn(&out, 1).contains("user/one ; defmacro"),
+        "precondition: one definition echoed: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    let measured = repl_output_lines(s129_measure_turn(&out, 2));
+    let signature = s129_measure_turn(&out, 3).to_lowercase();
+    let saved = std::fs::read_to_string(out.tmpdir.join("user.cl")).unwrap();
+    let checks = [
+        (
+            measured
+                .iter()
+                .any(|line| s124_definition_error_pattern().is_match(line))
+                && out.stderr.is_empty(),
+            "/time shows an error on stdout",
+        ),
+        (
+            !measured
+                .iter()
+                .any(|line| line.trim_start().starts_with(':')),
+            "/time has no definition echo",
+        ),
+        (
+            (signature.contains("undefined") || signature.contains("unknown"))
+                && signature.contains("leaked"),
+            "/sig leaked reports it unknown",
+        ),
+        (saved.contains("(defn seed [] 1)"), "file retains seed"),
+        (saved.contains("(defn plain2 [] 9)"), "file holds plain2"),
+        (
+            saved.contains("(defmacro mdef [] (quote (defn leaked [] 7)))"),
+            "file retains mdef",
+        ),
+        (saved.contains("(defmacro one [x] x)"), "file retains one"),
+        (
+            !saved.lines().any(|line| line.trim() == "(mdef)"),
+            "file has no top-level (mdef) line",
+        ),
+        (
+            !saved
+                .lines()
+                .any(|line| line.trim_start().starts_with("(defn leaked ")),
+            "file has no leaked definition",
+        ),
+    ];
+    let failed: Vec<_> = checks
+        .iter()
+        .filter_map(|(holds, label)| (!holds).then_some(*label))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "failed clauses: {failed:?}\nstdout: {}\nstderr: {}\nfile at exit:\n{saved}",
+        out.stdout,
+        out.stderr
+    );
+}

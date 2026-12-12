@@ -1,0 +1,5 @@
+;; layout-hash: f84697633a46d9eb
+(schema
+  (stale/Token stale-grammar
+    (Empty 0 ())
+    (Full 1 ((n primitives/Int)))))

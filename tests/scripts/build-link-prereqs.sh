@@ -69,3 +69,6 @@ for name in fnparam fnresult fnfield fngood; do
     fi
   done
 done
+
+# Stale schema fixture owns an isolated manifest, like function-types.
+cargo build --offline --manifest-path platforms/schema-stale/Cargo.toml --target-dir target

@@ -11,7 +11,7 @@
 > §5.5.6 to §5.8, §6.4 and §6.6; rows TB-1, HR-1 and VA-1 with TB-1a, TB-1b,
 > HR-1a to HR-1d, TT-1 and TP-1, as
 > the [row record](../../design/arch/interfaces.md#approved-changes-not-yet-in-source-s124)
-> lists them and the [architecture review](../../sprints/s128-architecture-review.md)
+> lists them and the [architecture review](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md)
 > states them (§3 to §5, §9 to §12); [platform design](../../design/platform/platform.md)
 > §4.3, §4.5 to §4.7 and §6.1; the host designs:
 > [platform host](../../design/intrinsics/platform-host.md),
@@ -1188,7 +1188,7 @@ rest stand as stated there: 1 to 6, 9, 11, 12 and 15 to 17.
 ## 18. The slotless-constructor lead: confirmed, a grade A defect
 
 The `cranelisp-types` audit read source that contradicts the mechanism this
-delta gives in §9 (finding R1 of `audits/cranelisp-types-s128.md`): a constructor of a type with a parameter is
+delta gives in §9 (finding R1 of the [S128 types audit](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/audits/cranelisp-types-s128.md)): a constructor of a type with a parameter is
 registered as a template and takes no slot.
 
 **Confirmed.** A valid program ends on signal 11. The specification sets no
@@ -1307,7 +1307,7 @@ test, empty prelude, each cell under `--run` unless stated.
   close, since the sprint wrote them.
 - The defect is carried at grade A on cells 1 to 3 and, from §19, cells 6,
   8 and 10, and its correction by
-  [ACT-1141](../../sprints/actions/ACT-1141-the-type-decides-tag-or-block.md).
+  [ACT-1141](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/actions/ACT-1141-the-type-decides-tag-or-block.md).
 
 ## 19. The word-only readers of a field-less type: three confirmed
 

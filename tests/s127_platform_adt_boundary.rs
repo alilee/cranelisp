@@ -222,25 +222,30 @@ fn applied_parent_dropped_in_program() {
     require_balance(&out);
 }
 
-// spec: design/arch/platform-interface.md §5.7 — HR-1, cell 9.
+// spec: design/platform/platform.md §4.5 — an unknown schema key ends inside the platform.
 #[test]
 fn unknown_release_key_ends_the_process() {
     let out = probe("(ghost-number (Named (primitives/str-concat \"heap\" \"child\") 7))");
+    helpers::e2e::assert_no_compiler_refusal(&out.stderr);
+    println!("status: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
     assert_eq!(
-        out.status.code(),
-        Some(1),
-        "unknown key must end the process: status {:?}\n{}\n{}",
-        out.status,
-        out.stdout,
+        out.status.signal(),
+        Some(6),
+        "unknown key must abort: {}",
         out.stderr
     );
+    assert_eq!(out.status.code(), None);
     let lines: Vec<_> = out
         .stderr
         .lines()
-        .filter(|l| !l.contains("[RC_STATS]"))
+        .filter(|l| l.contains("probe/Ghost"))
         .collect();
     assert_eq!(lines.len(), 1, "one key diagnostic: {}", out.stderr);
-    assert!(lines[0].contains("probe/Ghost"), "{}", out.stderr);
+    assert!(
+        lines[0].contains("probe/Named"),
+        "known keys absent: {}",
+        out.stderr
+    );
     assert!(!out.stdout.contains("43"), "constant must not be printed");
 }
 
@@ -350,4 +355,88 @@ fn release_in_macro_clause_ends_naming_key() {
         !out.stdout.contains(":primitives/Int 7"),
         "macro must not return 7"
     );
+}
+
+fn sum_platform_builder(body: &str) -> Cranelisp {
+    let program = format!(
+        "(platform adt-probe)\n(import [platform.adt-probe [pure-red pure-tint make-big-1024 wide-tag make-wide-1024]])\n(import [probe [Shade Red Tint Wide Big]])\n(defn main [] {body})\n"
+    );
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .use_workspace_platforms()
+        .file("probe.cl", TYPES)
+        .user(&program)
+        .env("CRANELISP_NO_LENIENT", "1")
+        .env("CRANELISP_RC_STATS", "1")
+}
+
+// spec: spec/10-io.md §10.10.3
+#[test]
+fn platform_pure_tag_payload_matched() {
+    let out = sum_platform_builder(
+        "(primitives/bind (pure-red 0) (fn [s] (primitives/pure (match s [Red 7 (Tint v) 91]))))",
+    )
+    .run("user.cl")
+    .output();
+    require_result(&out, 7);
+    require_balance(&out);
+}
+
+// spec: spec/10-io.md §10.10.3
+#[test]
+fn platform_pure_block_payload_matched() {
+    let out = sum_platform_builder(
+        "(primitives/bind (pure-tint 7) (fn [s] (primitives/pure (match s [Red 91 (Tint v) v]))))",
+    )
+    .run("user.cl")
+    .output();
+    require_result(&out, 7);
+    require_balance(&out);
+}
+
+// spec: spec/05-definitions.md §5.2.4
+// defect: class=tag-range-overflow locus=crates/cranelisp-types/src/adt_build.rs::constructor-tag-assignment found=S128 owner=/arch
+#[test]
+fn platform_builds_fieldless_tag_at_1024() {
+    let out = sum_platform_builder("(primitives/bind (make-big-1024 0) (fn [s] (primitives/pure (match s [probe/Big.C1024 7 _ 91]))))").run("user.cl").output();
+    require_result(&out, 7);
+}
+
+// spec: spec/05-definitions.md §5.2.4
+// defect: class=tag-range-overflow locus=crates/cranelisp-types/src/adt_build.rs::constructor-tag-assignment found=S128 owner=/arch
+#[test]
+fn platform_reads_fieldless_value_of_unfit_type() {
+    let out = sum_platform_builder("(primitives/bind (wide-tag probe/Wide.C1024) (fn [tag] (primitives/pure (if (primitives/eq-i64 tag 1024) 7 91))))").run("user.cl").output();
+    require_result(&out, 7);
+    require_balance(&out);
+}
+
+// spec: spec/05-definitions.md §5.2.4
+#[test]
+fn platform_reads_data_value_of_unfit_type() {
+    let out = sum_platform_builder("(primitives/bind (wide-tag (probe/Wide.D 5)) (fn [tag] (primitives/pure (if (primitives/eq-i64 tag 1025) 7 91))))").run("user.cl").output();
+    require_result(&out, 7);
+}
+
+// spec: spec/05-definitions.md §5.2.4
+// defect: class=tag-range-overflow locus=crates/cranelisp-types/src/adt_build.rs::constructor-tag-assignment found=S128 owner=/arch
+#[test]
+fn platform_builds_fieldless_value_of_unfit_type() {
+    let out = sum_platform_builder("(primitives/bind (make-wide-1024 0) (fn [s] (primitives/pure (match s [probe/Wide.C1024 7 (probe/Wide.D v) v _ 91]))))").run("user.cl").output();
+    require_result(&out, 7);
+    require_balance(&out);
+}
+
+// spec: spec/05-definitions.md §5.2.4
+// defect: class=tag-range-overflow locus=crates/cranelisp-types/src/adt_build.rs::constructor-tag-assignment found=S128 owner=/arch
+#[test]
+fn platform_builds_fieldless_value_of_unfit_type_link() {
+    let out = sum_platform_builder("(primitives/bind (make-wide-1024 0) (fn [s] (primitives/pure (match s [probe/Wide.C1024 7 (probe/Wide.D v) v _ 91]))))").link_then_run("user.cl").output();
+    assert!(
+        out.linked_stderr.is_some(),
+        "linked executable must run: {}",
+        out.stderr
+    );
+    require_result(&out, 7);
+    require_balance(&out);
 }

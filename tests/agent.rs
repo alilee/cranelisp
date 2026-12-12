@@ -2365,6 +2365,62 @@ fn agent_yes_with_no_agent_is_accepted_no_op() {
 const SET_PREAMBLE_USER: &str = "tool: set-preamble user Solver core: constraint propagation over a grid.\n\
      done: recorded the module preamble for you\n";
 
+// spec: repl/spec/14-file-watching.md §14.5 — save-route exception
+// spec: design/int/repl-lifecycle.md §1.3.1 — Write chokepoint
+// defect: class=admission-only-guard locus=src/session_v4/lifecycle.rs::regenerate_backing_file found=S129 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_edit_keeps_ancestor_held_module_saved_file() {
+    let saved = "(import [q.d [f]])\n(defn a [] (f))\n(defn precious [] 7)\n";
+    let cl = Cranelisp::new()
+        .repl()
+        .with_prelude(PreludeVariant::None)
+        .cli_flag("--agent")
+        .file("x.cl", "(defn a [] 1)\n")
+        .file("q.cl", "(mod d)\n(defn broken [] (nope))\n")
+        .file("q/d.cl", "(defn f [] 5)\n")
+        .file("new_x.cl", saved)
+        .file(
+            "agent_script.txt",
+            "tool: set-preamble x Notes for x.\ndone: edit-complete-marker\n",
+        );
+    let script = cl.tmpdir_path().join("agent_script.txt");
+    let out = cl
+        .env("CRANELISP_AGENT_PROVIDER", "stub")
+        .env("CRANELISP_AGENT_STUB_SCRIPT", script.to_str().unwrap())
+        // If the edit is refused before consent, `y` has no scripted edit left.
+        .stdin(
+            "(x/a)\n/mod x\n/sh cp new_x.cl x.cl\n(a)\n\
+             please document this module for me now\ny\n/quit\n",
+        )
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("[errors: x.cl]");
+    assert!(
+        regex::Regex::new(r"\d+\+\d+ms; \S+> ")
+            .unwrap()
+            .split(&out.stdout)
+            .nth(4)
+            .is_some_and(|turn| {
+                !turn.lines().any(|line| line.trim_start().starts_with(':'))
+                    && turn
+                        .lines()
+                        .any(|line| line.contains("x.cl") && !line.contains("[errors:"))
+            }),
+        "the code turn must show x.cl is ancestor-held, stdout={}",
+        out.stdout
+    );
+    let actual = std::fs::read(out.tmpdir.join("x.cl")).expect("x.cl must still exist");
+    assert_eq!(
+        actual,
+        saved.as_bytes(),
+        "C-HELD-FILE-KEPT (condition 66): a document edit must keep the held \
+         module's saved bytes; actual={:?}, stdout={}",
+        String::from_utf8_lossy(&actual),
+        out.stdout
+    );
+}
+
 // spec: repl/spec/00-cli-invocation.md §0.1; repl/spec/15-session-persistence.md §15.4 — S127 §19.57, design/int/int.md §7.7: a skipped regeneration must not strand shutdown.
 // The lock refuses agent edits before the bracket; an inline module lets the
 // edit reach it, then makes regeneration decline without failing a module.

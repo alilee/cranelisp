@@ -835,6 +835,55 @@ fn s127_removed_declaration_retires_child() {
     );
 }
 
+// spec: spec/08-modules.md §8.1.1 — condition 65, C-ONE-TEXT-PER-PLAN: the loaded parent must declare its child.
+// spec: repl/spec/14-file-watching.md §14.2 — a save during reload cannot leave a child absent from the loaded text.
+// defect: class=split-read locus=src/session_v4/retire.rs::retire_undeclared_children found=S129 owner=/dev
+#[test]
+fn s129_reload_neg_child_not_declared_by_loaded_parent() {
+    // The import orders a's rebuild before p's; 900 changed bodies keep that
+    // rebuild open across the late save without exceeding 1,024 definitions.
+    let mut a = String::new();
+    let mut a2 = String::new();
+    for n in 0..900 {
+        a.push_str(&format!("(defn g{n} [] {n})\n"));
+        a2.push_str(&format!("(defn g{n} [] {})\n", n + 1000));
+    }
+    a.push_str("(defn x [] 1)\n");
+    a2.push_str("(defn x [] 2)\n");
+    let o = bare()
+        .file("a.cl", &a)
+        .file("p.cl", "(import [a [x]])\n(mod c)\n(defn keep [] (x))\n")
+        .file("p/c.cl", "(defn f [] 42)\n")
+        .file("alt/a2.cl", &a2)
+        .file("alt/pT1.cl", "(import [a [x]])\n(mod c)\n(defn keep [] 10)\n")
+        .file("alt/pT2.cl", "(import [a [x]])\n(defn keep [] 20)\n")
+        .staged_output(&[
+            Stage::Line("(p/keep)"),
+            Stage::Line("(p.c/f)"),
+            Stage::Line("/sh cp alt/a2.cl a.cl; cp alt/pT1.cl p.cl; (sleep 0.4; cp alt/pT2.cl p.cl) >/dev/null 2>&1 &"),
+            Stage::Line("/sh sleep 2"),
+            Stage::Line("(p/keep)"),
+            Stage::Line("(p.c/f)"),
+        ]);
+    assert!(
+        int(turn(&o, 0), 1) && int(turn(&o, 1), 42),
+        "precondition not reached: parent and child must load before the saves: {}",
+        text(&o)
+    );
+    assert!(
+        int(turn(&o, 4), 20),
+        "C-ONE-TEXT-PER-PLAN clause 1 precondition not reached: p/keep must answer 20 from the last saved text: {}",
+        text(&o)
+    );
+    let child = turn(&o, 5);
+    assert!(
+        child.to_lowercase().contains("error") && !int(child, 42),
+        "C-ONE-TEXT-PER-PLAN clause 2 failed after clause 1 held (p/keep answered 20): p.c/f must be refused and must not answer 42: {}",
+        text(&o)
+    );
+    o.assert_ok();
+}
+
 // spec: repl/spec/14-file-watching.md §14.5, §14.6 — condition 52, dependent locks until restoration.
 #[test]
 fn s127_removed_declaration_fails_dependent_until_restored() {
@@ -1284,6 +1333,114 @@ fn save_first_loading_failing_parent_refuses_related_turns() {
         ],
     );
 }
+// spec: repl/spec/14-file-watching.md §14.5 — save-route exception
+// spec: design/int/repl-lifecycle.md §1.3.1 — Turn admission
+// defect: class=admission-only-guard locus=src/repl/mod.rs::process_commands found=S129 owner=/dev
+#[test]
+fn s129_held_neg_code_commands_refused_beside_held_module() {
+    let o = save_parent(
+        false,
+        false,
+        &[
+            Stage::Line("/mod y"),
+            Stage::Line("(primitives/add-i64 1 1)"),
+            Stage::Line("/time (primitives/add-i64 1 2)"),
+            Stage::Line("/mem (primitives/add-i64 1 2)"),
+            Stage::Line("/time (yf)"),
+            Stage::Line("/mod x"),
+            Stage::Line("/time (primitives/add-i64 1 2)"),
+            Stage::Line("/mem (primitives/add-i64 1 2)"),
+            Stage::Line("/time (defn sneaky [] 7)"),
+            Stage::Line("/sig sneaky"),
+        ],
+    );
+    assert!(
+        turn(&o, 5).contains("[errors: x.cl]"),
+        "precondition: save reports [errors: x.cl]: {}",
+        text(&o)
+    );
+    assert!(
+        no_value(turn(&o, 7)) && turn(&o, 7).contains("x.cl"),
+        "precondition: plain turn in y refused naming x.cl: {}",
+        text(&o)
+    );
+    clauses(
+        &o,
+        &[
+            (
+                no_value(turn(&o, 8)) && turn(&o, 8).contains("x.cl"),
+                "y /time primitive refused naming x.cl without a value",
+            ),
+            (
+                no_value(turn(&o, 9)) && turn(&o, 9).contains("x.cl"),
+                "y /mem primitive refused naming x.cl without a value",
+            ),
+            (
+                no_value(turn(&o, 10))
+                    && turn(&o, 10).contains("x.cl")
+                    && !turn(&o, 10).contains("undefined variable"),
+                "y /time yf refused at admission, not resolution",
+            ),
+            (
+                no_value(turn(&o, 12)) && turn(&o, 12).contains("x.cl"),
+                "x /time primitive refused naming x.cl without a value",
+            ),
+            (
+                no_value(turn(&o, 13)) && turn(&o, 13).contains("x.cl"),
+                "x /mem primitive refused naming x.cl without a value",
+            ),
+            (
+                !turn(&o, 14)
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(':')),
+                "x /time definition refused without an echo",
+            ),
+            (
+                turn(&o, 15).to_lowercase().contains("unknown") && turn(&o, 15).contains("sneaky"),
+                "sneaky remains unknown",
+            ),
+        ],
+    );
+}
+
+// spec: repl/spec/14-file-watching.md §14.5 — save-route exception
+// spec: design/int/repl-lifecycle.md §1.3.1 — Turn admission
+#[test]
+fn s129_held_code_commands_run_in_unrelated_module_control() {
+    let o = save_parent(
+        false,
+        false,
+        &[
+            Stage::Line("/mod z"),
+            Stage::Line("/time (primitives/add-i64 1 2)"),
+            Stage::Line("/mem (primitives/add-i64 1 2)"),
+            Stage::Line("/mem (zf)"),
+        ],
+    );
+    assert!(
+        turn(&o, 5).contains("[errors: x.cl]"),
+        "precondition: save reports [errors: x.cl]: {}",
+        text(&o)
+    );
+    clauses(
+        &o,
+        &[
+            (
+                turn(&o, 7).contains(":primitives/Int 3 (") && clean(turn(&o, 7)),
+                "unrelated /time primitive answers 3",
+            ),
+            (
+                int(turn(&o, 8), 3) && clean(turn(&o, 8)),
+                "unrelated /mem primitive answers 3",
+            ),
+            (
+                int(turn(&o, 9), 5) && clean(turn(&o, 9)),
+                "unrelated /mem zf answers 5",
+            ),
+        ],
+    );
+}
+
 // spec: repl/spec/14-file-watching.md §14.5 — failed save is never regenerated by an unrelated definition.
 #[test]
 fn save_first_loading_failing_parent_keeps_saved_file() {

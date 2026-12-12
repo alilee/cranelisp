@@ -29,8 +29,8 @@ use cranelisp_backend::schema::generate_schema;
 use cranelisp_platform::{FieldType, Schema};
 use cranelisp_types::{
     Binding, CallableOrigin, ConcreteType, Decl, FQTypeName, ModuleFullPath, MonoDefnVariant,
-    MonoExpr, Realization, Scheme, Span, Symbol, SymbolTable, Type, TypeDefInfo, TypeRecord,
-    Visibility, member_key,
+    MonoExpr, Realization, Scheme, Span, SumRepr, Symbol, SymbolTable, Type, TypeDefInfo,
+    TypeRecord, Visibility, member_key,
 };
 use dashmap::DashMap;
 use std::collections::HashMap;
@@ -388,5 +388,53 @@ fn generator_keys_are_exactly_parser_keys() {
             reparsed.lookup_type(key).is_some(),
             "re-parse must be stable for key {key:?}",
         );
+    }
+}
+
+// spec: design/backend/sum-representation.md §8 — N25: generated case atoms parse across all three cases.
+#[test]
+fn roundtrip_sum_representation_cases() {
+    let tables: Tables = DashMap::new();
+    let fields = [("value", Type::Int)];
+    register_type(
+        &tables,
+        "fieldless",
+        "Fieldless",
+        &[("Low", 0, &[]), ("High", 1024, &[])],
+    );
+    register_type(
+        &tables,
+        "unfit",
+        "Unfit",
+        &[("Payload", 0, &fields), ("Empty", 1024, &[])],
+    );
+    register_type(
+        &tables,
+        "fits",
+        "Fits",
+        &[("Empty", 0, &[]), ("Payload", 1, &fields)],
+    );
+    let cases = [
+        ("fieldless", "Fieldless", SumRepr::Tags),
+        ("fits", "Fits", SumRepr::TagOrBlock),
+        ("unfit", "Unfit", SumRepr::Blocks),
+    ];
+    let roots: Vec<_> = cases
+        .iter()
+        .map(|(module, name, _)| Type::ADT(fqtn(module, name), vec![]))
+        .collect();
+    let text = generate_schema(&tables, &roots);
+    let schema =
+        Schema::parse(&text).unwrap_or_else(|e| panic!("generated cases must parse: {e}\n{text}"));
+    for (module, name, case) in cases {
+        let key = format!("{module}/{name}");
+        let prefix = format!("({key} ");
+        let atom = text
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix(&prefix))
+            .and_then(|tail| tail.split_whitespace().next())
+            .unwrap_or_else(|| panic!("missing case atom for {key}\n{text}"));
+        assert_eq!(atom, case.code().to_string(), "wrong case atom for {key}");
+        assert!(schema.lookup_type(&key).is_some(), "{key} must parse");
     }
 }

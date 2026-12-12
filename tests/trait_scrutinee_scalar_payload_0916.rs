@@ -5,7 +5,8 @@
 //!
 //! S121's concrete monomorphisation (992cb595) removed that exposure from this
 //! program. The trait call now has a concrete Int payload. These guards retain
-//! the 1023/1024 boundary and the plain-defn control at 400,000 iterations; they
+//! probes around the `TagOrBlock` word bound and the plain-defn control at
+//! 400,000 iterations; they
 //! do not witness the remaining residual-Var family in FIXME 0903.
 //!
 //! Historical S118 observations, --run --no-cache:
@@ -16,6 +17,8 @@
 mod helpers;
 
 use std::os::unix::process::ExitStatusExt;
+
+use cranelisp_types::SumRepr;
 
 use helpers::e2e::{CrOutput, Cranelisp, PreludeVariant};
 
@@ -66,40 +69,38 @@ fn assert_exited_cleanly(out: CrOutput, what: &str) {
     }
 }
 
-// The SUBJECT. A `Some` payload whose Int VALUE is at or above
-// `NULLARY_TAG_THRESHOLD` (1024) must not be RC-manipulated as a pointer. Both
-// probed values are asserted: 1024 is the exact boundary (the mechanism), 2000
-// is the filing's original observation (the symptom).
+// A raw Int payload must not be RC-manipulated as a pointer, including values
+// a TagOrBlock reader would classify as blocks. The payload is not a sum word.
 // spec: spec/12-runtime.md §12.3.1 — the runtime manages heap values; a scalar
 // is not one, and nothing may dereference or RC it as if it were.
 // defect: class=scalar-as-pointer locus=crates/cranelisp-backend generic trait-method instance, residual-var slot RC guard found=S118 owner=/dev fixed=S121/992cb595
 #[test]
 fn trait_method_instance_does_not_rc_a_scalar_payload_as_a_pointer() {
-    for n in [1024, 2000] {
+    let bound = u32::try_from(SumRepr::TagOrBlock.tag_bound().unwrap()).unwrap();
+    for n in [bound, bound + 1, 2000] {
         assert_exited_cleanly(
             run("fmap", n),
             &format!(
                 "trait-dispatched scrutinee at n={n}: the generic instance \
-                 `Functor.fmap$user/Option` must not RC its residual-`Var` payload \
+                 `Functor.fmap$user/Option` must not RC its scalar payload \
                  slot — the payload here is a raw Int (FIXME 0916)"
             ),
         );
     }
 }
 
-// The BOUNDARY control — one below the threshold, same subject program in every
-// other respect. It passed at S118 while the subject failed, distinguishing
-// the payload-value threshold from recursion depth.
+// A scalar below the TagOrBlock word bound must also remain untouched. This
+// comparison separated the historical pointer-classification fault from TCO.
 // spec: spec/12-runtime.md §12.3.1 — the runtime manages heap values; a scalar
 // is not one, and nothing may dereference or RC it as if it were.
 // defect: class=scalar-as-pointer locus=crates/cranelisp-backend generic trait-method instance, residual-var slot RC guard found=S118 owner=/dev fixed=S121/992cb595
 #[test]
-fn trait_method_instance_is_clean_just_below_the_nullary_tag_threshold() {
+fn trait_method_instance_is_clean_below_the_tag_or_block_bound() {
+    let bound = u32::try_from(SumRepr::TagOrBlock.tag_bound().unwrap()).unwrap();
     assert_exited_cleanly(
-        run("fmap", 1023),
-        "trait-dispatched scrutinee at n=1023 (one below NULLARY_TAG_THRESHOLD) \
-         completes cleanly — the discriminator is the payload VALUE, not the \
-         recursion depth (FIXME 0916)",
+        run("fmap", bound - 1),
+        "trait-dispatched scrutinee with a scalar below the TagOrBlock word bound \
+         completes cleanly (FIXME 0916)",
     );
 }
 

@@ -212,6 +212,15 @@ fn spawn_linked_server(port: u16) -> ServerGuard {
 /// accept loop that reads one request per connection and honours Content-Length
 /// for POST bodies (exemplar/platforms/web/src/lib.rs).
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> String {
+    try_http_request(port, method, path, body).expect("read response")
+}
+
+fn try_http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> std::io::Result<String> {
     let mut stream =
         TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to exemplar web server");
     stream
@@ -231,8 +240,8 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Stri
     stream.flush().ok();
 
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    response
+    stream.read_to_string(&mut response)?;
+    Ok(response)
 }
 
 /// Build the URL-encoded form body for a 9x9 puzzle string (81 chars; '.' or
@@ -374,6 +383,61 @@ fn exemplar_web_server_serves_form_solution_and_not_found_over_http() {
     let _server = spawn_server(port);
     assert_web_routes(port);
     // _server's Drop kills + reaps the child here.
+}
+
+// spec: exemplar/plan-exemplar.md §Web server — handle answers every request with a response value
+// defect: class=unbounded-search locus=exemplar/solver.cl::solve found=S129 owner=/dev
+#[test]
+fn exemplar_web_server_answers_blank_grid_within_20s() {
+    let port = free_port();
+    let _server = spawn_server(port);
+    assert_many_solution_response(port, &".".repeat(81));
+}
+
+// spec: exemplar/plan-exemplar.md §Web server — handle answers every request with a response value
+// defect: class=unbounded-search locus=exemplar/solver.cl::solve found=S129 owner=/dev
+#[test]
+fn exemplar_web_server_answers_36_given_grid_within_20s() {
+    let port = free_port();
+    let _server = spawn_server(port);
+    assert_many_solution_response(
+        port,
+        "483921657967345821251876493548132976.............................................",
+    );
+}
+
+fn assert_many_solution_response(port: u16, puzzle: &str) {
+    let body = encode_puzzle_form(puzzle);
+    let start = Instant::now();
+    let response = try_http_request(port, "POST", "/solve", Some(&body));
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(&response, Ok(page) if !page.is_empty()) && elapsed <= Duration::from_secs(20),
+        "C-EVERY-REQUEST-ANSWERED: POST /solve missing response within 20s; elapsed={elapsed:?}; result={response:?}"
+    );
+    let response = response.unwrap();
+    if response.contains("<title>Solution</title>") {
+        let grid = extract_solution_grid(&response);
+        assert!(
+            is_valid_sudoku_solution(&grid),
+            "POST /solve solution page must contain 81 valid Sudoku digits; got {grid:?}"
+        );
+        for (index, given) in puzzle.bytes().enumerate() {
+            if (b'1'..=b'9').contains(&given) {
+                assert_eq!(
+                    grid[index],
+                    given - b'0',
+                    "POST /solve solution must preserve given at cell {index}"
+                );
+            }
+        }
+    } else {
+        assert!(
+            response.contains("<title>Error</title>"),
+            "POST /solve must return a solution or error page; got:\n{}",
+            truncate(&response, 800)
+        );
+    }
 }
 
 // spec: design/arch/platform-interface.md §3a — the linked Model-A web

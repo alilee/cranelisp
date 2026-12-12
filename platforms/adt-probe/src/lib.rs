@@ -49,6 +49,26 @@ pub extern "C" fn big_tag(s: CLAdt<BigInt>) -> CLIO<CLInt> {
     // Omit release to isolate the word reader from capture destruction.
     CLIO::effect(move || CLInt::from(i64::from(s.read_tag())))
 }
+pub struct WideInt;
+impl CLAdtType for WideInt {
+    const TYPE_NAME: &'static str = "(probe/Wide primitives/Int)";
+}
+pub extern "C" fn wide_tag(s: CLAdt<WideInt>) -> CLIO<CLInt> {
+    let owned = s.into_owned_consuming();
+    CLIO::effect(move || CLInt::from(i64::from(owned.read_tag())))
+}
+pub extern "C" fn make_wide_1024(_: CLInt) -> CLIO<CLAdt<WideInt>> {
+    CLIO::effect(|| CLAdt::<WideInt>::construct(1024, &[]).into_raw())
+}
+pub extern "C" fn make_big_1024(_: CLInt) -> CLIO<CLAdt<BigInt>> {
+    CLIO::effect(|| CLAdt::<BigInt>::construct(1024, &[]).into_raw())
+}
+pub extern "C" fn pure_red(_: CLInt) -> CLIO<CLAdt<Shade>> {
+    CLIO::pure(CLAdt::<Shade>::construct(0, &[]).into_raw())
+}
+pub extern "C" fn pure_tint(n: CLInt) -> CLIO<CLAdt<Shade>> {
+    CLIO::pure(CLAdt::<Shade>::construct(1, &[i64::from(n)]).into_raw())
+}
 pub struct Ghost;
 impl CLAdtType for Ghost {
     const TYPE_NAME: &'static str = "probe/Ghost";
@@ -96,6 +116,42 @@ declare_platform! {
     schema: include_str!("probe.platform-schema"),
     adts: [Shade => "probe/Shade", Named => "probe/Named", Boxed => "probe/Boxed", Tone => "probe/Tone", Painted => "probe/Painted", Inner => "probe/Inner", Outer => "probe/Outer"],
     functions: [
+        wide_tag {
+            cl_name: "wide-tag",
+            sig: "(Fn [(probe/Wide primitives/Int)] (primitives/IO primitives/Int))",
+            doc: "Sum representation boundary probe: wide-tag",
+            params: [value],
+            scheduling: SchedulingClass::Commutative,
+        },
+        make_wide_1024 {
+            cl_name: "make-wide-1024",
+            sig: "(Fn [primitives/Int] (primitives/IO (probe/Wide primitives/Int)))",
+            doc: "Sum representation boundary probe: make-wide-1024",
+            params: [value],
+            scheduling: SchedulingClass::Commutative,
+        },
+        make_big_1024 {
+            cl_name: "make-big-1024",
+            sig: "(Fn [primitives/Int] (primitives/IO (probe/Big primitives/Int)))",
+            doc: "Sum representation boundary probe: make-big-1024",
+            params: [value],
+            scheduling: SchedulingClass::Commutative,
+        },
+        pure_red {
+            cl_name: "pure-red",
+            sig: "(Fn [primitives/Int] (primitives/IO probe/Shade))",
+            doc: "Sum representation boundary probe: pure-red",
+            params: [value],
+            scheduling: SchedulingClass::Commutative,
+        },
+        pure_tint {
+            cl_name: "pure-tint",
+            sig: "(Fn [primitives/Int] (primitives/IO probe/Shade))",
+            doc: "Sum representation boundary probe: pure-tint",
+            params: [value],
+            scheduling: SchedulingClass::Commutative,
+        },
+
         big_tag {
             cl_name: "big-tag",
             sig: "(Fn [(probe/Big primitives/Int)] (primitives/IO primitives/Int))",

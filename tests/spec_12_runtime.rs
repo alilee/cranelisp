@@ -115,7 +115,7 @@ fn adt_sum_some_alloc_and_match() {
         .assert_stdout_contains(":primitives/Int 42");
 }
 
-// spec: spec/12-runtime.md §12.1.4 — Nullary constructors (None) are bare tags, no heap alloc
+// spec: spec/12-runtime.md §12.1.4 — matching None selects the nullary arm and returns its result
 #[test]
 fn adt_sum_none_no_heap_alloc() {
     // Wrap None in a fn returning the Option to anchor the type variable;

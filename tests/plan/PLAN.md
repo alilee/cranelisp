@@ -309,7 +309,21 @@ the fine-grained forward/back trace; this plan does not duplicate every name.
 
 ## Active allocation and unresolved evidence
 
-[S128 evidence](s128-evidence-delta.md) owns the current sprint's allocation
+[S129 evidence](s129-evidence-delta.md) owns the current sprint's allocation
+for the sum-type representation: conditions 59 to 63 (the case decides, the
+`Pure` witness per value, the mirrored constants, a stale schema loads,
+`unwrap_io`), the module evidence of each surface, the `unwrap_io` intake and
+what decision D2 leaves unevidenced. Its Phase 6b intake adds condition 64:
+the exemplar's server answers a puzzle with many solutions. A second intake
+adds conditions 65 to 67: one text per reload plan, a held module keeps its
+file, and a schema preamble does not change the extracted hash. The
+held-module corrections add conditions 68 to 71: a command that runs code is
+refused beside a held module, the held refusal names the failing ancestor's
+file, `/time` and `/mem` refuse a definition form, and an agent submit the
+hold refuses is refused before consent. Condition 72 is carried on one
+failing cell: a definition that a REPL `begin` installs reaches the backing
+file whatever the turn's result.
+[S128 evidence](s128-evidence-delta.md) owns S128's allocation
 for the platform boundary: conditions 56 to 58 (the ADT view, release by
 type, the version stamp read first), the economy of the retained platform
 checks, the module evidence of each host surface, the reshaped stdlib

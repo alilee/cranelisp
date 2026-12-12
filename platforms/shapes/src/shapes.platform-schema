@@ -11,7 +11,7 @@
 ;; like `primitives/Vec` it contributes no entry. The header below is the FNV-1a
 ;; digest of the canonical body — the `extract_layout_hash` const fn exports it
 ;; as `__cranelisp_layout_hash_shapes` for the host's load/`--link` hash gate.
-;; layout-hash: 924a63d4da83bfe6
+;; layout-hash: d91354ac8949aec9
 (schema
-  (shapes/Rectangle
+  (shapes/Rectangle 1
     (Rectangle 0 ((w primitives/Int) (h primitives/Int)))))
