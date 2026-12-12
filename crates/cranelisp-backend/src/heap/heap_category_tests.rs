@@ -1,5 +1,5 @@
 use super::*;
-use cranelisp_types::{FQTypeName, Scheme, Type, TypeDefInfo, TypeName};
+use cranelisp_types::{FQTypeName, Scheme, Symbol, Type, TypeDefInfo, TypeName};
 
 const TEST_MOD: &str = "test";
 
@@ -111,6 +111,12 @@ fn tables_with_type(
     tables
 }
 
+/// Tables that record no module: every ADT outside the ABI-layout types is
+/// refused against them.
+fn no_tables() -> dashmap::DashMap<ModuleFullPath, SymbolTable> {
+    dashmap::DashMap::new()
+}
+
 // --- Primitive types (no tables needed) ---
 
 // Build a concrete ADT `ConcreteType` from a test type name + concrete args.
@@ -121,24 +127,24 @@ fn cadt(name: &str, args: Vec<ConcreteType>) -> ConcreteType {
 #[test]
 fn test_primitives_never_heap() {
     assert_eq!(
-        HeapCategory::classify::<(), ()>(&ConcreteType::Int, None),
-        HeapCategory::NeverHeap
+        HeapCategory::classify(&ConcreteType::Int, &no_tables()),
+        Some(HeapCategory::NeverHeap)
     );
     assert_eq!(
-        HeapCategory::classify::<(), ()>(&ConcreteType::Bool, None),
-        HeapCategory::NeverHeap
+        HeapCategory::classify(&ConcreteType::Bool, &no_tables()),
+        Some(HeapCategory::NeverHeap)
     );
     assert_eq!(
-        HeapCategory::classify::<(), ()>(&ConcreteType::Float, None),
-        HeapCategory::NeverHeap
+        HeapCategory::classify(&ConcreteType::Float, &no_tables()),
+        Some(HeapCategory::NeverHeap)
     );
 }
 
 #[test]
 fn test_string_always_heap() {
     assert_eq!(
-        HeapCategory::classify::<(), ()>(&ConcreteType::String, None),
-        HeapCategory::AlwaysHeap
+        HeapCategory::classify(&ConcreteType::String, &no_tables()),
+        Some(HeapCategory::AlwaysHeap)
     );
 }
 
@@ -146,8 +152,8 @@ fn test_string_always_heap() {
 fn test_fn_always_heap() {
     let fn_ty = ConcreteType::Fn(vec![ConcreteType::Int], Box::new(ConcreteType::Int));
     assert_eq!(
-        HeapCategory::classify::<(), ()>(&fn_ty, None),
-        HeapCategory::AlwaysHeap
+        HeapCategory::classify(&fn_ty, &no_tables()),
+        Some(HeapCategory::AlwaysHeap)
     );
 }
 
@@ -160,26 +166,6 @@ fn test_fn_always_heap() {
 // The four behavioural `Var`-guards collapsed to that one structural property;
 // §3.11.1 ambiguity is caught upstream at typecheck + `MonoExpr::from_expr`,
 // never at this seam.
-
-// --- ADT without tables (conservative fallback) ---
-
-#[test]
-fn test_adt_without_tables_is_mixed() {
-    let color = cadt("Color", vec![]);
-    assert_eq!(
-        HeapCategory::classify::<(), ()>(&color, None),
-        HeapCategory::Mixed,
-    );
-}
-
-#[test]
-fn test_parameterized_adt_without_tables_is_mixed() {
-    let option_int = cadt("Option", vec![ConcreteType::Int]);
-    assert_eq!(
-        HeapCategory::classify::<(), ()>(&option_int, None),
-        HeapCategory::Mixed,
-    );
-}
 
 // --- ADT with tables: enum-only (all nullary) ---
 
@@ -197,8 +183,8 @@ fn test_enum_only_adt_never_heap() {
     );
     let color = cadt("Color", vec![]);
     assert_eq!(
-        HeapCategory::classify(&color, Some(&tables)),
-        HeapCategory::NeverHeap,
+        HeapCategory::classify(&color, &tables),
+        Some(HeapCategory::NeverHeap),
     );
 }
 
@@ -211,8 +197,8 @@ fn test_data_only_adt_always_heap() {
     let tables = tables_with_type("Wrapper", &[], &[data_ctor("Wrapper", 0, 1)]);
     let wrapper = cadt("Wrapper", vec![]);
     assert_eq!(
-        HeapCategory::classify(&wrapper, Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&wrapper, &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -222,8 +208,8 @@ fn test_product_type_always_heap() {
     let tables = tables_with_type("IPoint", &[], &[data_ctor("IPoint", 0, 2)]);
     let point = cadt("IPoint", vec![]);
     assert_eq!(
-        HeapCategory::classify(&point, Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&point, &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -244,8 +230,8 @@ fn test_mixed_adt_with_tables() {
     );
     let option_int = cadt("Option", vec![ConcreteType::Int]);
     assert_eq!(
-        HeapCategory::classify(&option_int, Some(&tables)),
-        HeapCategory::Mixed,
+        HeapCategory::classify(&option_int, &tables),
+        Some(HeapCategory::Mixed),
     );
 }
 
@@ -258,36 +244,24 @@ fn test_phantom_type_never_heap() {
     let tables = tables_with_type("Phantom", &["a"], &[nullary_ctor("PhantomVal", 0)]);
     let phantom = cadt("Phantom", vec![ConcreteType::Int]);
     assert_eq!(
-        HeapCategory::classify(&phantom, Some(&tables)),
-        HeapCategory::NeverHeap,
+        HeapCategory::classify(&phantom, &tables),
+        Some(HeapCategory::NeverHeap),
     );
 }
 
 // --- ADT with tables: unknown type (not in tables) ---
 
+// spec: design/backend/sum-representation.md §1, §3 (NEGATIVE) — a type its
+// module's table does not record has no case, so it has no category: the
+// classifier refuses rather than choosing one.
 #[test]
-fn test_unknown_adt_with_empty_tables_is_mixed() {
-    let tables: dashmap::DashMap<ModuleFullPath, SymbolTable> = dashmap::DashMap::new();
+fn test_unknown_adt_is_refused_neg() {
+    let tables = no_tables();
     let unknown = cadt("Unknown", vec![]);
-    assert_eq!(
-        HeapCategory::classify(&unknown, Some(&tables)),
-        HeapCategory::Mixed,
-    );
+    assert_eq!(HeapCategory::classify(&unknown, &tables), None);
 }
 
 // --- Vec type (built-in, always heap) ---
-
-#[test]
-fn test_vec_always_heap_without_tables() {
-    let vec_int = ConcreteType::ADT(
-        FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Vec")),
-        vec![ConcreteType::Int],
-    );
-    assert_eq!(
-        HeapCategory::classify::<(), ()>(&vec_int, None),
-        HeapCategory::AlwaysHeap,
-    );
-}
 
 #[test]
 fn test_vec_always_heap_with_tables() {
@@ -297,8 +271,8 @@ fn test_vec_always_heap_with_tables() {
         vec![ConcreteType::String],
     );
     assert_eq!(
-        HeapCategory::classify(&vec_str, Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&vec_str, &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -368,8 +342,8 @@ fn test_one_word_scalar_wrapper_is_heap() {
     let cell = cadt("Cell", vec![]);
     assert!(cranelisp_types::value_layout(&cell, Some(&tables)).is_some());
     assert_eq!(
-        HeapCategory::classify(&cell, Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&cell, &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -383,8 +357,8 @@ fn test_nested_one_word_wrapper_is_heap() {
     let outer = cadt("Outer", vec![]);
     assert!(cranelisp_types::value_layout(&outer, Some(&tables)).is_some());
     assert_eq!(
-        HeapCategory::classify(&outer, Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&outer, &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -393,8 +367,8 @@ fn test_nested_one_word_wrapper_is_heap() {
 fn test_heap_field_wrapper_is_heap() {
     let tables = product_tables(&[("Boxed", vec![Type::String])]);
     assert_eq!(
-        HeapCategory::classify(&cadt("Boxed", vec![]), Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&cadt("Boxed", vec![]), &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -403,8 +377,8 @@ fn test_heap_field_wrapper_is_heap() {
 fn test_two_word_product_is_heap() {
     let tables = product_tables(&[("Pair2", vec![Type::Int, Type::Int])]);
     assert_eq!(
-        HeapCategory::classify(&cadt("Pair2", vec![]), Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&cadt("Pair2", vec![]), &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -414,8 +388,8 @@ fn test_two_word_product_is_heap() {
 fn test_zero_word_product_is_never_heap_neg() {
     let tables = product_tables(&[("UnitLike", vec![])]);
     assert_eq!(
-        HeapCategory::classify(&cadt("UnitLike", vec![]), Some(&tables)),
-        HeapCategory::NeverHeap,
+        HeapCategory::classify(&cadt("UnitLike", vec![]), &tables),
+        Some(HeapCategory::NeverHeap),
     );
 }
 
@@ -428,8 +402,8 @@ fn test_zero_word_field_product_is_heap() {
         ("P", vec![Type::ADT(test_fqtn("U"), vec![])]),
     ]);
     assert_eq!(
-        HeapCategory::classify(&cadt("P", vec![]), Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&cadt("P", vec![]), &tables),
+        Some(HeapCategory::AlwaysHeap),
     );
 }
 
@@ -441,7 +415,116 @@ fn test_multi_field_one_word_product_is_heap() {
         ("M", vec![Type::Int, Type::ADT(test_fqtn("U"), vec![])]),
     ]);
     assert_eq!(
-        HeapCategory::classify(&cadt("M", vec![]), Some(&tables)),
-        HeapCategory::AlwaysHeap,
+        HeapCategory::classify(&cadt("M", vec![]), &tables),
+        Some(HeapCategory::AlwaysHeap),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The category is the type's case (`design/backend/sum-representation.md` §3).
+// ---------------------------------------------------------------------------
+
+fn primitives_adt(name: &str, args: Vec<ConcreteType>) -> ConcreteType {
+    ConcreteType::ADT(
+        FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from(name)),
+        args,
+    )
+}
+
+// spec: design/backend/sum-representation.md §3 — a type with both kinds of
+// constructor whose field-less tags reach the inline limit is held as blocks,
+// so every value has a count: `AlwaysHeap`, not `Mixed`. The `TagOrBlock`
+// control, one tag lower, stays `Mixed`.
+#[test]
+fn blocks_case_is_always_heap_and_tag_or_block_is_mixed() {
+    let blocks = tables_with_type(
+        "Wide",
+        &[],
+        &[data_ctor("Held", 0, 1), nullary_ctor("Far", 1024)],
+    );
+    assert_eq!(
+        HeapCategory::classify(&cadt("Wide", vec![]), &blocks),
+        Some(HeapCategory::AlwaysHeap),
+        "a Blocks type"
+    );
+    let tag_or_block = tables_with_type(
+        "Wide",
+        &[],
+        &[data_ctor("Held", 0, 1), nullary_ctor("Far", 1023)],
+    );
+    assert_eq!(
+        HeapCategory::classify(&cadt("Wide", vec![]), &tag_or_block),
+        Some(HeapCategory::Mixed),
+        "control: a TagOrBlock type"
+    );
+}
+
+// spec: design/backend/sum-representation.md §1, §6 — `primitives/IO` and
+// `primitives/Vec` are ABI-layout types identified by full identity: every
+// value is a block, so neither is `Mixed`, with no table entry consulted.
+#[test]
+fn io_and_vec_are_always_heap_by_identity() {
+    let tables = no_tables();
+    assert_eq!(
+        HeapCategory::classify(&primitives_adt("IO", vec![ConcreteType::Int]), &tables),
+        Some(HeapCategory::AlwaysHeap),
+        "IO"
+    );
+    assert_eq!(
+        HeapCategory::classify(&primitives_adt("Vec", vec![ConcreteType::String]), &tables),
+        Some(HeapCategory::AlwaysHeap),
+        "Vec"
+    );
+}
+
+// spec: design/backend/sum-representation.md §1 (NEGATIVE) — a user type that
+// happens to be named `Vec` is not the ABI-layout type: it takes its own case.
+// An enum named `Vec` is a `Tags` type and owns no heap.
+#[test]
+fn user_type_named_vec_takes_its_own_case_neg() {
+    let tables = tables_with_type("Vec", &[], &[nullary_ctor("Lo", 0), nullary_ctor("Hi", 1)]);
+    assert_eq!(
+        HeapCategory::classify(&cadt("Vec", vec![]), &tables),
+        Some(HeapCategory::NeverHeap),
+    );
+}
+
+// spec: design/backend/sum-representation.md §1 (NEGATIVE) — a type whose
+// constructor is missing from its module's table is refused, where a
+// classifier from field counts would have answered from the constructors it
+// found. Control: the same type with every constructor recorded resolves.
+#[test]
+fn type_with_an_unrecorded_constructor_is_refused_neg() {
+    let resolved = tables_with_type(
+        "Shape",
+        &[],
+        &[nullary_ctor("Dot", 0), data_ctor("Line", 1, 1)],
+    );
+    assert_eq!(
+        HeapCategory::classify(&cadt("Shape", vec![]), &resolved),
+        Some(HeapCategory::Mixed),
+        "control: every constructor recorded"
+    );
+
+    let fqtn = test_fqtn("Shape");
+    let mut table = SymbolTable::new(ModuleFullPath::from(TEST_MOD));
+    install_ctor(&mut table, &fqtn, &nullary_ctor("Dot", 0), None);
+    install_ctor(&mut table, &fqtn, &data_ctor("Line", 1, 1), None);
+    let info = TypeDefInfo {
+        name: fqtn,
+        type_params: vec![],
+        constructors: vec![
+            Symbol::from("Dot"),
+            Symbol::from("Line"),
+            Symbol::from("Gone"),
+        ],
+    };
+    crate::test_support::install_type_fixture(&mut table, Symbol::from("Shape"), info);
+    let refused = no_tables();
+    refused.insert(ModuleFullPath::from(TEST_MOD), table);
+    assert_eq!(
+        HeapCategory::classify(&cadt("Shape", vec![]), &refused),
+        None,
+        "a constructor the table does not record"
     );
 }

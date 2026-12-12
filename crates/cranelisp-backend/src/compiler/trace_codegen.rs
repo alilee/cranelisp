@@ -473,7 +473,9 @@ where
                     return Ok(off);
                 }
                 memo.in_progress.push(ty.clone());
-                let off = if fqtn.name.as_ref() == "Vec" {
+                let off = if crate::heap::AbiLayoutType::of(fqtn)
+                    == Some(crate::heap::AbiLayoutType::Vec)
+                {
                     self.bake_vec(blob, memo, type_args.first(), depth, span)?
                 } else {
                     self.bake_adt(blob, memo, fqtn, type_args, depth, span)?
@@ -505,7 +507,8 @@ where
 
     /// Bake an `Adt` descriptor: kind=Adt with a type-name BlobStr + a CtorTable.
     ///
-    /// CtorTable: `[n_ctors:i32 | single_match:i32 | CtorEntry[n]]`.
+    /// CtorTable: `[n_ctors:i32 | single_match:i32 | case:i32 | CtorEntry[n]]`, where
+    /// `case` is the type's `SumRepr::code`. A type with no definition is refused.
     /// CtorEntry: `[tag:i32 | n_fields:i32 | name_off:i32 | fields_off:i32]`.
     /// `fields_off` → array of `n_fields` self-relative i32 offsets, each → a
     /// field child descriptor (concrete-substituted).
@@ -521,12 +524,16 @@ where
         let root = blob.reserve_desc();
         blob.set_kind(root, DescriptorKind::Adt);
 
-        let Some(type_def) = self.ctx.lookup_type_def(fqtn) else {
-            // No type def available — leave Adt with no name/ctors; the walker
-            // falls back to the bare value.
-            return Ok(root);
-        };
+        // The walker reads a value by its case, so a type with no definition,
+        // which has none, is refused rather than baked without a table.
+        let type_def = self.ctx.lookup_type_def(fqtn).ok_or_else(|| {
+            super::context::keying_drift_at(
+                span,
+                format!("trace descriptor for type '{fqtn}': it has no type definition"),
+            )
+        })?;
         let metas = self.ctx.constructor_metas(&type_def, span)?;
+        let case = self.ctx.sum_repr_at(fqtn, span)?;
         // single_match: exactly one constructor whose name equals the type name
         // (spec §1.5 — suppress the `Type.` prefix, e.g. `(Point 3 4)`).
         let type_name = fqtn.name.as_ref();
@@ -598,13 +605,16 @@ where
             }
         }
 
-        // Bake the CtorTable. Header [n_ctors | single_match] then entries.
+        // Bake the CtorTable. Header [n_ctors | single_match | case] then
+        // entries; `case` is the type's `SumRepr::code`.
         blob.align4();
         let ctab = blob.pos();
         blob.buf
             .extend_from_slice(&(ctor_bakes.len() as i32).to_le_bytes());
         blob.buf
             .extend_from_slice(&(if single_match { 1i32 } else { 0i32 }).to_le_bytes());
+        blob.buf
+            .extend_from_slice(&i32::from(case.code()).to_le_bytes());
         let entries_at = blob.pos();
         // Reserve entry records (4 i32 = 16 bytes each).
         for _ in &ctor_bakes {

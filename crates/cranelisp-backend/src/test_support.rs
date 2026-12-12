@@ -444,7 +444,7 @@ where
     Ok(clifs)
 }
 
-/// S114 carrier flip (`typed-resolution-carrier.md` §4): build the TOTAL typed
+/// S114 carrier flip (`backend-keyed-consumer.md` §1, §8): build the TOTAL typed
 /// `var_refs`/`apply_refs` maps a hand-built fixture body needs for
 /// `MonoExpr::from_expr` (now total-or-`ViewBuildError`), from the legacy
 /// span→`FQSymbol` `resolved_targets` map every backend fixture already threads.
@@ -1581,6 +1581,15 @@ pub(crate) fn test_compile_program_and_run(
 
 /// Build symbol tables with an Option type for ADT tests.
 pub(crate) fn option_type_tables() -> DashMap<ModuleFullPath, SymbolTable> {
+    sum_type_tables(&[("None", 0, 0), ("Some", 1, 1)])
+}
+
+/// Tables holding the type `main/Option` with the constructors `ctors`, each
+/// `(name, tag, field count)` with `Int` fields. The tags decide the type's
+/// case, so one fixture serves `Tags`, `Blocks` and `TagOrBlock`.
+pub(crate) fn sum_type_tables(
+    ctors: &[(&str, usize, usize)],
+) -> DashMap<ModuleFullPath, SymbolTable> {
     use cranelisp_types::{
         Binding, CallableOrigin, ConcreteType, Decl, FQTypeName, MonoDefnVariant, MonoExpr,
         Realization, Scheme, Type, TypeDefInfo, TypeName, TypeRecord, Visibility,
@@ -1594,7 +1603,7 @@ pub(crate) fn option_type_tables() -> DashMap<ModuleFullPath, SymbolTable> {
     let type_def_info = TypeDefInfo {
         name: fqtn.clone(),
         type_params: vec![],
-        constructors: vec![Symbol::from("None"), Symbol::from("Some")],
+        constructors: ctors.iter().map(|(name, ..)| Symbol::from(*name)).collect(),
     };
 
     let tables = DashMap::new();
@@ -1654,16 +1663,15 @@ pub(crate) fn option_type_tables() -> DashMap<ModuleFullPath, SymbolTable> {
         .expect("install constructor fixture");
     };
 
-    // None: nullary; scheme is the bare ADT.
-    install_ctor("None", 0, 0, Type::ADT(fqtn.clone(), vec![]));
-
-    // Some: one Int field; scheme is Int -> Option.
-    install_ctor(
-        "Some",
-        1,
-        1,
-        Type::Fn(vec![Type::Int], Box::new(Type::ADT(fqtn.clone(), vec![]))),
-    );
+    for &(name, tag, field_count) in ctors {
+        let result = Type::ADT(fqtn.clone(), vec![]);
+        let scheme_ty = if field_count == 0 {
+            result
+        } else {
+            Type::Fn(vec![Type::Int; field_count], Box::new(result))
+        };
+        install_ctor(name, tag, field_count, scheme_ty);
+    }
 
     tables.insert(module, st);
     tables
@@ -1768,6 +1776,16 @@ pub(crate) fn primitives_option(arg: Type) -> Type {
 /// 0 and `Some` a one-field node of tag 1, each under its canonical member
 /// key.
 pub(crate) fn install_primitives_option(st: &mut SymbolTable) {
+    install_primitives_option_tagged(st, 0, 1);
+}
+
+/// [`install_primitives_option`] with the constructors at `none_tag` and
+/// `some_tag`, which decide the type's case.
+pub(crate) fn install_primitives_option_tagged(
+    st: &mut SymbolTable,
+    none_tag: usize,
+    some_tag: usize,
+) {
     use cranelisp_types::{FQTypeName, Scheme, TypeDefInfo, TypeName};
     let type_name = FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Option"));
     install_type_fixture(
@@ -1781,10 +1799,10 @@ pub(crate) fn install_primitives_option(st: &mut SymbolTable) {
     );
     let option_a = primitives_option(Type::Var(0));
     for (ctor, tag, fields, ty) in [
-        ("None", 0, vec![], option_a.clone()),
+        ("None", none_tag, vec![], option_a.clone()),
         (
             "Some",
-            1,
+            some_tag,
             vec![Symbol::from("value")],
             Type::Fn(vec![Type::Var(0)], Box::new(option_a.clone())),
         ),
@@ -1854,24 +1872,42 @@ pub(crate) fn install_robust_vec_primitives(st: &mut SymbolTable, elem: Type) {
 /// Tables holding only a `primitives` module with `Option` and the robust
 /// `(Vec Int)` forms: what a static `vec-get` or `vec-set` site reads.
 pub(crate) fn robust_vec_tables() -> DashMap<ModuleFullPath, SymbolTable> {
+    robust_vec_tables_tagged(0, 1)
+}
+
+/// [`robust_vec_tables`] with `Option`'s constructors at `none_tag` and
+/// `some_tag`.
+pub(crate) fn robust_vec_tables_tagged(
+    none_tag: usize,
+    some_tag: usize,
+) -> DashMap<ModuleFullPath, SymbolTable> {
     let prims = ModuleFullPath::from("primitives");
     let mut st = SymbolTable::new(prims.clone());
-    install_primitives_option(&mut st);
+    install_primitives_option_tagged(&mut st, none_tag, some_tag);
     install_robust_vec_primitives(&mut st, Type::Int);
     let tables = DashMap::new();
     tables.insert(prims, st);
     tables
 }
 
+/// Take one more counted reference to the live block `raw`, held by the test
+/// until it releases it.
+pub(crate) fn retain_block(raw: i64) {
+    // SAFETY: the caller passes a live block, which the borrow does not outlive.
+    let held = unsafe { cranelisp_intrinsics::handle::Borrowed::from_abi(&raw) }.to_owned();
+    let _ = held.into_raw();
+}
+
 /// Read an `Option` value a robust form returned: `None` for the bare tag 0,
 /// otherwise the field of a tag-1 node.
 ///
-/// SAFETY of the read: a value at or above `NULLARY_TAG_THRESHOLD` must be a
-/// live ADT node.
+/// SAFETY of the read: a word `OPTION_REPR` reads as a block must be a live
+/// ADT node.
 pub(crate) fn read_option(value: i64) -> Option<i64> {
     use cranelisp_intrinsics::alloc::HeapAdt;
-    if (value as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64 {
-        assert_eq!(value, 0, "a bare Option value is the None tag");
+    if let cranelisp_types::SumWord::Tag(tag) = cranelisp_types::OPTION_REPR.classify(value as u64)
+    {
+        assert_eq!(tag, 0, "a bare Option value is the None tag");
         return None;
     }
     let base = value as *const u8;
@@ -1904,6 +1940,7 @@ pub(crate) fn option_result(
         sum: crate::compiler::RobustSum {
             failure_tag: 0,
             success_tag: 1,
+            repr: cranelisp_types::OPTION_REPR,
         },
         alloc,
     }

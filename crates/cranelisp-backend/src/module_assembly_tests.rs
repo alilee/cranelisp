@@ -2158,7 +2158,9 @@ fn a_failing_subject_is_named_once_with_its_module_apart() {
 
 // spec: design/backend/non-concrete-release-contract.md §7.2.1 row 3 — a
 // registry error reached through a body is located at that body's span, not
-// `0..0`: here the result-root glue of a type with no definition.
+// `0..0`: here the result-root glue of a type with no definition, whose case
+// the classifier refuses before the registry is asked
+// (`design/backend/sum-representation.md` §1).
 #[test]
 fn a_registry_error_through_a_body_is_located_at_the_body() {
     let span = Span::new(831, 839);
@@ -2177,10 +2179,38 @@ fn a_registry_error_through_a_body_is_located_at_the_body() {
             cause,
             location,
         } => {
-            assert!(cause.contains("missing type definition"), "{cause}");
+            assert!(
+                cause.contains("keying drift") && cause.contains("Ghost"),
+                "{cause}"
+            );
             assert_eq!(location.span, span, "located at the body: {cause}");
             assert_eq!(actual_module, module);
             assert_eq!(symbol, Symbol::from("later"));
+        }
+        other => panic!("expected CodegenFailed, got {other:?}"),
+    }
+}
+
+// spec: design/backend/non-concrete-release-contract.md §7.2.1 row 3 — a
+// key the classifier admits but the registry refuses, a builtin `Vec` with no
+// element type, is located at the body that requested its glue.
+#[test]
+fn a_registry_shape_error_through_a_body_is_located_at_the_body() {
+    let span = Span::new(841, 849);
+    let malformed_vec = Type::ADT(
+        FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Vec")),
+        vec![],
+    );
+    let (_, error) = frame_failure("later", malformed_vec, span);
+    match error {
+        CompilationError::CodegenFailed {
+            cause, location, ..
+        } => {
+            assert!(
+                cause.contains("requires exactly one element type"),
+                "the registry's refusal: {cause}"
+            );
+            assert_eq!(location.span, span, "located at the body: {cause}");
         }
         other => panic!("expected CodegenFailed, got {other:?}"),
     }

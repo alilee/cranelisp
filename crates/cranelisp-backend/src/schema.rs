@@ -11,11 +11,14 @@
 //! ```text
 //! ;; layout-hash: <hash>
 //! (schema
-//!   (shapes/Rectangle
+//!   (shapes/Rectangle 1
 //!     (Rectangle 0 ((w primitives/Int) (h primitives/Int)))))
 //! ```
 //!
-//! The shape is `Map<FQTypeName, Vec<(CtorName, tag, Vec<(Symbol, FieldType)>)>>`
+//! The atom after each key is the head type's case, its `SumRepr::code`
+//! (`design/backend/sum-representation.md` §8).
+//!
+//! The shape is `Map<FQTypeName, (case, Vec<(CtorName, tag, Vec<(Symbol, FieldType)>)>)>`
 //! with concrete instantiations keyed by the structured type expression
 //! (`(Option shapes/Rectangle)`), never a mangle (§5.5.3). The text is an
 //! S-expression so the existing frontend reader can parse it DLL-side
@@ -56,8 +59,8 @@ use std::collections::BTreeMap;
 use dashmap::DashMap;
 
 use cranelisp_types::{
-    CallableOrigin, ConcreteType, FQTypeName, ModuleFullPath, Subst, Symbol, SymbolTable, Type,
-    apply,
+    CallableOrigin, ConcreteType, FQTypeName, ModuleFullPath, Subst, SumRepr, Symbol, SymbolTable,
+    Type, apply,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -244,16 +247,15 @@ where
 // The closure walk + the FieldType encoding.
 // ════════════════════════════════════════════════════════════════════════════
 
-const VEC_TYPE_NAME: &str = "Vec";
-
 /// The type arguments of a type whose layout is the ABI, or `None` for any
-/// other type. `Vec` and `primitives/IO` are such types: never a schema entry
-/// or a root, with their type arguments walked. `IO`'s node family is governed
-/// by `ABI_VERSION` and built and read through `CLIO`, and `IO` has no
-/// constructors to list.
+/// other type. `primitives/Vec` and `primitives/IO`, identified by full
+/// identity ([`crate::heap::AbiLayoutType`]), are such types: never a schema
+/// entry or a root, with their type arguments walked. `IO`'s node family is
+/// governed by `ABI_VERSION` and built and read through `CLIO`, and neither
+/// type has constructors to list. A user type of either name is an entry.
 fn abi_layout_args(ty: &Type) -> Option<&[Type]> {
     match ty {
-        Type::ADT(fqtn, args) if fqtn.name.as_ref() == VEC_TYPE_NAME || ty.is_io() => Some(args),
+        Type::ADT(fqtn, args) if crate::heap::AbiLayoutType::of(fqtn).is_some() => Some(args),
         _ => None,
     }
 }
@@ -303,9 +305,12 @@ impl Rendered {
             Type::Bool => self.text.push_str("primitives/Bool"),
             Type::Float => self.text.push_str("primitives/Float"),
             Type::String => self.text.push_str("primitives/String"),
-            Type::ADT(fqtn, args) if fqtn.name.as_ref() == VEC_TYPE_NAME => {
+            Type::ADT(fqtn, args)
+                if crate::heap::AbiLayoutType::of(fqtn)
+                    == Some(crate::heap::AbiLayoutType::Vec) =>
+            {
                 self.text.push('(');
-                self.text.push_str(VEC_TYPE_NAME);
+                self.text.push_str("Vec");
                 self.text.push(' ');
                 match args.first() {
                     Some(elem) => self.field_type(elem),
@@ -351,6 +356,8 @@ impl Rendered {
 struct SchemaEntry {
     /// The type the key renders.
     ty: Type,
+    /// How the head type holds its values, written as its `SumRepr::code`.
+    case: SumRepr,
     /// Whether the key rendered the placeholder (see [`Rendered`]).
     placeholder_key: bool,
     ctors: Vec<WalkedCtor>,
@@ -401,6 +408,17 @@ where
             // surfaces any real divergence at load/link.
             continue;
         };
+        // A refused case is keying drift, skipped as a missing constructor is
+        // (`design/backend/sum-representation.md` §1): loud in CI, and the
+        // changed hash is refused at load in release.
+        let case = crate::heap::sum_repr_in(symbol_tables, fqtn);
+        debug_assert!(
+            case.is_some(),
+            "the case of '{fqtn}' is refused — keying drift"
+        );
+        let Some(case) = case else {
+            continue;
+        };
         // Recurse into every field type that reaches further ADTs.
         for ctor in &ctors {
             for (_, fty) in &ctor.fields {
@@ -411,6 +429,7 @@ where
             key,
             SchemaEntry {
                 ty: ty.clone(),
+                case,
                 placeholder_key,
                 ctors,
             },
@@ -456,6 +475,7 @@ fn emit_schema_body(entries: &BTreeMap<String, SchemaEntry>) -> String {
     for (key, entry) in entries {
         s.push_str("\n  (");
         s.push_str(key);
+        s.push_str(&format!(" {}", entry.case.code()));
         for ctor in &entry.ctors {
             s.push_str(&format!("\n    ({} {} (", ctor.name, ctor.tag));
             let field_strs: Vec<String> = ctor

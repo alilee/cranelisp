@@ -101,8 +101,9 @@ fetch (`CtorMeta`); pattern matching reads the same tag.
 
 `emit_adt_construct(tag, field values)` is the single construct emitter:
 
-- **no fields** — the value is the bare tag (`iconst`); nothing is allocated,
-  preserving the `NULLARY_TAG_THRESHOLD` contract;
+- **no fields** — the type's case decides: the tag (`iconst`), with nothing
+  allocated, when `fieldless_is_tag()`, and otherwise a block with no fields
+  that stores the tag ([sum representation](sum-representation.md) §4);
 - **fields** — allocate an ADT payload on the RC heap, store the tag and store
   each field. No site places a construction elsewhere: stack placement retired
   at S124 ([ownership codegen](ownership-codegen.md) §4).

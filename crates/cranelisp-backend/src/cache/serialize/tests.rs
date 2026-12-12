@@ -82,7 +82,7 @@ fn result_context_instances_round_trip_complete_links() {
     // Bump tripwire: the round trip below is version-agnostic, so this literal
     // exists only to make a `CACHE_SCHEMA_VERSION` change re-read this cell.
     // Advance it with the bump, whose reason is recorded in Git history.
-    assert_eq!(super::super::CACHE_SCHEMA_VERSION, 43);
+    assert_eq!(super::super::CACHE_SCHEMA_VERSION, 44);
     let table = result_context_instances();
     let bytes = serialise_meta(&table, super::super::CACHE_SCHEMA_VERSION).unwrap();
     let loaded = deserialise_meta(

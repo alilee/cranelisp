@@ -208,7 +208,7 @@ fn balanced(run: impl FnOnce()) {
 /// then release the source and the copy through `release`. A `vec-set`
 /// result is the success node, which is taken apart first.
 fn copy_and_release(op: Op, copy: &Probe, release: &Probe, source: i64, idx: i64, elem: i64) {
-    cranelisp_intrinsics::rc::rc_inc(source);
+    crate::test_support::retain_block(source);
     let copied = copy.call(source, idx, elem);
     let copied = match op {
         Op::Set => crate::test_support::take_option(copied).expect("in range"),

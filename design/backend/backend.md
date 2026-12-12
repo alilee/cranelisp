@@ -120,7 +120,8 @@ attention is to be re-measured after the S124 retirements, not before.
 (`DropGlueRegistry`), the two capture-envelope glues (one shared envelope,
 `emit_capture_dec_glue`) and Vec release (`emit_vec_rc_dec_with_drop` over
 the Vec drop entries, scalar or counted after row B18) keep their own builders. What must agree among them is
-already single-sourced: glue identity, the nullary guard, field discharge only
+already single-sourced: glue identity, the tag guard from the type's case
+([sum representation](sum-representation.md) §6), field discharge only
 on the last reference, and release by type through `emit_typed_rc_dec`. What
 differs is real: capture glue builds in its own context before the enclosing
 builder can reach the registry, and Vec release is a runtime teardown behind
@@ -693,6 +694,7 @@ also appears is row SD-1's cell, not this one.
 | Executable generation | `executable-generation.md` | `--link` mode. |
 | RC discipline | `ring2-rc.md` | The calling convention as emitted, extern consumption, the IO extern's balance and the RC emission primitives. |
 | Ownership codegen | `ownership-codegen.md` | The mechanisms that read ownership facts without deciding a count, and each one's disposition under Principle 27 (§0): confined atomicity retired at S123 W4, stack placement at S124 B1, value flattening at S124 B5 and the spark density axis at S124 B9. The borrowed-sibling carrier left at S124 B8 (§9). Also the reuse counters, the redefinition slots and the supporting contracts. |
+| Sum representation | `sum-representation.md` | **Built in S129** (rows SR-2, SR-4, SR-4a, SR-6). Every decision about whether a sum-type word is a tag or a block reads the type's case: classification, construction, match, glue, the `IO` glue, the per-value `Pure` witness, descriptors and the schema; the S129 measurements and the sites the compiler will not find after the threshold leaves. |
 | Transitive drop glue | `transitive-drop-glue.md` | One named drop function per concrete owning type; declaration-first construction; no depth cutoff, no shallow fallback. |
 | Platform releases | `platform-releases.md` | **Built in S128** (row HR-1). The release unit: canonical glue for each owning entry of a platform's schema, keyed by the schema's own key text, compiled at the settle before execution and at link and never cached; why successive units for one platform do not collide; why `CACHE_SCHEMA_VERSION` does not step. |
 | Non-concrete release | `non-concrete-release-contract.md` | Category before operation, no fabricated concreteness, the IO node's release, and the S124 structural close: the census with its frame record, the constructor field channel, concrete binder types and the narrowings B4 left (B4′), all built (§7.3–§7.4, landed order §7.7). The lifecycle disposition and refusal frame stay open. |

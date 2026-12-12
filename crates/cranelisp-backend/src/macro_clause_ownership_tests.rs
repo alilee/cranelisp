@@ -326,9 +326,9 @@ fn macro_clause_projection_carries_parameter_authority_and_one_result_owner() {
                 other => panic!("macro clause must carry a function scheme, got {other}"),
             })
             .expect("a macro clause's parameter type is concrete"),
-            Some(&tables),
+            &tables,
         ),
-        crate::heap::HeapCategory::Mixed
+        Some(crate::heap::HeapCategory::Mixed)
     ));
     assert!(
         table.get("ident$macro-clause$0").is_none(),

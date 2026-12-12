@@ -225,3 +225,37 @@ fn a_declaration_returning_option_compiles_neg() {
     .expect("an Option result compiles");
     assert_eq!(take_option(result), Some(10));
 }
+
+// spec: design/backend/sum-representation.md §4 — the failure value of a
+// robust form whose sum is held as blocks is a block with no fields storing
+// the failure tag; freeing it balances the run.
+#[test]
+fn a_blocks_sum_failure_is_a_block_storing_its_tag() {
+    let (expr, check) = vec_get_of(vec_int_lit(&[10, 20, 30], 1), Type::Int, 3);
+    let net = net_allocations(|| {
+        let failure = test_compile_and_run(&expr, &check, &robust_vec_tables_tagged(1024, 0))
+            .expect("vec-get compiles");
+        assert!((failure as u64) >= 1024, "a block, got {failure}");
+        // SAFETY: the failure block is held by the test alone.
+        let tag = unsafe {
+            *((failure as *const u8).add(cranelisp_intrinsics::alloc::HeapAdt::TAG_OFFSET as usize)
+                as *const i64)
+        };
+        assert_eq!(tag, 1024, "the stored tag is the failure constructor's");
+        cranelisp_intrinsics::alloc::heap_dealloc(failure);
+    });
+    assert_eq!(net, 0);
+}
+
+// spec: design/backend/sum-representation.md §4 (NEGATIVE) — `Option`'s
+// failure stays the bare tag and allocates nothing beyond the vector.
+#[test]
+fn an_option_failure_stays_the_tag_neg() {
+    let (expr, check) = vec_get_of(vec_int_lit(&[10, 20, 30], 1), Type::Int, 3);
+    let net = net_allocations(|| {
+        let failure = test_compile_and_run(&expr, &check, &robust_vec_tables_tagged(0, 1))
+            .expect("vec-get compiles");
+        assert_eq!(failure, 0);
+    });
+    assert_eq!(net, 0);
+}

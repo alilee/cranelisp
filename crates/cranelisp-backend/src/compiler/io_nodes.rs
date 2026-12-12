@@ -4,10 +4,11 @@ use cranelift::prelude::*;
 use cranelift_module::Module;
 use cranelisp_types::{ConcreteType, CranelispError, ErrorLocation, MonoExpr, Span};
 
-use crate::heap;
+use crate::heap::{self, HeapCategory};
 use cranelisp_intrinsics::alloc::HeapAdt;
 
 use super::FnCompiler;
+use super::control_flow::Construct;
 
 fn canonical_payload<'a>(
     ty: &'a ConcreteType,
@@ -88,10 +89,42 @@ where
         Ok(self.builder.ins().func_addr(types::I64, glue_ref))
     }
 
+    /// The witness word of a `Pure` node whose payload has type `payload_ty`:
+    /// `0` (`Scalar`) when the payload carries no count, its type's glue
+    /// address when it is a block. The type gives both answers; for a `Mixed`
+    /// type the payload's value, which `payload` emits only then, selects
+    /// between them, so `Owned(glue)` always names a block
+    /// (`design/backend/sum-representation.md` §7). The two writers of the
+    /// word, the node emitter and the platform-return stamp, both call this.
+    pub(crate) fn emit_pure_witness(
+        &mut self,
+        payload: impl FnOnce(&mut FunctionBuilder) -> Value,
+        payload_ty: &ConcreteType,
+        span: Span,
+    ) -> Result<Value, CranelispError> {
+        let glue = self.result_disposer_for_type(payload_ty.clone(), span)?;
+        match self.heap_category(payload_ty, span)? {
+            HeapCategory::Mixed => {
+                let payload = payload(&mut self.builder);
+                let bound = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, heap::MIXED_TAG_BOUND as i64);
+                let is_tag = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, payload, bound);
+                let scalar = self.builder.ins().iconst(types::I64, 0);
+                Ok(self.builder.ins().select(is_tag, scalar, glue))
+            }
+            HeapCategory::AlwaysHeap | HeapCategory::NeverHeap => Ok(glue),
+        }
+    }
+
     /// The `Pure` node over the owned operand of `primitives/pure`, whose type
-    /// is `payload_ty`. The glue word is derived from that type, so it cannot
-    /// disagree with the payload (`non-concrete-release-contract.md` §5.3). The node takes the
-    /// operand; no RC is emitted.
+    /// is `payload_ty`, with the witness [`Self::emit_pure_witness`] derives
+    /// (`non-concrete-release-contract.md` §5.3). The node takes the operand;
+    /// no RC is emitted.
     pub(crate) fn emit_pure_node(
         &mut self,
         operands: &[Value],
@@ -104,10 +137,10 @@ where
                 location: ErrorLocation::from_span(span),
             });
         };
-        let glue = self.result_disposer_for_type(payload_ty.clone(), span)?;
+        let witness = self.emit_pure_witness(|_| payload, payload_ty, span)?;
         self.emit_adt_construct(
             cranelisp_platform::IO_TAG_PURE as usize,
-            &[payload, glue],
+            Construct::fields(&[payload, witness]),
             span,
         )
     }
@@ -153,6 +186,9 @@ where
         Ok(node)
     }
 }
+
+#[cfg(test)]
+mod pure_witness_tests;
 
 #[cfg(test)]
 mod tests {

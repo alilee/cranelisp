@@ -99,11 +99,13 @@ fn bake_polymorphic_adt_concrete_substitution_round_trips() {
     b.buf.extend_from_slice(&0i32.to_le_bytes());
     b.set_self_rel(some_fields, int_field);
 
-    // CtorTable [n=2 | single_match=0 | 2 entries].
+    // CtorTable [n=2 | single_match=0 | case | 2 entries].
     b.align4();
     let ctab = b.pos();
     b.buf.extend_from_slice(&2i32.to_le_bytes());
     b.buf.extend_from_slice(&0i32.to_le_bytes());
+    let case = i32::from(cranelisp_types::SumRepr::TagOrBlock.code());
+    b.buf.extend_from_slice(&case.to_le_bytes());
     let entries_at = b.pos();
     b.buf.extend_from_slice(&[0u8; 2 * 16]);
     // None tag=0 n_fields=0.
@@ -151,6 +153,8 @@ fn bake_nested_adt_round_trips() {
     let ctab = b.pos();
     b.buf.extend_from_slice(&1i32.to_le_bytes()); // n_ctors
     b.buf.extend_from_slice(&0i32.to_le_bytes()); // single_match
+    let case = i32::from(cranelisp_types::SumRepr::Blocks.code());
+    b.buf.extend_from_slice(&case.to_le_bytes());
     let entries_at = b.pos();
     b.buf.extend_from_slice(&[0u8; 16]);
     b.write_i32(entries_at, 1); // tag (Some)
@@ -2013,9 +2017,12 @@ fn reentering_f() -> (cranelisp_types::Defn, Option<Type>) {
     (defn("f", &["n"], form), Some(f_ty))
 }
 
-/// Whether a list word is the empty list, a bare tag.
+/// Whether a list word is the empty list, held as its tag.
 fn is_nil(list: i64) -> bool {
-    (list as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64
+    matches!(
+        cranelisp_types::SLIST_REPR.classify(list as u64),
+        cranelisp_types::SumWord::Tag(_)
+    )
 }
 
 /// The one child of a `TraceCall`.
@@ -2399,4 +2406,148 @@ fn child_runs_a_cache_restored_form() {
 #[test]
 fn a_cache_restored_form_records() {
     assert_child_holds("child_runs_a_cache_restored_form", "cache-restored form");
+}
+
+// ── The case word in a baked constructor table (sum-representation §8) ────
+
+/// `user/Wide` with the constructors `ctors`, each `(name, tag, field count)`
+/// with `Int` fields.
+fn wide_tables(ctors: &[(&str, usize, usize)]) -> DashMap<ModuleFullPath, SymbolTable<(), ()>> {
+    let module = ModuleFullPath::from("user");
+    let mut table = SymbolTable::new(module.clone());
+    crate::test_support::install_adt_fixture(
+        &mut table,
+        &module,
+        "Wide",
+        &[],
+        ctors
+            .iter()
+            .map(|&(name, tag, fields)| (name, tag, vec![Type::Int; fields], vec![]))
+            .collect(),
+    );
+    let tables = DashMap::new();
+    tables.insert(module, table);
+    tables
+}
+
+fn wide_type(name: &str) -> Type {
+    Type::ADT(
+        cranelisp_types::FQTypeName {
+            module: ModuleFullPath::from("user"),
+            name: cranelisp_types::TypeName::from(name),
+        },
+        vec![],
+    )
+}
+
+/// The blob baked for `ty` and the root's offset.
+fn bake(
+    tables: &DashMap<ModuleFullPath, SymbolTable<(), ()>>,
+    ty: &Type,
+) -> Result<(DescriptorBlob, usize), CranelispError> {
+    with_bake_compiler(tables, |compiler| {
+        let mut blob = DescriptorBlob::new();
+        let mut memo = BakeMemo::new();
+        let root = compiler.bake_descriptor(&mut blob, &mut memo, ty, 0, Span::new(3, 9))?;
+        Ok((blob, root))
+    })
+}
+
+/// The word after `single_match` in the root's constructor table.
+fn case_word(blob: &DescriptorBlob, root: usize) -> i32 {
+    let read = |at: usize| i32::from_le_bytes(blob.buf[at..at + 4].try_into().expect("an i32"));
+    let ctab = (root + OFF_CTORS) as isize + read(root + OFF_CTORS) as isize;
+    read(ctab as usize + 8)
+}
+
+// spec: design/backend/sum-representation.md §8 — the constructor table
+// carries the type's case after `single_match`, under each code.
+#[test]
+fn the_ctor_table_carries_the_case_under_each_code() {
+    for (ctors, case) in [
+        (
+            vec![("Lo", 0, 0), ("Hi", 1, 0)],
+            cranelisp_types::SumRepr::Tags,
+        ),
+        (
+            vec![("Held", 0, 1), ("Far", 1024, 0)],
+            cranelisp_types::SumRepr::Blocks,
+        ),
+        (
+            vec![("Held", 0, 1), ("Far", 1023, 0)],
+            cranelisp_types::SumRepr::TagOrBlock,
+        ),
+    ] {
+        let (blob, root) = bake(&wide_tables(&ctors), &wide_type("Wide")).expect("bakes");
+        assert_eq!(case_word(&blob, root), i32::from(case.code()), "{case:?}");
+    }
+}
+
+// spec: design/backend/sum-representation.md §8 — the walker reads a
+// field-less block of a `Blocks` type by the baked case: it renders the
+// constructor, not the word.
+#[test]
+fn a_blocks_fieldless_value_renders_as_its_constructor() {
+    let (blob, root) = bake(
+        &wide_tables(&[("Held", 0, 1), ("Far", 1024, 0)]),
+        &wide_type("Wide"),
+    )
+    .expect("bakes");
+    let far = alloc_adt_for_test(1024, &[]);
+    assert_eq!(fmt(far, &blob, root), "Wide.Far");
+}
+
+// spec: design/backend/sum-representation.md §8 (NEGATIVE) — a type with no
+// definition has no case to bake, so the baker refuses it at the trace form
+// rather than baking a descriptor with no table.
+#[test]
+fn a_type_with_no_definition_is_refused_neg() {
+    let tables = wide_tables(&[("Lo", 0, 0)]);
+    let Err(err) = bake(&tables, &wide_type("Missing")) else {
+        panic!("no definition, no case: the bake must be refused");
+    };
+    let CranelispError::CodegenError { message, location } = err else {
+        panic!("a codegen error, got {err:?}");
+    };
+    assert!(
+        message.contains("keying drift") && message.contains("user/Missing"),
+        "names the type and the keying class: {message}"
+    );
+    assert_eq!(
+        format!("{location:?}"),
+        format!("{:?}", ErrorLocation::from_span(Span::new(3, 9)))
+    );
+}
+
+// spec: design/backend/sum-representation.md §1 (NEGATIVE) — only
+// `primitives/Vec` bakes the `Vec` descriptor: a user type named `Vec` is an
+// ADT and bakes `Adt` with its constructor table.
+#[test]
+fn a_user_type_named_vec_bakes_an_adt_neg() {
+    let module = ModuleFullPath::from("user");
+    let mut table = SymbolTable::new(module.clone());
+    crate::test_support::install_adt_fixture(
+        &mut table,
+        &module,
+        "Vec",
+        &[],
+        vec![("MkVec", 0, vec![Type::Int], vec![])],
+    );
+    let tables = DashMap::new();
+    tables.insert(module, table);
+
+    let user_vec = wide_type("Vec");
+    assert_eq!(baked_kind(&tables, &user_vec), DescriptorKind::Adt as i32);
+    let primitive_vec = Type::ADT(
+        cranelisp_types::FQTypeName {
+            module: ModuleFullPath::from("primitives"),
+            name: cranelisp_types::TypeName::from("Vec"),
+        },
+        vec![Type::Int],
+    );
+    assert_eq!(
+        baked_kind(&tables, &primitive_vec),
+        DescriptorKind::Vec as i32,
+        "control"
+    );
 }

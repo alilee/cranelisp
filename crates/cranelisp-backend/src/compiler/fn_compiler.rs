@@ -394,7 +394,12 @@ where
                 span,
                 ..
             } => self.compile_launch_continue(expr, launched, continuation, *span),
-            MonoExpr::ConstrADT { tag, span, .. } => self.compile_constr_adt(expr, *tag, *span),
+            MonoExpr::ConstrADT {
+                type_name,
+                tag,
+                span,
+                ..
+            } => self.compile_constr_adt(expr, type_name, *tag, *span),
         }
     }
 
@@ -429,7 +434,7 @@ where
         };
         let val = self.builder.use_var(var);
         if use_ == Use::Duplicate {
-            self.emit_dup(val, &ty);
+            self.emit_dup(val, &ty)?;
         }
         Ok(val)
     }
@@ -529,12 +534,13 @@ where
     /// One increment of an owned heap value of type `ty`, guarded for a value
     /// that may be a bare nullary tag. A value of a type that owns no heap is
     /// untouched.
-    pub(crate) fn emit_dup(&mut self, val: Value, ty: &ConcreteType) {
-        match self.heap_category(ty) {
+    pub(crate) fn emit_dup(&mut self, val: Value, ty: &ConcreteType) -> Result<(), CranelispError> {
+        match self.heap_category(ty, self.frame_span)? {
             HeapCategory::AlwaysHeap => heap::emit_rc_inc(&mut self.builder, self.module, val),
             HeapCategory::Mixed => heap::emit_rc_inc_guarded(&mut self.builder, self.module, val),
             HeapCategory::NeverHeap => {}
         }
+        Ok(())
     }
 
     /// Release one owned value of type `ty` through its canonical glue, after
@@ -544,7 +550,7 @@ where
         val: Value,
         ty: &ConcreteType,
     ) -> Result<(), CranelispError> {
-        if !self.is_heap_type(ty) {
+        if !self.is_heap_type(ty)? {
             return Ok(());
         }
         self.emit_typed_rc_dec(val, ty)
@@ -619,8 +625,13 @@ where
     /// Store one capture entry's value: the denoted binder's value, with one
     /// increment unless the plan moves the binder into the closure. Returns
     /// `None` for a name nothing here binds.
-    pub(crate) fn capture_value(&mut self, entry: &CaptureEntry) -> Option<Value> {
-        let binding = self.lookup_binding(&entry.name)?;
+    pub(crate) fn capture_value(
+        &mut self,
+        entry: &CaptureEntry,
+    ) -> Result<Option<Value>, CranelispError> {
+        let Some(binding) = self.lookup_binding(&entry.name) else {
+            return Ok(None);
+        };
         let (var, ty) = (binding.var(), binding.ty().clone());
         let val = self.builder.use_var(var);
         let moves = matches!(
@@ -631,9 +642,9 @@ where
             }
         );
         if !moves {
-            self.emit_dup(val, &ty);
+            self.emit_dup(val, &ty)?;
         }
-        Some(val)
+        Ok(Some(val))
     }
 
     /// Compile the backend-synthesized spark thunk `thunk_expr`, a zero-arg
@@ -743,17 +754,22 @@ where
             .request_if_owning(self.module, self.ctx.symbol_tables, ty.clone(), span)
     }
 
-    /// The heap category of a value of type `ty`.
-    pub(crate) fn heap_category(&self, ty: &ConcreteType) -> HeapCategory {
-        HeapCategory::classify(ty, Some(self.ctx.symbol_tables))
+    /// The heap category of a value of type `ty`; a refused case is an error
+    /// located at `span`.
+    pub(crate) fn heap_category(
+        &self,
+        ty: &ConcreteType,
+        span: Span,
+    ) -> Result<HeapCategory, CranelispError> {
+        heap::classify_at(ty, self.ctx.symbol_tables, span)
     }
 
     /// Check if a type is heap-allocated and needs RC management.
-    pub(crate) fn is_heap_type(&self, ty: &ConcreteType) -> bool {
-        matches!(
-            self.heap_category(ty),
+    pub(crate) fn is_heap_type(&self, ty: &ConcreteType) -> Result<bool, CranelispError> {
+        Ok(matches!(
+            self.heap_category(ty, self.frame_span)?,
             HeapCategory::AlwaysHeap | HeapCategory::Mixed
-        )
+        ))
     }
 }
 

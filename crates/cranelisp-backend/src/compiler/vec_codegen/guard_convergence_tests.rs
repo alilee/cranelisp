@@ -2,8 +2,6 @@
 
 use std::collections::HashMap;
 
-use cranelisp_types::NULLARY_TAG_THRESHOLD;
-
 use super::*;
 use crate::jit::Jit;
 
@@ -240,9 +238,9 @@ fn predecessors<'a>(
 ///
 /// For every `atomic_rmw` in `clif` — `per_op` of each of `add` and `sub` —
 /// the op's block must be entered on the condition-FALSE arm of a `brif` whose
-/// condition is `icmp ult <p>, NULLARY_TAG_THRESHOLD`, where `<p>` is the very
+/// condition is `icmp ult <p>, the TagOrBlock tag bound`, where `<p>` is the very
 /// pointer whose RC header the op targets. So both halves execute **iff
-/// `p >= NULLARY_TAG_THRESHOLD`** and are skipped below it: one comparison, one
+/// `p >= the TagOrBlock tag bound`** and are skipped below it: one comparison, one
 /// polarity, one guarded path — and the inc's and the dec's subject sets are
 /// asserted equal, so they skip the SAME words.
 ///
@@ -252,7 +250,10 @@ fn predecessors<'a>(
 /// direction — while leaving the constant count at exactly `fields * 2`.
 fn assert_threshold_guarded_op(clif: &str, op: &str, expected: usize, what: &str) -> Vec<String> {
     let rmws = collect_guarded_rmws(clif);
-    let threshold = i64::try_from(NULLARY_TAG_THRESHOLD).expect("threshold fits i64");
+    let threshold = cranelisp_types::SumRepr::TagOrBlock
+        .tag_bound()
+        .and_then(|bound| i64::try_from(bound).ok())
+        .expect("a TagOrBlock type has a bound that fits i64");
     let of_op: Vec<&GuardedRmw> = rmws.iter().filter(|r| r.op == op).collect();
     assert_eq!(
         of_op.len(),
@@ -290,7 +291,7 @@ fn assert_threshold_guarded_op(clif: &str, op: &str, expected: usize, what: &str
             guard.rhs_const,
             Some(threshold),
             "{what}: the `{op}` guard's threshold operand is not \
-             NULLARY_TAG_THRESHOLD ({threshold})\n{clif}"
+             the TagOrBlock tag bound ({threshold})\n{clif}"
         );
         assert_eq!(
             guard.arm,
@@ -363,7 +364,7 @@ fn mixed_vec_get_clif() -> String {
 
 // spec: design/backend/s122-closure.md §3 — both the generated element-copy
 // adapter and an inline Mixed-element Vec read place their RC increment on the
-// not-taken arm of `value < NULLARY_TAG_THRESHOLD` through the shared emitter.
+// not-taken arm of `value < the TagOrBlock tag bound` through the shared emitter.
 #[test]
 fn vec_copy_shapes_share_the_canonical_nullary_guard_polarity() {
     let adapter = elem_adapter_clif(true);

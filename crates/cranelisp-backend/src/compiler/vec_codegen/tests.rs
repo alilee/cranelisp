@@ -28,7 +28,7 @@ fn test_compile_empty_vec_literal() {
         "empty vec literal should compile: {result:?}"
     );
     let ptr = result.unwrap();
-    // ptr should be a heap pointer (> NULLARY_TAG_THRESHOLD)
+    // A string is a block.
     assert!(ptr > 1024, "expected heap pointer, got {ptr}");
 
     // Verify len == 0.

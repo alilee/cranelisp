@@ -9,12 +9,13 @@ use cranelift::prelude::*;
 use cranelift_module::Module;
 
 use cranelisp_types::{
-    CranelispError, ErrorLocation, MonoExpr, MonoMatchArm, Pattern, Span, Symbol,
+    CranelispError, ErrorLocation, MonoExpr, MonoMatchArm, Pattern, Span, SumRepr, Symbol,
 };
 
 use crate::heap;
 use cranelisp_intrinsics::alloc::HeapAdt;
 
+use super::context::keying_drift_at;
 use super::ownership_plan::Intro;
 use super::{FnCompiler, MatchContext};
 
@@ -196,10 +197,9 @@ where
                 })?;
 
         let tag = ctor_info.tag;
-        let is_nullary = ctor_info.fields.is_empty();
-        let is_mixed = heap::is_mixed_adt(self.ctx.symbol_tables, &fqtn);
-        if is_nullary && bindings.is_empty() {
-            return self.compile_nullary_pattern(tag, is_mixed, match_ctx, body);
+        let repr = self.ctx.sum_repr_at(&fqtn, span)?;
+        if ctor_info.fields.is_empty() && bindings.is_empty() {
+            return self.compile_nullary_pattern(tag, repr, match_ctx, body);
         }
         let field_types = self
             .ctx
@@ -214,40 +214,47 @@ where
                 location: ErrorLocation::from_span(span),
             });
         }
-        self.compile_data_pattern(tag, is_mixed, bindings, &field_types, match_ctx, body)
+        if repr == SumRepr::Tags {
+            return Err(keying_drift_at(
+                span,
+                format!(
+                    "pattern constructor '{name}' has fields, but its type '{fqtn}' holds \
+                     field-less constructors only"
+                ),
+            ));
+        }
+        self.compile_data_pattern(tag, repr, bindings, &field_types, match_ctx, body)
     }
 
-    /// Compile a nullary constructor pattern (bare tag comparison).
+    /// Compile a field-less constructor pattern. A word held as a tag is
+    /// compared with the tag, after a pre-test when the case holds either. A
+    /// word held as a block is matched by its stored tag, and the arm releases
+    /// it, as every arm releases its scrutinee (uniform counting §4).
     fn compile_nullary_pattern(
         &mut self,
         tag: usize,
-        is_mixed: bool,
+        repr: SumRepr,
         match_ctx: &MatchContext,
         body: &MonoExpr,
     ) -> Result<(), CranelispError> {
-        let body_block = self.builder.create_block();
+        if repr.fieldless_is_tag() {
+            let body_block = self.builder.create_block();
+            if let Some(bound) = repr.tag_bound() {
+                // The word is a tag only below the bound.
+                let bound = self.builder.ins().iconst(types::I64, bound as i64);
+                let is_tag =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThan, match_ctx.scrut_val, bound);
 
-        if is_mixed {
-            // Mixed ADT: first check that scrutinee < NULLARY_TAG_THRESHOLD
-            // (i.e., it's a nullary tag, not a heap pointer).
-            let threshold = self
-                .builder
-                .ins()
-                .iconst(types::I64, heap::NULLARY_THRESHOLD_I64);
-            let is_tag =
+                let tag_check_block = self.builder.create_block();
                 self.builder
                     .ins()
-                    .icmp(IntCC::UnsignedLessThan, match_ctx.scrut_val, threshold);
+                    .brif(is_tag, tag_check_block, &[], match_ctx.next_block, &[]);
 
-            let tag_check_block = self.builder.create_block();
-            self.builder
-                .ins()
-                .brif(is_tag, tag_check_block, &[], match_ctx.next_block, &[]);
-
-            self.builder.switch_to_block(tag_check_block);
-            self.builder.seal_block(tag_check_block);
-
-            // Now compare the tag value.
+                self.builder.switch_to_block(tag_check_block);
+                self.builder.seal_block(tag_check_block);
+            }
             let tag_val = self.builder.ins().iconst(types::I64, tag as i64);
             let cmp = self
                 .builder
@@ -256,21 +263,15 @@ where
             self.builder
                 .ins()
                 .brif(cmp, body_block, &[], match_ctx.next_block, &[]);
+            self.builder.switch_to_block(body_block);
+            self.builder.seal_block(body_block);
         } else {
-            // Non-mixed: compare scrutinee directly against tag value.
-            let tag_val = self.builder.ins().iconst(types::I64, tag as i64);
-            let cmp = self
-                .builder
-                .ins()
-                .icmp(IntCC::Equal, match_ctx.scrut_val, tag_val);
-            self.builder
-                .ins()
-                .brif(cmp, body_block, &[], match_ctx.next_block, &[]);
+            let body_block = self.emit_data_pattern_tag_check(tag, repr, match_ctx);
+            self.builder.switch_to_block(body_block);
+            self.builder.seal_block(body_block);
+            self.emit_typed_rc_dec(match_ctx.scrut_val, &match_ctx.scrut_type)?;
         }
 
-        // The arm matched a bare tag, which carries no reference to release.
-        self.builder.switch_to_block(body_block);
-        self.builder.seal_block(body_block);
         self.enter_arm(match_ctx.match_node, match_ctx.arm)?;
         self.in_tail_position = match_ctx.saved_tail;
         let body_val = self.compile_expr(body)?;
@@ -282,13 +283,13 @@ where
     fn compile_data_pattern(
         &mut self,
         tag: usize,
-        is_mixed: bool,
+        repr: SumRepr,
         bindings: &[Symbol],
         field_types: &[cranelisp_types::ConcreteType],
         match_ctx: &MatchContext,
         body: &MonoExpr,
     ) -> Result<(), CranelispError> {
-        let body_block = self.emit_data_pattern_tag_check(tag, is_mixed, match_ctx);
+        let body_block = self.emit_data_pattern_tag_check(tag, repr, match_ctx);
 
         self.builder.switch_to_block(body_block);
         self.builder.seal_block(body_block);
@@ -303,7 +304,7 @@ where
                 slot,
             };
             if self.field_is_used(intro) {
-                self.emit_dup(field_val, &field_types[slot]);
+                self.emit_dup(field_val, &field_types[slot])?;
             }
         }
         self.emit_typed_rc_dec(match_ctx.scrut_val, &match_ctx.scrut_type)?;
@@ -331,36 +332,31 @@ where
         Ok(())
     }
 
-    /// Emit the heap-pointer guard (for mixed ADTs) and tag comparison
-    /// for a data constructor pattern. Returns the body block where
-    /// field bindings should be emitted.
+    /// Emit the block pre-test the case needs and the stored-tag comparison
+    /// for a pattern matched by its stored tag. Returns the body block.
     fn emit_data_pattern_tag_check(
         &mut self,
         tag: usize,
-        is_mixed: bool,
+        repr: SumRepr,
         match_ctx: &MatchContext,
     ) -> Block {
         let tag_check_block = self.builder.create_block();
         let body_block = self.builder.create_block();
 
-        if is_mixed {
-            // Mixed ADT: first check that scrutinee >= NULLARY_TAG_THRESHOLD
-            // (i.e., it's a heap pointer, not a nullary tag).
-            let threshold = self
-                .builder
-                .ins()
-                .iconst(types::I64, heap::NULLARY_THRESHOLD_I64);
+        if let Some(bound) = repr.tag_bound() {
+            // The word is a block only at or above the bound.
+            let bound = self.builder.ins().iconst(types::I64, bound as i64);
             let is_heap = self.builder.ins().icmp(
                 IntCC::UnsignedGreaterThanOrEqual,
                 match_ctx.scrut_val,
-                threshold,
+                bound,
             );
 
             self.builder
                 .ins()
                 .brif(is_heap, tag_check_block, &[], match_ctx.next_block, &[]);
         } else {
-            // Non-mixed (all data constructors): jump directly to tag check.
+            // Every word of the type is a block.
             self.builder.ins().jump(tag_check_block, &[]);
         }
 
@@ -404,6 +400,9 @@ mod fallthrough_trap_tests;
 
 #[cfg(test)]
 mod synthetic_scrutinee_tests;
+
+#[cfg(test)]
+mod sum_case_tests;
 
 #[cfg(test)]
 mod tests {

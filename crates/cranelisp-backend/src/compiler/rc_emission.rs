@@ -108,9 +108,9 @@ where
     ///
     /// - **No recursive field inspection.** The body the registry emits walks
     ///   the type's own owned graph, so this seam has no depth and no cutoff.
-    /// - **No `needs_guard` parameter.** The nullary-tag guard is a property of
-    ///   the concrete TYPE (`GlueShape::guard_nullary`, derived from the type's
-    ///   own constructor set) and lives once inside the glue body. A site
+    /// - **No `needs_guard` parameter.** The tag guard is a property of the
+    ///   concrete TYPE (`GlueShape::Adt`'s `tag_bound`, its case's bound) and
+    ///   lives once inside the glue body. A site
     ///   parameter is the last place a *site* could disagree with a *type* about
     ///   how a value is released, which is why removing it is part of the
     ///   migration rather than a tidy.

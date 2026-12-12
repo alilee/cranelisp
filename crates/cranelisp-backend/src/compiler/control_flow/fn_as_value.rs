@@ -11,7 +11,7 @@ use cranelift_module::{Linkage, Module};
 
 use cranelisp_types::{
     ConcreteType, CranelispError, ErrorLocation, FQSymbol, ModuleFullPath, MonoExpr, ResolvedCall,
-    Span, Symbol, Type,
+    Span, SumRepr, Symbol, Type,
 };
 
 use crate::compiler::apply::HostPromisedLowering;
@@ -40,7 +40,7 @@ mod forwarding_template_tests;
 fn vec_query_elem_from_fn_type(fn_type: Option<&Type>) -> Option<ConcreteType> {
     if let Some(Type::Fn(params, _)) = fn_type
         && let Some(Type::ADT(fqtn, args)) = params.first()
-        && fqtn.name.as_ref() == "Vec"
+        && heap::AbiLayoutType::of(fqtn) == Some(heap::AbiLayoutType::Vec)
         && args.len() == 1
     {
         return ConcreteType::from_type(&args[0]).ok();
@@ -96,27 +96,78 @@ pub(crate) fn forwarding_template_args<M: Module>(
     args
 }
 
-/// Borrowed-builder form of `FnCompiler::emit_adt_construct` (apply.rs): emit an
-/// ADT construction (`alloc` + tag + field stores) onto an arbitrary `builder`,
-/// used to inline-construct a data constructor inside a generated wrapper body
-/// (which builds in a separate Cranelift context, not `self.builder`) and the
-/// result node of a robust Vec form (`vec_codegen`). Single
-/// source of the construction shape — RC-identical: fields arrive owned and are
-/// stored with no inc, exactly as `emit_adt_construct`.
+/// What a construction stores: the owned values of a constructor with fields,
+/// or, for a field-less constructor, the case of its type, which decides
+/// whether it is built as its tag or as a block with no fields
+/// (`design/backend/sum-representation.md` §4). An empty field list is not a
+/// constructor with fields, so no constructor here builds one: a field-less
+/// construction always carries its case.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Construct<'v>(Stored<'v>);
+
+#[derive(Debug, Clone, Copy)]
+enum Stored<'v> {
+    /// The owned field values, never empty, stored in order with no increment.
+    Fields(&'v [Value]),
+    /// A field-less constructor of a type held this way.
+    Fieldless(SumRepr),
+}
+
+impl<'v> Construct<'v> {
+    /// A constructor with `N > 0` fields, known at the call site; `N == 0`
+    /// does not compile.
+    pub(crate) fn fields<const N: usize>(values: &'v [Value; N]) -> Self {
+        const { assert!(N > 0, "a constructor with fields has at least one") };
+        Construct(Stored::Fields(values))
+    }
+
+    /// A field-less constructor of a type with case `repr`.
+    pub(crate) fn fieldless(repr: SumRepr) -> Self {
+        Construct(Stored::Fieldless(repr))
+    }
+
+    /// A constructor with `values` as its fields, or, when there are none, a
+    /// field-less one whose case `case` reads only then.
+    pub(crate) fn of<E>(
+        values: &'v [Value],
+        case: impl FnOnce() -> Result<SumRepr, E>,
+    ) -> Result<Self, E> {
+        if values.is_empty() {
+            case().map(Self::fieldless)
+        } else {
+            Ok(Construct(Stored::Fields(values)))
+        }
+    }
+}
+
+/// The one ADT-construct emitter (`compile-to-module.md` §2.6.1), over any
+/// `builder`: the current body's, a generated wrapper's, or a robust form's
+/// result node. A field-less constructor whose case holds it as a tag is
+/// `iconst tag`; every other construction allocates a `HeapAdt`, stores the
+/// tag and stores each field verbatim. RC-neutral: fields arrive owned.
+///
+/// `alloc_id` is `runtime/alloc`, needed only to allocate.
 pub(crate) fn emit_adt_construct_into<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
-    alloc_id: cranelift_module::FuncId,
+    alloc_id: Option<cranelift_module::FuncId>,
     tag: usize,
-    field_vals: &[Value],
-    _span: Span,
+    construct: Construct<'_>,
+    span: Span,
 ) -> Result<Value, CranelispError> {
     use cranelisp_intrinsics::alloc::HeapAdt;
 
-    if field_vals.is_empty() {
-        // Nullary constructor: bare tag, no heap allocation.
-        return Ok(builder.ins().iconst(types::I64, tag as i64));
-    }
+    let field_vals = match construct.0 {
+        Stored::Fieldless(repr) if repr.fieldless_is_tag() => {
+            return Ok(builder.ins().iconst(types::I64, tag as i64));
+        }
+        Stored::Fieldless(_) => &[][..],
+        Stored::Fields(values) => values,
+    };
+    let alloc_id = alloc_id.ok_or_else(|| CranelispError::CodegenError {
+        message: "runtime/alloc not declared (need declare_intrinsics)".into(),
+        location: ErrorLocation::from_span(span),
+    })?;
 
     let payload_size = HeapAdt::payload_size(field_vals.len()) as i64;
     let base_ptr = heap::emit_alloc(builder, module, alloc_id, payload_size);
@@ -551,20 +602,14 @@ where
             .ctx
             .ctor_meta_at(fq)
             .map_err(|short| short.refusal(fq, span))?;
-        if let Some((_, ctor_info)) = target_ctor {
-            let alloc_id = self
-                .ctx
-                .alloc_func_id
-                .ok_or_else(|| CranelispError::CodegenError {
-                    message: "runtime/alloc not declared (need declare_intrinsics)".into(),
-                    location: ErrorLocation::from_span(span),
-                })?;
+        if let Some((type_name, ctor_info)) = target_ctor {
+            let construct = self.construct_of(&type_name, user_params, span)?;
             return emit_adt_construct_into(
                 builder,
                 self.module,
-                alloc_id,
+                self.ctx.alloc_func_id,
                 ctor_info.tag,
-                user_params,
+                construct,
                 span,
             );
         }
@@ -867,8 +912,8 @@ where
         // Classify each applied arg's heap category for RC management.
         let arg_categories: Vec<HeapCategory> = args
             .iter()
-            .map(|arg| HeapCategory::classify(arg.ty(), Some(self.ctx.symbol_tables)))
-            .collect();
+            .map(|arg| heap::classify_at(arg.ty(), self.ctx.symbol_tables, span))
+            .collect::<Result<_, _>>()?;
 
         // Vec-query element type for the §12.7 curry seam: a partial
         // application of `vec-get`/`vec-set`/`vec-push` always includes the

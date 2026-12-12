@@ -7,9 +7,8 @@
 //! spelling offsets, and converts the Vec offsets to codegen's `i32` once.
 //!
 //! [`HeapCategory`] + [`HeapCategory::classify`] are the codegen heap
-//! classification. `classify` carries a two-mode `Option<&tables>` contract
-//! (pre-typecheck: ADTs conservatively `Mixed`; post-typecheck: classified by
-//! constructor inspection), noted at the item.
+//! classification, decided from a sum type's case
+//! (`design/backend/sum-representation.md` §3).
 
 use cranelift::prelude::*;
 use cranelift_codegen::ir::AtomicRmwOp;
@@ -17,12 +16,9 @@ use cranelift_module::{FuncId, Module};
 
 use dashmap::DashMap;
 
-use cranelisp_types::{
-    CallableOrigin, ConcreteType, FQTypeName, HeapHeader, ModuleFullPath, Symbol, SymbolTable,
-};
+use cranelisp_types::{ConcreteType, FQTypeName, HeapHeader, ModuleFullPath, SumRepr, SymbolTable};
 
 use cranelisp_intrinsics::vec_runtime;
-use cranelisp_types::NULLARY_TAG_THRESHOLD;
 
 // ---------------------------------------------------------------------------
 // Vec offsets — the layouts are intrinsics' (`alloc::HeapAdt`,
@@ -114,39 +110,35 @@ fn emit_rc_add(builder: &mut FunctionBuilder, rc_addr: Value, one: Value) {
     }
 }
 
-/// The nullary-tag skip guard shared by BOTH guarded RC halves. Emits the
-/// predicate, branches on it, and switches the builder into the guarded block.
+/// The tag skip guard: one unsigned comparison of `word` with `bound`, a word
+/// below it branching to `cont_block`, and the builder left in the block that
+/// runs for a block. Shared by both guarded RC halves and the outer guard of
+/// ADT glue, so a retain, a release and a glue body skip the same words.
 ///
-/// ONE predicate, one home (the crate's ONE-predicate pattern, `AGENTS.md`
-/// §"RC-emission gates that are ONE predicate"; Principle 18). The emitted shape
-/// is
+/// The emitted shape is
 ///
 /// ```text
-///   is_tag = icmp ult ptr, NULLARY_TAG_THRESHOLD
+///   is_tag = icmp ult word, bound
 ///   brif is_tag, cont_block, guarded_block
 /// ```
 ///
-/// so the RC op in `guarded_block` executes **iff `ptr >= NULLARY_TAG_THRESHOLD`**
-/// — a real heap pointer, which is the only thing carrying an RC header — while a
-/// bare nullary ADT tag branches straight to `cont_block`.
+/// One body for every guard makes a polarity gap between the inc and the dec
+/// unrepresentable (invariant I-CT, `design/backend/transitive-drop-glue.md`
+/// §4.1). Inverting the comparison here inverts every guard consistently;
+/// that absolute polarity is pinned as control flow by
+/// `compiler/vec_codegen/guard_convergence_tests.rs` (FIXME 0905).
 ///
-/// Deriving that decision here rather than at each half is what makes a polarity
-/// GAP between the inc and the dec unrepresentable: an edit to this body moves
-/// both halves together, and a divergence between "what the inc treats as a
-/// pointer" and "what the dec does" has no way to be spelled (invariant I-CT,
-/// `design/backend/transitive-drop-glue.md` §4.1). The remaining risk this cannot
-/// close is the ABSOLUTE polarity — inverting the comparison here inverts both
-/// halves consistently — which is pinned structurally, as control flow, by
-/// `compiler/fn_compiler/ctor_template_admission_tests.rs::assert_threshold_guarded_rmws`
-/// (FIXME 0905).
-///
-/// The caller creates `cont_block` FIRST: block creation order is CLIF block
-/// numbering, and both call sites' emission is byte-identical to the hand-rolled
-/// prologues this replaced.
-fn emit_nullary_skip_guard(builder: &mut FunctionBuilder, ptr: Value, cont_block: Block) {
+/// The caller creates `cont_block` first: block creation order is CLIF block
+/// numbering.
+pub(crate) fn emit_tag_skip_guard(
+    builder: &mut FunctionBuilder,
+    word: Value,
+    bound: u64,
+    cont_block: Block,
+) {
     let guarded_block = builder.create_block();
-    let threshold = builder.ins().iconst(types::I64, NULLARY_THRESHOLD_I64);
-    let is_tag = builder.ins().icmp(IntCC::UnsignedLessThan, ptr, threshold);
+    let bound = builder.ins().iconst(types::I64, bound as i64);
+    let is_tag = builder.ins().icmp(IntCC::UnsignedLessThan, word, bound);
     builder
         .ins()
         .brif(is_tag, cont_block, &[], guarded_block, &[]);
@@ -154,17 +146,26 @@ fn emit_nullary_skip_guard(builder: &mut FunctionBuilder, ptr: Value, cont_block
     builder.seal_block(guarded_block);
 }
 
-/// Emit an inline RC increment that skips a bare nullary tag (a value below
-/// `NULLARY_TAG_THRESHOLD`, which has no RC header). Otherwise as [`emit_rc_inc`].
+/// The bound a `Mixed` value is guarded with. `Mixed` is exactly a
+/// `TagOrBlock` type, so the guarded helpers, which serve only `Mixed`, read
+/// that case's bound.
+pub(crate) const MIXED_TAG_BOUND: u64 = match SumRepr::TagOrBlock.tag_bound() {
+    Some(bound) => bound,
+    None => panic!("a TagOrBlock type is guarded by a bound"),
+};
+
+/// Emit an inline RC increment of a `Mixed` value, skipping a tag (a word
+/// below [`MIXED_TAG_BOUND`], which has no RC header). Otherwise as
+/// [`emit_rc_inc`].
 pub(crate) fn emit_rc_inc_guarded<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
     ptr: Value,
 ) {
     let cont_block = builder.create_block();
-    emit_nullary_skip_guard(builder, ptr, cont_block);
+    emit_tag_skip_guard(builder, ptr, MIXED_TAG_BOUND, cont_block);
 
-    // S99 stats: count only a real inc (bare nullary tags took the skip branch).
+    // S99 stats: count only a real inc (a tag took the skip branch).
     emit_rc_stat_call_gated(builder, module, "runtime/rc_stat_inc");
     let rc_addr = builder
         .ins()
@@ -177,21 +178,6 @@ pub(crate) fn emit_rc_inc_guarded<M: Module>(
     builder.seal_block(cont_block);
 }
 
-/// Emit inline atomic RC decrement + conditional dealloc.
-///
-/// For Mixed HeapCategory types (ADTs with both nullary and data constructors
-/// like Option), a null guard checks if the value is a bare tag (below
-/// NULLARY_TAG_THRESHOLD) before accessing the RC header.
-///
-/// old = atomic_rmw(Sub, ptr + RC_OFFSET, 1, Release)
-/// if old == 1:
-///     fence(Acquire)
-///     call drop_glue(ptr)   [if type has heap fields]
-///     call runtime/dealloc(ptr)
-///
-/// The `dealloc_func_id` is the FuncId for `runtime/dealloc`.
-/// The `drop_glue_id` is Some(FuncId) if the type has heap-typed fields.
-/// If `guard_nullary` is true, emit a check that skips dec for bare tags.
 /// FIXME 0494 localization gate (codegen-time, read once). When
 /// `CRANELISP_RC_DEC_CHECK` is set, [`emit_rc_dec_guarded`] emits a
 /// `runtime/rc_dec_check(ptr)` call before each inline dec. Off by default.
@@ -298,11 +284,11 @@ pub(crate) fn emit_rc_dec<M: Module>(
     emit_rc_dec_guarded(builder, module, ptr, dealloc_func_id, drop_glue_id, false);
 }
 
-/// Emit RC dec with optional null guard for bare nullary tags.
+/// Emit an inline RC decrement and, at the last reference, the optional glue
+/// call and `runtime/dealloc`.
 ///
-/// When `guard_nullary` is true, values below `NULLARY_TAG_THRESHOLD` (bare
-/// ADT tags from nullary constructors) are skipped — they are not heap
-/// pointers and have no RC header.
+/// When `guard_tag` is true the value is `Mixed`, and a word below
+/// [`MIXED_TAG_BOUND`] is a tag with no RC header, so it is skipped.
 ///
 /// The count update is `atomic_rmw(Sub)`, or a plain load/`isub`/store under
 /// the probe ([`use_nonatomic_arm`]); the `old == 1` free path is the same in
@@ -313,14 +299,14 @@ pub(crate) fn emit_rc_dec_guarded<M: Module>(
     ptr: Value,
     dealloc_func_id: FuncId,
     drop_glue_id: Option<FuncId>,
-    guard_nullary: bool,
+    guard_tag: bool,
 ) {
     let cont_block = builder.create_block();
 
-    // Guard: if value is a bare nullary tag, skip the dec entirely. Same
-    // predicate, same polarity as the inc half — see `emit_nullary_skip_guard`.
-    if guard_nullary {
-        emit_nullary_skip_guard(builder, ptr, cont_block);
+    // A tag skips the dec: the same predicate as the inc half
+    // (`emit_tag_skip_guard`).
+    if guard_tag {
+        emit_tag_skip_guard(builder, ptr, MIXED_TAG_BOUND, cont_block);
     }
 
     // FIXME 0494 localization (§15 row 6 — via the shared `emit_rc_dec_check_gated`
@@ -330,7 +316,7 @@ pub(crate) fn emit_rc_dec_guarded<M: Module>(
     // chunk. Off by default ⇒ no emitted call ⇒ byte-identical codegen.
     emit_rc_dec_check_gated(builder, module, ptr);
 
-    // S99 stats: count the dec (placed after the nullary skip so bare tags,
+    // S99 stats: count the dec (placed after the tag skip so tags,
     // which never reach here, are not counted).
     emit_rc_stat_call_gated(builder, module, "runtime/rc_stat_dec");
     let rc_addr = builder
@@ -402,215 +388,129 @@ pub(crate) fn emit_alloc<M: Module>(
 }
 
 // ---------------------------------------------------------------------------
-// ADT helper: determine if a type has mixed nullary + data constructors
+// The case of a sum type, and the two types that are not sum types
 // ---------------------------------------------------------------------------
 
-/// Check if a type has mixed nullary and data constructors (for match discrimination).
-pub(crate) fn is_mixed_adt<C, L>(
+/// The two ADTs whose layout intrinsics owns: every value is a block, and the
+/// table records no constructor for either. Identified by full identity, so a
+/// user type of the same name takes its own case
+/// (`design/backend/sum-representation.md` §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbiLayoutType {
+    /// `primitives/Vec`.
+    Vec,
+    /// `primitives/IO`.
+    Io,
+}
+
+impl AbiLayoutType {
+    /// The ABI-layout type `name` names, if it names one.
+    pub(crate) fn of(name: &FQTypeName) -> Option<Self> {
+        if name.module.as_ref() != "primitives" {
+            return None;
+        }
+        match name.name.as_ref() {
+            "Vec" => Some(Self::Vec),
+            "IO" => Some(Self::Io),
+            _ => None,
+        }
+    }
+}
+
+/// How the values of the sum type `fqtn` are held, read from the table of its
+/// own module. `None` is `sum_repr`'s refusal, or no table for the module; a
+/// caller reports it and never chooses a case.
+pub(crate) fn sum_repr_in<C, L>(
     symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
     fqtn: &FQTypeName,
-) -> bool
+) -> Option<SumRepr>
 where
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    symbol_tables
-        .get(&fqtn.module)
-        .map(|table| {
-            // Constructor name-list via the SINGLE shared
-            // `cranelisp_types::type_ctor_names` reader (FIXME 0528 mirror cure) —
-            // a product is never mixed (one ctor), but resolve uniformly. `None`
-            // (non-type entry) ⇒ not mixed.
-            let Some(ctor_names) = cranelisp_types::type_ctor_names(table.value(), fqtn) else {
-                return false;
-            };
-            // Walk each constructor NAME → its DefKind::Constructor Def for the
-            // field count (TypeDefInfo.constructors is Vec<Symbol> post-S70).
-            let mut has_nullary = false;
-            let mut has_data = false;
-            for ctor_name in &ctor_names {
-                if let Some(fc) = ctor_field_count(table.value(), ctor_name) {
-                    if fc == 0 {
-                        has_nullary = true;
-                    } else {
-                        has_data = true;
-                    }
-                }
-            }
-            has_nullary && has_data
-        })
-        .unwrap_or(false)
+    let table = symbol_tables.get(&fqtn.module)?;
+    cranelisp_types::sum_repr(table.value(), fqtn)
 }
 
-/// Read the field count for a constructor name from its
-/// `ModuleEntry::Def { kind: DefKind::Constructor { field_count, .. }, .. }`
-/// entry within the given symbol table. Returns `None` if the name is not a
-/// constructor in this table.
-fn ctor_field_count<C, L>(table: &SymbolTable<C, L>, ctor_name: &Symbol) -> Option<usize>
+/// [`HeapCategory::classify`] for the backend's own sites: a refused case is a
+/// keying-drift error located at `span`, the reference that needed the category.
+pub(crate) fn classify_at<C, L>(
+    ty: &ConcreteType,
+    symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+    span: cranelisp_types::Span,
+) -> Result<HeapCategory, cranelisp_types::CranelispError>
 where
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    // S79 Option 3a: product ctors are got-slotted `Def`s exactly like sum
-    // ctors (with a `type_def: Some(..)` facet), so the one `Def` arm covers
-    // both — its `field_count` is the arity. The prior `TypeDef`-with-
-    // `constructor_scheme` product leg is retired.
-    table
-        .get(ctor_name.as_ref())
-        .and_then(cranelisp_types::Binding::callable)
-        .and_then(|callable| match &callable.origin {
-            CallableOrigin::Ctor { field_count, .. } => Some(*field_count),
-            _ => None,
-        })
+    HeapCategory::classify(ty, symbol_tables).ok_or_else(|| {
+        cranelisp_types::CranelispError::CodegenError {
+            message: format!(
+                "internal invariant violation (keying drift): the case of type '{ty:?}' is \
+                 refused: its module's table does not record the type and each of its \
+                 constructors"
+            ),
+            location: cranelisp_types::ErrorLocation::from_span(span),
+        }
+    })
 }
 
-/// Threshold constant for discriminating nullary tags from heap pointers.
-pub(crate) const NULLARY_THRESHOLD_I64: i64 = NULLARY_TAG_THRESHOLD as i64;
-
 // ---------------------------------------------------------------------------
-// Heap classification — relocated from cranelisp-types per S69 Sub 38
+// Heap classification
 // ---------------------------------------------------------------------------
 
-/// Whether a type requires heap allocation at runtime.
-/// Single source of truth for backend codegen.
+/// Whether a value of a type carries a count, decided from the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeapCategory {
-    /// Never heap-allocated: Int, Bool, Float, nullary constructors
+    /// No value has a count: a scalar, or a sum type held as tags.
     NeverHeap,
-    /// Always heap-allocated: String, closures, data constructors with fields
+    /// Every value is a counted block: `String`, a closure, `primitives/Vec`,
+    /// `primitives/IO`, or a sum type held as blocks.
     AlwaysHeap,
-    /// May or may not be heap: polymorphic types, some ADTs with mixed constructors
+    /// A sum type held as a tag or a block: a value is a block only when it is
+    /// at or above its case's tag bound.
     Mixed,
 }
 
 impl HeapCategory {
-    /// Classify a type's heap behavior. Single source of truth.
+    /// The category of every value of type `ty`, read from `symbol_tables`.
     ///
-    /// Accepts an optional reference to the per-module symbol tables (DashMap)
-    /// to make authoritative decisions about ADT heap behavior based on actual
-    /// constructor definitions. When `symbol_tables` is `None` (e.g., during
-    /// early pipeline stages before type checking), ADTs conservatively classify
-    /// as `Mixed`.
+    /// Every scalar, `String` and function type has a category, and so do
+    /// `primitives/Vec` and `primitives/IO`, which are `AlwaysHeap` by fully
+    /// qualified identity. Any other ADT takes the category of its case, as
+    /// `cranelisp_types::sum_repr` derives it from the table of the type's own
+    /// module: `Tags` is `NeverHeap`, `Blocks` is `AlwaysHeap`, and
+    /// `TagOrBlock` is `Mixed`, which no other type is.
     ///
-    /// With symbol tables, classification is exact:
-    /// - All constructors nullary (no fields) -> `NeverHeap` (bare tags)
-    /// - All constructors have fields -> `AlwaysHeap` (always heap-allocated)
-    /// - Mix of nullary and data constructors -> `Mixed`
+    /// `None` only for an ADT whose case `sum_repr` refuses: the type, or one
+    /// of its constructors, is not recorded in its module's table. The caller
+    /// reports that; it must not choose a category.
     pub fn classify<C, L>(
         ty: &ConcreteType,
-        symbol_tables: Option<&dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>>,
-    ) -> HeapCategory
+        symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+    ) -> Option<HeapCategory>
     where
         C: cranelisp_types::CodeStore,
         L: cranelisp_types::LinkerStore,
     {
-        // S84 Phase 3 (concrete-boundary-type.md §3.1, FIXME 0391). `classify`
-        // takes a `ConcreteType` — a boundary type with NO `Var` and NO
-        // `TyConApp` variant. The two non-total arms of the old `Type`-keyed
-        // `classify` (`Type::Var => Mixed`, `Type::TyConApp => Mixed`) are
-        // **inexpressible** here, so they are DELETED: a representation-
-        // undetermined type can no longer be HANDED to `classify` (Principle 18 —
-        // the illegal state is unconstructable). The match is exhaustive over the
-        // six `ConcreteType` variants with NO catch-all and NO panic case;
-        // `classify` is now **total**. The four behavioural `Var`-guards the
-        // belt-and-braces 0375/0379 era carried collapse to this one structural
-        // property — the §3.11.1 ambiguity is caught upstream at the typecheck
-        // check + the `MonoExpr::from_expr` conversion choke point, never here.
         match ty {
-            ConcreteType::Int | ConcreteType::Bool | ConcreteType::Float => HeapCategory::NeverHeap,
-            ConcreteType::String => HeapCategory::AlwaysHeap,
-            ConcreteType::Fn(_, _) => {
-                // In Ring 0, functions are bare pointers (NeverHeap).
-                // In Ring 1+, closures are heap-allocated.
-                // Conservative: AlwaysHeap (closures are the common case after Ring 0).
-                HeapCategory::AlwaysHeap
+            ConcreteType::Int | ConcreteType::Bool | ConcreteType::Float => {
+                Some(HeapCategory::NeverHeap)
             }
-            ConcreteType::ADT(fqtn, _) => Self::classify_adt(fqtn, symbol_tables),
+            ConcreteType::String | ConcreteType::Fn(_, _) => Some(HeapCategory::AlwaysHeap),
+            ConcreteType::ADT(fqtn, _) if AbiLayoutType::of(fqtn).is_some() => {
+                Some(HeapCategory::AlwaysHeap)
+            }
+            ConcreteType::ADT(fqtn, _) => sum_repr_in(symbol_tables, fqtn).map(Self::of_case),
         }
     }
 
-    /// Classify an ADT by inspecting its constructors from the symbol tables.
-    ///
-    /// Without the symbol tables, conservatively returns `Mixed`.
-    /// With the symbol tables, looks up `ModuleEntry::TypeDef` on the type's
-    /// owning module and counts nullary vs data constructors:
-    /// - All nullary -> `NeverHeap`
-    /// - All data -> `AlwaysHeap`
-    /// - Mixed -> `Mixed`
-    fn classify_adt<C, L>(
-        fqtn: &FQTypeName,
-        symbol_tables: Option<&dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>>,
-    ) -> HeapCategory
-    where
-        C: cranelisp_types::CodeStore,
-        L: cranelisp_types::LinkerStore,
-    {
-        // Vec is a built-in heap type (not registered via deftype).
-        if fqtn.name.as_ref() == "Vec" {
-            return HeapCategory::AlwaysHeap;
-        }
-
-        let Some(tables) = symbol_tables else {
-            // No tables available — conservative fallback
-            return HeapCategory::Mixed;
-        };
-
-        // Look up the TypeDefInfo on the type's owning module.
-        let Some(table) = tables.get(&fqtn.module) else {
-            return HeapCategory::Mixed;
-        };
-
-        // The constructor name-list (from a `TypeDef` sum/enum entry OR a
-        // single-ctor product ctor `Def`'s `type_def` facet, S79 Option 3a) is
-        // resolved by the SINGLE shared `cranelisp_types::type_ctor_names` reader
-        // — no backend-local copy of the `TypeDef`-vs-product-facet switch
-        // (FIXME 0528 mirror cure; the same resolver `value_layout` delegates to).
-        let Some(ctor_names) = cranelisp_types::type_ctor_names(table.value(), fqtn) else {
-            return HeapCategory::Mixed;
-        };
-
-        Self::classify_from_ctor_names(table.value(), &ctor_names)
-    }
-
-    /// Classify an ADT from its constructor NAMES (ctor-as-Def shape, S70).
-    ///
-    /// `TypeDefInfo.constructors` is `Vec<Symbol>` (names only); the
-    /// per-constructor field count lives on each ctor's `ModuleEntry::Def` at
-    /// `kind: DefKind::Constructor { field_count, .. }`. This walks each name
-    /// through the symbol table to count nullary (field_count == 0) vs data
-    /// (field_count > 0) constructors:
-    /// - All nullary -> `NeverHeap` (bare tags)
-    /// - All data -> `AlwaysHeap`
-    /// - Mix -> `Mixed`
-    /// - No resolvable constructors -> `Mixed` (conservative).
-    fn classify_from_ctor_names<C, L>(
-        table: &SymbolTable<C, L>,
-        ctor_names: &[Symbol],
-    ) -> HeapCategory
-    where
-        C: cranelisp_types::CodeStore,
-        L: cranelisp_types::LinkerStore,
-    {
-        let mut has_nullary = false;
-        let mut has_data = false;
-        let mut resolved_any = false;
-        for ctor_name in ctor_names {
-            if let Some(fc) = ctor_field_count(table, ctor_name) {
-                resolved_any = true;
-                if fc == 0 {
-                    has_nullary = true;
-                } else {
-                    has_data = true;
-                }
-            }
-        }
-        if !resolved_any {
-            return HeapCategory::Mixed;
-        }
-        match (has_nullary, has_data) {
-            (true, false) => HeapCategory::NeverHeap,
-            (false, true) => HeapCategory::AlwaysHeap,
-            _ => HeapCategory::Mixed,
+    /// The category of a sum type held as `repr`.
+    fn of_case(repr: SumRepr) -> HeapCategory {
+        match repr {
+            SumRepr::Tags => HeapCategory::NeverHeap,
+            SumRepr::Blocks => HeapCategory::AlwaysHeap,
+            SumRepr::TagOrBlock => HeapCategory::Mixed,
         }
     }
 }

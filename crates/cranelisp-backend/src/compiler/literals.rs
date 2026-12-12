@@ -7,11 +7,12 @@ use cranelift::prelude::*;
 use cranelift_module::Module;
 
 use cranelisp_types::{
-    CranelispError, ErrorLocation, FQSymbol, ResolvedCall, Span, Symbol, Type, VarRef,
+    CranelispError, ErrorLocation, FQSymbol, FQTypeName, ResolvedCall, Span, Symbol, Type, VarRef,
 };
 
 use super::FnCompiler;
 use super::context::CtorValueShape;
+use super::control_flow::Construct;
 
 impl<'a, M: Module, C, L> FnCompiler<'a, M, C, L>
 where
@@ -108,8 +109,8 @@ where
         span: Span,
         resolved_call: Option<&ResolvedCall>,
         inferred_type: Option<&Type>,
-        // S114 carrier flip (`typed-resolution-carrier.md` §4; the S110 W2
-        // `backend-keyed-consumer.md` §4 S10–S18 seams): the Var's typed
+        // S114 carrier flip (`backend-keyed-consumer.md` §1; the S110 W2
+        // §4 S10–S18 seams): the Var's typed
         // resolution verdict. `VarRef::Global(storage_fq)` drives every value-seam
         // keyed read below; `VarRef::Local` is a scope-stack reference caught by
         // the scope-chain lookup first (KC-N6) — a `Local` that MISSES every
@@ -168,14 +169,12 @@ where
             return self.compile_trait_method_as_value(resolved, arity, span, inferred_type);
         }
 
-        // Nullary constructor reference (e.g. `None`, `Red`): fold to a bare
-        // tag via the single core emitter (§2.6.1 Path-1 nullary fold). S110 W2
-        // (S11): the recognition is now a keyed `ctor_meta_at` read off the Var's
-        // carrier (the canonical `member_key` the recorder records — §1.1.2), not
-        // the `lookup_constructor` chain-follow. The emission routes through
-        // `emit_adt_construct(tag, &[], span)`.
-        if let Some(tag) = self.nullary_constructor_tag(resolved_target, span)? {
-            return self.emit_adt_construct(tag, &[], span);
+        // A field-less constructor reference (e.g. `None`, `Red`), recognised by
+        // a keyed `ctor_meta_at` read off the Var's carrier (§1.1.2), is built
+        // through the single core emitter as its type's case says (§2.6.1).
+        if let Some((type_name, tag)) = self.fieldless_constructor(resolved_target, span)? {
+            let repr = self.ctx.sum_repr_at(&type_name, span)?;
+            return self.emit_adt_construct(tag, Construct::fieldless(repr), span);
         }
 
         // NOTE: data constructors are NO LONGER special-cased here. Per
@@ -246,26 +245,25 @@ where
         }
     }
 
-    /// Look up the tag value for a nullary constructor via the Var's carrier.
+    /// The type and tag of the field-less constructor the Var's carrier names.
     ///
-    /// S110 W2 (S11): a DIRECT keyed `ctor_meta_at` read off the terminal STORAGE
-    /// key the recorder recorded (the canonical `member_key` for a sum ctor —
-    /// §1.1.2), NO name resolution / chain-follow. Returns the tag iff the fetched
-    /// entry is a fieldless (nullary) `DefKind::Constructor`. `None` carrier (a
-    /// non-ctor value ref) ⇒ `None`.
+    /// A DIRECT keyed `ctor_meta_at` read off the terminal STORAGE key the
+    /// recorder recorded (the canonical `member_key` for a sum ctor — §1.1.2),
+    /// with no name resolution. `None` when the carrier is absent or names a
+    /// constructor with fields or no constructor.
     ///
-    /// The fieldless test is [`crate::compiler::context::CtorMeta::value_shape`] and nothing else
+    /// The field-less test is [`crate::compiler::context::CtorMeta::value_shape`] and nothing else
     /// (FIXME 0917, §6.2.1).
     /// A short declaration is refused at `span`.
-    pub(crate) fn nullary_constructor_tag(
+    pub(crate) fn fieldless_constructor(
         &self,
         resolved_target: Option<&FQSymbol>,
         span: Span,
-    ) -> Result<Option<usize>, CranelispError> {
+    ) -> Result<Option<(FQTypeName, usize)>, CranelispError> {
         let Some(fq) = resolved_target else {
             return Ok(None);
         };
-        let Some((_fqtn, ctor_info)) = self
+        let Some((type_name, ctor_info)) = self
             .ctx
             .ctor_meta_at(fq)
             .map_err(|short| short.refusal(fq, span))?
@@ -273,7 +271,7 @@ where
             return Ok(None);
         };
         Ok(match ctor_info.value_shape() {
-            CtorValueShape::BareTag => Some(ctor_info.tag),
+            CtorValueShape::Fieldless => Some((type_name, ctor_info.tag)),
             CtorValueShape::Payload => None,
         })
     }
@@ -331,7 +329,7 @@ mod tests {
         let result = test_compile_and_run(&expr, &check, &empty_tables());
         assert!(result.is_ok(), "string literal should compile: {result:?}");
         let ptr = result.unwrap();
-        // ptr should be a heap pointer (> NULLARY_TAG_THRESHOLD)
+        // A string is a block.
         assert!(ptr > 1024, "expected heap pointer, got {ptr}");
 
         // Read back the string content via runtime API.

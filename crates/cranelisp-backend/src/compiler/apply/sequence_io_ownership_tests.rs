@@ -381,9 +381,12 @@ fn bind_input_has_independent_retain(clif: &str) -> bool {
         if !rhs.starts_with("load.i64") || !rhs.contains("+24") {
             return false;
         }
+        // An `IO` value is always a block, so its retain is unguarded and the
+        // printer omits the type suffix; a guarded retain prints it.
         let Some(rc_word) = lines[load_index + 1..].iter().find_map(|line| {
             let (word, rhs) = line.trim().split_once(" = ")?;
-            (rhs == format!("iadd_imm.i64 {loaded}, 8")).then_some(word)
+            (rhs == format!("iadd_imm {loaded}, 8") || rhs == format!("iadd_imm.i64 {loaded}, 8"))
+                .then_some(word)
         }) else {
             return false;
         };

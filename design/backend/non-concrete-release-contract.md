@@ -40,9 +40,9 @@ codegen to name the concrete type. This document states what happens when it
 cannot.
 
 > **A word whose static type is a residual type variable has no heap category.**
-> It may hold a heap pointer, a bare nullary tag, or a raw scalar. The
-> `NULLARY_TAG_THRESHOLD` guard separates tags from pointers; it cannot separate
-> scalars from pointers. Therefore no RC operation — inc or dec, guarded or
+> It may hold a heap pointer, a bare nullary tag, or a raw scalar. A case's
+> tag bound separates tags from pointers for a type whose case says so; it
+> cannot separate scalars from pointers. Therefore no RC operation — inc or dec, guarded or
 > not — is legal on such a word, and no shallow release of it is "merely a leak".
 
 ---
@@ -176,7 +176,7 @@ preceded by a category gate on the value's own type.
 
 | Emitter | Home | Purpose |
 |---|---|---|
-| The nullary-skip prologue | `heap::emit_nullary_skip_guard`, reached through the guarded RC helpers | the one tag-vs-pointer decision for every guarded inc and dec, in any Cranelift context |
+| The tag-skip prologue | `heap::emit_tag_skip_guard`, reached through the guarded RC helpers and the glue's outer guard | the one tag-vs-pointer decision for every guarded inc and dec, in any Cranelift context; its bound is the `TagOrBlock` case's ([sum representation](sum-representation.md) §3) |
 | The canonical typed release | `rc_emission::emit_typed_rc_dec` → `drop<T>` from `DropGlueRegistry` | releasing a heap value as a function of its type, never its site |
 | The two sanctioned runtime dispatches | the closure's embedded `DROP_GLUE_PTR`; the intrinsics IO tag-walker (§5.4) | releasing a value whose structure only the runtime can see |
 
@@ -307,7 +307,10 @@ the platform constructed (§5.5). Two rules bind both:
 
 - **The word is derived from a type, never passed in.** The emitter takes the
   payload's `ConcreteType` and derives the word itself, so no caller can supply
-  one that disagrees with the payload. The adoption site takes the type from the
+  one that disagrees with the payload. Row SR-6 makes it per value for a
+  `TagOrBlock` payload: the payload selects between the type's two answers,
+  `0` for a tag and the glue for a block
+  ([sum representation](sum-representation.md) §7). The adoption site takes the type from the
   callee's concrete scheme and keys on the returned node's tag.
 - **The value comes from the registry.** The site asks
   `DropGlueRegistry::request_if_owning` for the payload's concrete type — the
@@ -334,12 +337,15 @@ derivation, and `drop<IO T>` is the same body for every `T`:
 
 ```
 drop<IO T>(p):
-    if p < NULLARY_TAG_THRESHOLD: return
     old = atomic_rmw sub [p+RC_OFFSET], 1
     if old != 1: return
     fence
     call runtime/free_io_node(p)
 ```
+
+There is no tag guard: every `IO` value is a block, and the backend classifies
+`IO` as `AlwaysHeap` by identity
+([sum representation](sum-representation.md) §6, measured in §9.2).
 
 `free_io_node` is the intrinsics tail of `consume_io_tree` split at the dec
 (tag-walk, branch release, dealloc; precondition: the caller has decremented to
@@ -401,10 +407,12 @@ One rule from it stays live.
 #### 6.2.1 The constructor probe — one determinant, one read
 
 A global reference to a constructor has a **two-state closed value shape**
-(`CtorValueShape`): the value is the tag itself (zero fields), or its use mints
-or moves a payload. The one producer is `CompileContext::ctor_meta_at`, the one
-keyed constructor read, through `CtorMeta::value_shape`; the bare-tag lowering
-(`literals::nullary_constructor_tag`) reads it. A second field-list read could
+(`CtorValueShape`): the constructor has no fields, and its value is built as
+its type's case says ([sum representation](sum-representation.md) §4), or its
+use mints or moves a payload. The one producer is
+`CompileContext::ctor_meta_at`, the one keyed constructor read, through
+`CtorMeta::value_shape`; the field-less lowering
+(`literals::fieldless_constructor`) reads it. A second field-list read could
 disagree with what a constructor carries, so none exists.
 
 ---
@@ -520,6 +528,15 @@ requested. The registry never invents a location.
 - `CompileContext::constructor_metas` takes its caller's span for its
   keying-drift and short-declaration refusals. Its one production reader, the
   trace descriptor baker, passes the trace form's span.
+- *Evidence:* two cells in `module_assembly_tests.rs`, both through
+  production `compile_to_module` and both located at the requesting body's
+  span. `a_registry_error_through_a_body_is_located_at_the_body` reaches the
+  classifier's refusal of a type with no definition, which since row SR-4a
+  refuses before the registry is asked
+  ([sum representation](sum-representation.md) §1).
+  `a_registry_shape_error_through_a_body_is_located_at_the_body` reaches the
+  registry's own refusal, a `primitives/Vec` with no element type, which the
+  classifier admits.
 
 **Rule 3: the subject is named once.** `CodegenFailed`'s `Display` never
 joins `module` and `symbol` into one path. It names the symbol as carried and
@@ -959,8 +976,8 @@ In addition to [transitive-drop-glue.md](transitive-drop-glue.md) §11:
 2. **Fabricated concreteness** (R-2): a new `Err ⇒` default category, an
    `unwrap_or(ConcreteType::Int)`, a "refuse to own this type" exclusion, or
    defaulting a *constrained* type parameter.
-3. **An RC operation on an uncategorised word**, however guarded. Citing the
-   nullary threshold as a pointer test is the defect, not the mitigation.
+3. **An RC operation on an uncategorised word**, however guarded. Citing a
+   tag bound as a pointer test is the defect, not the mitigation.
 4. **A frame-keyed release narrowing landed alone** (§2.6: +16 refusals, twice).
 5. **A second glue identity home**, including an IO-specific payload releaser.
 6. **A new `unwrap_or`/`unwrap_or_default` narrowing a `Type` or `ConcreteType`

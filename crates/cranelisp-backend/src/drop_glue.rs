@@ -80,7 +80,7 @@ impl DropGlueRegistry {
         L: LinkerStore,
     {
         if matches!(
-            HeapCategory::classify(&ty, Some(symbol_tables)),
+            heap::classify_at(&ty, symbol_tables, span)?,
             HeapCategory::NeverHeap
         ) {
             return Ok(None);
@@ -295,17 +295,12 @@ impl DropGlueRegistry {
         child_ids: &HashMap<ConcreteType, FuncId>,
     ) -> Result<(), CranelispError> {
         let done = builder.create_block();
-        if shape.guard_nullary() {
-            let threshold = builder
-                .ins()
-                .iconst(types::I64, heap::NULLARY_THRESHOLD_I64);
-            let is_tag = builder
-                .ins()
-                .icmp(IntCC::UnsignedLessThan, value, threshold);
-            let dec = builder.create_block();
-            builder.ins().brif(is_tag, done, &[], dec, &[]);
-            builder.switch_to_block(dec);
-            builder.seal_block(dec);
+        if let GlueShape::Adt {
+            tag_bound: Some(bound),
+            ..
+        } = shape
+        {
+            heap::emit_tag_skip_guard(builder, value, *bound, done);
         }
         heap::emit_rc_dec_check_gated(builder, module, value);
         heap::emit_rc_stat_call_gated(builder, module, "runtime/rc_stat_dec");
@@ -329,7 +324,7 @@ impl DropGlueRegistry {
 
         match shape {
             GlueShape::String => {}
-            GlueShape::Adt(ctors) => {
+            GlueShape::Adt { ctors, .. } => {
                 self.emit_adt_fields(module, builder, value, ctors, child_ids)?
             }
             // Both handled before `emit_outer_drop`: `Vec` by the rc-gated
@@ -344,6 +339,10 @@ impl DropGlueRegistry {
         Ok(())
     }
 
+    /// `IO` glue: decrement and, at the last reference, free the node through
+    /// the runtime. Unguarded, because every `IO` value is a node; a small word
+    /// here faults rather than skipping a count
+    /// (`design/backend/sum-representation.md` §6).
     fn emit_io_drop<M: Module>(
         &self,
         module: &mut M,
@@ -352,17 +351,6 @@ impl DropGlueRegistry {
         span: Span,
     ) -> Result<(), CranelispError> {
         let done = builder.create_block();
-        let threshold = builder
-            .ins()
-            .iconst(types::I64, heap::NULLARY_THRESHOLD_I64);
-        let is_tag = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, value, threshold);
-        let dec = builder.create_block();
-        builder.ins().brif(is_tag, done, &[], dec, &[]);
-        builder.switch_to_block(dec);
-        builder.seal_block(dec);
-
         heap::emit_rc_dec_check_gated(builder, module, value);
         heap::emit_rc_stat_call_gated(builder, module, "runtime/rc_stat_dec");
         let rc_addr = builder
@@ -453,23 +441,41 @@ impl DropGlueRegistry {
         match ty {
             ConcreteType::String => Ok(GlueShape::String),
             ConcreteType::Fn(..) => Ok(GlueShape::Closure),
-            ConcreteType::ADT(name, args) if is_vec(name) => match args.as_slice() {
-                [elem] => Ok(GlueShape::Vec(elem.clone())),
-                _ => Err(error(
-                    span,
-                    format!(
-                        "drop glue for '{name}' requires exactly one element type, received {}: {ty:?}",
-                        args.len()
-                    ),
-                )),
-            },
-            ConcreteType::ADT(name, _) if is_io(name) => Ok(GlueShape::Io),
-            ConcreteType::ADT(name, args) => Ok(GlueShape::Adt(self.ctor_shapes(
-                symbol_tables,
-                name,
-                args,
-                span,
-            )?)),
+            ConcreteType::ADT(name, args)
+                if heap::AbiLayoutType::of(name) == Some(heap::AbiLayoutType::Vec) =>
+            {
+                match args.as_slice() {
+                    [elem] => Ok(GlueShape::Vec(elem.clone())),
+                    _ => Err(error(
+                        span,
+                        format!(
+                            "drop glue for '{name}' requires exactly one element type, received {}: {ty:?}",
+                            args.len()
+                        ),
+                    )),
+                }
+            }
+            ConcreteType::ADT(name, _)
+                if heap::AbiLayoutType::of(name) == Some(heap::AbiLayoutType::Io) =>
+            {
+                Ok(GlueShape::Io)
+            }
+            ConcreteType::ADT(name, args) => {
+                let ctors = self.ctor_shapes(symbol_tables, name, args, span)?;
+                let repr = heap::sum_repr_in(symbol_tables, name).ok_or_else(|| {
+                    error(
+                        span,
+                        format!(
+                            "internal invariant violation (keying drift): the case of '{name}' \
+                             is refused for drop glue"
+                        ),
+                    )
+                })?;
+                Ok(GlueShape::Adt {
+                    ctors,
+                    tag_bound: repr.tag_bound(),
+                })
+            }
             ConcreteType::Int | ConcreteType::Bool | ConcreteType::Float => Err(error(
                 span,
                 format!("non-owning type requested from drop-glue registry: {ty:?}"),
@@ -638,16 +644,18 @@ enum GlueShape {
     Closure,
     Vec(ConcreteType),
     Io,
-    Adt(Vec<CtorShape>),
+    /// A sum or product type: its constructors, and the bound below which a
+    /// word of it is a tag, `None` when its case holds every value one way.
+    Adt {
+        ctors: Vec<CtorShape>,
+        tag_bound: Option<u64>,
+    },
 }
 impl GlueShape {
-    fn guard_nullary(&self) -> bool {
-        matches!(self, Self::Adt(ctors) if ctors.iter().any(|c| c.fields.is_empty()))
-    }
     fn children(&self) -> Vec<ConcreteType> {
         match self {
             Self::Vec(t) => vec![t.clone()],
-            Self::Adt(cs) => cs.iter().flat_map(|c| c.fields.clone()).collect(),
+            Self::Adt { ctors, .. } => ctors.iter().flat_map(|c| c.fields.clone()).collect(),
             _ => vec![],
         }
     }
@@ -658,18 +666,13 @@ struct CtorShape {
     fields: Vec<ConcreteType>,
 }
 
-fn is_vec(name: &FQTypeName) -> bool {
-    name.module.as_ref() == "primitives" && name.name.as_ref() == "Vec"
-}
-
-fn is_io(name: &FQTypeName) -> bool {
-    name.module.as_ref() == "primitives" && name.name.as_ref() == "IO"
-}
-
 /// S118 W3 (FIXME 0892) — the `GlueShape::Vec` arm's rc gate, pinned by running
 /// the generated body. Sibling file per the crate `AGENTS.md` convention.
 #[cfg(test)]
 mod vec_arm_rc_gate_tests;
+
+#[cfg(test)]
+mod sum_case_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1004,37 +1007,6 @@ mod tests {
         assert_eq!(finished.len(), 2, "one body per concrete IO type only");
     }
 
-    // spec: appendix-c-nfr §C.1.4 — the nullary-tag guard is a property of the
-    // TYPE, derived from its own constructor set, and lives inside the glue
-    // body. This is what replaced the per-site `needs_guard` parameter, so the
-    // both-polarity discrimination is the load-bearing cell.
-    #[test]
-    fn the_nullary_guard_is_derived_from_the_types_own_ctor_set() {
-        let mixed = GlueShape::Adt(vec![
-            CtorShape {
-                tag: 0,
-                fields: vec![],
-            },
-            CtorShape {
-                tag: 1,
-                fields: vec![ConcreteType::String],
-            },
-        ]);
-        assert!(mixed.guard_nullary(), "a bare nullary tag must be guarded");
-
-        let all_data = GlueShape::Adt(vec![CtorShape {
-            tag: 0,
-            fields: vec![ConcreteType::String],
-        }]);
-        assert!(
-            !all_data.guard_nullary(),
-            "an all-data ADT is always a heap pointer — a guard would be dead code"
-        );
-        assert!(!GlueShape::String.guard_nullary());
-        assert!(!GlueShape::Closure.guard_nullary());
-        assert!(!GlueShape::Vec(ConcreteType::Int).guard_nullary());
-    }
-
     // spec: appendix-c-nfr §C.1.4 — generated per-type drop glue is callable
     // at each concrete deallocation site.
     #[test]
@@ -1069,16 +1041,19 @@ mod tests {
     #[test]
     fn recursive_shape_keeps_a_finite_type_key() {
         let list = adt("user", "List", vec![ConcreteType::String]);
-        let shape = GlueShape::Adt(vec![
-            CtorShape {
-                tag: 0,
-                fields: vec![],
-            },
-            CtorShape {
-                tag: 1,
-                fields: vec![ConcreteType::String, list.clone()],
-            },
-        ]);
+        let shape = GlueShape::Adt {
+            ctors: vec![
+                CtorShape {
+                    tag: 0,
+                    fields: vec![],
+                },
+                CtorShape {
+                    tag: 1,
+                    fields: vec![ConcreteType::String, list.clone()],
+                },
+            ],
+            tag_bound: None,
+        };
         assert_eq!(
             shape.children(),
             vec![ConcreteType::String, list],
@@ -1091,10 +1066,13 @@ mod tests {
     #[test]
     fn repeated_field_type_has_one_registry_identity() {
         let child = adt("user", "Child", vec![]);
-        let shape = GlueShape::Adt(vec![CtorShape {
-            tag: 0,
-            fields: vec![child.clone(), child.clone()],
-        }]);
+        let shape = GlueShape::Adt {
+            ctors: vec![CtorShape {
+                tag: 0,
+                fields: vec![child.clone(), child.clone()],
+            }],
+            tag_bound: None,
+        };
         let unique: std::collections::HashSet<_> = shape.children().into_iter().collect();
         assert_eq!(unique, std::collections::HashSet::from([child]));
     }

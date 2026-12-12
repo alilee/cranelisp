@@ -8,21 +8,24 @@
 //! constructor function — so the old fn-as-value wrapper's GOT-indirect call
 //! jumped to a non-function and crashed. `emit_adt_construct_into` is the
 //! builder-parameterized construction the wrapper now emits instead: `alloc` +
-//! tag store + field stores for an N-field constructor, and a bare tag `iconst`
-//! (NO allocation, NO call) for a nullary constructor.
+//! tag store + field stores for an N-field constructor, and for a field-less
+//! one what its type's case says: a bare tag `iconst` (NO allocation, NO call)
+//! or a block with no fields.
 
-use super::emit_adt_construct_into;
+use super::{Construct, emit_adt_construct_into};
 use crate::jit::Jit;
 use cranelift::prelude::*;
 use cranelift_module::Module;
 use cranelisp_types::Span;
+use cranelisp_types::SumRepr;
 
 /// Build a throwaway function whose body is `emit_adt_construct_into(tag, params)`
-/// over `n_fields` i64 params, and return its CLIF text.
-fn clif_of_construct(tag: usize, n_fields: usize) -> String {
+/// over `n_fields` i64 params, a field-less constructor of a type held as
+/// `repr` when there are none, and return its CLIF text.
+fn clif_of_construct(tag: usize, n_fields: usize, repr: SumRepr) -> String {
     let mut jit = Jit::new_with_symbols(&[]).expect("JIT construction");
     let ids = jit.declare_intrinsics().expect("intrinsics declare");
-    let alloc_id = ids.alloc;
+    let alloc_id = Some(ids.alloc);
 
     let module = jit.jit_module();
     let mut ctx = module.make_context();
@@ -39,12 +42,13 @@ fn clif_of_construct(tag: usize, n_fields: usize) -> String {
     builder.seal_block(entry);
     let params: Vec<Value> = builder.block_params(entry).to_vec();
 
+    let construct = Construct::of(&params, || Ok::<_, ()>(repr)).expect("the case");
     let result = emit_adt_construct_into(
         &mut builder,
         module,
         alloc_id,
         tag,
-        &params,
+        construct,
         Span::SYNTHETIC,
     )
     .expect("emit_adt_construct_into");
@@ -60,7 +64,7 @@ fn clif_of_construct(tag: usize, n_fields: usize) -> String {
 // on a callable constructor function (which a primitive constructor lacks).
 #[test]
 fn one_field_constructor_wrapper_inline_constructs_with_alloc_and_stores() {
-    let clif = clif_of_construct(1, 1); // tag=1 (e.g. Option's Some), 1 field
+    let clif = clif_of_construct(1, 1, SumRepr::TagOrBlock); // tag=1 (e.g. Option's Some), 1 field
 
     assert!(
         clif.contains("call ") && clif.contains("store"),
@@ -77,11 +81,11 @@ fn one_field_constructor_wrapper_inline_constructs_with_alloc_and_stores() {
     );
 }
 
-// spec: spec/05-definitions.md §5.2.7 — a nullary constructor folds to a bare
-// tag (no allocation, no call).
+// spec: spec/05-definitions.md §5.2.7 — a field-less constructor of a type
+// that holds it as a tag folds to a bare tag (no allocation, no call).
 #[test]
 fn nullary_constructor_wrapper_is_a_bare_tag_no_alloc() {
-    let clif = clif_of_construct(0, 0); // tag=0, nullary
+    let clif = clif_of_construct(0, 0, SumRepr::TagOrBlock); // tag=0, nullary
 
     assert!(
         clif.contains("iconst.i64 0"),
@@ -91,4 +95,35 @@ fn nullary_constructor_wrapper_is_a_bare_tag_no_alloc() {
         !clif.contains("call"),
         "a nullary constructor-as-value must NOT allocate or call. CLIF:\n{clif}"
     );
+}
+
+// spec: design/backend/sum-representation.md §4 — a field-less constructor of a
+// `Blocks` type is a block with no fields: an allocation and the tag's store.
+#[test]
+fn blocks_fieldless_constructor_wrapper_allocates_a_block() {
+    let clif = clif_of_construct(1024, 0, SumRepr::Blocks);
+    assert!(
+        clif.contains("call ") && clif.contains("iconst.i64 1024") && clif.contains("store"),
+        "a Blocks field-less constructor allocates and stores its tag. CLIF:\n{clif}"
+    );
+}
+
+// spec: design/backend/sum-representation.md §4 (NEGATIVE) — an empty field
+// list is a field-less constructor and is built as its case says: a `Tags`
+// type's is its tag, never an allocated block. A non-empty list never reads
+// the case.
+#[test]
+fn an_empty_field_list_is_built_by_its_case_neg() {
+    let clif = clif_of_construct(5, 0, SumRepr::Tags);
+    assert!(
+        clif.contains("iconst.i64 5") && !clif.contains("call"),
+        "a Tags field-less constructor is its tag, no allocation. CLIF:\n{clif}"
+    );
+
+    let field = [Value::from_u32(0)];
+    let construct = Construct::of(&field, || -> Result<SumRepr, ()> {
+        panic!("a constructor with fields has no case to read")
+    })
+    .expect("fields");
+    assert!(matches!(construct.0, super::Stored::Fields(values) if values.len() == 1));
 }

@@ -46,11 +46,13 @@
 
 ### 2.2 Guarded operations
 
-A known ADT with both nullary and data constructors is `Mixed`: its word is a
-bare tag below `NULLARY_TAG_THRESHOLD` or a heap pointer. Its RC operations skip
-the count when the word is a tag. The guard is sound only because the type is
-known and its tags are bounded; classification takes a concrete type, so no
-guard is ever emitted for an unknown type.
+An ADT is `Mixed` exactly when its case is `TagOrBlock`: a field-less
+constructor is a tag below the case's `tag_bound()`, anything else a block. Its
+RC operations skip the count when the word is a tag. The guard is sound only
+because the type is known and its case says its tags are bounded;
+classification takes a concrete type, so no guard is ever emitted for an
+unknown type. How every emitter reads the case is
+[sum representation](sum-representation.md) §2–§3.
 
 ## 3. Calling convention
 

@@ -11,8 +11,8 @@ use cranelift_module::Module;
 
 use crate::heap::HeapCategory;
 use cranelisp_types::{
-    CallableOrigin, ConcreteType, CranelispError, ErrorLocation, FQSymbol, HeapHeader, Life,
-    MonoExpr, ResolvedCall, Span, Symbol, VarRef,
+    CallableOrigin, ConcreteType, CranelispError, ErrorLocation, FQSymbol, FQTypeName, HeapHeader,
+    Life, MonoExpr, ResolvedCall, Span, Symbol, VarRef,
 };
 
 use crate::heap;
@@ -21,7 +21,8 @@ use cranelisp_intrinsics::alloc::{HeapAdt, HeapClosure};
 
 use super::FnCompiler;
 use super::control_flow::{
-    LENIENT_DISABLED, SPARK_ADMIT, SparkAdmit, find_sparkable_args, find_sparkable_args_with,
+    Construct, LENIENT_DISABLED, SPARK_ADMIT, SparkAdmit, emit_adt_construct_into,
+    find_sparkable_args, find_sparkable_args_with,
 };
 use super::ownership_plan::OperandSlot;
 
@@ -971,7 +972,7 @@ where
         // (the W1.1/0620 recorder flip records `resolved.storage_fq()`, not the
         // bare alias), so the keyed `ctor_meta_at` read below lands on the real
         // `DefKind::Constructor` `Def` — a direct read, NO chain-follow.
-        // S114 carrier flip (typed-resolution-carrier.md §4): the callee `Var`'s
+        // S114 carrier flip (backend-keyed-consumer.md §1): the callee `Var`'s
         // typed verdict. Exhaustive on the closed `VarRef` sum (no `_` arm):
         // `Global` carries the storage FQ the keyed reads consume; `Local` is a
         // scope-stack reference (its slot is backend-side) — `None` here, so it
@@ -1004,7 +1005,7 @@ where
                 .map_err(|short| short.refusal(fq, span))?,
             None => None,
         };
-        if let Some((_, meta)) = callee_ctor {
+        if let Some((type_name, meta)) = callee_ctor {
             let field_count = meta.fields.len();
             if args.len() != field_count {
                 return Err(CranelispError::CodegenError {
@@ -1020,7 +1021,8 @@ where
             // drop glue releases heap-typed fields when the ADT itself dies.
             let arg_vals = self.compile_operands(node)?.values;
             self.in_tail_position = saved_tail;
-            return self.emit_adt_construct(meta.tag, &arg_vals, span);
+            let construct = self.construct_of(&type_name, &arg_vals, span)?;
+            return self.emit_adt_construct(meta.tag, construct, span);
         }
 
         // S5/S7 — user function (keyed): moded consuming convention (§3.1). A bare
@@ -1258,13 +1260,6 @@ where
         payload_type: &ConcreteType,
         span: Span,
     ) -> Result<(), CranelispError> {
-        let glue_id = self.glue.request_if_owning(
-            self.module,
-            self.ctx.symbol_tables,
-            payload_type.clone(),
-            span,
-        )?;
-
         let tag = heap::heap_load(&mut self.builder, node_val, HeapAdt::TAG_OFFSET);
         let effect_tag = self
             .builder
@@ -1308,15 +1303,14 @@ where
 
         self.builder.switch_to_block(pure_arm);
         self.builder.seal_block(pure_arm);
-        let glue_value = if let Some(glue_id) = glue_id {
-            let glue_ref = self.module.declare_func_in_func(glue_id, self.builder.func);
-            self.builder.ins().func_addr(types::I64, glue_ref)
-        } else {
-            self.builder.ins().iconst(types::I64, 0)
-        };
+        let witness = self.emit_pure_witness(
+            |builder| heap::heap_load(builder, node_val, HeapAdt::field_offset(0)),
+            payload_type,
+            span,
+        )?;
         self.builder.ins().store(
             MemFlags::trusted(),
-            glue_value,
+            witness,
             node_val,
             PURE_GLUE_ABS_OFFSET as i32,
         );
@@ -1664,7 +1658,7 @@ where
                     ),
                     location: ErrorLocation::from_span(span),
                 })?;
-            match self.heap_category(&concrete) {
+            match self.heap_category(&concrete, span)? {
                 category @ (HeapCategory::AlwaysHeap | HeapCategory::Mixed) => {
                     heap_args.push((i, category));
                 }
@@ -1768,91 +1762,49 @@ where
         Ok(self.builder.ins().iconst(types::I64, 0))
     }
 
-    /// Compile an `Expr::ConstrADT` node — the language-level ADT construction
-    /// operation synthesised as the body of every constructor's `Def`.
-    ///
-    /// Per `design/backend/compile-to-module.md` §2.6:
-    /// - **Nullary** (`fields.is_empty()`, e.g. `None`, `Red`): fold to a bare
-    ///   `iconst.i64 tag` — no heap allocation. Preserves the
-    ///   `NULLARY_TAG_THRESHOLD` discrimination contract.
-    /// - **Data** (e.g. `Some 42`, `Cons h t`): consuming-compile each field
-    ///   left-to-right, `emit_alloc` a `HeapAdt` payload, store `tag` at
-    ///   `TAG_OFFSET`, store each field `Value` at its `field_offset(i)`. The
-    ///   result `Value` is the heap pointer.
-    ///
-    /// RC: each field is an owned value the constructor consumes (BC invariant
-    /// 2). The ADT's drop glue releases heap-typed fields when the ADT itself
-    /// reaches rc=0.
-    ///
-    /// First-class use `(map Some list)` — passing a constructor as a value via
-    /// its `Def`'s `got_slot` (the same path as any other callable, no
-    /// on-demand closure synthesis) — is a `// target (S77)` (int-produced).
-    ///
-    /// `compile_constr_adt` + `emit_adt_construct` are the two-path model
-    /// (nullary `iconst tag` / data alloc+tag+stores). The older
-    /// `literals::nullary_constructor_tag` + `literals::data_constructor_info`
-    /// helpers still exist; their consolidation into this single handler (the
-    /// "~200 LOC removed" cleanup) is a `// target (S77)` cleanup, not yet done.
+    /// Compile an `Expr::ConstrADT` node, the body synthesised for every
+    /// constructor's `Def`: consume each field left to right, then construct
+    /// through [`Self::emit_adt_construct`]. The ADT's drop glue releases
+    /// heap-typed fields when the ADT itself dies.
     pub(crate) fn compile_constr_adt(
         &mut self,
         node: &MonoExpr,
+        type_name: &FQTypeName,
         tag: usize,
         span: Span,
     ) -> Result<Value, CranelispError> {
-        // Consuming-compile fields (nullary → empty), then route through the
-        // single core emitter. `emit_adt_construct` handles the nullary
-        // (`iconst tag`) and data (`alloc + tag + stores`) arms.
         let field_vals = self.compile_operands(node)?.values;
-        self.emit_adt_construct(tag, &field_vals, span)
+        let construct = self.construct_of(type_name, &field_vals, span)?;
+        self.emit_adt_construct(tag, construct, span)
     }
 
-    /// The single ADT-construct emitter — both paths route through here.
-    ///
-    /// Per `design/backend/compile-to-module.md` §2.6.1: takes an already-computed
-    /// `tag` and the already-computed field `Value`s, and emits the construct.
-    /// **RC-neutral** (§2.6.4): stores `field_vals` verbatim — each is already
-    /// an owned value. Do NOT add RC here.
-    ///
-    /// | Case | Emission |
-    /// |---|---|
-    /// | `field_vals.is_empty()` (nullary, e.g. `None`, `Red`) | bare `iconst.i64 tag`, no heap allocation — preserves the `NULLARY_TAG_THRESHOLD` discrimination contract |
-    /// | `!field_vals.is_empty()` (data ctor) | `emit_alloc` a `HeapAdt`, store `tag` at `TAG_OFFSET`, store each field at `field_offset(i)`; result is the heap pointer |
+    /// What a construction of a constructor of `type_name` stores: its fields,
+    /// or, with none, the type's case.
+    pub(crate) fn construct_of<'v>(
+        &self,
+        type_name: &FQTypeName,
+        field_vals: &'v [Value],
+        span: Span,
+    ) -> Result<Construct<'v>, CranelispError> {
+        Construct::of(field_vals, || self.ctx.sum_repr_at(type_name, span))
+    }
+
+    /// [`emit_adt_construct_into`] over this body's builder
+    /// (`design/backend/compile-to-module.md` §2.6.1).
     pub(crate) fn emit_adt_construct(
         &mut self,
         tag: usize,
-        field_vals: &[Value],
+        construct: Construct<'_>,
         span: Span,
     ) -> Result<Value, CranelispError> {
-        if field_vals.is_empty() {
-            // Nullary constructor: bare tag, no heap allocation.
-            return Ok(self.builder.ins().iconst(types::I64, tag as i64));
-        }
-
-        let payload_size = HeapAdt::payload_size(field_vals.len()) as i64;
-        let alloc_id = self
-            .ctx
-            .alloc_func_id
-            .ok_or_else(|| CranelispError::CodegenError {
-                message: "runtime/alloc not declared (need declare_intrinsics)".into(),
-                location: ErrorLocation::from_span(span),
-            })?;
-        let base_ptr = heap::emit_alloc(&mut self.builder, self.module, alloc_id, payload_size);
-
-        // Store tag at HeapAdt::TAG_OFFSET (16).
-        let tag_val = self.builder.ins().iconst(types::I64, tag as i64);
-        heap::heap_store(&mut self.builder, tag_val, base_ptr, HeapAdt::TAG_OFFSET);
-
-        // Store each field at HeapAdt::field_offset(i).
-        for (i, &field_val) in field_vals.iter().enumerate() {
-            heap::heap_store(
-                &mut self.builder,
-                field_val,
-                base_ptr,
-                HeapAdt::field_offset(i),
-            );
-        }
-
-        Ok(base_ptr)
+        emit_adt_construct_into(
+            &mut self.builder,
+            self.module,
+            self.ctx.alloc_func_id,
+            tag,
+            construct,
+            span,
+        )
     }
 
     /// Compile a call to an extern primitive (declared as an imported JIT function).
@@ -2294,6 +2246,9 @@ mod platform_fn_name_stamp_tests;
 
 #[cfg(test)]
 mod io_stamp_tests;
+
+#[cfg(test)]
+mod fieldless_construct_tests;
 
 #[cfg(test)]
 mod io_combinator_spark_tests;

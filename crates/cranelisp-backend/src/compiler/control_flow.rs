@@ -38,7 +38,7 @@ mod utilization;
 pub(crate) use capture_rc::{
     CaptureRelease, CaptureReleaseKind, emit_capture_dec_into, emit_capture_inc_into,
 };
-pub(crate) use fn_as_value::emit_adt_construct_into;
+pub(crate) use fn_as_value::{Construct, emit_adt_construct_into};
 pub(crate) use free_vars::find_free_vars;
 // `find_sparkable_args` + `LENIENT_DISABLED` are reached by `compiler::apply`
 // (the apply-argument lenient pre-pass, lenient-eval.md §4.4) through this hub —

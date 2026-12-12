@@ -168,9 +168,11 @@ change to this section's call contract returns to that design.
 
 `emit_typed_rc_dec` is the glue-call emitter. It converts the value's type to a
 `ConcreteType`, requests that type's glue and emits one call. It has no
-fallback arm and no caller-supplied `needs_guard`. The nullary-tag guard is a
-property of the type and lives once inside the glue body (`guard_nullary`), so
-no site can disagree with its type about how a value is released.
+fallback arm and no caller-supplied `needs_guard`. The tag guard is a
+property of the type's case and lives once inside the glue body, emitted when
+the case has a `tag_bound()`
+([sum representation](sum-representation.md) §6), so no site can disagree with
+its type about how a value is released.
 
 - **Environments.** Explicit lambdas, auto-curry and poll or launch
   continuations share one environment-body builder. Each capture descriptor

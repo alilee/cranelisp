@@ -132,7 +132,7 @@ where
         // binder's last use, otherwise duplicated, so the environment owns
         // one reference to each, which its drop glue releases.
         for (i, entry) in capture_entries.iter().enumerate() {
-            if let Some(cap_val) = self.capture_value(entry) {
+            if let Some(cap_val) = self.capture_value(entry)? {
                 heap::heap_store(
                     &mut self.builder,
                     cap_val,
@@ -169,7 +169,7 @@ where
         let mut heap_captures: Vec<(usize, CaptureRelease)> = Vec::new();
         for (i, cap_name) in captures.iter().enumerate() {
             let ty = self.capture_type(cap_name, span)?;
-            let category = self.heap_category(&ty);
+            let category = self.heap_category(&ty, span)?;
             let Some(kind) =
                 CaptureReleaseKind::classify(category, matches!(ty, ConcreteType::Fn(..)))
             else {
@@ -576,7 +576,7 @@ mod tests {
             "captured-heap-return should compile and run: {result:?}"
         );
         let ptr = result.unwrap();
-        // Heap pointer (> NULLARY_TAG_THRESHOLD).
+        // A block, at or above any tag bound.
         assert!(ptr > 1024, "expected heap pointer, got {ptr}");
 
         // The returned pointer is STILL LIVE: the body's occurrence of the

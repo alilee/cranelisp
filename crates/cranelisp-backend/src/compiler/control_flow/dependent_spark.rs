@@ -147,7 +147,7 @@ where
                 name: cap.clone(),
                 occurrence: crate::compiler::ownership_plan::Occurrence::Capture,
             };
-            if let Some(cap_val) = self.capture_value(&entry) {
+            if let Some(cap_val) = self.capture_value(&entry)? {
                 heap::heap_store(
                     &mut self.builder,
                     cap_val,
@@ -292,7 +292,7 @@ where
         // Ordinary heap captures: (capture index, heap category).
         let mut heap_caps: Vec<(usize, HeapCategory)> = Vec::new();
         for (i, cap) in ord_captures.iter().enumerate() {
-            let category = self.heap_category(&self.capture_type(cap, span)?);
+            let category = self.heap_category(&self.capture_type(cap, span)?, span)?;
             match category {
                 HeapCategory::AlwaysHeap | HeapCategory::Mixed => heap_caps.push((i, category)),
                 HeapCategory::NeverHeap => {}

@@ -54,9 +54,14 @@ Each rule is owned elsewhere; the link is the authority.
 
 ## Gotchas
 
-- **Nullary ADT constructors are bare `i64` tags, not heap objects.** Values
-  below `NULLARY_TAG_THRESHOLD` carry no RC header; guarded RC helpers skip
-  them through `heap::emit_nullary_skip_guard`.
+- **A field-less constructor is a tag or a block, as its type's case says.**
+  Every decision about a sum value reads `cranelisp_types::sum_repr` once
+  (`heap::sum_repr_in`, or `context::sum_repr_at` for a located refusal); a
+  refused case is a keying-drift error, never a default. Only a `TagOrBlock`
+  value can be either, and its guard is `heap::emit_tag_skip_guard` at the
+  case's `tag_bound()`. `primitives/Vec` and `primitives/IO` are always blocks,
+  named by `heap::AbiLayoutType`
+  ([sum representation](../../design/backend/sum-representation.md)).
 - **Heap layouts are intrinsics'.** Read `cranelisp_intrinsics::alloc::{HeapAdt,
   HeapClosure}` and `vec_runtime`'s offsets; `HeapHeader` is
   `cranelisp-types`'. `heap.rs` only converts the Vec offsets to `i32` once

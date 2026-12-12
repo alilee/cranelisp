@@ -59,6 +59,14 @@ fn io_type() -> FQTypeName {
 fn platform_return_probe(
     payload: Type,
 ) -> (String, cranelift_object::ObjectModule, ModuleFullPath) {
+    platform_return_probe_in(payload, DashMap::new())
+}
+
+/// [`platform_return_probe`] over `tables`, which hold the payload's type.
+fn platform_return_probe_in(
+    payload: Type,
+    tables: DashMap<ModuleFullPath, SymbolTable>,
+) -> (String, cranelift_object::ObjectModule, ModuleFullPath) {
     let platform = ModuleFullPath::from("platform.probe");
     let user = ModuleFullPath::from("user");
     let call_span = Span::new(20, 27);
@@ -85,7 +93,6 @@ fn platform_return_probe(
         span: Span::SYNTHETIC,
     };
 
-    let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
     let mut platform_table = SymbolTable::new(platform.clone());
     platform_table
         .install_platform(
@@ -289,4 +296,108 @@ fn platform_return_stamps_are_tag_dominated_for_heap_and_scalar_payloads() {
             _ => unreachable!(),
         }
     }
+}
+
+/// What the witness stored at `PURE_GLUE_ABS_OFFSET` is for a node whose
+/// payload is `word`, read from the CLIF of the stamp.
+#[derive(Debug, PartialEq, Eq)]
+enum Witness {
+    Scalar,
+    Glue,
+}
+
+/// Evaluate the value the one witness store writes, for a payload `word`. The
+/// payload is the word loaded from the node's field 0 (`+24`); the evaluator
+/// follows `select`, unsigned `icmp`, `iconst` and `func_addr`.
+fn witness_for(clif: &str, word: u64) -> Witness {
+    let mut definitions = HashMap::<String, String>::new();
+    let mut stored = None;
+    for raw in clif.lines() {
+        let line = instruction_text(raw);
+        if let Some((value, rhs)) = line.split_once(" = ") {
+            definitions.insert(value.trim().to_string(), rhs.trim().to_string());
+        }
+        let needle = format!("+{PURE_GLUE_ABS_OFFSET}");
+        if line.starts_with("store ") && line.ends_with(&needle) {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let value = tokens
+                .len()
+                .checked_sub(2)
+                .and_then(|i| tokens[i].strip_suffix(','))
+                .expect("store value operand");
+            stored = Some(value.to_string());
+        }
+    }
+    let stored = stored.unwrap_or_else(|| panic!("no witness store:\n{clif}"));
+
+    enum Eval {
+        Word(u64),
+        Glue,
+    }
+    fn eval(definitions: &HashMap<String, String>, value: &str, word: u64, clif: &str) -> Eval {
+        let rhs = definitions
+            .get(value.trim())
+            .unwrap_or_else(|| panic!("no definition of {value}:\n{clif}"));
+        let (op, args) = rhs.split_once(' ').unwrap_or((rhs, ""));
+        let args: Vec<&str> = args.split(',').map(str::trim).collect();
+        match op {
+            "iconst.i64" => Eval::Word(args[0].parse::<i64>().expect("iconst") as u64),
+            "func_addr.i64" => Eval::Glue,
+            "load.i64" if rhs.contains("+24") => Eval::Word(word),
+            "select.i64" | "select" => match eval(definitions, args[0], word, clif) {
+                Eval::Word(0) => eval(definitions, args[2], word, clif),
+                Eval::Word(_) => eval(definitions, args[1], word, clif),
+                Eval::Glue => panic!("a select on a glue address:\n{clif}"),
+            },
+            "icmp" | "icmp.i64" => {
+                let (cc, lhs) = args[0].split_once(' ').expect("icmp condition");
+                let (Eval::Word(l), Eval::Word(r)) = (
+                    eval(definitions, lhs, word, clif),
+                    eval(definitions, args[1], word, clif),
+                ) else {
+                    panic!("an icmp over a glue address:\n{clif}")
+                };
+                let holds = match cc {
+                    "ult" => l < r,
+                    "uge" => l >= r,
+                    other => panic!("unexpected condition {other}:\n{clif}"),
+                };
+                Eval::Word(u64::from(holds))
+            }
+            other => panic!("unexpected witness operation {other} in `{rhs}`:\n{clif}"),
+        }
+    }
+    match eval(&definitions, &stored, word, clif) {
+        Eval::Word(0) => Witness::Scalar,
+        Eval::Word(other) => panic!("the witness is the word {other}:\n{clif}"),
+        Eval::Glue => Witness::Glue,
+    }
+}
+
+// spec: design/backend/sum-representation.md §7 (S129 SR-6 condition 4) — the
+// platform-return stamp writes the witness for the returned payload: `Scalar`
+// over a tag of a `TagOrBlock` type, its glue over a block.
+#[test]
+fn platform_return_stamps_a_tag_or_block_payload_per_value() {
+    let tables = sum_type_tables(&[("None", 0, 0), ("Some", 1, 1)]);
+    let option = Type::ADT(
+        FQTypeName::new(ModuleFullPath::from("main"), TypeName::from("Option")),
+        vec![],
+    );
+    let (clif, ..) = platform_return_probe_in(option, tables);
+    assert_eq!(witness_for(&clif, 0), Witness::Scalar, "a tag payload");
+    assert_eq!(witness_for(&clif, 4096), Witness::Glue, "a block payload");
+}
+
+// spec: design/backend/sum-representation.md §7 (NEGATIVE) — control: a
+// `String` payload is stamped with its glue and an `Int` payload with
+// `Scalar`, whatever the word.
+#[test]
+fn platform_return_stamps_by_type_outside_tag_or_block_neg() {
+    let (string, ..) = platform_return_probe(Type::String);
+    assert_eq!(witness_for(&string, 0), Witness::Glue);
+    assert_eq!(witness_for(&string, 4096), Witness::Glue);
+    let (int, ..) = platform_return_probe(Type::Int);
+    assert_eq!(witness_for(&int, 0), Witness::Scalar);
+    assert_eq!(witness_for(&int, 4096), Witness::Scalar);
 }

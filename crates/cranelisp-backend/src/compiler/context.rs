@@ -13,7 +13,8 @@ use dashmap::DashMap;
 
 use cranelisp_types::{
     Binding, CallableOrigin, ConcreteType, CranelispError, CtorFieldsAtError, Decl, ErrorLocation,
-    FQSymbol, FQTypeName, Life, ModuleFullPath, Span, Symbol, SymbolTable, Type, TypeDefInfo,
+    FQSymbol, FQTypeName, Life, ModuleFullPath, Span, SumRepr, Symbol, SymbolTable, Type,
+    TypeDefInfo,
 };
 
 /// A single field of a constructor, as reconstructed for backend codegen.
@@ -82,22 +83,22 @@ impl ShortDeclaration {
 /// non-constructor global can never be mistaken for a constructor verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtorValueShape {
-    /// Zero fields: the value IS the tag, lowered to a bare `iconst` below
-    /// `NULLARY_TAG_THRESHOLD`, so it carries no heap reference at all.
-    BareTag,
+    /// Zero fields: the value is built as its type's case says, as the tag or
+    /// as a block with no fields (`design/backend/sum-representation.md` §4).
+    Fieldless,
     /// One or more fields: using the constructor mints or moves a payload box.
     Payload,
 }
 
 impl CtorMeta {
     /// The ONE read of a constructor's field list (Principle 24 — one
-    /// determinant, one read). The bare-tag lowering
-    /// (`literals::nullary_constructor_tag`) answers from here; a second
+    /// determinant, one read). The field-less lowering
+    /// (`literals::fieldless_constructor`) answers from here; a second
     /// `fields.is_empty()` elsewhere would be a channel on which a lowering
     /// could disagree with what a constructor carries (FIXME 0917).
     pub(crate) fn value_shape(&self) -> CtorValueShape {
         if self.fields.is_empty() {
-            CtorValueShape::BareTag
+            CtorValueShape::Fieldless
         } else {
             CtorValueShape::Payload
         }
@@ -106,14 +107,16 @@ impl CtorMeta {
 
 /// The two constructors of the sum a robust inline primitive returns
 /// (`design/backend/backend.md` §7.2), read from the primitive's own
-/// declaration: a bare tag that reports failure and a one-field node that
-/// carries the success value.
+/// declaration: a field-less constructor that reports failure and a one-field
+/// node that carries the success value, with the sum's case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RobustSum {
-    /// The failure constructor's tag, which is its whole value.
+    /// The failure constructor's tag.
     pub failure_tag: usize,
     /// The success constructor's tag.
     pub success_tag: usize,
+    /// How the sum holds its values, which decides how the failure is built.
+    pub repr: SumRepr,
 }
 
 /// Shared immutable context for compilation, bundling references that
@@ -327,6 +330,7 @@ where
             (2, Some(failure_tag), Some(success_tag)) => Ok(RobustSum {
                 failure_tag,
                 success_tag,
+                repr: self.sum_repr_at(sum, span)?,
             }),
             _ => Err(refuse(format!(
                 "returns '{sum}', which is not one bare failure constructor and one \
@@ -613,6 +617,26 @@ where
             ));
         }
         Ok(fields)
+    }
+
+    /// How the values of the sum type `fqtn` are held: the one read of its
+    /// case, from the table of its own module. A refusal is a keying error
+    /// located at `reference`; nothing chooses a case on a miss
+    /// (`design/backend/sum-representation.md` §1).
+    pub(crate) fn sum_repr_at(
+        &self,
+        fqtn: &FQTypeName,
+        reference: Span,
+    ) -> Result<SumRepr, CranelispError> {
+        crate::heap::sum_repr_in(self.symbol_tables, fqtn).ok_or_else(|| {
+            keying_drift_at(
+                reference,
+                format!(
+                    "the case of type '{fqtn}' is refused: its module's table does not record \
+                     the type and each of its constructors"
+                ),
+            )
+        })
     }
 
     /// Look up a TypeDefInfo by FQTypeName from the symbol tables.

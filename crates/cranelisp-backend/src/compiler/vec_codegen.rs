@@ -20,7 +20,7 @@ use cranelisp_types::{
 
 use crate::heap::{self, HeapCategory, VEC_CAP_OFFSET, VEC_DATA_PTR_OFFSET, VEC_LEN_OFFSET};
 
-use super::control_flow::emit_adt_construct_into;
+use super::control_flow::{Construct, emit_adt_construct_into};
 use super::{FnCompiler, RobustSum};
 use crate::intrinsic_call::{emit_intrinsic_call, emit_intrinsic_value};
 
@@ -305,7 +305,7 @@ where
     /// curried-vec-query path (§12.7).
     pub(crate) fn vec_elem_type(&self, vec_expr: &MonoExpr) -> Option<ConcreteType> {
         if let ConcreteType::ADT(fqtn, args) = vec_expr.ty()
-            && fqtn.name.as_ref() == "Vec"
+            && heap::AbiLayoutType::of(fqtn) == Some(heap::AbiLayoutType::Vec)
             && args.len() == 1
         {
             return Some(args[0].clone());
@@ -323,7 +323,7 @@ where
         let Some(ty) = elem_type else {
             return Err(missing_element_type("increment", span));
         };
-        Ok(self.heap_category(ty))
+        self.heap_category(ty, span)
     }
 
     /// Build a standalone inc function: `(val: i64) -> i64`.
@@ -569,9 +569,9 @@ pub(crate) fn emit_vec_get_core<M: Module>(
     let success = emit_adt_construct_into(
         builder,
         module,
-        result.alloc,
+        Some(result.alloc),
         result.sum.success_tag,
-        &[elem],
+        Construct::fields(&[elem]),
         span,
     )?;
     builder.ins().jump(join, &[success]);
@@ -585,7 +585,8 @@ pub(crate) fn emit_vec_get_core<M: Module>(
     Ok(builder.block_params(join)[0])
 }
 
-/// The failure value of a robust form: its sum's bare failure tag.
+/// The failure value of a robust form: its sum's field-less failure
+/// constructor, built as the sum's case says.
 fn emit_failure<M: Module>(
     builder: &mut FunctionBuilder,
     module: &mut M,
@@ -595,9 +596,9 @@ fn emit_failure<M: Module>(
     emit_adt_construct_into(
         builder,
         module,
-        result.alloc,
+        Some(result.alloc),
         result.sum.failure_tag,
-        &[],
+        Construct::fieldless(result.sum.repr),
         span,
     )
 }
@@ -697,9 +698,9 @@ pub(crate) fn emit_vec_set_cow_core<M: Module>(
     let success = emit_adt_construct_into(
         builder,
         module,
-        result.alloc,
+        Some(result.alloc),
         result.sum.success_tag,
-        &[updated],
+        Construct::fields(&[updated]),
         span,
     )?;
     builder.ins().jump(done, &[success]);

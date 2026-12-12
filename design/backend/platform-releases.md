@@ -3,7 +3,7 @@
 **Owner:** `design`, narrow-deployed to `cranelisp-backend`.
 
 **Status:** built. The backend side of row HR-1
-([S128 architecture review](../../sprints/s128-architecture-review.md) §4.2,
+([S128 architecture review](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md) §4.2,
 §9), approved by the user on 2026-12-11 as one ABI change at version 13 and
 built in S128 as `compile_platform_releases` (`crates/cranelisp-backend/src/lib.rs`).
 The public lines are `arch`'s; §6 records the one this interior uses.

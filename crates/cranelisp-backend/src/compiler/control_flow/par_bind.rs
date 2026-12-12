@@ -252,14 +252,7 @@ where
                 let result_val =
                     heap::heap_load(&mut inner.builder, results_ptr, HeapAdt::field_offset(i));
                 // The binder's type is the IO's payload type.
-                let inner_ty = match val_expr.ty() {
-                    ConcreteType::ADT(fqtn, args)
-                        if fqtn.name.as_ref() == "IO" && !args.is_empty() =>
-                    {
-                        args[0].clone()
-                    }
-                    other => other.clone(),
-                };
+                let inner_ty = val_expr.ty().result_root().clone();
                 inner.bind_binder(Intro::Param(i), name, result_val, inner_ty)?;
             }
 
@@ -353,7 +346,7 @@ where
 
         // Store captured values: each moved or duplicated as its entry says.
         for (i, entry) in capture_entries.iter().enumerate() {
-            if let Some(cap_val) = self.capture_value(entry) {
+            if let Some(cap_val) = self.capture_value(entry)? {
                 heap::heap_store(
                     &mut self.builder,
                     cap_val,

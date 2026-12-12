@@ -544,7 +544,106 @@ fn vec_schema_output_is_unchanged() {
     let body = text.split_once('\n').expect("header line").1;
     assert_eq!(
         body,
-        "(schema\n  (geometry/Point\n    (Point 0 ((x primitives/Int))))\n  \
-         (shapes/Path\n    (Path 0 ((points (Vec geometry/Point))))))",
+        "(schema\n  (geometry/Point 1\n    (Point 0 ((x primitives/Int))))\n  \
+         (shapes/Path 1\n    (Path 0 ((points (Vec geometry/Point))))))",
+    );
+}
+
+// ── The case of each entry (sum-representation §8, platform design §6.2) ──
+
+/// `user/Wide` with the constructors `ctors`, each `(name, tag, field count)`
+/// with `Int` fields.
+fn register_wide(tables: &DashMap<ModuleFullPath, SymbolTable>, ctors: &[(&str, usize, usize)]) {
+    let module = ModuleFullPath::from("user");
+    let mut table = SymbolTable::new(module.clone());
+    crate::test_support::install_adt_fixture(
+        &mut table,
+        &module,
+        "Wide",
+        &[],
+        ctors
+            .iter()
+            .map(|&(name, tag, fields)| (name, tag, vec![Type::Int; fields], vec![]))
+            .collect(),
+    );
+    tables.insert(module, table);
+}
+
+// spec: design/backend/sum-representation.md §8 — each entry carries its
+// type's case code between the key and the constructors, under each code.
+#[test]
+fn each_entry_carries_its_case_code() {
+    for (ctors, case) in [
+        (
+            vec![("Lo", 0, 0), ("Hi", 1, 0)],
+            cranelisp_types::SumRepr::Tags,
+        ),
+        (
+            vec![("Held", 0, 1), ("Far", 1024, 0)],
+            cranelisp_types::SumRepr::Blocks,
+        ),
+        (
+            vec![("Held", 0, 1), ("Far", 1023, 0)],
+            cranelisp_types::SumRepr::TagOrBlock,
+        ),
+    ] {
+        let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+        register_wide(&tables, &ctors);
+        let text = generate_schema(&tables, &[Type::ADT(fqtn("user", "Wide"), vec![])]);
+        assert!(
+            text.contains(&format!("\n  (user/Wide {}\n", case.code())),
+            "{case:?}: the entry's case atom; got:\n{text}"
+        );
+    }
+}
+
+// spec: design/backend/sum-representation.md §8 — the generated text parses
+// with the platform's schema parser, which requires the case atom, and the
+// parsed entry lists the constructors.
+#[test]
+fn generated_schema_round_trips_through_the_platform_parser() {
+    let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+    register_wide(&tables, &[("Held", 0, 1), ("Far", 1024, 0)]);
+    let text = generate_schema(&tables, &[Type::ADT(fqtn("user", "Wide"), vec![])]);
+    let schema = cranelisp_platform::Schema::parse(&text)
+        .unwrap_or_else(|e| panic!("the generated schema parses: {e:?}\n{text}"));
+    assert_eq!(schema.ctor_names("user/Wide"), Some(vec!["Held", "Far"]));
+}
+
+// spec: design/backend/sum-representation.md §1 (NEGATIVE) — only
+// `primitives/Vec` is an ABI-layout type: a user type named `Vec` is a schema
+// entry of its own.
+#[test]
+fn a_user_type_named_vec_is_an_entry_neg() {
+    let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+    register_product(&tables, "shapes", "Vec", vec![Type::Int]);
+    let text = generate_schema(&tables, &[Type::ADT(fqtn("shapes", "Vec"), vec![])]);
+    assert!(
+        text.contains("\n  (shapes/Vec "),
+        "a user Vec is an entry; got:\n{text}"
+    );
+}
+
+// spec: design/backend/sum-representation.md §1 (NEGATIVE) — a field of a
+// user type named `Vec` renders as that type's name; only a `primitives/Vec`
+// field renders in the applied `(Vec T)` form (control).
+#[test]
+fn a_user_vec_field_renders_as_its_type_name_neg() {
+    let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+    register_product(&tables, "shapes", "Vec", vec![Type::Int]);
+    register_product_named(
+        &tables,
+        "shapes",
+        "Holder",
+        vec![Symbol::from("mine"), Symbol::from("theirs")],
+        vec![
+            Type::ADT(fqtn("shapes", "Vec"), vec![]),
+            Type::ADT(fqtn("primitives", "Vec"), vec![Type::Int]),
+        ],
+    );
+    let text = generate_schema(&tables, &[Type::ADT(fqtn("shapes", "Holder"), vec![])]);
+    assert!(
+        text.contains("((mine shapes/Vec) (theirs (Vec primitives/Int)))"),
+        "got:\n{text}"
     );
 }

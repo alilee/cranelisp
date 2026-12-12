@@ -246,7 +246,7 @@ fn vec_set_out_of_range_releases_both_owned_arguments_with_a_counted_element() {
 fn vec_set_out_of_range_on_a_shared_source_leaves_it_unchanged_neg() {
     let probe = build_probe(Elem::Int);
     let source = int_vec(&[10, 20, 30]);
-    cranelisp_intrinsics::rc::rc_inc(source);
+    crate::test_support::retain_block(source);
     assert_eq!(take_option(probe.call(source, 3, 99)), None);
     // SAFETY: `source` is live on the test's reference.
     assert_eq!(unsafe { rc_of(source) }, 1, "one reference consumed");
@@ -273,7 +273,7 @@ fn vec_set_at_count_one_updates_in_place() {
 fn vec_set_at_count_two_copies_and_keeps_the_original_neg() {
     let probe = build_probe(Elem::Int);
     let source = int_vec(&[10, 20, 30]);
-    cranelisp_intrinsics::rc::rc_inc(source);
+    crate::test_support::retain_block(source);
     let updated = take_option(probe.call(source, 1, 99)).expect("in range is Some");
     assert_ne!(updated, source, "a shared source is copied");
     assert_eq!(vec_elem_for_test(updated, 1), 99);
@@ -296,7 +296,7 @@ fn in_place_vec_set_on_string_elements_writes_in_range_neg() {
     let (kept, old) = (vec_elem_for_test(source, 0), vec_elem_for_test(source, 1));
     // The test's own reference keeps the old element live, so its release
     // shows as a count of one rather than a free.
-    cranelisp_intrinsics::rc::rc_inc(old);
+    crate::test_support::retain_block(old);
     let new = string("z");
     let result = take_option(probe.call(source, 1, new)).expect("in range is Some");
     assert_eq!(vec_elem_for_test(result, 1), new, "new String stored");
@@ -325,7 +325,7 @@ fn in_place_vec_set_releases_an_owning_old_element_through_its_glue() {
     let (old_inner, old_string) = one_string_vec("old");
     let source = vec_push_grow(vec_new(0), old_inner);
     // The test's own reference keeps "old" observable after the teardown.
-    cranelisp_intrinsics::rc::rc_inc(old_string);
+    crate::test_support::retain_block(old_string);
     let (new_inner, _) = one_string_vec("new");
     let result = take_option(probe.call(source, 0, new_inner)).expect("in range is Some");
     assert_eq!(result, source, "a uniquely held source updates in place");
@@ -351,7 +351,7 @@ fn in_place_vec_set_keeps_a_shared_old_element_live_neg() {
     let (old_inner, old_string) = one_string_vec("old");
     let source = vec_push_grow(vec_new(0), old_inner);
     // A second owner of the old inner Vec.
-    cranelisp_intrinsics::rc::rc_inc(old_inner);
+    crate::test_support::retain_block(old_inner);
     let (new_inner, _) = one_string_vec("new");
     take_option(probe.call(source, 0, new_inner)).expect("in range is Some");
     // SAFETY: `old_inner` is live on the second owner's reference, and it
