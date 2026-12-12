@@ -1,8 +1,8 @@
 ;; web -- the language-side types of the `web` HTTP platform DLL
 ;; (exemplar/platforms/web/src/lib.rs), whose effect signatures name them FQ.
 ;; The DLL's `declare_platform! adts:` arm only validates these names against
-;; the generated `web.platform-schema` (`/platform-schema web` regenerates it
-;; from these deftypes).
+;; the generated `web.platform-schema`, regenerated from these deftypes as
+;; design/int/sum-type-words.md §7 describes.
 ;;
 ;; This module holds types only and must not import `platform.web`: loading the
 ;; platform resolves the type modules its signatures reference, this one

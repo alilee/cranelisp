@@ -1,13 +1,12 @@
 ;; tests.cl — the exemplar's test runner. It calls each module's `test-*`
 ;; function and exits with the number that pass (`score`: `None` → 1,
-;; `(Some why)` → 0). A green run exits 46, in the default parallel mode and
-;; under `CRANELISP_NO_LENIENT=1`; agreement between the two is the
-;; parallel ≡ serial guard (`solver/test-solve-parallel-equiv`).
+;; `(Some why)` → 0). A green run exits 47, in the default lenient mode and
+;; under `CRANELISP_NO_LENIENT=1`.
 ;;
 ;; `solver/test-hard-puzzle` is not called: it passes, but a warm serial run
-;; solves it in about 22 s after startup, against under 0.1 s for
-;; `solver/test-easy-puzzle` (2026-12-03; exemplar/plan-exemplar.md,
-;; "Copy-per-guess performance").
+;; solves it in about 11 s after startup, against under 0.1 s for
+;; `solver/test-easy-puzzle` (exemplar/plan-exemplar.md, "Copy-per-guess
+;; performance").
 
 (import [collections.vec [vec-reduce]])
 (import [grid [test-full-mask test-pow2 test-bit-set? test-bit-clear
@@ -18,8 +17,8 @@
                test-is-solved-with-candidates test-set-cell]])
 (import [solver [test-eliminate-removes-digit test-eliminate-no-effect-on-given
                  test-eliminate-determines-cell test-eliminate-fails
-                 test-easy-puzzle test-unsolvable test-equiv-puzzle-needs-search
-                 test-solve-parallel-equiv]])
+                 test-easy-puzzle test-unsolvable test-search-puzzle-needs-search
+                 test-solve-search-puzzle test-solve-many-solutions]])
 (import [html [test-form-page-has-inputs test-form-page-has-action
                test-form-page-has-table test-wrap-tag test-td
                test-error-page-has-message test-error-page-has-link
@@ -49,7 +48,8 @@
        test-set-cell
        test-eliminate-removes-digit test-eliminate-no-effect-on-given
        test-eliminate-determines-cell test-eliminate-fails test-easy-puzzle
-       test-unsolvable test-equiv-puzzle-needs-search test-solve-parallel-equiv
+       test-unsolvable test-search-puzzle-needs-search test-solve-search-puzzle
+       test-solve-many-solutions
        test-form-page-has-inputs test-form-page-has-action
        test-form-page-has-table test-wrap-tag test-td
        test-error-page-has-message test-error-page-has-link

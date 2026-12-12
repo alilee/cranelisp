@@ -10,8 +10,7 @@
 ;; formatters. No result type here contains `IO`, and the module declares no
 ;; platform, since only an entry may declare one (spec/10-io.md §10.9.1).
 
-(import [collections.vec [count get conj range vec-map vec-reduce]])
-(import [collections.parallel [par-map-reduce]])
+(import [collections.vec [get range vec-map vec-reduce]])
 (import [primitives [char-at str-concat not]])
 (import [text.string [digit-to-char char-to-digit]])
 (import [testing.assertions [check assert-eq assert-false]])
@@ -159,49 +158,21 @@
 (defn find-min-candidates [g]
   (find-min-helper g 0 -1 10))
 
-;; ── Parallel Backtracking Search (lenient-eval showcase) ────────────────
-;;
-;; The backtracking search is, at heart, a **map-reduce over the candidate
-;; digits** of the chosen cell:
-;;
-;;   - MAP   each candidate digit `d` to the result of committing `d` and
-;;           recursively solving the resulting grid — `(solve (set-cell …))`;
-;;   - REDUCE the per-digit results with `first-success`, an associative
-;;           combiner (identity `Unsolvable`) that takes the first branch that
-;;           solved.
-;;
-;; The branches are independent CPU computations, so the search uses
-;; `collections.parallel/par-map-reduce`. It binds the two halves of the digit
-;; Vec to independent `let` bindings, which lenient evaluation sparks onto the
-;; thread pool; the spark budget runs an over-budget branch inline
-;; (`design/backend/lenient-eval.md` §2.1, §3.6). The source has no `spark`,
-;; `par` or threads.
-;;
-;; The search is speculative: every branch is evaluated and the losers are
-;; discarded. The result does not depend on evaluation order, so
-;; `CRANELISP_NO_LENIENT=1` gives the same solution. Parallel search is not
-;; yet faster than serial (plan-exemplar.md, "Copy-per-guess performance").
+;; ── Backtracking Search ───────────────────────────────────────────────
 
-;; Enumerate the set digits (1-9) of a candidate mask into a (Vec Int), using
-;; the digit-domain `bit-set?` adapter. This is the collection `par-map-reduce`
-;; maps the per-digit solve over.
-(defn mask-to-digits-helper [mask d acc]
-  (if (> d 9) acc
-    (if (bit-set? mask d)
-      (mask-to-digits-helper mask (+ d 1) (conj acc d))
-      (mask-to-digits-helper mask (+ d 1) acc))))
-
-(defn mask-to-digits [mask]
-  (mask-to-digits-helper mask 1 []))
-
-;; The associative reduce combiner: pick the first branch that solved, else the
-;; second. Identity is `Unsolvable` (a two-sided identity: it never wins over a
-;; Success, and `first-success Unsolvable b == b`). Correct even when `b` was
-;; computed speculatively: a branch performs no IO, so the loser is discarded.
-(defn first-success [a b]
-  (match a
-    [(Success s) (Success s)
-     _ b]))
+;; Try the candidate digits of `mask` at `idx` of `g` in ascending order from
+;; `d`, and return the first solution, or `Unsolvable` when no digit solves.
+;; Stopping at the first solution keeps the cost of a puzzle with many
+;; solutions to that of finding one.
+(defn guess [g idx mask d]
+  (if (> d 9) Unsolvable
+    (if (not (bit-set? mask d))
+      (guess g idx mask (+ d 1))
+      (match (match (set-cell g idx (Solved d))
+               [None Unsolvable
+                (Some g2) (solve g2)])
+        [(Success solution) (Success solution)
+         Unsolvable (guess g idx mask (+ d 1))]))))
 
 ;; Main solver: propagate, then backtrack if needed.
 ;;
@@ -210,7 +181,7 @@
 ;; 2. If contradiction, or the grid does not hold 81 cells -> Unsolvable
 ;; 3. If all cells determined -> Success
 ;; 4. Otherwise: pick cell with fewest candidates (MRV),
-;;    try each candidate recursively
+;;    and try its candidates in order until one solves (`guess`)
 (defn solve [g]
   (match (propagate g)
     [None Unsolvable
@@ -225,22 +196,7 @@
                 [None Unsolvable
                  (Some cell)
                    (match cell
-                     [(Candidates mask)
-                        ;; Guess: parallel map-reduce over the candidate digits —
-                        ;; map each digit to its recursive solve, reduce the
-                        ;; results with `first-success` (identity `Unsolvable`).
-                        ;; `par-map-reduce`'s independent halves spark the per-digit
-                        ;; subtrees onto the thread pool (no `spark` in the source).
-                        (let [digits (mask-to-digits mask)]
-                          (if (= (count digits) 0)
-                            Unsolvable
-                            (par-map-reduce
-                              (fn [d] (match (set-cell g2 idx (Solved d))
-                                        [(Some g3) (solve g3)
-                                         None Unsolvable]))
-                              first-success
-                              Unsolvable
-                              digits)))
+                     [(Candidates mask) (guess g2 idx mask 1)
                       _ Unsolvable])])]))]))
 
 ;; ── Board Formatting ──────────────────────────────────────────────────
@@ -373,29 +329,27 @@
     (solve-to-digits
       "003020600900305001001806400008102900700000008006708200002609500800203009005010300")))
 
-;; --- Parallel-search equivalence ---
+;; --- Search ---
 ;;
-;; A valid Sudoku has one solution, so the parallel and serial searches must
-;; return the same grid. `test-solve-parallel-equiv` pins the solution of a
-;; puzzle that propagation alone does not solve, so the `par-map-reduce` path
-;; runs; `tests.cl` passing in both modes is the parallel ≡ serial guard.
+;; `test-solve-search-puzzle` pins the solution of a puzzle that propagation
+;; alone does not solve, so `guess` runs.
 
 ;; Propagation stalls on this puzzle.
-(defn equiv-puzzle []
+(defn search-puzzle []
   "2...8.3...6..7..84.3.5..2.9...1.54.8.........4.27.6...3.1..7.4.72..4..6...4.1...3")
 
-(defn test-equiv-puzzle-needs-search []
-  (match (make-grid (equiv-puzzle))
-    [None (Some "make-grid should accept the equivalence puzzle")
+(defn test-search-puzzle-needs-search []
+  (match (make-grid (search-puzzle))
+    [None (Some "make-grid should accept the search puzzle")
      (Some g)
        (match (propagate g)
-         [None (Some "propagation should not contradict the equivalence puzzle")
+         [None (Some "propagation should not contradict the search puzzle")
           (Some g2) (assert-false (is-solved g2))])]))
 
-(defn test-solve-parallel-equiv []
+(defn test-solve-search-puzzle []
   (assert-eq
     "245981376169273584837564219976125438513498627482736951391657842728349165654812793"
-    (solve-to-digits (equiv-puzzle))))
+    (solve-to-digits (search-puzzle))))
 
 (defn test-hard-puzzle []
   (assert-eq
@@ -423,3 +377,51 @@
     (assert-eq "solved" (solve-outcome (solution-grid 81)))
     (assert-eq "unsolvable" (solve-outcome (solution-grid 80)))
     (assert-eq "unsolvable" (solve-outcome (solution-grid 0)))))
+
+;; --- Puzzles with many solutions ---
+;;
+;; The web route accepts any 81-cell grid, so `solve` must answer a puzzle
+;; with many solutions as promptly as one with a single solution.
+
+;; Whether every given of `puzzle` (a digit, not `.`) is the same digit in
+;; the 81-digit `digits`.
+(defn keeps-givens [puzzle digits]
+  (vec-reduce
+    (fn [kept i]
+      (if kept
+        (let [given (char-at puzzle i)]
+          (if (= given ".") true (= given (char-at digits i))))
+        false))
+    true
+    (range 0 81)))
+
+;; "solved" when `puzzle` solves to a grid in which every cell is determined,
+;; that keeps its givens and in which no two peers hold the same digit;
+;; otherwise why not. Propagation succeeds on a grid with undetermined cells,
+;; and a blank puzzle keeps its givens vacuously, so neither check alone shows
+;; a solution.
+(defn many-solutions-outcome [puzzle]
+  (match (make-grid puzzle)
+    [None "make-grid rejected the puzzle"
+     (Some g)
+       (match (solve g)
+         [Unsolvable "unsolvable"
+          (Success solution)
+            (if (not (is-solved solution))
+              "a cell is undetermined"
+              (if (not (keeps-givens puzzle (solution-digits solution)))
+                "a given changed"
+                (match (propagate solution)
+                  [None "two peers hold the same digit"
+                   (Some _) "solved"])))])]))
+
+;; A blank grid, and the easy solution's first four rows with the rest blank
+;; (36 givens), each have far more solutions than a search could visit.
+(defn test-solve-many-solutions []
+  (check
+    (assert-eq "solved"
+      (many-solutions-outcome
+        "................................................................................."))
+    (assert-eq "solved"
+      (many-solutions-outcome
+        "483921657967345821251876493548132976............................................."))))

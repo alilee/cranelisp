@@ -14,8 +14,7 @@ The exemplar shows that Cranelisp handles a real multi-module program:
 - module decomposition around one core whose result types contain no `IO`
 - server-side HTML and form parsing without JavaScript
 - an application-authored platform DLL (`platforms/web/`)
-- parallel search and concurrent serving that the compiler infers, with no
-  `spark`, `par` or `spawn` in the source
+- concurrent serving that the compiler infers, with no `spawn` in the source
 
 ## Architecture
 
@@ -75,18 +74,16 @@ solution   --solution-page---->  HTML page
   `Unsolvable`. Propagation repeats until the grid stops changing. Each step
   depends on the previous grid, so propagation is sequential.
 - When propagation stalls, `solve` picks the unfixed cell with the fewest
-  candidates (MRV). It then maps each candidate digit to a recursive solve
-  with `collections.parallel/par-map-reduce` and reduces the results with the
-  associative `first-success` (identity `Unsolvable`).
-- `par-map-reduce` splits the digits into independent `let` bindings. Lenient
-  evaluation sparks those bindings, and the spark budget falls back to serial
-  evaluation ([lenient evaluation](../design/backend/lenient-eval.md) §2.1,
-  §3.6). The search is speculative: losing branches are discarded.
-- Correctness is the contract. The parallel and serial
-  (`CRANELISP_NO_LENIENT=1`) searches must produce the same result, because a
-  valid puzzle has one solution. Parallel search is not yet faster than serial
-  (see
-  [copy-per-guess performance](#copy-per-guess-performance)).
+  candidates (MRV). `guess` then tries its candidate digits in ascending order
+  and returns the first recursive solve that succeeds.
+- The search stops at the first solution. The web route accepts any 81-cell
+  grid, so a puzzle with many solutions, such as a blank grid, must cost no
+  more than finding one; `solver/test-solve-many-solutions` holds this.
+- The search is sequential and must stay so. Lenient evaluation cannot stop
+  a sparked branch, so a parallel map over the digits visits every solution
+  before it answers. That shape is unbounded on a puzzle with many solutions,
+  and it was slower than this search on the hard puzzle
+  ([S129 evidence](../tests/plan/s129-evidence-delta.md#151-f-1-the-search-visits-every-solution-before-it-answers)).
 
 ### Web server
 
@@ -113,6 +110,16 @@ solution   --solution-page---->  HTML page
   Any page that echoes request input must escape it the same way.
 - No route answers 500. No request outcome is a fault that a response value
   could represent, so none is modelled.
+- **A long solve stalls the whole server.** Computation between two effects
+  holds the reactor thread, so while one request's solve runs no other
+  connection is accepted, read or answered
+  ([effect concurrency](../design/arch/effect-concurrency.md#limits-of-the-delivered-implementation),
+  Appendix B). Concurrent requests overlap only while they wait, as `/slow`
+  does. The easy puzzle, a blank grid and the 36-given grid of
+  `solver/test-solve-many-solutions` each solve in under a second after
+  startup; the hard puzzle takes about 11 s
+  ([copy-per-guess performance](#copy-per-guess-performance)), and the server
+  answers nothing else for that time.
 - **Concurrency is inferred, not written.** `serve-loop` binds the next
   connection and discards a per-connection sub-tree
   (`read-conn` → `sleep` → `send-conn`). That sub-tree's footprint is disjoint
@@ -175,28 +182,28 @@ solution   --solution-page---->  HTML page
 ### Copy-per-guess performance
 
 `set-cell`/`assoc` copy the 81-cell Vec on every guess. That makes hard-puzzle
-search quadratic, and under parallel evaluation it causes allocator and
-atomic-RC contention, so parallel search is slower than serial.
+search quadratic.
 `solver/test-hard-puzzle` passes but stays out of `tests.cl` until a hard
 puzzle solves in fast-test time. The analysis, proposed fix and re-entry
 trigger are in the [performance backlog](../design/arch/backlog/performance.md)
 under 0408.
 
-Measured 2026-12-03 on a debug build: warm (a cold run first fills the
-cache), serial (`CRANELISP_NO_LENIENT=1`), single-shot, in a scratch copy of
-the exemplar. Wall times come from runs with statistics off; allocations come
-from a separate `CRANELISP_RC_STATS=1` run. Each test row runs a one-line
-entry that calls the test.
+Measured on a debug build: warm (a cold run first fills the cache), serial
+(`CRANELISP_NO_LENIENT=1`), single-shot, in a scratch copy of the exemplar.
+Wall times come from runs with statistics off; allocations come from a
+separate `CRANELISP_RC_STATS=1` run. Each test row runs a one-line entry that
+calls the test. The first three rows are from 2026-12-03; the hard-puzzle row
+is from 2026-12-12, after the search began stopping at the first solution.
 
 | Entry | Warm wall time | Allocations |
 |---|---|---|
 | Zero-work entry (startup) | 1.08 s | 1 |
 | `smoke.cl` | 1.17 s | 39,781 |
 | `solver/test-easy-puzzle` | 1.12 s | 38,747 |
-| `solver/test-hard-puzzle` | 23.3 s | 20,561,418 |
+| `solver/test-hard-puzzle` | 12.0 s | 10,165,817 |
 
 - The easy solve takes under 0.1 s after startup.
-- The hard puzzle takes about 22 s after startup and about 530 times the easy
+- The hard puzzle takes about 11 s after startup and about 260 times the easy
   puzzle's allocations.
 
 ### Stdlib adoption

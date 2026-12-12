@@ -34,19 +34,19 @@ which is not a default platform search directory, so set
 export CRANELISP_PLATFORM_PATH=target/debug CRANELISP_LIB=stdlib
 cargo run -- --run exemplar/user.cl       # headline showcase, exit 0
 cargo run -- --run exemplar/smoke.cl      # solves a fixed puzzle, exit 0
-cargo run -- --run exemplar/tests.cl      # exit code 46 when all pass
-CRANELISP_NO_LENIENT=1 cargo run -- --run exemplar/tests.cl   # serial; also 46
+cargo run -- --run exemplar/tests.cl      # exit code 47 when all pass
+CRANELISP_NO_LENIENT=1 cargo run -- --run exemplar/tests.cl   # serial; also 47
 cargo run -- --run exemplar/main.cl       # serves HTTP until killed
 ```
 
-- A green `tests.cl` run exits 46 (16 grid, 8 solver, 13 html, 9 form).
-  Getting 46 under both the default parallel mode and
-  `CRANELISP_NO_LENIENT=1` is the parallel ≡ serial guard.
-  `solver/test-solve-parallel-equiv` pins the solution of a puzzle that
-  `solver/test-equiv-puzzle-needs-search` shows propagation alone cannot
-  solve, so the parallel search runs.
+- A green `tests.cl` run exits 47 (16 grid, 9 solver, 13 html, 9 form), in
+  the default lenient mode and under `CRANELISP_NO_LENIENT=1`.
+  `solver/test-solve-search-puzzle` pins the solution of a puzzle that
+  `solver/test-search-puzzle-needs-search` shows propagation alone cannot
+  solve, so the search runs; `solver/test-solve-many-solutions` holds the
+  search to a prompt answer on puzzles with many solutions.
 - `solver/test-hard-puzzle` is deliberately excluded from the runner: a warm
-  serial run takes about 23 s and 20.6 million allocations (2026-12-03); see
+  serial run takes about 12 s and 10.2 million allocations (2026-12-12); see
   [copy-per-guess performance](plan-exemplar.md#copy-per-guess-performance).
 - Before `--link`, build the workspace coherently: run `cargo build`, then
   `tests/scripts/build-link-prereqs.sh`. A partly stale build produces spurious
@@ -59,7 +59,8 @@ cargo run -- --run exemplar/main.cl       # serves HTTP until killed
 |---|---|
 | Web server serves the form, a valid solution and a 404, under `--run` and as a linked binary | `tests/exemplar_web.rs` |
 | Concurrent `/slow` requests overlap instead of serialising (`--run`) | `tests/exemplar_web.rs::exemplar_web_server_fans_out_concurrent_requests_overlap` |
-| `tests.cl` passes in the parallel and serial modes (`--run`) | `tests/exemplar.rs::s124_exemplar_tests_runner_lenient`, `::s124_exemplar_tests_runner_serial` |
+| `POST /solve` answers a blank grid and a 36-given grid within 20 s (`--run`) | `tests/exemplar_web.rs::exemplar_web_server_answers_blank_grid_within_20s`, `::exemplar_web_server_answers_36_given_grid_within_20s` |
+| `tests.cl` passes in the lenient and serial modes (`--run`) | `tests/exemplar.rs::s124_exemplar_tests_runner_lenient`, `::s124_exemplar_tests_runner_serial` |
 | Linked `user.cl` output matches `--run` byte for byte | `tests/exemplar_link_run_parity.rs` |
 | A warm serial `smoke.cl` run releases everything it allocates, with a zero-work control | `tests/exemplar_ownership_residue_s116.rs` |
 
