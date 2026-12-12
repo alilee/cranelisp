@@ -373,7 +373,7 @@ fn unresolved_codegen_view_error(name: &Symbol, ref_name: Symbol, span: Span) ->
             "unresolved reference `{ref_name}` in the codegen view of \
              `{name}` — typecheck recorded no local/global verdict for \
              this reference (in-process producer bug; \
-             design/arch/typed-resolution-carrier.md §4.2)"
+             design/arch/backend-keyed-consumer.md §4)"
         ),
         location: ErrorLocation::from_span(span),
     }

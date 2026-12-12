@@ -978,11 +978,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     location: ErrorLocation::from_span(defn_span),
                 });
             }
-            // S114 carrier flip (design §4.3): an unresolved reference in a
-            // minted instance body is a distinct producer bug — a located
-            // typecheck error at the reference span (should never fire on a
-            // valid program; the tier-3 seam altitude surfaced as an error since
-            // a `Result` is in hand here).
+            // S114 carrier flip (design/arch/backend-keyed-consumer.md §4): an
+            // unresolved reference in a minted instance body is a distinct
+            // producer bug — a located typecheck error at the reference span
+            // (should never fire on a valid program; the tier-3 seam altitude
+            // surfaced as an error since a `Result` is in hand here).
             Err(ViewBuildError::Unresolved {
                 span,
                 name: ref_name,
@@ -992,7 +992,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         "unresolved reference `{ref_name}` in monomorphised body \
                          of `{mangled_name}` — typecheck recorded no local/global \
                          verdict (in-process producer bug; \
-                         design/arch/typed-resolution-carrier.md §4.3)"
+                         design/arch/backend-keyed-consumer.md §4)"
                     ),
                     location: ErrorLocation::from_span(span),
                 });
