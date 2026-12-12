@@ -17,10 +17,9 @@
 ;; 31 returns to stdio with scripted input. Piping known lines makes
 ;; that lesson runnable without a person at the console.
 ;;
-;; Running:
-;;   ./target/debug/cranelisp --run examples/30-io-hello.cl
-;;   (examples/lib/platforms/ ships host-correct symlinks for the
-;;    test-capture DLL, so no environment variable is required.)
+;; Running: follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;;   ../target/debug/cranelisp --run 30-io-hello.cl
 
 ;; Load the test-capture platform DLL instead of stdio. `print` now
 ;; writes into an in-memory buffer rather than the console.

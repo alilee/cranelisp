@@ -39,12 +39,9 @@
 ;; MECHANISM that the network shape is built on. (See the /examples plan and
 ;; FIXME 0463 for the remaining socket-platform dependency.)
 ;;
-;; Running:
-;;   CRANELISP_PLATFORM_PATH=target/debug \
-;;     ./target/debug/cranelisp --run examples/41-async-io-leaf.cl
-;;   (The examples test harness sets CRANELISP_PLATFORM_PATH=target/debug and
-;;    builds the async-demo platform DLL suite-wide, so it resolves with no
-;;    per-file setup.)
+;; Running: follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;;   ../target/debug/cranelisp --run 41-async-io-leaf.cl
 
 (platform async-demo)
 (import [platform.async-demo [async-read]])

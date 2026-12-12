@@ -3,9 +3,12 @@
 ;; 29 sequences output; 30 changes where output goes. Now read-line
 ;; returns (IO String), and bind supplies the line to the next action.
 ;; This lesson uses stdio so a shell can supply input without a host API:
+;; Follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;; Then supply the scripted input:
 ;;
 ;;   printf 'Ada\nLove\nlace\nhello\n' | \
-;;     ./target/debug/cranelisp --run examples/31-io-echo.cl
+;;     ../target/debug/cranelisp --run 31-io-echo.cl
 ;;
 ;; Expected stdout: hello, Ada / Lovelace / you said: hello /
 ;; no input received (one line each). Exit: 4, one per passing check.

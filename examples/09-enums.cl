@@ -5,7 +5,10 @@
 ;; Defines a new type with named constructors. This example uses only
 ;; NULLARY constructors (no fields); constructors that carry values are
 ;; introduced in 10-adts.cl.
-;; Each variant is a distinct value of the type.
+;; Each variant is a distinct value of the type. In the current implementation,
+;; these all-field-less enums use bare tags, with no per-value heap allocation.
+;; An all-field-less type is not constrained by the mixed-type inline bound
+;; introduced in 10-adts.cl. See spec/12-runtime.md §12.1.4.
 ;;
 ;; (match scrutinee [Pattern1 body1 Pattern2 body2 ...])
 ;;

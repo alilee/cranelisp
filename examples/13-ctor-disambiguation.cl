@@ -1,6 +1,6 @@
 ;; 13-ctor-disambiguation.cl -- Same-named constructors across types
 ;;
-;; Builds on 06-enums (deftype + match) and 10-adts (data constructors).
+;; Builds on 09-enums (deftype + match) and 10-adts (data constructors).
 ;;
 ;; Two in-scope types may legitimately share a constructor name:
 ;;   (deftype Network  (Addr [:Int a]))

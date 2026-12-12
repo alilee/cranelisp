@@ -70,7 +70,7 @@
 ;; substring takes a START and a LENGTH, in scalars: 1,2 selects é and 🦀.
 ;; char-at returns a one-scalar String, or "" for an invalid index.
 ;; Empty replacement text is allowed; an empty search inserts only BETWEEN
-;; scalars, as if joining (split s "") with the replacement (14).
+;; scalars, as if joining (split s "") with the replacement (18).
 (defn check-substring []
   (if (str-eq (substring "aé🦀z" 1 2) "é🦀")
     (if (str-eq (substring "aé🦀z" 3 99) "z")

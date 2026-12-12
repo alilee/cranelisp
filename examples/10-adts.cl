@@ -16,8 +16,15 @@
 ;; Polymorphic products state every type parameter and field type:
 ;;   (deftype (Pair a b) [:a first :b second])
 ;;
-;; Values are heap-allocated and reference-counted. Constructors are
-;; called like functions.
+;; Constructors with fields create reference-counted heap blocks; they are
+;; called like functions. Here, None is a bare tag and (Some 42) is a block.
+;; For a mixed type like Option, field-less variants use tags only when EVERY
+;; such tag fits the implementation's inline range. Otherwise ALL values of
+;; that type are blocks, including low-numbered field-less variants.
+;; The required inline range includes at least tags 0–1,023; it may be larger.
+;; All-field-less enums, as in 09, use tags without that bound.
+;; See spec/12-runtime.md §12.1.4 and spec/appendix-c-nfr.md §C.6.2.
+;; The worked results below check values, not allocation counts.
 ;;
 ;; Reading one product field uses a generated Type.field accessor.
 ;; Sum-constructor payload labels do not generate accessors: use match to

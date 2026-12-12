@@ -46,8 +46,11 @@
 ;;
 ;; A/B any timing claim yourself: CRANELISP_NO_LENIENT=1 suppresses spark
 ;; emission; CRANELISP_SPARK_BUDGET=0 keeps the gates but admits no sparks.
-;; Either gives a serial baseline. Set the knob on the compiler invocation:
-;;   CRANELISP_NO_LENIENT=1 cranelisp --run 39-parallel-map-reduce.cl
+;; Either gives a serial baseline. Follow README.md's build steps, then from
+;; examples/ use the same setup for both runs:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;;   ../target/debug/cranelisp --run 39-parallel-map-reduce.cl
+;;   CRANELISP_NO_LENIENT=1 ../target/debug/cranelisp --run 39-parallel-map-reduce.cl
 ;; For linked A/B runs, link one executable normally and a second with either
 ;; serial knob set on --link, then time each executable. These settings are
 ;; baked at link time; changing only the launch environment has no effect.

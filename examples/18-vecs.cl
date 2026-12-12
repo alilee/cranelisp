@@ -135,7 +135,7 @@
   (match (MkPair [10 20] 42)
     [(MkPair v n) (add-i64 (get-or-default (vec-get v 1) 0) n)]))
 
-;; --- Unicode strings as vectors of scalar values (09) ---
+;; --- Unicode strings as vectors of scalar values (08) ---
 ;; Splitting once avoids repeatedly scanning a UTF-8 string with char-at.
 ;; Empty separators yield scalars only; nonempty separators keep empty pieces.
 (defn check-split []

@@ -72,14 +72,14 @@
       [SeqNil SeqNil
        (SeqCons _ t) (seq-drop (sub-i64 n 1) (t))])))
 
-;; Get the nth element (0-indexed), keeping absence in the type as in 14.
+;; Get the nth element (0-indexed), keeping absence in the type as in 11.
 (defn seq-nth [:Int n s]
   (if (lt-i64 n 0) None
     (match s
       [SeqNil None
        (SeqCons h t) (if (eq-i64 n 0) (Some h) (seq-nth (sub-i64 n 1) (t)))])))
 
-;; Numeric checks choose zero for an absent result, as in 14.
+;; Numeric checks choose zero for an absent result, as in 11.
 (defn get-or-zero [opt]
   (match opt [(Some x) x None 0]))
 

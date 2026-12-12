@@ -19,14 +19,9 @@
 ;; obtains its result. Returning (pure 42) yields 42 without an effect.
 ;; Returning a print action describes output that occurs during execution.
 ;;
-;; Running:
-;;   ./target/debug/cranelisp --run examples/29-hello-io.cl
-;;
-;;   examples/lib/platforms/ ships a stdio.so symlink to cargo's built
-;;   libcranelisp_stdio.so, so on Linux the stdio DLL resolves with no
-;;   environment variable. On a host without a matching link, set the
-;;   search path instead:
-;;     CRANELISP_PLATFORM_PATH=target/debug ./target/debug/cranelisp --run …
+;; Running: follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;;   ../target/debug/cranelisp --run 29-hello-io.cl
 
 ;; Platform declaration: load the stdio DLL for print/read-line.
 ;; This must appear before any platform function imports.

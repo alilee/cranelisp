@@ -1,8 +1,11 @@
 ;; 32-typed-failure.cl -- Carry absence to the response boundary
 ;;
 ;; Run after 31's input lesson:
+;; Follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;; Then supply the scripted input:
 ;;   printf '4\nnot-a-number\n0\n' | \
-;;     ./target/debug/cranelisp --run examples/32-typed-failure.cl
+;;     ../target/debug/cranelisp --run 32-typed-failure.cl
 ;; Stdout, one line each: quotient: 30 / no quotient / no quotient
 ;; Exit: 3, one per expected response. Closed stdin: exit 2, three
 ;; "no quotient" lines (read-line returns the empty string at EOF).

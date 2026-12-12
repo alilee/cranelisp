@@ -1,6 +1,6 @@
 ;; 38-trace.cl -- A trace is returned data
 ;;
-;; Read after 28. (trace expr) evaluates expr once, strictly and sequentially,
+;; Read after 37. (trace expr) evaluates expr once, strictly and sequentially,
 ;; and returns Trace rather than expr's original typed value. It prints
 ;; nothing. We can match the tree, examine strings, or pass it to a formatter.
 ;; This example needs no standard-library formatter.
@@ -13,7 +13,7 @@
 (import [primitives [Trace TraceCall name params result children]])
 (import [macros [SCons SNil]])
 
-;; SList is the compiler's linked list type: SNil ends the list, while
+;; SList, used in 28, is the compiler's linked list type: SNil ends the list, while
 ;; (SCons head tail) carries an element and the rest. Descend into children
 ;; for nested calls and into tail for siblings.
 (defn count-calls [calls]

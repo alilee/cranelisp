@@ -3,7 +3,7 @@
 ;; A single `defn` may carry SEVERAL clauses, each a `([params] body)`
 ;; form. The name resolves to whichever clause matches the call site.
 ;; This is the FUNCTION-level counterpart to the multi-clause `defmacro`
-;; seen in 18/19, and it is spec-settled in §5.1.2 ("Multi-Signature").
+;; seen in 27, and it is spec-settled in §5.1.2 ("Multi-Signature").
 ;;
 ;;   (defn scale
 ;;     ([x]   (mul-i64 x 2))     ;; 1-arg clause
@@ -18,7 +18,7 @@
 ;;      CONCRETE type of a parameter (`:Int` vs `:Blob` vs `:(Vec Int)`).
 ;;      Dispatch is resolved statically, after type inference.
 ;;
-;; Relationship to currying (25): auto-currying partially applies ONE
+;; Relationship to currying (33): auto-currying partially applies ONE
 ;; signature; multi-signature dispatch selects AMONG several clauses.
 ;; When a clause matches the call's arity, that clause is chosen -- arity
 ;; dispatch takes precedence over currying. `(scale 5)` runs the 1-arg

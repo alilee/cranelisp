@@ -19,17 +19,18 @@
 ;; ordinary helper cannot turn them into None or continue after them. Keep
 ;; those process outcomes separate from a test returning (Some reason).
 ;;
-;; Running:
-;;   ./target/debug/cranelisp --test examples/19-program-tests.cl
-;;   ./target/debug/cranelisp --run examples/19-program-tests.cl
+;; Running: follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;;   ../target/debug/cranelisp --test 19-program-tests.cl
+;;   ../target/debug/cranelisp --run 19-program-tests.cl
 ;;
 ;; The --test report lists each test by its qualified name, then a summary
 ;; (the time varies):
 ;;
-;;   38-program-tests/test-addition .......... ok
-;;   38-program-tests/test-concat ............ ok
-;;   38-program-tests/test-division-truncates  ok
-;;   38-program-tests/test-sign .............. ok
+;;   19-program-tests/test-addition .......... ok
+;;   19-program-tests/test-concat ............ ok
+;;   19-program-tests/test-division-truncates  ok
+;;   19-program-tests/test-sign .............. ok
 ;;
 ;;   4 passed in 0.03ms
 ;;
@@ -42,7 +43,7 @@
 ;; `--test` warns instead, so a mistyped test cannot pass silently. A
 ;; `(defn test-sum [] 3)` would be reported as:
 ;;
-;;   warning: `38-program-tests/test-sum` is not run as a test: its type is
+;;   warning: `19-program-tests/test-sum` is not run as a test: its type is
 ;;   `(Fn [] Int)`, and a test must have type `(Fn [] (Option String))`
 ;;
 ;; That is why the checks in the other examples are named `check-`, not `test-`.

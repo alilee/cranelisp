@@ -8,8 +8,9 @@
 ;; data types -- enum types and data-carrying sum types. These are
 ;; the patterns that a derive macro would automate:
 ;;
-;;   - Eq for enums: compare constructor tags
-;;   - Eq for sum types: compare tags, then compare fields
+;;   - Eq for enums: match constructor identity
+;;   - Eq for mixed sum types: match constructor identity, then compare payload
+;;     fields when both values select the same data constructor
 ;;   - Display for enums: return the constructor name as a string
 ;;   - Display for data types: format as "Name(field1 field2 ...)"
 ;;

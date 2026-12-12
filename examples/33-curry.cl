@@ -17,7 +17,7 @@
 ;; Currying is not limited to top-level `defn`s. It applies to any
 ;; function VALUE — including a closure returned from another function
 ;; (15-closures.cl) and a trait operator (20-traits.cl). Both are shown
-;; below. The entry point then applies the same idea to bind (21).
+;; below. The entry point then applies the same idea to bind (29).
 
 ;; The operator traits come from the examples-local library, which is
 ;; just lesson 20 packaged up so this example can keep its attention on

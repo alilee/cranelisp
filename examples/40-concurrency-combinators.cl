@@ -36,12 +36,13 @@
 ;; against a deadline branch built from `sleep`. If the work wins, we got a
 ;; result in time; if the deadline wins, the work timed out and is cancelled.
 ;;
-;; Running:
-;;   ./target/debug/cranelisp --run examples/40-concurrency-combinators.cl
+;; Running: follow README.md's build steps, then from examples/ set:
+;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
+;;   ../target/debug/cranelisp --run 40-concurrency-combinators.cl
 ;;
-;; `sleep`/`race`/`select` are `primitives` builtins -- no platform DLL,
-;; no environment variable. (Disable the INFERRED half with
-;; CRANELISP_NO_LENIENT=1; it does not affect these explicit combinators.)
+;; sleep/race/select are primitives builtins and need no platform DLL.
+;; CRANELISP_NO_LENIENT=1 disables inferred parallelism, but does not affect
+;; these explicit combinators.
 
 ;; The combinators live in the `primitives` module alongside pure/bind.
 (import [primitives [pure bind sleep race select Option None Some div-i64]])

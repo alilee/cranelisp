@@ -58,29 +58,39 @@ behavior belongs to [the specification](../spec/index.md).
 
 ## 3. Standing assessment
 
-**S128 Phase 6a, 2026-12-12.** The whole sequence follows prerequisites
-rather than delivery order. The reader and pattern-boundary lessons fill two
-missing bridges. The module project teaches child access to a private parent
-name, deliberate re-export and `mod-` containment. Constructors distinguish
-registration from type-context selection and unresolved ambiguity. The
-ordering lesson instantiates one constrained helper at Int and Float below
-its caller; the S126 narrowing handoff is settled by QA's
-[evidence delta §19.65](../tests/plan/s127-evidence-delta.md).
+**S129 Phase 6b, 2026-12-12.** The whole sequence follows prerequisites
+rather than delivery order: expressions and functions precede data, traits and
+modules precede macro applications, and IO precedes concurrency. The data arc
+now distinguishes all-field-less enums from mixed types and explains when a
+field-less value is a tag or a block, following [§12.1.4](../spec/12-runtime.md#1214-algebraic-data-types)
+and [§C.6.2](../spec/appendix-c-nfr.md#c62-allocation-pressure).
+Lesson 22 teaches equality through constructor identity and payloads, without
+exposing a numeric encoding. The worked results check values, not allocation.
 
-The main reading costs addressed are checksum drivers, repeated entry-point
-boilerplate, duplicated trait declarations in later lessons, and a late
-miscellaneous tail. The library's `operators` and `display` modules recap
-material already earned. Existing macro ownership and trace inspection
-exercises move with their lessons; none is dropped.
+Stale prerequisite numbers and 19's quoted test names are repaired. Run
+recipes use README's examples-directory setup, disable environment files,
+empty inherited library lookup and locate the built platforms. Worked
+computations remain separate from their pass-count drivers; the local library
+recaps only material earned earlier in the sequence.
 
 Lessons 29–32 consume blocking platforms; 41 consumes a poll-shape platform.
 They teach language-side effects, not platform authoring or ADT exchange.
 Their signatures cross strings and integers, not named ADTs; 32's Option
-values stay inside the language. The [ABI 13 platform contract](../design/arch/platform-interface.md)
-therefore needs no new worked lesson in this increment. The existing IO and
-data prerequisites remain sufficient. All 41 lessons replay at their documented
-exits in cold/warm cache × run/link; the platform lessons' stdout, 31/32's
-closed-input behavior and 19's four program tests also match their claims.
+values stay inside the language. The current [platform contract](../design/arch/platform-interface.md)
+therefore requires no schema or program-body rewrite in these lessons.
+Case-aware host views, checked construction and schema-recovery boundaries
+belong to a future platform-authoring arc. A schema miss that aborts and a
+stale schema recoverable in the REPL must not be presented as language Option
+failure.
+
+**Replay, 2026-12-12.** All 41 lessons reached their documented exits in
+cold/warm cache × run/linked execution: 164/164 cells, with all 82 matrix
+links built. Exact platform stdout, 31/32's closed-input controls in both
+modes, and 19's four named tests also matched; all 253 replay process exits
+matched, with no signal termination. Ten retained shell recipe commands
+also passed from a scratch copy using the stated examples-directory setup,
+including 39's normal/serial pair. These are teaching-material replays, with
+the limits stated in §4.
 
 **Verdict:** this is a coherent progression through the delivered core, with
 boundaries taught alongside success. It is not comprehensive. The remaining
@@ -98,15 +108,18 @@ broken or authorization to build it.
 | Detached strands | 40 teaches structured cancellation. Launch-and-continue, draining and the detached lifecycle need delivered-behavior/evidence inspection before teaching. |
 | Impl-fixed trait variables | Specified but unbuilt; ACT-1134 carries implementation. Preserve the existing Functor lesson rather than teaching Lookup prematurely. |
 | Shorthand closures | The reader recognises `#(...)`; expansion is not delivered. 16 states the boundary and uses the already taught explicit fn. |
+| Platform authoring and ADT exchange | No Rust host-authoring arc exists. A future arc needs case-aware views, checked construction, schema discovery and the distinct abort/recovery boundaries, after the language-side IO/data prerequisites. |
+| Later-lesson readability | Especially 39 still carries substantial compiler/process commentary. A bounded prose pass should put the learner's worked results and relevant boundaries first. |
 | Network poll shape | [FIXME 0463](../design/arch/fixmes/0463-examples-network-poll-shape-example.md) remains trigger-blocked; 41 teaches suspension with a self-driving timer. |
 
-**0463 source check, 2026-12-10.** Opened its filing, 40, 41,
+**0463 source check, 2026-12-12.** Opened its filing, 40, 41,
 `tests/examples.rs`, `exemplar/platforms/web/src/lib.rs` and
 `platforms/poll-pool/src/lib.rs`. No shared client-connect leaf or examples
 client driver enables a self-driving network lesson. The harness also runs
 linked programs and poll-pool has pipe fixtures, so the filing's older
-wording needs owner reconciliation through `sprint`. The rename from 32/34
-to 40/41 also needs its source references updated outside this surface.
+wording needs a separate `training` reconciliation through `sprint`, coordinated
+with `qa`/`test`. Its `refers_to` already names 40/41. That wording work remains
+outside this examples-only phase.
 
 ## 4. Verification and handoff
 
@@ -116,10 +129,12 @@ cold/warm × run/link replay. Coordinate any rename, exit or input change with
 `test` before that replay. Do not credit a single
 `--run` replay as that four-cell matrix.
 
-The learner table and each program record current exits. Scripted input,
-closed-input controls, IO stdout and program-test reports retain their
-content through renumbering. 29's stdout remains eleven lines; its exit is
-17 rather than the former checksum 250. 30 yields three pass counts rather
-than checksum 99. New lessons 12 and 16 exit 4 and 5. The exact S127 mapping
-and probe evidence travel in training's report to `sprint` for `test`;
-coordination state does not live in this design.
+The learner table and each program record current exits. Compare them with
+`tests/examples.rs` before replaying. Also check 29's eleven stdout lines,
+30's empty console output, 31/32's scripted and closed-input transcripts,
+41's empty stdout and 19's four named passing tests under `--test`.
+Preserve per-process stdout, stderr and exit status in private scratch space;
+report any mismatch to `sprint` for `qa` attribution. These are teaching-material
+replays, not independent acceptance evidence, allocation measurements or
+proof of parallel overlap. Allocation and ABI claims rely on the specification
+and [S129's accepted QA evidence §14](../tests/plan/s129-evidence-delta.md#14-wave-5-the-acceptance-run-on-the-final-tree).
