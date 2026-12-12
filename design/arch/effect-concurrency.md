@@ -200,8 +200,8 @@ this finding **reinforces that edge rather than pulling memory work forward**:
 I/O-runtime work), so it can land in the concurrency track without waiting on the reactor
 slices — placed as a **create-gate refinement in the backpressure-family slice** (slice
 3/4, alongside the §3.6.4 / FIXME-0442 budget work it shares a locus with), or pulled
-earlier as a standalone perf increment if a user-facing workload (the Sudoku exemplar,
-FIXME 0408) forces it. The **dynamic** substrate-contention signal rides with the
+earlier as a standalone perf increment if a user-facing workload forces it (the Sudoku
+exemplar did until S129, when its search became sequential; performance backlog 0408). The **dynamic** substrate-contention signal rides with the
 unified-budget / backpressure slice (FIXME 0442). The **structural cure** is **Phase H**
 (after the track), unchanged in sequence. The backend-side correction to
 `design/backend/lenient-eval.md` §2.6.2 / §3.6.3 (the floor claim those sections state is
@@ -1898,6 +1898,30 @@ list states only what exists.
   read by intrinsics unit tests. A `/strand` REPL surface is unscheduled.
 - **`ConcurrencyDescriptor.global_budget` is reserved and unread.** The admission
   budget is sized by `degree`; no runtime path reads the per-effect field.
+- **Computation between a strand's effects holds the reactor thread.** The executor
+  is single-threaded and the Effect leaf is its only await point ("One await
+  boundary" below), so a strand's code between two effects runs to its next effect
+  before any other strand or continuation proceeds. Effects that wait overlap;
+  computation does not. `spec/10-io.md` §10.12.7 item 1 bounds its "MUST NOT block"
+  to waiting accordingly, so this is the delivered design and not a defect (user
+  ruling, 2026-12-12).
+  - *Consequence for servers.* While one handler computes, the server accepts no
+    connection, advances no other request and answers nothing; every request's
+    latency includes the computation of whichever handler holds the thread. Fan-out
+    (§10) gives overlap of waiting requests only. Cancellation is delivered at an
+    effect, so a `timeout` or `race` does not interrupt a computing handler before
+    its next effect. A handler with long computation is a whole-server stall.
+  - *Evidence.* `qa`'s control in `tests/plan/s129-evidence-delta.md` §15.2: a
+    detached strand that waits does not delay the continuation, and one that
+    computes delays it by the length of the computation, on the main thread. The
+    exemplar server shows the same behind a long solve.
+  - *What lifting it would change.* Running that computation off the reactor thread
+    alters two ratified structures. The trampoline gains a second suspension
+    boundary, at continuation calls, where §6 has straight-line code between
+    awaits. The two-pool model (§7) changes its split: rayon carries
+    run-to-completion sparks and blocking branches today, and strand continuations would need either a
+    place on it or a further pool, with handoffs finer than §7's effect→render
+    boundary. No such change is proposed or scheduled.
 - **The contention floor stands.** §3.1 measures atomic-RC and allocator contention
   as the parallel bottleneck for stateful workloads. The cures are suspended scope in
   the [performance backlog](backlog/performance.md).

@@ -62,7 +62,7 @@ fn test_apply_var_substitution() {
     assert_eq!(apply(&subst, &Type::Var(0)), Type::Int);
 }
 
-// FIXME 0279/0295 — defensive cycle guard. A well-formed substitution
+// Defensive cycle guard. A well-formed substitution
 // never maps a var to itself; if a pathological self-map `{0 -> Var(0)}`
 // is ever constructed, `apply` must NOT recurse forever. In debug builds
 // the `debug_assert!` surfaces the occurs-check violation as a panic; in
@@ -236,11 +236,29 @@ fn test_unwrap_io() {
     assert_eq!(io_string.unwrap_io(), &Type::String);
 }
 
-// spec: 10-io §10.8 — Type::unwrap_io fallback for non-IO
+// spec: 10-io §10.8 — Type::unwrap_io returns a bare IO head unchanged
 #[test]
 fn test_unwrap_io_no_args() {
     let io_bare = Type::ADT(primitives_fqtn("IO"), vec![]);
     assert_eq!(io_bare.unwrap_io(), &io_bare);
+}
+
+fn user_fqtn(name: &str) -> FQTypeName {
+    FQTypeName::new(ModuleFullPath::from("user"), TypeName::from(name))
+}
+
+// spec: 10-io §10.6.1 — only primitives/IO is the IO type
+#[test]
+fn unwrap_io_returns_a_user_type_with_an_argument_unchanged() {
+    let user_box = Type::ADT(user_fqtn("Box"), vec![Type::Int]);
+    assert_eq!(user_box.unwrap_io(), &user_box);
+}
+
+// spec: 10-io §10.6.1 — only primitives/IO is the IO type
+#[test]
+fn unwrap_io_returns_a_user_modules_own_io_unchanged() {
+    let user_io = Type::ADT(user_fqtn("IO"), vec![Type::Int]);
+    assert_eq!(user_io.unwrap_io(), &user_io);
 }
 
 // --- U1.6: type variable display name tests ---
@@ -391,7 +409,7 @@ fn test_type_var_names_ordering() {
     assert_eq!(names.get(&50), Some(&"b".to_string()));
 }
 
-// FIXME 0437: the canonical first-occurrence walk MUST number the `TyConApp`
+// The canonical first-occurrence walk MUST number the `TyConApp`
 // head (a type-constructor variable), not only its args, so HKT
 // alpha-equivalence / display stays correct.
 #[test]

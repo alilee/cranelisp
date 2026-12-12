@@ -35,7 +35,7 @@ remain in Git, not as instructions for another implementation wash.
 |---|---|
 | Typecheck | Read a staging-first declaration view; settle checked bodies, generic demands, callee facts and ownership summaries in unpublished tables. |
 | Types | Validate declaration/lifecycle combinations; derive keys and slots; perform atomic table transitions; return displaced owners. |
-| Backend | Compile concrete typed targets and populate their prepared GOT slots; consume the shared value-layout answer. |
+| Backend | Compile concrete typed targets and populate their prepared GOT slots. |
 | Binary/int | Select publication policy, hold code owners through commit or rollback, restore cache state and settle dependent redefinition effects. |
 | Primitives/platform | Supply their declared origin, signature and realization through the appropriate registration funnels. |
 

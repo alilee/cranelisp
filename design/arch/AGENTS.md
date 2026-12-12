@@ -241,8 +241,8 @@ Source rustdoc and BC statements replace retired facade-spec files.
 - Public DTOs use `#[non_exhaustive]` except explicit ABI layouts and closed sums
   whose exhaustive consumers are the safety contract. The precise exception
   set lives in [types public-surface mechanics](../../crates/cranelisp-types/AGENTS.md#public-surface-mechanics).
-- Keep the existing sealed-marker-trait convention for cross-crate `CodeStore`
-  and `LinkerStore` contracts; only arch extends that boundary.
+- `CodeStore` and `LinkerStore` are method-free public marker bounds with
+  blanket impls, not sealed traits; only `arch` extends that boundary.
 
 ## Baseline-diff discipline (Sprint 67 close)
 

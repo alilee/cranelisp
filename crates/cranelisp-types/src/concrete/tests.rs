@@ -48,7 +48,7 @@ fn concrete_adt_converts_and_round_trips() {
 
 #[test]
 fn adt_with_free_var_arg_is_not_concrete() {
-    // (Option a) — the var rides in the arg, the FIXME-0379 `Mixed`-family case.
+    // (Option a) — the var rides in the arg, the `Mixed`-family case.
     assert_eq!(
         ConcreteType::from_type(&opt(Type::Var(0))),
         Err(NotConcrete::Var(0))
@@ -102,7 +102,7 @@ fn from_type_agrees_with_is_concrete() {
     }
 }
 
-// ---- result_root — the ONE IO-head-strip rule (S118 ruling, FIXME 0898) ----
+// ---- result_root — the ONE IO-head-strip rule ----
 
 fn adt(module: &str, name: &str, args: Vec<ConcreteType>) -> ConcreteType {
     ConcreteType::ADT(

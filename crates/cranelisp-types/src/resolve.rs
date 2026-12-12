@@ -2,7 +2,7 @@
 //! a resolved symbol-table entry, following imports/reexports, module-path
 //! aliases, visibility, and Principle-17 chain-following.
 //!
-//! ## Why this lives in `cranelisp-types` (the S76 W-Macro fold-in)
+//! ## Why this lives in `cranelisp-types`
 //!
 //! Resolving a name — "in this table set, what does `name` mean when looked
 //! up from `current_module`, after following import/reexport chains, applying
@@ -15,20 +15,9 @@
 //! [`crate::got_data_symbol_name`], and the chain-follow family
 //! ([`crate::resolve_terminal_entry_and_home`] et al.).
 //!
-//! This consolidates two formerly-scattered copies onto one primitive:
-//!
-//! - **int's `SymbolTableMacroResolver`** (`src/worker.rs`) — the macro-head
-//!   chain-walker that probed the symbol tables to recognise a macro before
-//!   executing it.
-//! - **typecheck's `resolve_*` family** (`resolve_trait` / `resolve_type` /
-//!   `resolve_constructor` / `resolve_qualified` in
-//!   `crates/cranelisp-typecheck/src/checker.rs`) — the inference-side name
-//!   resolvers.
-//!
-//! Both now call this one primitive; the typed `ResolveError` that grounded
-//! the `resolve_*` family moves here with it (it was typecheck-local only
-//! because the resolver was; once the resolver is types-owned, its error is
-//! a types boundary type by the multi-consumer rule).
+//! It has two callers: the binary's macro-head recognition, before a macro
+//! runs, and typecheck's name resolution. Its typed [`ResolveError`] lives
+//! here with it, as a boundary type with two consumers.
 //!
 //! ## The primitive-vs-view split (the load-bearing line)
 //!
@@ -49,7 +38,7 @@
 //!   orchestrator-owned staging table and live (staging-first).
 //!
 //! Same primitive, different first-hop view supplied by the caller. The
-//! *cross-module* hops (chain-following [`BindingBody::Alias`] edges to a dependency
+//! *cross-module* hops (following a name's candidate references to a dependency
 //! module, and the alias-resolved FQ target module) always land in **other,
 //! already-committed** modules — staging only ever holds the *current*
 //! cluster's module (Principle 17 + Decision 44), so beyond the first hop the
@@ -57,7 +46,7 @@
 //! only the entry point, not the whole walk.
 //!
 //! See `design/arch/bounded-contexts.md` §7 (types — the resolution-primitive
-//! responsibility), §2 (typecheck — `resolve_*` becomes a caller), §6 (int —
+//! responsibility), §2 (typecheck, a caller), §6 (int —
 //! Pass-1 recognition via this primitive), and `design/arch/interfaces.md`
 //! §"Resolution primitive".
 
@@ -73,7 +62,7 @@ use crate::{Binding, Decl, NameCandidate};
 
 /// The reference-resolution scope — a name lookup with the implicit-prelude
 /// **fallback intrinsic to the scope**, decided ONCE at construction, never at
-/// a call site (S108 Wave-G convergence, `design/arch/prelude-import-convergence.md`
+/// a call site (`design/arch/prelude-import-convergence.md`
 /// §3). Per Principles 18/20 the forgettable per-call fallback flag is made
 /// unrepresentable: there is no public resolution entry that takes a per-call
 /// fallback bool and no public fallback-less entry point at all. A caller that
@@ -215,21 +204,14 @@ impl<'a, C: CodeStore, L: LinkerStore> ResolutionScope<'a, C, L> {
 /// calling module's import frontier) and Principle 2 (narrow interfaces —
 /// one Result-shaped surface per resolution kind).
 ///
-/// **Relocated to `cranelisp-types` at S76 (the W-Macro fold-in).** It was
-/// previously `cranelisp-typecheck`-local (one producer, one consumer). Now
-/// that the resolution primitive it grounds is types-owned and called by both
-/// int (Pass-1 macro recognition) and typecheck (`resolve_*`), the error is a
-/// multi-consumer boundary type and lives here per Principle 15's placement
-/// heuristic.
+/// It lives here because the primitive it reports for has two consumers, the
+/// binary and typecheck (Principle 15).
 ///
 /// **Error-projection placement.** `ResolveError` projects to the types-owned
 /// [`CranelispError`] here (the neutral session error). The
-/// `From<ResolveError> for CheckError` projection that the `resolve_*` family
-/// previously used stays in `cranelisp-typecheck` — `CheckError` is
-/// typecheck-owned (single-consumer per Principle 15), so the projection into
-/// it lives with the crate that owns the target. Both projections produce the
-/// same message + location; the typecheck-side one is a thin re-projection of
-/// this [`CranelispError`] form.
+/// `From<ResolveError> for CheckError` projection lives in
+/// `cranelisp-typecheck`, which owns its target. Both projections produce
+/// the same message and location.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum ResolveError {
@@ -450,9 +432,9 @@ pub struct Resolved<C: CodeStore = ()> {
 ///
 /// `span` is carried only for error attribution; it does not affect the walk.
 ///
-/// **Private (S108 Wave-G).** The former `pub fn resolve` walk; the sole public
-/// entry point is now [`ResolutionScope::resolve`] (fallback intrinsic) — there
-/// is no bare fallback-less resolve on the public surface.
+/// **Private.** The public entry point is [`ResolutionScope::resolve`], whose
+/// fallback is fixed at construction; no resolve without that decision is
+/// public.
 fn resolve_candidates_with_prelude<C, L>(
     symbol_tables: &SymbolTables<C, L>,
     module_aliases: &ModuleAliases,
@@ -874,7 +856,7 @@ fn split_member(name: &str) -> Option<(Symbol, &str)> {
 /// punctuation operator like `/` or `//`, or a leading/trailing `foo/` / `/bar`
 /// — is NOT qualified; it is a literal bare name (Principle 16 — punctuation
 /// symbols are not special). Returning `None` for those routes them to the
-/// unqualified short-name path, matching pre-S81 chokepoint behaviour.
+/// unqualified short-name path.
 fn split_qualified(name: &str) -> Option<(ModuleFullPath, String)> {
     name.split_once('/')
         .filter(|(m, s)| !m.is_empty() && !s.is_empty())
@@ -889,12 +871,9 @@ fn split_qualified(name: &str) -> Option<(ModuleFullPath, String)> {
 /// `mod/sym` reference *before* typecheck runs, so it must apply the same
 /// §8.6.6 alias resolution typecheck would (otherwise a bare submodule
 /// reference like `util/...` after `(mod util)` would try to load a module
-/// literally named `util`). It calls this primitive directly rather than
-/// re-implementing the scoped keyed walk — the former int-side
-/// `resolve_module_alias` re-implementation (a byte-identical copy that aged
-/// independently) is retired. This is also the same walk
-/// The qualified resolver applies it internally, so all qualified-reference
-/// resolution sites share one implementation.
+/// literally named `util`). It calls this primitive and keeps no copy of the
+/// scoped keyed walk. The qualified resolver applies it internally, so all
+/// qualified-reference resolution sites share one implementation.
 pub fn module_alias_key(owner: &ModuleFullPath, alias: &str) -> ModuleFullPath {
     if owner.as_ref().is_empty() {
         ModuleFullPath::from(alias)
@@ -951,10 +930,9 @@ pub fn substitute_module_alias(
 ///
 /// The inverted member model (spec §8.5.2, `bounded-contexts.md` §7) stores a
 /// type's members as real `Def` entries under a **dotted canonical key** in
-/// the type's home module — `Box.v` for the field accessor, and (S109
-/// dotted-ctor capability) `Maybe.Some` for a constructor — with the bare
-/// member name as a convenience ALIAS that §8.6.5 poisons to
-/// `BindingBody::Ambiguous` on distinct-terminal collision. This function is
+/// the type's home module — `Box.v` for the field accessor and `Maybe.Some`
+/// for a constructor — with the bare member name as a convenience exposure
+/// that §8.6.5 makes ambiguous on a distinct-terminal collision. This function is
 /// the ONE mint point for that key shape (Principle 7): registration
 /// (`cranelisp-typecheck::adt`), the checker's canonical-key probes, and the
 /// dotted-reference resolver all call it instead of hand-rolling
@@ -974,12 +952,11 @@ pub fn member_key(parent_name: &str, member: &str) -> Symbol {
 /// trait's home module (Decision 45).
 ///
 /// The ONE mint point for the `impl$` key grammar (the [`member_key`]
-/// pattern, hoisted S119 per `design/arch/trait-impl-cache-carrier.md` §4):
+/// pattern; `design/arch/trait-impl-cache-carrier.md` §4):
 /// fresh registration (`cranelisp-typecheck::traits::impl_check`), dispatch's
 /// home probe (`traits::dispatch`), and cache-restore enrolment
-/// (`crate::enrol_written_trait_impl`) all route here — the two formerly
-/// hand-rolled `format!("impl${}${}", …)` sites re-point in the S119/S120
-/// wash. Injective by construction over canonical FQ inputs (both halves
+/// (`crate::enrol_written_trait_impl`) all route here.
+/// Injective by construction over canonical FQ inputs (both halves
 /// render with their module qualifier and `$` never occurs inside an FQ
 /// rendering), which discharges the safety-register R4 census obligation for
 /// the `impl$` family.
@@ -995,10 +972,10 @@ pub fn trait_impl_key(impl_type: &crate::FQTypeName, trait_name: &crate::FQTrait
 /// The ONE home for the terminal-segment grammar (Principle 7) shared by
 /// every site that compares a *written form or storage key* against a *bare
 /// display name* — typecheck's exhaustiveness covered-set normaliser
-/// (`adt.rs`, the S109 BR-1 `.`-strip) and backend sparkability's
-/// ctor-exclusion comparison (`sparkability.rs` vs
-/// `collect_module_constructors`'s storage keys, the S109 I-1 finding). A
-/// per-site `rsplit` copy is how the two sides of that comparison drift.
+/// (`adt.rs`) and backend sparkability's ctor-exclusion comparison
+/// (`sparkability.rs` against `collect_module_constructors`'s storage
+/// keys). A per-site `rsplit` copy is how the two sides of that comparison
+/// drift.
 ///
 /// Mirrors `split_qualified`/`canonical_symbol`'s Principle-16 guards: a
 /// segment is stripped only when BOTH sides of its separator are non-empty,

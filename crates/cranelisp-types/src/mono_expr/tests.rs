@@ -120,7 +120,7 @@ fn match_arm_carries_resolved_ctor_from_sidecar_keyed_by_pattern_span() {
     );
 }
 
-// S114 carrier flip (typed-resolution-carrier.md §4): `from_expr` populates the
+// `from_expr` populates the
 // NON-OPTIONAL `MonoExpr::Var.resolution` / `MonoExpr::Apply.dispatch` from the
 // typed `var_refs`/`apply_refs` sidecars keyed by the referencing node's span.
 #[test]
@@ -173,7 +173,7 @@ fn var_and_apply_carry_typed_verdicts_from_sidecars_keyed_by_span() {
     );
 }
 
-// The view-build gate (typed-resolution-carrier.md §3.2): a real-span `Var`
+// The view-build gate (design/arch/interfaces.md §Method Resolutions): a real-span `Var`
 // with no `var_refs` entry is the LOCATED `Unresolved` typecheck-phase error —
 // never a silent local, never a codegen-time miss.
 #[test]
@@ -240,7 +240,7 @@ fn unresolved_gate_takes_precedence_over_not_concrete_at_the_same_node() {
     );
 }
 
-// The SYNTHETIC carve-out (typed-resolution-carrier.md §3.4): synthetic nodes
+// The SYNTHETIC carve-out (design/arch/interfaces.md §Method Resolutions): synthetic nodes
 // are structurally outside span-keyed transport, so a Span::SYNTHETIC miss
 // takes the all-local verdict in BOTH walks — Local for a Var, ViaCallee for
 // an Apply.
@@ -392,7 +392,7 @@ fn var_resolution_field_absence_is_unrepresentable_in_serde() {
     );
 }
 
-// S114 FIXME 0685 (design/arch/backend-keyed-consumer.md §4): the sanctioned
+// design/arch/backend-keyed-consumer.md §4: the sanctioned
 // all-local builder for SYNTHETIC synthesis bodies (adt.rs ctor + accessor) —
 // the all-local MODE of the ONE shared lenient walk: every Var takes
 // `VarRef::Local { binding_span: SYNTHETIC }`, every Apply `ViaCallee`;
@@ -729,7 +729,7 @@ fn deeply_nested_var_in_let_binding_is_caught() {
     );
 }
 
-// --- FIXME-0689 fence: `is_strict_type_concrete`, the single-sourced pure-TYPE
+// --- Fence: `is_strict_type_concrete`, the single-sourced pure-TYPE
 // half of the `from_expr` gate, consumed by the ownership fixpoint's W0.b
 // universe pin (`cranelisp-typecheck::ownership::fixpoint::collect_universe`).
 // The three universe populations are pinned at the representative-body level —

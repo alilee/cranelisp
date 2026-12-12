@@ -9,15 +9,13 @@
 //! The type lives at the bottom of the dependency DAG (`cranelisp-types`)
 //! so that it can appear both on `CallableOrigin::PlatformEffect`
 //! and in the platform-ABI surface (derived onto the host-side
-//! `cranelisp-platform::OwnedPlatformFnDescriptor::scheduling_class` from the
-//! unified `PlatformFn::concurrency` — the single-ABI cutover removed the former
-//! standalone `PlatformFn::scheduling_class` field) without forcing a
+//! `cranelisp-platform::OwnedPlatformFnDescriptor::scheduling_class` from
+//! `PlatformFn::concurrency`) without forcing a
 //! `cranelisp-types -> cranelisp-platform` dependency edge (which would
 //! violate Principle 3 — `cranelisp-types` depends on nothing).
 //!
-//! `cranelisp-platform` re-exports this type as `cranelisp_platform::SchedulingClass`
-//! so every existing consumer (platform DLLs, `declare_platform!` macro
-//! users) continues to compile unchanged.
+//! `cranelisp-platform` re-exports this type as
+//! `cranelisp_platform::SchedulingClass` for platform authors.
 
 use serde::{Deserialize, Serialize};
 
@@ -75,21 +73,16 @@ impl SchedulingClass {
 }
 
 // ===========================================================================
-// Unified-ABI concurrency contracts (effect-concurrency track) — ABI v8
+// Concurrency contracts of the platform ABI
 //
-// These are the cross-crate *layout contracts* of the single platform ABI. As of
-// the S96 single-ABI cutover (`design/arch/platform-interface.md` §6.8) they are
-// **core, ungated** surface: there is ONE platform ABI in which each effect is
-// independently blocking or poll-shape via its `ConcurrencyDescriptor`. The former
-// off-by-default `concurrency` feature (which kept these dormant + off the frozen
-// `public-api.txt` edge while v6 coexistence was preserved) is RETIRED — there are
-// no out-of-tree v6 DLLs to preserve compatibility with, so the descriptor is part
-// of every platform manifest entry. The host *reactor* that drives poll-shape
-// leaves stays optional behind `cranelisp-intrinsics`'s `concurrency-runtime`
-// feature (mio/futures); these ABI *types* do not.
+// The cross-crate *layout contracts* of the one platform ABI, in which each
+// effect is independently blocking or poll-shape through its
+// `ConcurrencyDescriptor`. They are part of every build and every platform
+// manifest entry. The host *reactor* that drives poll-shape leaves is optional,
+// behind `cranelisp-intrinsics`'s `concurrency-runtime` feature.
 //
-// Manifestation: `design/arch/platform-interface.md` §6.8 (the single-ABI
-// cutover) + `design/arch/effect-concurrency.md` §5 (descriptor), §12 (the A2
+// Design: `design/arch/platform-interface.md` §6.8 +
+// `design/arch/effect-concurrency.md` §5 (descriptor), §12 (the A2
 // C-ABI-async leaf model). The descriptor generalizes `SchedulingClass` (above):
 // a blocking effect's descriptor is synthesized from its `SchedulingClass` via
 // `from_scheduling_class`; a poll-shape effect declares its descriptor natively.
@@ -102,8 +95,8 @@ impl SchedulingClass {
 /// on `role` at runtime** — there is no stamp/read; the platform poll-fn does ALL
 /// runtime scheduling via the `ctx` vtable (`acquire`/`register_*`/`retire`).
 ///
-/// `#[repr(u8)]`: it rides one byte of `ConcurrencyDescriptor` (the former `_reserved`
-/// tail), so its layout is governed by `cranelisp_platform::ABI_VERSION` (Principle 14),
+/// `#[repr(u8)]`: it rides one byte of `ConcurrencyDescriptor`, so its layout
+/// is governed by `cranelisp_platform::ABI_VERSION` (Principle 14),
 /// not source-evolution guards. `Default` is `None` (the zero discriminant), so a
 /// zero-initialised descriptor reads `role: None`.
 #[repr(u8)]
@@ -164,17 +157,15 @@ pub enum Acquire {
 ///   manifest; a `ResourceSerial` effect additionally narrows to a *dynamic*
 ///   per-resource token at runtime (via `CLIO::effect_on_resource`).
 /// - `cardinality` — permits available on `token` = the safe-parallelism / pool
-///   size. `1` = serial within the token (today's `ResourceSerial`); `N` = a
-///   bounded pool (the cardinality-N case you could not express before); `0` =
-///   unbounded (`Commutative`).
-/// - `global_budget` — **INERT until slice 4.** The optional cap on total in-flight
-///   effects of this kind = the backpressure threshold. The slice-2 scheduler reads
-///   only `0` (= no budget); any non-zero value is **reserved** and its abstraction
-///   is the slice-4 decision (FIXME 0442). The field is present now **solely to
-///   avoid a second ABI bump (7→8) when slice 4 lands** (sprint R5/§6).
+///   size. `1` = serial within the token (`ResourceSerial`); `N` = a
+///   bounded pool; `0` = unbounded (`Commutative`).
+/// - `global_budget` — **inert.** Reserved for a cap on total in-flight
+///   effects of this kind (a backpressure threshold). The scheduler reads
+///   only `0` (= no budget); any non-zero value is **reserved**. The field
+///   holds its place in the layout so that giving it a meaning moves no
+///   offset.
 /// - `blocking` — pool routing: `0` = a non-blocking poll leaf (routed to the host
 ///   reactor); `1` = a blocking effect (routed to the rayon / `spawn_blocking` pool).
-///   The one genuinely **new** decision the descriptor drives (§7).
 /// - `_reserved` — explicit tail padding to keep the `#[repr(C)]` size 8-byte
 ///   aligned and leave a named, zero-initialised slot for a future inert field
 ///   without a layout-disturbing insert. MUST be zero.
@@ -185,16 +176,15 @@ pub struct ConcurrencyDescriptor {
     pub token: u64,
     /// Permits on `token` = safe parallelism / pool size. `1` = serial, `N` = pool, `0` = unbounded.
     pub cardinality: u32,
-    /// INERT until slice 4 (backpressure). `0` = no budget; non-zero reserved (FIXME 0442).
+    /// Inert. `0` = no budget; non-zero reserved.
     pub global_budget: u32,
     /// `0` = non-blocking poll leaf (reactor); `1` = blocking (rayon / spawn_blocking).
     pub blocking: u8,
     /// The per-effect static leaf **role** (`None`/`Produce`/`Consume`/`Retire`) — a
     /// compile-time manifest fact grounding inference E2 + documenting the leaf for the
-    /// platform-writer's guide (ABI v9, `effect-concurrency.md` §4.1.1). The trampoline
+    /// platform-writer's guide (`effect-concurrency.md` §4.1.1). The trampoline
     /// does NOT branch on it at runtime — the poll-fn does all scheduling via the `ctx`
-    /// vtable (`acquire`/`register_*`/`retire`). Consumes one byte of the former
-    /// `_reserved: [u8; 3]` tail; existing field offsets + the struct size are unchanged.
+    /// vtable (`acquire`/`register_*`/`retire`).
     pub role: ResourceRole,
     /// Reserved tail padding; MUST be zero. Keeps the layout stable for future inert fields.
     pub _reserved: [u8; 2],
@@ -208,8 +198,7 @@ impl ConcurrencyDescriptor {
     /// to scheduling class (a class says nothing about whether an effect blocks),
     /// so a blocking effect's synthesized descriptor sets `blocking = 1`. A
     /// poll-shape effect declares its descriptor natively (`blocking = 0`) and does
-    /// not use this. (Formerly the v6→v7 compat bridge; under the single ABI it is
-    /// the blocking-effect descriptor sugar — `platform-interface.md` §6.8.)
+    /// not use this (`platform-interface.md` §6.8).
     pub const fn from_scheduling_class(c: SchedulingClass) -> Self {
         match c {
             // Globally ordered: one shared token, cardinality 1.
@@ -246,8 +235,8 @@ impl ConcurrencyDescriptor {
     /// map a descriptor's `token`/`cardinality` conflict-domain axis onto the
     /// nearest [`SchedulingClass`]. The host still carries `scheduling_class` on
     /// `CallableOrigin::PlatformEffect` (the conflict-domain axis, orthogonal to the
-    /// `poll_shape` dispatch axis), so the v7 loader derives it from the lifted
-    /// descriptor through this map (FIXME 0457; `platform-interface.md` §6.8).
+    /// `poll_shape` dispatch axis), so the platform loader derives it from the
+    /// descriptor through this map (`platform-interface.md` §6.8).
     ///
     /// `blocking` is deliberately ignored — it is the orthogonal dispatch axis,
     /// carried separately as `poll_shape`, and says nothing about conflict domain.
@@ -337,14 +326,6 @@ mod tests {
         }
     }
 
-    // Lane-liveness smoke for the `concurrency` feature test lane (FIXME 0449,
-    // resolved by /arch S93 — `cargo nt-concurrency`). Proves a
-    // `#[cfg(feature = "concurrency")]` test body actually EXECUTES under the
-    // lane; without the lane these gated guards would be invisible coverage
-    // under the canonical (feature-off) `cargo nt`. Deliberately shallow — the
-    // substantive layout/bridge guards are the S93 §2B tests (/qa + /dev); this
-    // only asserts the lane reaches a gated body and the gated `src` types
-    // compile + construct.
     #[test]
     fn concurrency_lane_executes_gated_tests_smoke() {
         let d = ConcurrencyDescriptor::from_scheduling_class(SchedulingClass::Sequential);
@@ -354,8 +335,8 @@ mod tests {
 
     // spec: design/arch/platform-interface.md §6.8.0 —
     // `nearest_scheduling_class` is the best-effort inverse of
-    // `from_scheduling_class` (token/cardinality → nearest class), the v7
-    // loader's derivation of the still-required `scheduling_class`. Round-trips
+    // `from_scheduling_class` (token/cardinality → nearest class), the
+    // loader's derivation of `scheduling_class`. Round-trips
     // the three canonical images; ignores `blocking` (the orthogonal axis); maps
     // a cardinality-N pool to the nearest unbounded-parallel class.
     #[test]
@@ -402,18 +383,11 @@ mod tests {
     }
 
     // ======================================================================
-    // S93 §2B — ABI-v7 dormant-contract guards (/qa, Phase-5 Stage-1).
-    //
-    // Gated `#[cfg(feature = "concurrency")]` so they compile out under the
-    // canonical feature-off `cargo nt` and RUN only under `cargo nt-concurrency`
-    // (FIXME 0449 lane, resolved /arch S93). They verify the LANDED v7 layout
-    // contract — written against the dormant types `/arch` landed in Phase 3,
-    // so they pass the moment the assertion matches the contract (the
-    // dormant-contract guard the reactor implementation is built against).
+    // Layout-contract guards for the platform ABI's concurrency types.
     // ======================================================================
 
-    // spec: design/arch/effect-concurrency.md §5 — the conservative v6→v7
-    // bridge. `from_scheduling_class` maps the three scheduling classes onto the
+    // spec: design/arch/effect-concurrency.md §5 —
+    // `from_scheduling_class` maps the three scheduling classes onto the
     // descriptor's {token, cardinality, global_budget, blocking}; `_reserved`
     // MUST stay all-zero for every class (the inert tail).
     #[test]
@@ -446,8 +420,8 @@ mod tests {
     // spec: design/arch/effect-concurrency.md §5 — the descriptor crosses the
     // platform-DLL C-ABI as raw bytes (`PlatformFn.concurrency`), so its
     // `#[repr(C)]` field offsets + size are a FROZEN layout contract (governed by
-    // ABI_VERSION, not source-evolution guards). The `global_budget` slot is the
-    // slice-4 degree carrier (SPRINT.md arch R5 / FIXME 0442).
+    // ABI_VERSION, not source-evolution guards). The `global_budget` slot is
+    // inert and holds its place.
     #[test]
     fn concurrency_descriptor_repr_c_layout_and_inert_budget_present() {
         use core::mem::{align_of, offset_of, size_of};
@@ -456,8 +430,7 @@ mod tests {
         // The inert backpressure slot is present and at the frozen offset.
         assert_eq!(offset_of!(ConcurrencyDescriptor, global_budget), 12);
         assert_eq!(offset_of!(ConcurrencyDescriptor, blocking), 16);
-        // v9: `role` consumes the byte the former `_reserved[0]` held (offset 17);
-        // `_reserved` shrinks to `[u8; 2]` at offset 18. Offsets + size are unchanged.
+        // `role` is the byte at offset 17; `_reserved` is `[u8; 2]` at offset 18.
         assert_eq!(offset_of!(ConcurrencyDescriptor, role), 17);
         assert_eq!(offset_of!(ConcurrencyDescriptor, _reserved), 18);
         assert_eq!(align_of::<ConcurrencyDescriptor>(), 8);

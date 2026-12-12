@@ -7,8 +7,10 @@ per-platform export namespacing (S86), the single ABI with a single trampoline
 boundary (S98). On 2026-12-11 the user approved the ABI 13 contract (the
 version stamp, the tag-or-block view and release by type) and ruled that this
 document, not the language specification, states the calling convention, the
-value encodings and the callbacks (§5.6, §5.7, §6.6). The document and
-source state ABI 13. Open points are in §2.1. Earlier proposals and the delivery record
+value encodings and the callbacks (§5.6, §5.7, §6.6). On 2026-12-12 the user
+approved ABI 14: the wrapper reads whether an ADT word is a tag or a block
+from the type's case in the embedded schema. The document and
+source state ABI 14. Open points are in §2.1. Earlier proposals and the delivery record
 are in Git.
 
 **Neighbouring authorities.** This document states the boundary; it does not
@@ -411,7 +413,7 @@ depending on the frontend, which would invert the dependency direction
 #### 5.5.2 The schema shape
 
 ```
-Map<FQTypeName, Vec<(CtorName, tag, Vec<(Symbol, FieldType)>)>>
+Map<FQTypeName, (Case, Vec<(CtorName, tag, Vec<(Symbol, FieldType)>)>)>
 
 FieldType ::= Scalar(FQTypeName)              ; primitives/Int, primitives/String, …
             | Adt(FQTypeName, Vec<FieldType>) ; geometry/Point, (Option shapes/Rectangle)
@@ -421,6 +423,14 @@ FieldType ::= Scalar(FQTypeName)              ; primitives/Int, primitives/Strin
 - Each type maps to its constructor list; a constructor carries its name, heap
   tag and ordered **named, typed** fields. A product is the one-constructor
   case; an enum's constructors have no fields.
+- **Each entry carries its type's case**, the
+  [representation](interfaces.md#sum-type-representation) of the type's
+  values, as the number `cranelisp_types::SumRepr::code` writes. The generator
+  derives it with `sum_repr`; the wrapper reads it with `from_code`. The
+  layout hash covers it, so a platform holds no policy of its own: an artifact
+  generated under another policy has another hash (§5.5.4). The entry's
+  syntax is
+  [platform design §6.2](../platform/platform.md#62-what-the-schema-says-about-a-types-case).
 - **Typed fields make nesting work.** Reading field `origin` of a `Rectangle`
   yields the field type `geometry/Point`, which is looked up in the same map.
 
@@ -532,32 +542,38 @@ row, and the wrapper is the supported way to read or build the word.
 | `Bool` | `0` for false, `1` for true. | `CLBool` | no |
 | `Float` | The IEEE 754 binary64 bit pattern. It is not a numeric conversion. | `CLFloat` | no |
 | `String` | The allocation base of a string block. | `CLString` | yes |
-| An ADT, field-less variant | The constructor's tag. | `CLAdt<T>`, viewed as `CLAdtView::Tag` | no |
-| An ADT, variant with fields | The allocation base of a tagged block whose fields are words encoded by this table. | `CLAdt<T>`, viewed as `CLAdtView::Block` | yes |
+| An ADT value held as a tag | The constructor's tag. | `CLAdt<T>`, viewed as `CLAdtView::Tag` | no |
+| An ADT value held as a block | The allocation base of a tagged block whose fields are words encoded by this table. | `CLAdt<T>`, viewed as `CLAdtView::Block` | yes |
 | `IO a`, as a result | The allocation base of an IO node the platform built with a `CLIO` constructor. | `CLIO<CL>` | yes |
 
 - **Tags.** A type's constructors are tagged from zero in definition order.
-  Every allocation base is at or above
-  `cranelisp_types::NULLARY_TAG_THRESHOLD`. The comparison below is sound
-  only for a field-less variant whose tag is below it, and the host does not
-  yet guarantee that: a type with a parameter can place a field-less
-  constructor at position 1,024 or later, and its word then reads as a
-  block. [Safety register row R25](safety-invariants.md#4-the-foundational-invariant-register)
-  carries the defect and its open correction.
-- **A tag or a block is decided by the word alone:** read as unsigned, it is
-  below the threshold or it is not. Emitted code, the generated releases,
-  intrinsics, the binary and the wrapper's view all make that one comparison
-  against that one constant
-  ([Principle 7](principles/07-single-source-of-truth.md)). The constant is
-  compiled into a platform, so changing it steps `ABI_VERSION`.
+- **The type decides whether a word is a tag or a block.** `cranelisp-types`
+  derives one case for each sum type
+  ([sum-type representation](interfaces.md#sum-type-representation)): every
+  value a tag; every value a block, where a field-less constructor is a block
+  with no fields; or a tag for a field-less constructor and a block
+  otherwise. Emitted code, the generated releases, intrinsics, the binary and
+  the wrapper all ask that case
+  ([Principle 7](principles/07-single-source-of-truth.md)). Only the third
+  case compares the word, with a bound `cranelisp-types` keeps private.
+- **What a platform compiles in.** The word below which no block's base lies,
+  and the numbering of the cases, both through `cranelisp_types::SumRepr`. A
+  change to either steps `ABI_VERSION`. The policy that chooses a type's case
+  is not compiled in: the case arrives in the schema (§5.5.2).
 - **The wrapper's type carries the two ADT cases.** `CLAdt<T>` holds the word.
-  `view()` is where the comparison is made, and it answers `Tag(u32)` or
-  `Block(CLAdtBlock<T>)`. The field readers exist only on the block, so a
-  field read on a tag has no receiver and does not compile
+  `view()` reads `T`'s case from the embedded schema, and it answers
+  `Tag(u32)` or `Block(CLAdtBlock<T>)`. The field readers exist only on the
+  block, so a field read on a tag has no receiver and does not compile
   ([Principle 20](principles/20-model-invariants-by-representation.md)).
-  `read_tag`, the count operations and `construct` work on either case:
-  `construct` with no fields returns the tag and calls no host entry, and it
-  refuses a tag at or above the threshold.
+  `read_tag`, the count operations and `construct` work on either case.
+  `construct` builds only a value of its type: it refuses a tag and field
+  count that name no constructor of `T`. For a field-less constructor it
+  returns the tag and calls no host entry when the type holds such a
+  constructor as a tag, and builds a block with no fields otherwise.
+- **A platform that uses `CLAdt` embeds a schema.** A view of a type the
+  embedded schema does not hold ends the process. An embedded schema that
+  does not parse is not installed, and the layout hash is then the one judge
+  of the stale artifact (§5.5.4).
 - **A heap word is always an allocation base**, the address of the block's
   header, never a payload address. The header holds the block's size and its
   reference count. Block layouts are stated in rustdoc: the tagged block at
@@ -577,9 +593,11 @@ row, and the wrapper is the supported way to read or build the word.
 
 **Declined, and not to return:**
 
-- *A threshold test inside one-case wrapper methods.* It stops the crash on a
+- *A tag test inside one-case wrapper methods.* It stops the crash on a
   tag and leaves a field read on a tag as a runtime refusal. A helper that
   returns the block or panics is the same refusal.
+- *A public constant for the block floor.* A platform that compared a word
+  with it would decide without the type's case.
 - *The host converts at the crossing.* It gives a value a second
   representation, and it cannot reach a field-less variant held in a field of
   the value that crosses.

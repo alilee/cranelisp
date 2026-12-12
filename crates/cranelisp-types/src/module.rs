@@ -13,7 +13,7 @@ use crate::{
     Visibility,
 };
 
-// --- CodeStore / LinkerStore marker traits (Sprint 58 Wave 3a; Decision 32) ---
+// --- CodeStore / LinkerStore marker traits (Decision 32) ---
 
 /// Empty marker trait for the per-function compiled-code store carried on
 /// `Realization::Body.code`.
@@ -47,12 +47,9 @@ impl<T: Clone + Send + Sync + 'static> CodeStore for T {}
 /// Same shape as `CodeStore` but kept distinct so `SymbolTable<C, L>` has
 /// two independent type parameters (per-function reclaim and per-module
 /// reclaim are separate concerns; cache-restore can supply a `Linker`
-/// without supplying a `Code` shape, and vice versa). Per Decision 35,
-/// the current integration-layer choice is `L = ()` because per-symbol
-/// `Code::Linker.linker: Arc<Linker>` retention covers the only case where
-/// a Linker needs to outlive its construction; `L` is reserved for future
-/// expansion if a Linker must be retained without any `Code::Linker`
-/// referencing it.
+/// without supplying a `Code` shape, and vice versa). The binary
+/// instantiates `L = ()`: each cached callable's code owner retains its own
+/// linker (Decision 35), so no table holds one.
 ///
 /// See Decision 32 (label index `design/arch/decisions/README.md`) and Decision 35
 /// (`L = ()` rationale).
@@ -170,19 +167,16 @@ impl<C: CodeStore> CompiledPublicationRejection<C> {
 /// Structural declarations (`imports`, `exports`, `platforms`, `submodules`)
 /// retain the *original specification* of the module's `(import …)` /
 /// `(export …)` / `(platform …)` / `(mod …)` forms — the per-symbol
-/// per-spelling `NameCandidate` references are the resolved effects of imports.
-/// (Decision 33, Sprint 58; the pre-S58 `ModuleStructure` parallel store is
-/// long dissolved into these fields.)
+/// per-spelling `NameCandidate` references are the resolved effects of imports
+/// (Decision 33).
 ///
 /// Generic over `C: CodeStore` (per-function compiled-code store carried by
 /// [`Realization::Body`]) and `L: LinkerStore` (per-module linker store
 /// carried on `linker`). Both default to `()` so crates that don't handle
 /// compiled code (typecheck, frontend, the bulk of backend) work with
 /// `SymbolTable` (i.e. `SymbolTable<(), ()>`) and never see the parameters
-/// in their signatures. The integration layer instantiates
-/// `SymbolTable<Code, ()>` (or similar) in `src/session_v4.rs` (per
-/// Decision 35). See Decision 32 for the trait shape and the
-/// `pipeline-v4.md` §9.1 normative shape.
+/// in their signatures. The binary instantiates `SymbolTable<Code, ()>`
+/// (Decisions 32 and 35).
 ///
 /// **Serde discipline.** The `linker: Option<L>` field is `#[serde(skip)]`
 /// (runtime state), and `code: Option<C>` on [`Realization::Body`] is also
@@ -242,17 +236,12 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// per `repl/spec.md` §15.4(2). Redefinition does NOT reorder:
     /// `insert_or_update` (consumer-side, in `int`) preserves the existing
     /// entry's `seq` value alongside Decision 31's `code` carry-forward.
-    /// Replaces the prior `defn_order: Vec<Symbol>` side-table (Decision 39
-    /// design upgrade — eliminates side-table drift, matches the
-    /// former `next_got_slot` allocation pattern).
+    /// The order lives on the entries, so no side table can drift from them.
     ///
-    /// Plain `u64` mutated under the ordinary `&mut SymbolTable` discipline
-    /// (the former cursor used the same discipline). This IS the end-state. The former
-    /// "facade target: `AtomicU64` / DashMap-inner concurrency cascade"
-    /// narrative (S-DRIFT-19/20/21) was formally RETRACTED at S119 (FIXME
-    /// 0919; BC §7 records the retraction): per-module writes are serialized
-    /// by the DashMap shard guard the orchestrator already holds, so the
-    /// atomic-field conversion buys nothing the access pattern needs.
+    /// A plain `u64` mutated under the ordinary `&mut SymbolTable`
+    /// discipline: per-module writes are serialized by the DashMap shard
+    /// guard the orchestrator holds, so an atomic field would buy nothing
+    /// (BC §7).
     ///
     /// `#[serde(default)]` so pre-existing caches deserialise as `0` and the
     /// loader re-derives the high-water mark from the maximum `seq` across
@@ -275,7 +264,7 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     #[serde(skip, default = "default_got_arc")]
     pub got: std::sync::Arc<GotTable>,
 
-    // --- Structural declarations (Sprint 58 Step 5a; Decision 33) ---
+    // --- Structural declarations (Decision 33) ---
     /// User-authored form-level record of `(import …)` declarations in source
     /// order. This is the regeneration source-of-truth (see
     /// `src/save.rs::generate_imports`, spec §6.4); compiler-injected imports
@@ -286,8 +275,7 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// the private `(import …)` edge from a public re-export edge).
     /// Resolution never walks this form-record: cross-module reachability is
     /// answered per-name by chain-following the per-symbol alias entries
-    /// (Principle 17 — closure walks over the import graph are forbidden; the
-    /// former `transitive_import_closure` helper is deleted).
+    /// (Principle 17 — closure walks over the import graph are forbidden).
     ///
     /// Append-only during the form-by-form classification pass; insertion
     /// order MUST match source order. No deduplication: duplicate `(import …)`
@@ -297,9 +285,9 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// lexically in A's source. See `design/typecheck/ast-annotation.md` §11.3
     /// for the full invariants.
     ///
-    /// Writer: `/int` (in `src/worker.rs` form-handlers; not typecheck-crate
-    /// code). Reader: import-resolver (`crates/cranelisp-typecheck/src/imports.rs`),
-    /// `.cl` regenerator (`src/save.rs`).
+    /// Writer: the binary's form dispatch (`src/process_form/form_dispatch.rs`).
+    /// Readers: the binary's import installer (`src/imports.rs`) and the `.cl`
+    /// regenerator (`src/save.rs`).
     #[serde(default)]
     pub imports: Vec<ImportSpec>,
     /// Original `(export [names...])` declarations in source order. Same
@@ -317,11 +305,11 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     #[serde(default)]
     pub submodules: Vec<ModDecl>,
 
-    // --- Written-impl cache carrier (S119, FIXME 0869; trait-impl-cache-carrier.md) ---
+    // --- Written-impl cache carrier (trait-impl-cache-carrier.md) ---
     /// Trait impls **this module wrote** — the writer-side persistence
     /// projection of the `Decl::ImplShell` discovery shells that fresh
-    /// registration placed in each trait's HOME module (Decision 45 as
-    /// amended S110). The trait home's own sidecar cannot reliably carry
+    /// registration placed in each trait's HOME module (Decision 45).
+    /// The trait home's own sidecar cannot reliably carry
     /// impls other modules wrote into it (snapshot-ordering/cache-hit races —
     /// `design/arch/trait-impl-cache-carrier.md` §1), so the durable home is
     /// the causal producer: restoration re-derives each shell from this
@@ -337,12 +325,9 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// changing the prior writer record. Vec order is registration order
     /// (deterministic from source; keeps `.meta.json` byte-reproducible).
     ///
-    /// **Deliberately NO `#[serde(default)]`** (the schema-22
-    /// typed-resolution-carrier precedent): post-bump, absence is a hard
-    /// serde error, never a silently-empty default — a default-empty read of
-    /// a pre-carrier sidecar would silently reproduce the 0869 defect. Its
-    /// addition is a serde shape change: `CACHE_SCHEMA_VERSION` 23→24 rides
-    /// this change-set (the ONE S119 window).
+    /// **Deliberately NO `#[serde(default)]`**: absence is a hard serde
+    /// error. A default-empty read of a sidecar without the field would
+    /// restore a module whose impls are silently missing.
     pub written_trait_impls: Vec<WrittenTraitImpl>,
 
     /// Modules whose tables answered a qualified reference while this module
@@ -364,7 +349,7 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// its declaration span, so absence is a decode error.
     written_origins: BTreeMap<Symbol, Span>,
 
-    // --- Cache schema version (Sprint 58 Step 5b; Decision 34) ---
+    // --- Cache schema version (Decision 34) ---
     /// Schema version of the serialised symbol table. Bumped on every
     /// shape-changing field addition / deletion / type change (additions of
     /// `#[serde(default)]` fields whose default matches a fresh-build value
@@ -377,32 +362,19 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     /// treated as cache-stale — the same code path that fires when source
     /// mtime or dependency hash changes.
     ///
-    /// `#[serde(default)]` so pre-Sprint-58 caches (which lack the field)
-    /// deserialise as `0` and are rejected as version-mismatch by the cache
+    /// `#[serde(default)]` so a cache that lacks the field
+    /// deserialises as `0` and is rejected as version-mismatch by the cache
     /// loader. See Decision 34.
     #[serde(default)]
     pub schema_version: u32,
 
-    // --- Cached object code (Sprint 58 Wave 3a; Decision 32 + Decision 35) ---
-    /// Per-module linker store — the retention root for cached `.o`-mapped
-    /// code in `--run`/REPL mode after cache-hit. `L = ()` for crates that
-    /// don't handle linker state (typecheck, frontend, etc.); the integration
-    /// layer wires the concrete `Linker` (or `Arc<Linker>` per Decision 35)
-    /// in Wave 3b.
+    // --- Per-module linker store (Decisions 32 and 35) ---
+    /// Per-module linker store. Every constructor writes `None`, no code
+    /// reads the field, and the binary instantiates `L = ()`: each cached
+    /// callable's code owner retains its own linker.
     ///
-    /// `#[serde(skip)]` — runtime state. Cache-hit re-derives the field
-    /// by re-loading the `.o`; the persisted `.meta.json` carries no linker
-    /// state. Per Decision 35, the *current* integration-layer choice is
-    /// `L = ()` because per-symbol `Code::Linker.linker: Arc<Linker>`
-    /// retention covers every case where a Linker needs to outlive its
-    /// construction. The field exists for completeness and forward
-    /// compatibility — if a future scenario emerges where a Linker must be
-    /// retained without any `Code::Linker` referencing it, `L` can be
-    /// reactivated without further generics churn.
-    ///
-    /// See Decision 32 (`LinkerStore` trait shape), Decision 35 (`Code`
-    /// enum + `L = ()` rationale), `interfaces.md` §"Symbol table and binding tree" for
-    /// the field-shape contract.
+    /// `#[serde(skip)]` — runtime state; the persisted `.meta.json` carries no
+    /// linker state.
     #[serde(skip)]
     pub linker: Option<L>,
     #[serde(skip, default)]
@@ -558,7 +530,7 @@ fn default_got_arc() -> std::sync::Arc<GotTable> {
     std::sync::Arc::new(GotTable::new())
 }
 
-// --- Session-level table aliases (Sprint 70 Phase B; F2/F3 of frontend-audit-s70) ---
+// --- Session-level table aliases ---
 
 /// Session-level map of `ModuleFullPath → SymbolTable<C, L>` — the workspace's
 /// shared per-module store.
@@ -568,43 +540,15 @@ fn default_got_arc() -> std::sync::Arc<GotTable> {
 /// reference into frontend, typecheck, and backend. The keying domain is
 /// `ModuleFullPath`; each entry is the per-module `SymbolTable<C, L>` value
 /// held directly inside the [`DashMap`](dashmap::DashMap) shards (no
-/// `Arc<…>` wrapper — see drift note below).
+/// `Arc<…>` wrapper).
 ///
-/// **Why types-crate (Principle 15 — `facade-types-live-with-behavior`).**
-/// The alias is consumed by multiple implementation-crate surfaces:
+/// It lives in this crate because typecheck, the backend and the binary all
+/// take it (Principle 15). `C: CodeStore` and `L: LinkerStore` are empty
+/// marker bounds (Decision 32): the binary chooses `C = Code, L = ()`, and
+/// typecheck and the frontend see `SymbolTables<(), ()>` through the
+/// defaults. One alias name spans both parameterisations.
 ///
-/// - `cranelisp-typecheck` — `check_forms(parsed, ctx, symbol_tables: &SymbolTables, module_aliases: &ModuleAliases)` and `check_type_expr(expr, ctx, symbol_tables, module_aliases, current_module, span)` (see `bounded-contexts.md` §2 + Decision 0044; the per-crate `facades/typecheck.md` document was retired in S72 Wave 5)
-/// - `cranelisp` (the `int` integration layer) — `SharedState.symbol_tables: SymbolTables<Code, ()>` (see `bounded-contexts.md` §6; the per-crate `facades/int.md` document was retired in S81 W-Retire); int's Pass-1 macro recognition also reads it via the types-owned resolution primitive (`ResolutionScope`)
-/// - `cranelisp-backend` — codegen reads `symbol_tables` as the single codegen source (see `bounded-contexts.md` §3)
-///
-/// (Post-S76 W-Macro `cranelisp-frontend` no longer consumes `SymbolTables` —
-/// macro recognition moved to typecheck + int; the frontend is purely
-/// syntactic. See `bounded-contexts.md` §1.)
-///
-/// Multiple consumers → types-crate is the canonical home per the placement
-/// heuristic. Any per-typecheck or per-int typedef would (a) defeat
-/// the workspace-stable claim, and (b) force one consumer to invert the
-/// dep graph onto another — both are direct Principle-3 / Principle-15
-/// violations.
-///
-/// **Decision 32 grounds the parameterisation.** `C: CodeStore` and
-/// `L: LinkerStore` are empty marker traits with blanket impls; the
-/// integration layer chooses concrete `C = Code, L = ()` (per Decision
-/// 35); typecheck and frontend usually see `SymbolTables<(), ()>` because
-/// the `()` defaults propagate when no explicit annotation is supplied.
-/// The same alias name spans both parameterisations — there is one
-/// session-level table name across the workspace.
-///
-/// **No `Arc<…>` wrapper.** The canonical form holds the per-module
-/// `SymbolTable` values directly inside the DashMap shards — the integration
-/// layer's `SharedState.symbol_tables: SymbolTables<Code, ()>` is the
-/// workspace-stable shape. (An `Arc<SymbolTable>`-wrapped spelling in retired
-/// facade text was editorial drift; provenance:
-/// `design/arch/facades/frontend-audit-s70.md`.)
-///
-/// See also `bounded-contexts.md` §7 (types-crate BC; "Module aliases live
-/// at session level"), `design/arch/principles/15-facade-types-live-with-behavior.md`,
-/// and `crates/cranelisp-types/src/module.rs` `SymbolTable` rustdoc.
+/// See `bounded-contexts.md` §7 and the [`SymbolTable`] rustdoc.
 pub type SymbolTables<C, L> = dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>;
 
 /// A module-path-namespace alias entry — the resolved record of a single
@@ -754,7 +698,7 @@ pub type ModuleAliases = dashmap::DashMap<ModuleFullPath, ModuleAliasEntry>;
 /// from the deserialised `()` flavour by mapping entries; or use
 /// `SymbolTable::<Code, ()>::new(path)` explicitly).
 ///
-/// See the `cargo doc` discussion in Sprint 58 Wave 3a: Rust's default
+/// Rust's default
 /// type parameter inference does not propagate to associated function
 /// calls (`SymbolTable::new(path)` would error with `type annotations
 /// needed` if `new` were defined only on the generic `impl<C: CodeStore,
@@ -784,13 +728,6 @@ impl SymbolTable<(), ()> {
     }
 }
 
-// Sprint 58 Wave 3b: Conversion `SymbolTable<()> → SymbolTable<C, L>` for
-// the cache-restore path. The cache deserialises a `<()>`-flavoured table
-// (because `code` is `#[serde(skip)]` and `linker` is `#[serde(skip)]`,
-// the serialised form is parameter-independent); the integration layer
-// needs to install it as a `<Code, ()>`-flavoured table for its session.
-// This is a structural conversion (every entry's `code` becomes `None::<C>`
-// and the `linker` field becomes `None::<L>`).
 impl SymbolTable<(), ()> {
     /// Convert a `()`-flavoured `SymbolTable` to any other `<C, L>`
     /// instantiation by mapping each entry's `code: Option<()>` field to
@@ -798,9 +735,8 @@ impl SymbolTable<(), ()> {
     /// cache-restore path: deserialise yields `<()>`, install needs
     /// `<Code, ()>` for the integration layer, and the structural
     /// fields (ast, scheme, callees, got_slot, etc.) are
-    /// parameter-independent — they're carried over as-is.
-    ///
-    /// Sprint 58 Wave 3b (Decision 35).
+    /// parameter-independent — they're carried over as-is. The GOT `Arc` is
+    /// preserved.
     pub fn into_concrete<C: CodeStore, L: LinkerStore>(self) -> SymbolTable<C, L> {
         let mut symbols: HashMap<Symbol, SymbolEntry<C>> =
             HashMap::with_capacity(self.symbols.len());
@@ -1206,7 +1142,7 @@ impl std::fmt::Display for GotExhausted {
 
 impl std::error::Error for GotExhausted {}
 
-// --- Callable-slot witness (S119 types-first slice; design/arch/total-concreteness.md §2) ---
+// --- Callable-slot witness (design/arch/total-concreteness.md §2) ---
 
 /// A GOT slot index paired, at mint, with the concreteness check of the scheme
 /// it serves — the witness half of the `slot ⇒ is_concrete()` invariant
@@ -1218,9 +1154,9 @@ impl std::error::Error for GotExhausted {}
 /// checked), [`CallableSlot::rebind`] (reuse, re-checked — the REPL
 /// slot-carry-forward path), or deserialization. Because constructing a
 /// slot-carrying kind variant requires a `CallableSlot` *value*, the enum
-/// variants that will carry it need no field privatisation — the S119
-/// former hand-mint spelling (raw allocation then a concrete-state literal)
-/// is unavailable because allocation and publication are private funnel work.
+/// variants that carry it need no field privatisation: a hand mint (raw
+/// allocation, then a concrete-state literal) cannot be written, because
+/// allocation and publication are private funnel work.
 ///
 /// **Trust-boundary obligation (R-29).** Serde bypasses the mint
 /// (`#[serde(transparent)]` — the wire shape is the bare index, byte-identical
@@ -1232,30 +1168,15 @@ impl std::error::Error for GotExhausted {}
 /// different scheme in-process; the standing falsifier for that residual is
 /// the NC-1 universal sweep (tier 5 of the §3.2 ladder).
 ///
-/// **Rejected relocation — slot inside `MonoDefnVariant` (`codegen_view`),
-/// ruled 2026-07-27** (`design/arch/symbol-table-lifecycle.md` §8). The
-/// slot witnesses *scheme* concreteness for the whole slotted population —
-/// including `Realization::ExternShim` primitives and platform-effect entries
-/// whose bodies are Rust/DLL code that can never carry a view — and its
-/// lifetime is the published ABI epoch (rebind carry-forward), while the
-/// view's lifetime is one definition. The slot's home is the kind variant beside the
-/// scheme; the view carries no slot.
-///
-/// **Rejected relocation — a `symbol → slot` register owned by/beside
-/// `GotTable`, ruled 2026-07-27** (`design/arch/symbol-table-lifecycle.md` §8). A side map would single-home the *binding* while splitting the
-/// *capability* from its determinant: the programme's invariant is
-/// slotted ⟺ concrete, and the concreteness determinant is the kind
-/// discriminator the slot sits beside (Principle 20, S84 — "is it concrete"
-/// IS "does it have a slot"). The map re-opens the S83-closed illegal
-/// pairing (a `Constrained` entry beside a live row), guarded only by
-/// scrub-and-membership discipline — the S82 accessor stopgap generalised,
-/// the fallback P20 records as superseded. Structurally it also cannot live
-/// in `GotTable`: the slab is `#[serde(skip)]` + Clone-as-fresh, and staging
-/// tables hold a fresh GOT `Arc`, so a register there loses every binding at
-/// staging construction. The one thing the register would buy —
-/// `redef_slots` subsumption — is bought inside the representation instead:
-/// the D11 amendment carries the redefinition-reuse candidate on
-/// `Life::Declared { prior }` (§3.11 ruling 2).
+/// **Where the slot lives.** The slot's home is the lifecycle variant beside
+/// the scheme, because slotted ⟺ concrete and that variant is the
+/// concreteness determinant (Principle 20). It is not on the concrete view:
+/// `Realization::ExternShim` primitives and platform effects are slotted and
+/// have no view, and a slot outlives one definition through rebind. It is
+/// not a `symbol → slot` map beside `GotTable`: that would split the
+/// capability from its determinant, and a staging table holds a fresh GOT.
+/// The redefinition-reuse candidate rides `Life::Declared { prior }`. The
+/// rulings are `design/arch/symbol-table-lifecycle.md` §8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CallableSlot(usize);
@@ -1313,7 +1234,7 @@ impl std::fmt::Display for SlotMintError {
 
 impl std::error::Error for SlotMintError {}
 /// [`Decl::ImplShell`] discovery shell that fresh registration placed
-/// in the **trait's home** table (Decision 45 as amended S110 §1.1.1).
+/// in the **trait's home** table (Decision 45).
 ///
 /// Serde-visible on the writer module's `.meta.json` via
 /// `SymbolTable.written_trait_impls`; restoration re-enrols the shell from
@@ -1547,7 +1468,7 @@ where
 impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// Construct an empty `SymbolTable<C, L>` for a generic instantiation.
     ///
-    /// Sprint 58 Wave 3b (Decision 35): the integration layer needs to
+    /// The integration layer needs to
     /// construct `SymbolTable<Code, ()>` directly (to seed user/test
     /// modules into `SharedState.symbol_tables`). The `()`-flavoured
     /// inherent impl above (`SymbolTable::<(), ()>::new`) covers
@@ -1676,17 +1597,10 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         Ok(CallableSlot(slot))
     }
 
-    // `append_structural_decl` + its `StructuralDeclEntry` carrier DELETED
-    // (S119, FIXME 0918 — resolving the Decision-39 append-carrier question
-    // ONE way): the helper had zero callers repo-wide and the carrier enum
-    // was constructed nowhere. **The `pub` structural Vec fields ARE the
-    // append contract**: writers (int's form handlers) push directly onto
-    // `imports` / `exports` / `platforms` / `submodules` in source/authorship
-    // order under the append-only, no-dedup discipline stated on each field.
-    // There is no bulk-load method either — the once-cited
-    // `write_structural_decls` never existed (the phantom is retracted here;
-    // a stale mention survives in `cranelisp-frontend/src/module_extract.rs`
-    // rustdoc for the frontend wash to sweep).
+    // The `pub` structural Vec fields are the append contract: writers push
+    // onto `imports` / `exports` / `platforms` / `submodules` in source order
+    // under the append-only, no-dedup discipline stated on each field. There
+    // is no append or bulk-load method.
 
     /// Return the binding stored under `name` without following aliases.
     pub fn get(&self, name: &str) -> Option<&Binding<C>> {
@@ -2075,7 +1989,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
 
     /// Iterate every terminal candidate exposed by this table.
     pub fn all_name_candidates(&self) -> impl Iterator<Item = (&Symbol, NameCandidate)> {
-        self.symbols.iter().flat_map(|(name, _)| {
+        self.symbols.keys().flat_map(|name| {
             self.name_candidates(name)
                 .into_iter()
                 .map(move |candidate| (name, candidate))
@@ -3044,6 +2958,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     }
 
     /// Install a slot-less inline primitive.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_inline(
         &mut self,
         name: Symbol,
@@ -3779,13 +3694,13 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
                     });
                 }
                 prior = Some(&candidate.source);
-                if candidate.source.module == self.path {
-                    if self.get(candidate.source.symbol.as_ref()).is_none() {
-                        return Err(LifecycleError::WrongState {
-                            symbol: candidate.source.symbol.clone(),
-                            expected: "terminal local name-candidate source",
-                        });
-                    }
+                if candidate.source.module == self.path
+                    && self.get(candidate.source.symbol.as_ref()).is_none()
+                {
+                    return Err(LifecycleError::WrongState {
+                        symbol: candidate.source.symbol.clone(),
+                        expected: "terminal local name-candidate source",
+                    });
                 }
                 if candidate.source.module == self.path && candidate.source.symbol == *local_name {
                     return Err(LifecycleError::WrongState {
@@ -4095,6 +4010,12 @@ struct PublicationArmSnapshot {
     slot: Option<CallableSlot>,
 }
 
+/// A callable arm before and after publication; `None` where it has no counterpart.
+type PublicationArmPair = (
+    Option<PublicationArmSnapshot>,
+    Option<PublicationArmSnapshot>,
+);
+
 fn publication_arm_snapshots<C: CodeStore>(
     module: &ModuleFullPath,
     name: &Symbol,
@@ -4116,13 +4037,7 @@ fn publication_arm_pairs<C: CodeStore>(
     prior: Option<&Binding<C>>,
     published: &Binding<C>,
     decision: Option<PlannedAbiDecision>,
-) -> Result<
-    Vec<(
-        Option<PublicationArmSnapshot>,
-        Option<PublicationArmSnapshot>,
-    )>,
-    LifecycleError,
-> {
+) -> Result<Vec<PublicationArmPair>, LifecycleError> {
     let old = prior
         .map(|binding| publication_arm_snapshots(module, name, binding))
         .unwrap_or_default();
@@ -5198,11 +5113,6 @@ pub struct ExportSpec {
     pub span: Span,
 }
 
-// `ImplSexp` DELETED (S119, FIXME 0918 — the S87 dead-surface class): a
-// zero-consumer public type (not a field anywhere, in-crate included). Impl
-// forms are processed directly; the persisted trait-impl record is
-// `WrittenTraitImpl` (below) and the discovery shell is
-// `Decl::ImplShell`.
 
 // --- Platform Declarations ---
 
@@ -5222,13 +5132,11 @@ pub struct ExportSpec {
 /// the loaded DLL handle is NOT carried on that module's `SymbolTable` —
 /// it is retained int-side in `SharedState.kept_dlls`, `src/platform.rs`.)
 ///
-/// **Standing target narrow (S69 Submission 21; re-affirmed S119, FIXME
-/// 0919).** `name: String → name: ModuleName` per the newtype rule
-/// (`design/arch/AGENTS.md` §"String Newtypes"). **Trigger:** rides the
-/// first change-set that touches the field's construction sites. The retired-shape fields
-/// `manifest_path` and `alias` are NOT introduced — `manifest_path` is
-/// resolved data (belongs elsewhere); `alias` is excluded by spec §2.2.9
-/// grammar.
+/// **Standing target narrow.** `name: String → name: ModuleName` per the
+/// newtype rule (`design/arch/AGENTS.md` §"String Newtypes"). **Trigger:**
+/// it rides the first change-set that touches the field's construction
+/// sites. The record has no `manifest_path` (resolved data) and no `alias`
+/// (excluded by the spec §2.2.9 grammar).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformSpec {
     pub name: String,
@@ -5239,19 +5147,14 @@ pub struct PlatformSpec {
 
 /// A parsed `(mod name)` or `(mod- name)` declaration.
 ///
-/// **Lifecycle of `inline_body`** (forward reference for readers tracing
-/// the spec §8.2.2 path):
+/// **Lifecycle of `inline_body`** (spec §8.2.2):
 ///
-/// - Frontend's `parse_mod_decl` populates `inline_body: Some(forms)` when
-///   `(mod name forms…)` is parsed with body.
-/// - Int's `worker::handle_mod` consumes the forms to write the backing
-///   submodule file via `write_inline_mod_to_disk`.
-/// - Int's source-rewriter (per `repl/spec.md` §15.4 regeneration path)
-///   MUST emit `ModDecl` as `(mod name)` form regardless of `inline_body`
-///   — closing spec §8.2.2 step 2 ("rewrite the parent file, replacing
-///   `(mod name form1 form2 ...)` with `(mod name)`"). The rewrite is
-///   currently unimplemented; tracked by
-///   `design/arch/fixmes/0217-inline-module-spec-rewrite.md` targeting `/int`.
+/// - Frontend's `parse_mod_decl` sets `inline_body: Some(forms)` when
+///   `(mod name forms…)` is parsed with a body.
+/// - The binary's `handle_mod` writes the forms to the submodule's backing
+///   file. In batch mode it then rewrites the parent file to `(mod name)`.
+///   At the REPL the parent keeps the inline block, and the regenerator
+///   leaves a file whose `ModDecl` still holds a body untouched.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModDecl {
     pub name: ModuleName,
@@ -5260,23 +5163,12 @@ pub struct ModDecl {
     pub span: Span,
 }
 
-// `StructuralDeclEntry` DELETED (S119, FIXME 0918) — see the note at the
-// former `append_structural_decl` site: the pub structural Vec fields are the
-// append contract; the enum carrier was constructed nowhere.
 
-// `use crate::JitSymbol;` retired (S69 Submission 36 — the `jit_name` field
-// on the former primitive discriminator is gone; the symbol-table key IS the JIT linker
-// name uniformly per `src/AGENTS.md` §"JIT Symbol Names"). Re-introduce
-// only when another use site needs JitSymbol within this file.
-
-// --- Module map graph operations (Sprint 67 hack-back; FIXME 0192 + 0193) ---
+// --- Module map graph operations ---
 //
-// Atomic primitives over `DashMap<ModuleFullPath, SymbolTable<C, L>>` that
-// previously lived as `pub` methods on `cranelisp-typecheck::TypeCheckEnv`.
-// Relocated here per the disposition table — these are pure graph ops on
-// the module store and rightly live with the storage they operate on, not
-// in the inference engine that borrows it. Typecheck imports them back at
-// internal use sites.
+// Atomic primitives over `DashMap<ModuleFullPath, SymbolTable<C, L>>`: pure
+// graph operations on the module store, kept with the storage they operate
+// on.
 
 /// Outcome of an `ensure_module_exists` call.
 ///
@@ -5293,7 +5185,7 @@ pub enum EnsureOutcome {
 
 /// Ensure a module's symbol table exists in `modules`, creating an empty
 /// table if absent. Atomic check-then-insert via DashMap's `entry()`. No
-/// seeding — per Principle 17 + FIXME 0193 amendment, modules start empty;
+/// seeding — per Principle 17, modules start empty;
 /// special-form metadata lives at root `""` and is never replicated.
 ///
 /// Returns the outcome so callers (observability, the orchestrator) can
@@ -5333,17 +5225,11 @@ where
 /// it lives here in `cranelisp-types`, the data-and-contract home, rather than
 /// being duplicated or reached-into across the backend boundary. It is a pure
 /// string function over `ModuleFullPath` with zero codegen dependency, a peer
-/// of `ensure_module_exists`. Relocated DOWN from `cranelisp-backend`'s
-/// former `pub(crate) compiler::got_data_symbol_name` at S76 per the /arch
-/// Phase 2 review (single-source-of-truth, Principle 7); the backend keeps a
-/// one-line forward fenced by a corpus-equality test.
+/// of `ensure_module_exists` (Principle 7).
 ///
-/// **Injective escape (S119, FIXME 0748 — safety-register R4).** The former
-/// bare `.`→`_` flatten was non-injective: `a.b` and `a_b` both minted
-/// `__cranelisp_got_a_b` — two modules sharing ONE GOT slab data symbol, a
-/// constructible cross-module wrong-slab dispatch. The flatten is now the
-/// unambiguously-decodable escape recovered from the retired backend
-/// `escape_symbol` scheme:
+/// **Injective escape (safety-register R4).** A bare `.`→`_` flatten would
+/// give `a.b` and `a_b` one symbol, and so one GOT slab to two modules. The
+/// flatten is an unambiguously decodable escape:
 ///
 /// - `_` → `__`, `.` → `_d`, `-` → `_h`, any other non-alphanumeric
 ///   codepoint → `_u{cp:06x}`; alphanumerics pass through.
@@ -5373,9 +5259,8 @@ where
 /// escape pair), so the mint is injective by construction over the
 /// non-platform domain; the round-trip battery in `module/tests.rs` is the
 /// standing witness. Changing this scheme renames every cached `.o`'s
-/// relocations — a cache-invalidation event covered by the
-/// `CACHE_SCHEMA_VERSION` window of the change-set that lands it (S119: the
-/// 23→24 window).
+/// relocations, so a change steps `CACHE_SCHEMA_VERSION` in the same
+/// change-set.
 pub fn got_data_symbol_name(module_path: &ModuleFullPath) -> String {
     let path: &str = module_path.as_ref();
     if path.is_empty() {
@@ -5404,8 +5289,8 @@ pub fn got_data_symbol_name(module_path: &ModuleFullPath) -> String {
 /// Injective module-qualified linker identity for one complete concrete type.
 ///
 /// Part of the **result-root grammar**: the program-result release symbol is
-/// minted over `ConcreteType::result_root()` (the single IO-head-strip rule,
-/// FIXME 0898) — backend's result-root glue enumeration and int's
+/// minted over `ConcreteType::result_root()` (the single IO-head-strip rule)
+/// — backend's result-root glue enumeration and int's
 /// `release_key` both derive the root through that method and the symbol
 /// through this one.
 pub fn drop_glue_symbol_name(module: &ModuleFullPath, ty: &ConcreteType) -> LinkerSymbol {
@@ -5455,11 +5340,8 @@ fn encode_concrete_type(out: &mut String, ty: &ConcreteType) {
     }
 }
 
-/// Install a pre-built `SymbolTable` at `path`. Used by the cache-hit branch
-/// of `CompilerSession::introduce_module` — the cached metadata is decoded
-/// into a `SymbolTable` and installed atomically. Overwrites any existing
-/// entry at `path` (consistent with the pre-S67 `restore_cached_module`
-/// behaviour, which unconditionally inserted).
+/// Install a pre-built `SymbolTable` at `path`, atomically. It overwrites
+/// any existing entry at `path`.
 pub fn install_module<C, L>(
     modules: &dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>,
     path: ModuleFullPath,
@@ -5471,7 +5353,7 @@ pub fn install_module<C, L>(
     modules.insert(path, table);
 }
 
-// --- Chain-follow primitives (Sprint 67 hack-back — FIXME 0192 methods 1, 3, 5, 7) ---
+// --- Chain-follow primitives ---
 //
 // These free fns operate purely on the `&DashMap<ModuleFullPath, SymbolTable>`
 // data home. They do NOT consult typecheck-owned cluster staging — they are
@@ -5484,9 +5366,9 @@ pub const CHAIN_FOLLOW_DEPTH_LIMIT: usize = 10;
 
 /// Iterate the (name, entry) pairs of `module_path`'s symbol table.
 ///
-/// Live-only variant of `TypeCheckEnv::for_each_in_module`. Used by the
-/// relocated `get_impls_for_type_chain` / `get_implementing_types_chain`
-/// free fns; cross-crate consumers (REPL display) probe live state only.
+/// Live-only. Used by `get_impls_for_type_chain` and
+/// `get_implementing_types_chain`; cross-crate consumers (REPL display)
+/// probe live state only.
 pub fn for_each_in_module<C, L, F>(
     modules: &dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>,
     module_path: &ModuleFullPath,
@@ -5517,8 +5399,7 @@ where
         .map(|(entry, home, _key)| (entry, home))
 }
 
-/// Keyed sibling retained privately while resolution callers migrate to
-/// `Resolved::canonical`.
+/// The terminal entry with its home and the key it is stored under.
 pub(crate) fn resolve_terminal_entry_home_and_key<C, L>(
     modules: &dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>,
     module_path: &ModuleFullPath,
@@ -5544,8 +5425,7 @@ where
 }
 
 /// Look up a TypeDefInfo by chain-following `name` from `scope` (the access
-/// root). Live-only free-fn variant of the relocated method 1
-/// (`lookup_type_def_in_module` body). Returns `None` if absent or if the
+/// root). Live-only. Returns `None` if absent or if the
 /// chain terminates on a non-TypeDef entry.
 pub fn lookup_type_def_chain<C, L>(
     modules: &dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>,
@@ -5561,14 +5441,12 @@ where
     terminal.type_def_info().cloned()
 }
 
-/// Look up a `TraitDeclInfo` by chain-following `name` from `scope`. Live-only
-/// free-fn variant of the relocated method 4's underlying primitive
-/// (`lookup_trait_decl_in_module` body).
+/// Look up a `TraitDeclInfo` by chain-following `name` from `scope`.
+/// Live-only.
 ///
-/// Returns the slimmed symbol-table payload `TraitDeclInfo` (S72 Phase B) —
-/// the entry no longer embeds the full AST `TraitDecl`. Callers needing
-/// `docstring`/`visibility` read them from the entry directly (e.g. via
-/// `is_public()`); this primitive surfaces the structural trait metadata.
+/// Returns the structural trait metadata. Callers needing
+/// `docstring`/`visibility` read them from the entry (e.g. via
+/// `is_public()`).
 pub fn lookup_trait_decl_chain<C, L>(
     modules: &dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>,
     scope: &ModuleFullPath,
@@ -5587,8 +5465,7 @@ where
 }
 
 /// Return all trait names that have an impl registered for `type_name`,
-/// reachable from `scope`. Sorted alphabetically. Live-only free-fn
-/// variant of method 3 (`get_impls_for_type_in_module` body).
+/// reachable from `scope`. Sorted alphabetically. Live-only.
 ///
 /// Per Decision 45 (Pattern B) — enumerate candidate traits in `scope`,
 /// chain-follow each to its defining module, and probe each home for

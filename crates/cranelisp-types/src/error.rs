@@ -133,7 +133,7 @@ pub enum CranelispError {
         location: ErrorLocation,
     },
     /// Platform-origin failures — DLL load, manifest parse, ABI or schema mismatch.
-    /// Per Decision 42; FIXME 0104 Phase 1.
+    /// Decision 42.
     Platform(PlatformError),
 }
 
@@ -220,7 +220,7 @@ impl From<PlatformError> for CranelispError {
 }
 
 // ---------------------------------------------------------------------------
-// PlatformError — Decision 42 / FIXME 0104
+// PlatformError — Decision 42
 // ---------------------------------------------------------------------------
 
 /// Platform-origin failures — DLL load, manifest parse, ABI or schema
@@ -343,13 +343,6 @@ impl std::fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
-// ---------------------------------------------------------------------------
-// LinkerError — relocated to `cranelisp-backend` per Sprint 67 REV-4.
-// See `crates/cranelisp-backend/src/error.rs` for the canonical enum and
-// `design/arch/facades/backend.md` §"Errors" for the facade specification.
-// (The `cranelisp-types` rustdoc on `CranelispError` notes the relocation in
-// passing; the canonical home is the backend facade above.)
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // ResolutionGap

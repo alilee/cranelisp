@@ -1,12 +1,11 @@
 //! Global Offset Table (GOT) — per-module runtime code-pointer array.
 //!
-//! Moved from `cranelisp-backend` (Sprint 56 Wave 0, §9.8 G7 pull-forward) so
-//! that `SymbolTable` can own the GOT directly. The GOT is pure data — a boxed
+//! `SymbolTable` owns its module's GOT. The GOT is pure data — a boxed
 //! array of `AtomicPtr<u8>` — with no backend-specific dependencies.
 //!
-//! In interactive (REPL) mode, function calls go through a GOT slot so that
-//! redefining a function updates all call sites. In batch mode, calls are
-//! direct and the GOT is not used.
+//! A call between definitions loads its callee's address from a GOT slot in
+//! every mode, so redefining a function updates all call sites
+//! (`design/arch/bounded-contexts.md` §3, invariants 3 and 6).
 //!
 //! The GOT uses `AtomicPtr<u8>` slots so that concurrent codegen workers can
 //! write code pointers to disjoint slots without data races. JIT-generated
@@ -89,7 +88,7 @@ impl GotTable {
     /// instead of a heap allocation.
     ///
     /// This is the construction path for the synthetic `primitives` module's
-    /// GOT (Decision 0048 + FIXME 0280). The `primitives` GOT must be a
+    /// GOT. The `primitives` GOT must be a
     /// **link-time symbol** (`__cranelisp_got_primitives`) so `--link`-mode
     /// binaries can resolve the GOT-indirect extern-primitive dispatch
     /// `apply.rs` emits uniformly in all modes — a heap address cannot be a
@@ -133,9 +132,9 @@ impl GotTable {
     /// Uses `Release` ordering so that after a flush barrier (thread join
     /// or channel recv), the main thread sees all writes.
     pub fn store_slot(&self, slot: usize, ptr: *const u8) {
-        // Always-on (S111 R7): with `allocate_got_slot` fallible, an
+        // Always-on: with `allocate_got_slot` fallible, an
         // out-of-bounds slot in-process is a compiler-invariant breach, and the
-        // honest Phase-H posture for that is a located hard-fail, not release
+        // honest posture for that is a located hard-fail, not release
         // UB. The only untrusted index source (cache-deserialised `got_slot`)
         // is validated at the cache-load seam and turned into a cache-stale
         // recompile there — it never reaches here out of range.
@@ -150,7 +149,7 @@ impl GotTable {
     ///
     /// Uses `Acquire` ordering to pair with worker `Release` stores.
     pub fn load_slot(&self, slot: usize) -> *const u8 {
-        // Always-on (S111 R7) — see `store_slot` for the invariant-breach vs
+        // Always-on — see `store_slot` for the invariant-breach vs
         // release-UB rationale.
         assert!(
             slot < GOT_TABLE_SIZE,

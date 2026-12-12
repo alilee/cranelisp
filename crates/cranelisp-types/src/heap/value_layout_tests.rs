@@ -131,6 +131,11 @@ fn test_view() -> MonoDefnVariant {
 
 fn one_table(entries: Vec<(&str, TestEntry)>) -> SymbolTable<(), ()> {
     let mut table = SymbolTable::new(ModuleFullPath::from(M));
+    install_entries(&mut table, entries);
+    table
+}
+
+fn install_entries(table: &mut SymbolTable<(), ()>, entries: Vec<(&str, TestEntry)>) {
     for (name, entry) in entries {
         match entry {
             TestEntry::Binding(binding) => {
@@ -175,7 +180,6 @@ fn one_table(entries: Vec<(&str, TestEntry)>) -> SymbolTable<(), ()> {
             }
         }
     }
-    table
 }
 
 // --- scalars (the value base case) ------------------------------------------
@@ -261,13 +265,47 @@ fn product_with_heap_field_is_not_a_value() {
     assert!(checked_layout(&named, Some(&t)).is_none());
 }
 
+fn primitives_vec() -> FQTypeName {
+    FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Vec"))
+}
+
 // spec: design/backend/ownership-codegen.md §7.3 — Vec is a heap collection
 #[test]
 fn vec_is_never_a_value() {
-    let v = ConcreteType::ADT(fqtn("Vec"), vec![ConcreteType::Int]);
-    // Vec short-circuits before any table lookup.
+    let v = ConcreteType::ADT(primitives_vec(), vec![ConcreteType::Int]);
     assert!(checked_layout(&v, Some(&tables(vec![]))).is_none());
     assert!(checked_layout::<(), ()>(&v, None).is_none());
+}
+
+// spec: design/backend/ownership-codegen.md §7.3 — Vec is a heap collection
+#[test]
+fn primitives_vec_is_refused_before_any_declaration_is_read() {
+    // A declaration that would be value-eligible under any other name: the
+    // refusal must come from the type's identity, not from a failed lookup.
+    let map: Tables = dashmap::DashMap::new();
+    let mut table = SymbolTable::new(ModuleFullPath::from("primitives"));
+    install_entries(
+        &mut table,
+        vec![(
+            "Vec",
+            ctor_entry_at(primitives_vec(), vec![Type::Int], true),
+        )],
+    );
+    map.insert(ModuleFullPath::from("primitives"), table);
+    let v = ConcreteType::ADT(primitives_vec(), vec![]);
+    assert!(checked_layout(&v, Some(&map)).is_none());
+}
+
+// spec: 08-modules §8.9.1 — a builtin type's name is not reserved in other modules
+#[test]
+fn a_user_type_named_vec_takes_its_own_layout() {
+    // (deftype Vec (Vec [:Int x])) in module `test`
+    let t = tables(vec![("Vec", ctor_entry("Vec", vec![Type::Int], true))]);
+    let user_vec = ConcreteType::ADT(fqtn("Vec"), vec![]);
+    assert_eq!(
+        checked_layout(&user_vec, Some(&t)),
+        Some(ValueLayout { words: 1 })
+    );
 }
 
 // --- nesting and conservatism ----------------------------------------------

@@ -208,14 +208,10 @@ impl std::fmt::Display for TraitRef {
 /// `design/arch/bounded-contexts.md` §7 "FQTypeName binding" and Decision 47
 /// for the producer/consumer split.
 ///
-/// The first consumer is `Pattern::Constructor.name` (constructor pattern in
-/// `match` arms) — the bare-`Symbol` payload there was the last "bare name
-/// slips through past typecheck" site flagged by the S70 cranelisp-types
-/// solidness sweep (finding #4); the resolved-stage `FQSymbol` materialises
-/// in a sidecar (`MethodResolutions.pattern_ctors`) rather than as an
-/// annotation field on `Pattern`, mirroring the producer/consumer split for
-/// `TraitRef` and `TypeRef` where the syntactic-stage type stays on the AST
-/// and the resolved-stage data lives in adjacent data structures.
+/// Its consumer is `Pattern::Constructor.name` (a constructor pattern in a
+/// `match` arm). The resolved-stage `FQSymbol` is recorded in a sidecar
+/// (`MethodResolutions.pattern_ctors`), not on `Pattern`: as for `TraitRef`
+/// and `TypeRef`, the syntactic-stage type stays on the AST.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SymbolRef {
     pub module: Option<ModuleFullPath>,

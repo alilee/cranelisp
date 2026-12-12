@@ -104,7 +104,7 @@ Writers verified against source on 2026-11-18 (`1790531f`); consumers on 2026-09
 | `src/imports.rs::install_export_mount` | writer — export mounts (§5.1) | The one mount writer; the fresh (`src/process_form/dependency.rs`) and restore (`install_declared_aliases`) routes both call it. Writes `Public` entries. Keys through `module_alias_key`. |
 | `src/process_form/dependency.rs::register_submodule_alias` | writer — submodule short names, fresh | Keys through `module_alias_key`. |
 | `src/imports.rs::install_declared_aliases` | writer — submodule short names, restore | Keys through `module_alias_key`. |
-| `crates/cranelisp-types/src/resolve.rs::resolve_qualified`, `resolve_qualified_candidates` | consumer (types-internal) | Pass the query's current module. |
+| `crates/cranelisp-types/src/resolve.rs::substitute_module_alias` | consumer (types-internal) | The one walk; the scope's qualified lookups call it with the query's current module. |
 | `crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified` | consumer | Passes the checker's current module. |
 | `src/process_form/macro_resolution.rs::recognize` | consumer — FQ-autoload boundary | Passes the module whose form is being processed. |
 | `src/repl/mod.rs::resolve_symbol_arg` | consumer | Passes the session's current module. |

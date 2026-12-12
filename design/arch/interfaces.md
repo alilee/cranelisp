@@ -210,8 +210,7 @@ regress one path or the other, which is why the walk branches on the discriminan
   REPL-only introspection and the platform layout-hash policy, and is orthogonal to
   `CodegenBehaviour`. They must not be conflated
   ([introspection ownership](d1-introspection-repl-only.md)).
-- `GOT_TABLE_SIZE` and `NULLARY_TAG_THRESHOLD` are single-sourced here for every crate that
-  needs them.
+- `GOT_TABLE_SIZE` is single-sourced here for every crate that needs it.
 
 ---
 
@@ -631,7 +630,8 @@ symbol-table data; nothing scans.
 
 `ConcreteType`, `MonoExpr`, `MonoDefnVariant`, `NotConcrete` and `ViewBuildError` are the
 typed-body boundary. A generic is unrepresentable on a view node, the view is non-optional
-state of `Realization::Body`, and heap classification is total over `ConcreteType`.
+state of `Realization::Body`, and heap classification takes a `ConcreteType` and has no
+variable case.
 
 - Contract: [concrete codegen boundary](concrete-boundary-type.md).
 - End-of-typecheck invariant: [total concreteness](total-concreteness.md).
@@ -659,8 +659,46 @@ state of `Realization::Body`, and heap classification is total over `ConcreteTyp
 ## Heap Classification
 
 `HeapCategory` is backend-owned (`crates/cranelisp-backend/src/heap.rs`); `classify` is its
-single source of truth and takes `&ConcreteType`. It is public because the binary's result
-exit (`src/result_owner.rs`) classifies through it.
+single source of truth. It is public because the binary's result exit
+(`src/result_owner.rs`) classifies through it.
+
+- `classify` takes `&ConcreteType` and the session tables and returns
+  `Option<HeapCategory>`. It has no variable case and no table-less mode.
+- A scalar, `String`, a function type, `primitives/Vec` and `primitives/IO` each have a
+  category by identity. Any other ADT takes the category of its
+  [sum-type representation](#sum-type-representation): `Tags` is `NeverHeap`, `Blocks` is
+  `AlwaysHeap`, and `TagOrBlock` is `Mixed`, which no other type is.
+- `None` means `sum_repr` refused the type's case. The caller reports that and must not
+  choose a category; no site holds a fallback.
+
+## Sum-type representation
+
+`cranelisp-types` derives how the values of each sum type are held
+(`crates/cranelisp-types/src/sum_repr.rs`). Producers and readers ask it; none compares a
+word with a number of its own.
+
+| Case | Every value of the type is | Given to |
+|---|---|---|
+| `Tags` | a tag, with no bound | a type with field-less constructors only |
+| `Blocks` | a block's base; a field-less constructor is a block with no fields | a type with no field-less constructor, and a type with both kinds whose field-less tags do not all fit the inline range |
+| `TagOrBlock` | a tag for a field-less constructor, a block otherwise | a type with both kinds whose field-less tags all fit |
+
+- `sum_repr(table, type)` derives the case on each call from the constructors recorded in
+  the table of the type's own module. Nothing stores it
+  ([Principle 07](principles/07-single-source-of-truth.md)). `None` is a refusal, never a
+  default ([Principle 24](principles/24-resolve-once.md)).
+- A consumer asks one of three questions: `fieldless_is_tag()` when it builds a field-less
+  constructor, `classify(word)` when Rust code reads a word, and `tag_bound()` when emitted
+  code needs the comparison, which only `TagOrBlock` has.
+- `code()` and `from_code()` are the case's number where it is written down: a trace's
+  display descriptor and a platform schema.
+- `SLIST_REPR` and `OPTION_REPR`, with the marshal tags and `TAG_NONE`/`TAG_SOME`, serve Rust
+  code that builds `macros/SList` and `primitives/Option` without a table. The binary's
+  bootstrap tests compare the registered types with them.
+- The inline range and the word below which no block's base lies are private to that
+  module. The source rustdoc states what a change to either steps. The requirement is
+  [appendix C §C.6.2](../../spec/appendix-c-nfr.md#c62-allocation-pressure); the grades
+  are [safety register row R25](safety-invariants.md#4-the-foundational-invariant-register).
 
 It has no flattened-value category: S124 removed `HeapCategory::Value` and the lowering
 behind it (packet row D4, `441e31ea`;
@@ -807,14 +845,45 @@ these rows stops and returns to `arch`.
   Phase 5 Wave 3, and row PF-2, decided and built in S126 Phase 6b. The backend
   baseline was regenerated for PF-2 on 2026-12-03; the diff is in
   [the row's section](#disassembly-by-artifact-row-pf-2).
+- **S129 rows SR-1 to SR-8 and UI-1.** The
+  [S129 architecture review](../../sprints/s129-architecture-review.md#3-the-rows) states
+  each delta of rows SR-1 to SR-4 and UI-1, its three answers, its consumers and its
+  expected baseline. The user approved the review's representation contract and
+  decisions D1 to D4 on 2026-12-12.
+  Every row except the declined SR-8 is in source, uncommitted. The baselines were
+  regenerated once and compared with the rows at the
+  [S129 Phase 5 checkpoint](#s129-phase-5-checkpoint-2026-12-12); the rows await the
+  user's confirmation of that report.
+  Rows SR-3a to SR-3c are `arch`'s Phase 3 answers to `design`(platform), within row
+  SR-3 as the user approved it. Rows SR-5 and SR-6 carry the exact lines
+  `design`(intrinsics) returned; row SR-7 is added and row SR-8 declined, both by
+  `arch` in Phase 3
+  ([the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8)).
+  The same section records a change to primitives' trusted base, which has no public
+  line. Row SR-4a is the one backend line `design`(backend) returned beyond row SR-4,
+  approved by `arch` in Phase 3
+  ([the backend's classifier](#the-backends-classifier-row-sr-4a)).
 - **Row IV-1 is carried by the user** to a later sprint. It is recorded so that it can
   be scheduled, and is not approved.
 - **Retired packets.** The S123 and S124 approval packets and architecture reviews are
   in Git at commit `d4e930a7`, in the `sprints` directory; the S127 architecture review
-  is at `7f59af95`.
+  is at `7f59af95`, and the S128 architecture review at `43a34ad3`.
 
 | Row | Change | Owning surface | Other surfaces that change | Baseline | Decided | Contract |
 |---|---|---|---|---|---|---|
+| SR-1 | **One representation for each sum type** (ACT-1141). Add `SumRepr { Tags, Blocks, TagOrBlock }` with `classify`, `fieldless_is_tag`, `tag_bound`, `code` and `from_code`; `SumWord { Tag(u64), Block }`; `sum_repr(table, type) -> Option<SumRepr>`; `SLIST_REPR`. The word and the bound are `u64`, the code is `u8`, and the methods are `const fn` | types | none until row SR-2 | types +15 | `arch`, 2026-12-12: approved on three yes answers; the user approved its substance the same day. There is one policy and no policy identity (decision D2). **Built** in S129 Phase 3 (`crates/cranelisp-types/src/sum_repr.rs`). **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types +15 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
+| SR-2 | `NULLARY_TAG_THRESHOLD` and its assertion against `GOT_TABLE_SIZE` leave the surface. Built first in Phase 5; each consumer that names it stops compiling until it asks row SR-1 | types | platform, intrinsics, primitives, backend and the binary, in that order | types −1 | `arch`, 2026-12-12: approved, with row SR-1. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types −1 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
+| SR-3 | **The platform wrapper decides from the type.** `CLAdt::view`, `read_tag`, `construct` and the count operations read the type's case from the embedded schema; the schema text carries the case's code in each type entry; `construct` with no fields builds a block for a type held as blocks. No signature changes; `ABI_VERSION` 13 → 14 | platform | backend's schema generator; every in-repo platform rebuilds, and each embedded schema is regenerated | platform +0 | **Escalated by `arch`, 2026-12-12:** it changes what a platform author compiles against. The user approved it the same day (the review's decision D3). **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: platform +0; `ABI_VERSION` reads 14 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
+| SR-3a | **`construct` builds only a value of its type.** `CLAdt::construct(tag, fields)` refuses, with a panic naming the tag, the count and the type, unless `tag` names a constructor of `T` in the embedded schema whose field count is `fields.len()`. One check on both paths; it replaces row SR-3's refusal on the path with no fields. A stricter precondition; no signature changes | platform | none expected. Not measured: `design`(platform) searches the in-repo `construct` calls for one that names no constructor or another count | platform +0 | `arch`, 2026-12-12: approved on three yes answers, as an amendment inside row SR-3. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: platform +0 | [the platform wrapper at ABI 14](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c) |
+| SR-3b | **The block floor and the case's numbering are ABI-governed.** A change to the word below which no block's base lies (`cranelisp-types`' private floor, read through `SumRepr::classify` and `tag_bound`), or to the numbers `SumRepr::code` writes, steps `ABI_VERSION` and `CACHE_SCHEMA_VERSION`. The inline limit steps `CACHE_SCHEMA_VERSION` only. The `ABI_VERSION` bump rules name both in place of `NULLARY_TAG_THRESHOLD`. No item changes | types (the values), platform (the rule) | the platform crate's tests pin the floor's value beside the version | every baseline +0 | `arch`, 2026-12-12: approved. An obligation under the existing rule, not a new one. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: every baseline +0 | [the platform wrapper at ABI 14](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c) |
+| SR-3c | **An embedded schema that does not parse is not installed.** The entry `declare_platform!` writes installs the schema when it parses and otherwise installs none and continues; it no longer ends the process. The layout hash is then the one judge of a stale artifact, in every mode. A change of meaning of the macro's expansion; `set_global_schema` and `Schema::parse` are unchanged | platform | none in source. The three in-repo schemas are regenerated at the REPL through `/platform-schema`, with no hand edit | platform +0 | `arch`, 2026-12-12: approved on three yes answers. It restores the [load rule](bounded-contexts.md#5-platform-cratescranelisp-platform) that the REPL loads a platform whose schema is stale. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: platform +0 | [the platform wrapper at ABI 14](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c) |
+| SR-4 | The backend writes the case into the schema text and into a descriptor's constructor table, and reads `sum_repr` in place of its three derivations. `CACHE_SCHEMA_VERSION` +1 | backend | intrinsics reads the descriptor; platform reads the schema | backend +0 | `arch`, 2026-12-12: approved, with row SR-1. No policy-identity lines (decision D2). **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: backend +0 beyond row SR-4a; `CACHE_SCHEMA_VERSION` reads 44 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
+| SR-4a | **The classifier refuses a miss.** `HeapCategory::classify` takes the tables by reference, with no table-less mode, and returns `Option<HeapCategory>`: `None` when `sum_repr` refuses the type's case. `Mixed` means a `TagOrBlock` type and nothing else. Changes of meaning on the same line: `primitives/Vec` and `primitives/IO` are `AlwaysHeap` by fully qualified identity, so `IO` leaves `Mixed` and a type named `Vec` in another module takes its own case | backend | the binary's two callers in `src/result_owner.rs` report the refusal through the error they already return | backend −1, +1 | `arch`, 2026-12-12: approved on three yes answers, as `design`(backend) recommended; the alternative at +0 is declined. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: backend −1, +1 | [the backend's classifier](#the-backends-classifier-row-sr-4a) |
+| SR-5 | **The reader of a sum-type word.** `Owned::is_nullary_tag` removed; `Borrowed<'a>::classify(self, SumRepr) -> SumWord` added; the descriptor's constructor table gains the case's code after `single_match`, a layout stated on `DisplayDescriptor`'s rustdoc | intrinsics | primitives and the binary call `classify` with `SLIST_REPR`, `OPTION_REPR` or a `sum_repr` answer; backend writes the table word (row SR-4) | intrinsics −1, +1 | `arch`, 2026-12-12: the removal and the table word approved at Phase 2; the reader's line approved in Phase 3 as `design`(intrinsics) stated it, on three yes answers. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: intrinsics −1, +1 | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
+| SR-6 | **Retain and release by what the caller knows** (ACT-1141 tranche B). `rc::rc_inc` leaves the surface and stays crate-private, for a block only; `Borrowed<'a>::to_owned_as(self, SumRepr) -> Owned` added, the one mint for a word that may be a tag. Changes of meaning with no line: `Borrowed::to_owned`, `rc::consume_shallow`, `drop::{consume_sexp, consume_vec_with, consume_vec_of_string, consume_io_tree, consume_closure, dec_shallow_io}` and `trace::consume_trace_call` require a block; a `Pure` node's witness is stamped for the value, so `Owned(glue)` means a block | intrinsics | primitives and the binary decide each `to_owned` site; backend stamps the witness per value at its two `Pure` sites in the change-set that steps `CACHE_SCHEMA_VERSION`, and its tests mint through `Borrowed`. Platform: none, no node layout changes | intrinsics −1, +1; no `ABI_VERSION` step beyond row SR-3's | `arch`, 2026-12-12: approved on three yes answers, with the conditions in the row's section. The Phase 2 hold is released. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: intrinsics −1, +1 | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
+| SR-7 | **`primitives/Option` for Rust code that builds it.** Add `OPTION_REPR: SumRepr`, `TAG_NONE: i64` and `TAG_SOME: i64`, in `crates/cranelisp-types/src/sum_repr.rs`, derived by the function that derives `SLIST_REPR` | types | primitives' `int.rs::option_int` asks `OPTION_REPR.fieldless_is_tag()` and deletes its private `SOME_TAG`; the binary's test runner may read a result through it; the binary's bootstrap tests pin its `Option` registration to the three | types +3 | `arch`, 2026-12-12: approved on three yes answers, as a second instance of the review's §2.4, which the user approved. **Built** in S129 Phase 3; additive, so it landed before row SR-2. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types +3 | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
+| SR-8 | **Declined: a stamp between the compiler and the runtime archive.** The linked start would refuse a `libcranelisp_exe_bundle.a` built from another revision than the compiler that emitted the objects. No item changes | the binary and `cranelisp-exe-bundle` | none | +0 | `arch`, 2026-12-12: declined for S129; carried by [ACT-1143](../../sprints/actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md). Reopens at Phase H release scoping, on a second policy selectable in one build, or on a `--link` failure attributed to an archive older than its compiler | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
+| UI-1 | `Type::unwrap_io` returns the argument only of `primitives/IO` with a non-empty argument list, and any other type as itself, as its rustdoc says. A change of meaning; no signature changes | types | none: both callers in the binary test `is_io` first | +0 | `arch`, 2026-12-12: approved. The contract stands and the code changes. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types +0 | [S129 review §7](../../sprints/s129-architecture-review.md#7-audit-r4-typeunwrap_io) |
 | IV-1 | **The impl-fixed trait variable** (spec appendix D S127-Q2). Not drafted. It changes the trait head's representation, the bound a scheme states and the record an impl publishes | types | frontend, typecheck and the binary; `CACHE_SCHEMA_VERSION` +1 | not stated | **Carried by the user, 2026-12-07:** S127 lands the specification and failing tests only. `arch` states the delta when a sprint schedules it and expects to escalate it | [the impl-fixed trait variable](#the-impl-fixed-trait-variable-row-iv-1-carried) |
 | ADT layout edge | Primitives reads the ADT size, tag offset and field offsets from `cranelisp_intrinsics::alloc::HeapAdt` in place of its own constants, in its one ADT node module (`crates/cranelisp-primitives/src/adt.rs`), which marshalling and `int.rs::option_int` use. A new consumer edge; no item changes | intrinsics (producer) | primitives | +0 | the user, 2026-11-17, as part of S124 packet row R10-9; the rest of that row is in source. **Built** in S126 Phase 5 Wave 3: `adt.rs` reads `HeapAdt::payload_size` and `HeapAdt::TAG_OFFSET`. Baseline +0: primitives and intrinsics unchanged at the Phase 5 and Phase 6b regenerations. Waits for the next checkpoint's report | [BC §4b invariant 2](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) |
 | B18 | **The typed intrinsics batch** (ACT-1111 parts 1 to 3, the Vec entries, most of part 4, and the unanchored borrows). Every emitted-call entry outside allocation and teardown states its parameters' meanings; the catalog states each one's register class; no public function returns a `'static` borrow of a runtime value | intrinsics | backend reads the catalog's classes and selects entries by static type; primitives and the binary take the typed Rust-path functions and delete their wrappers; `CACHE_SCHEMA_VERSION` +1 | intrinsics: 12 lines removed, 29 added, 20 changed; every other baseline +0 | Drafted by `arch`, 2026-11-29. **Approved by the user, 2026-11-29: "approve b18 as drafted"**, bounded-contexts changes included; separate entries kept over a single entry with an enum parameter. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics as expected, with rows TR-1, TR-2, TR-3, SL-1, PN-1 and SD-1 | [the typed intrinsics batch](#the-typed-intrinsics-batch-row-b18) |
@@ -836,22 +905,48 @@ these rows stops and returns to `arch`.
 | PF-1 | `CompilationArtifacts` returns each compiled target's CLIF, code size and JIT address in `functions`, keyed by the `CallableTarget` passed, and loses its joined `clif_ir` and summed `code_size`. `FunctionArtifacts` becomes public with private fields and three read accessors (amended 2026-12-03). `produce_disasm` takes the target's `&FunctionArtifacts` in place of a size, and refuses unless the target's live slot holds that artifact's address | backend | the binary records each target's own artifacts (`src/worker.rs`, the one writer of [binary design §6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)) and passes the record's artifacts to `produce_disasm` (`src/repl/commands.rs`); no schema or ABI change | backend −2, +6, 1 changed; every other baseline +0 | `arch`, 2026-12-03: approved on condition 45 ([evidence delta §27.10](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)). Not escalated: each answer is yes and no bounded-contexts statement changes. Built as first approved in S126 Phase 5. **Amended by `arch`, 2026-12-03, on `review`'s blocking finding**: public fields let safe code pair one compile's address with another's size. Amended shape built in S126 Phase 5. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: backend −2/+6/1 changed | [per-function compile artifacts](#per-function-compile-artifacts-row-pf-1) |
 | PF-2 | `produce_disasm` disassembles the body its artifact was compiled for. Its `fq` parameter is removed: each `FunctionArtifacts` holds its own `CallableTarget` in a private field, and the slot check reads that target's own GOT slot, so an overload arm is read through the arm's slot. No item is added | backend | the binary's `/disasm` stops refusing an overload arm before the call (`src/repl/commands.rs::handle_disasm`); no schema or ABI change | backend: 1 changed (the `produce_disasm` line); every other baseline +0 | `arch`, 2026-12-03: approved on REPL §3.10 ("Introspection selection", user, 2026-12-03). Not escalated: each answer is yes and no bounded-contexts statement changes. **Built** in S126 Phase 6b. Backend baseline regenerated 2026-12-03 with cargo-public-api 0.52.0: 1 changed, the `produce_disasm` line, as expected; every other baseline +0. Waits for the next checkpoint's report | [disassembly by artifact](#disassembly-by-artifact-row-pf-2) |
 
+### S129 Phase 5 checkpoint (2026-12-12)
+
+**Reported; awaiting the user's confirmation.** Each row's delta, consumers and three
+answers are in the row table above and its sections; the contract is source rustdoc,
+[sum-type representation](#sum-type-representation), the
+[platform interface](platform-interface.md) and [bounded contexts](bounded-contexts.md).
+
+The baselines were regenerated once, with cargo-public-api 0.52.0 and the
+[canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close), on `43a34ad3`
+plus the working tree, uncommitted. Every changed line traces to an S129 row, and no
+line is outside one:
+
+| Crate | Diff | Rows |
+|---|---|---|
+| types | +18, −1 | SR-1 (+15: `SumRepr`, its three cases, its impl and five methods; `SumWord` and its two cases; `SLIST_REPR`; `sum_repr`), SR-7 (+3: `OPTION_REPR`, `TAG_NONE`, `TAG_SOME`), SR-2 (−1: `NULLARY_TAG_THRESHOLD`) |
+| intrinsics | +2, −2 | SR-5 (+`Borrowed::classify`, −`Owned::is_nullary_tag`), SR-6 (+`Borrowed::to_owned_as`, −`rc::rc_inc`) |
+| backend | +1, −1 | SR-4a (the `HeapCategory::classify` line) |
+| platform, primitives, frontend, typecheck, exe-bundle | +0 | — |
+
+- **Rows with no line, as recorded:** SR-3, SR-3a, SR-3b, SR-3c, SR-4 and UI-1. Row SR-8
+  is declined and changes nothing.
+- **What the baseline cannot show.** `ABI_VERSION` reads 14 and `CACHE_SCHEMA_VERSION`
+  reads 44; a baseline does not show a constant's value. The methods of `SumRepr` are
+  `const fn`, which the generator does show.
+- The guard's cells pass on the regenerated files.
+
 ### S128 Phase 5 checkpoint (2026-12-11)
 
 **Reported to the user, who approved S128 Phase 5 → 6a on 2026-12-12; the rows have
 left the record.** Each row's delta, consumers and three answers are in the
-[S128 architecture review](../../sprints/s128-architecture-review.md); its contract
+[S128 architecture review](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md); its contract
 is source rustdoc, the [platform interface](platform-interface.md) and
 [bounded contexts](bounded-contexts.md).
 
 | Row | Change | Decided |
 |---|---|---|
-| TB-1, with TB-1a and TB-1b | The ADT wrapper's tag-or-block view. `construct` with no fields refuses a tag at or above the nullary threshold; a field read checks the block's constructor | the user, 2026-12-11, as one ABI change at version 13; the amendments by `arch` the same day ([review §10](../../sprints/s128-architecture-review.md#10-phase-3-rulings-the-platform-interior-2026-12-11)) |
-| HR-1, with HR-1a to HR-1d | Release of a value by its type. The field witness compares the whole schema key (HR-1a); intrinsics' `platform_host` module with `register_platform_release` and the linked start's `cranelisp_register_platform_release` (HR-1b); the backend's `compile_platform_releases` (HR-1c); the bundle's force-link line (HR-1d) | the user, 2026-12-11, with ABI 13; HR-1c escalated because it rewords [bounded contexts §3](bounded-contexts.md#3-backend-cratescranelisp-backend) invariant 1 to "one emission path for each kind of body", and approved by the user the same day; the others by `arch` ([review §11](../../sprints/s128-architecture-review.md#11-phase-3-rulings-the-host-side-of-row-hr-1-2026-12-11)) |
+| TB-1, with TB-1a and TB-1b | The ADT wrapper's tag-or-block view. `construct` with no fields refuses a tag at or above the nullary threshold; a field read checks the block's constructor | the user, 2026-12-11, as one ABI change at version 13; the amendments by `arch` the same day ([review §10](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#10-phase-3-rulings-the-platform-interior-2026-12-11)) |
+| HR-1, with HR-1a to HR-1d | Release of a value by its type. The field witness compares the whole schema key (HR-1a); intrinsics' `platform_host` module with `register_platform_release` and the linked start's `cranelisp_register_platform_release` (HR-1b); the backend's `compile_platform_releases` (HR-1c); the bundle's force-link line (HR-1d) | the user, 2026-12-11, with ABI 13; HR-1c escalated because it rewords [bounded contexts §3](bounded-contexts.md#3-backend-cratescranelisp-backend) invariant 1 to "one emission path for each kind of body", and approved by the user the same day; the others by `arch` ([review §11](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#11-phase-3-rulings-the-host-side-of-row-hr-1-2026-12-11)) |
 | VA-1 | The platform's version stamp, read before any call | the user, 2026-12-11, with ABI 13 |
 | DS-1 | The `drop_state:` key of `declare_platform!` and the `drop_state` field of `PlatformFn` are removed | the user, 2026-12-11 ([sprint notes, Wave 3 rulings](../../sprints/archive/sprint-128.md#notes)) |
 | TT-1 | A compile-time assertion in `cranelisp-types` that `GOT_TABLE_SIZE` does not exceed `NULLARY_TAG_THRESHOLD`. It relates the two constants only and does not bound constructor tags; that property is open at [safety register row R25](safety-invariants.md#4-the-foundational-invariant-register) | `arch`, 2026-12-11, scheduled into S128 by the user the same day |
-| TP-1 | Intrinsics and the binary decide a tag or a block by one unsigned comparison, so `Owned::is_nullary_tag` and the public consuming entries change meaning on a negative word only, which no program holds. Primitives keeps no such test: its list walk ends at the `SNil` tag | `arch`, 2026-12-11 ([review §12](../../sprints/s128-architecture-review.md#12-phase-5-wave-0-rulings-2026-12-11)) |
+| TP-1 | Intrinsics and the binary decide a tag or a block by one unsigned comparison, so `Owned::is_nullary_tag` and the public consuming entries change meaning on a negative word only, which no program holds. Primitives keeps no such test: its list walk ends at the `SNil` tag | `arch`, 2026-12-11 ([review §12](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#12-phase-5-wave-0-rulings-2026-12-11)) |
 
 The baselines were regenerated once, with
 cargo-public-api 0.52.0 and the
@@ -1018,6 +1113,395 @@ checkpoint.
 **Phase 7 checkpoint (2026-11-22, read at `d4e930a7`).** No baseline line and no file
 under `crates/*/src` or `src/` changed after the Phase 6b checkpoint. Two rows stay in
 the record: the gap-module row, not scheduled, and row B18, carried.
+
+### The platform wrapper at ABI 14 (rows SR-3a to SR-3c)
+
+`arch`, 2026-12-12, S129 Phase 3: three answers to `design`(platform), each inside
+row SR-3 as the user approved it (decision D3). None changes a public line, a
+signature or the platform's [bounded-context statement](bounded-contexts.md#5-platform-cratescranelisp-platform),
+so none is escalated. They are reported with row SR-3 at the Phase 5 checkpoint.
+`arch` opened `crates/cranelisp-platform/src/adt.rs`, `declare.rs` and `lib.rs`,
+`crates/cranelisp-types/src/sum_repr.rs`,
+`crates/cranelisp-intrinsics/src/alloc.rs` and `platform_host.rs`, and
+`src/process_form/platform.rs`; it ran nothing.
+
+**SR-3a: `construct` builds only a value of its type.**
+
+- *Delta.* `CLAdt::<T>::construct(tag, fields)` finds `tag` among `T`'s constructors
+  in the embedded schema and refuses unless that constructor's field count equals
+  `fields.len()`. The refusal is a panic naming the tag, the count given and the
+  type, like the field-read refusals. The case's `fieldless_is_tag` then decides, for
+  a count of zero, between the tag and a block with no fields.
+- *Why.* `cranelisp_alloc_with_tag` builds a block of exactly the count it is given,
+  and the host's release for `T` reads the block's tag and releases that constructor's
+  fields. A block with fewer fields than its constructor is therefore read past its
+  end at release, and one with more leaks the extra references. That follows from the
+  two functions as read; it has not been run. The check also covers a tag that names
+  no constructor, on either path.
+- *One rule, not two.* `design`'s refusal on the path with no fields is this check at
+  a count of zero. The path with fields already needs the schema for every later
+  operation on the value, so the lookup adds no requirement, and it sits beside a
+  host allocation.
+- *What it does not check.* The fields are untyped words. A word of the wrong type in
+  the right position still compiles and still builds; the marker extension in the
+  platform design is where that would be answered.
+- *Three questions.* Bounded context: yes, the wrapper already owns reading its schema.
+  Simple API: yes, one precondition replaces a size proxy and no path is added.
+  Strongly typed: yes within the signature, with the residual above stated.
+- *Evidence, for `qa` to allocate.* A module cell for each refusal (a count too few,
+  a count too many, an unknown tag) with the matching count as its control.
+
+**SR-3b: the block floor and the case's numbering are ABI-governed.**
+
+- *The rule is the existing one.* A constant a platform compiles in that fixes a
+  crossing word's meaning steps `ABI_VERSION`
+  ([bounded contexts §5](bounded-contexts.md#5-platform-cratescranelisp-platform)).
+  Row SR-2 removes the name the rule cites, not the fact: a platform still compiles
+  in the floor, through `SumRepr::classify`, and the numbering, through
+  `SumRepr::from_code`.
+- *What steps what.*
+
+  | Value in `cranelisp-types` | `ABI_VERSION` | `CACHE_SCHEMA_VERSION` | Why |
+  |---|---|---|---|
+  | The block floor | step | step | A platform and emitted code both compare with it. The schema text does not contain it, so the layout hash does not see a change |
+  | The numbers `code` writes | step | step | A platform and a host built either side of a renumbering read one schema text, with one hash, two ways; a descriptor carries the same number |
+  | The inline limit | no | step | A platform compiles in no policy: a type whose case changes has another schema text and another hash |
+
+- *Where the rule is stated.* Each carrier changes with its source change-set, not
+  before:
+  - `dev`(platform), with row SR-3: bump rule (ii) of the `ABI_VERSION` rustdoc names
+    the floor and the numbering in place of `NULLARY_TAG_THRESHOLD`, and the version
+    14 entry records it.
+  - `arch`, with row SR-2: the rustdoc of the floor and of `SumRepr::code` in
+    `crates/cranelisp-types/src/sum_repr.rs` states the two steps, where the edit
+    would be made; the bounded-contexts bullet and
+    [platform interface §5.6](platform-interface.md#56-the-calling-convention-and-the-value-encodings)
+    replace the threshold's name.
+- *The detector.* The platform crate's tests pin
+  `SumRepr::TagOrBlock.tag_bound()` to its literal value beside the `ABI_VERSION`
+  pin, with a message that names the step. The types tests compare the bound with
+  the floor by name and already pin the three codes by number, so only the floor
+  lacks a literal pin. Grade sought: measured. `qa` classes it as a maintenance
+  check.
+- *Not done: exporting the floor.* A public constant would return what row SR-2
+  removes.
+
+**SR-3c: an embedded schema that does not parse is not installed.**
+
+- *The defect.* The entry parses the embedded text and ends the process on a failure
+  (`declare.rs`, the `schema:` arm). The loader calls the entry before it reads the
+  layout hash. A platform whose artifact predates a grammar change therefore cannot
+  load in any mode, the REPL included, and `/platform-schema` needs a loaded platform.
+  The architecture already says the REPL warns and loads on a stale schema "because
+  it is where the artefact is regenerated"; the parse was a second, earlier judge of
+  staleness that pre-empted it.
+- *Delta.* On a parse failure the entry installs no schema and continues. Nothing
+  else in the expansion changes: the hash export is computed from the bytes at build
+  time and does not depend on the parse.
+- *What each mode then does.* The stale text has a stale hash, so `--run`, `--link`
+  and a linked start refuse it by the existing gate, and the REPL warns with the
+  regeneration command and loads. A `CLAdt` operation on a platform with no installed
+  schema ends the process with the remedy, as the platform design already states for
+  a platform that embeds none. The report's remedy must hold for both causes:
+  regenerate with `/platform-schema` and rebuild.
+- *Why the hash is a sufficient judge.* A text whose hash matches is the host
+  generator's own output, and
+  `tests/platform_schema_roundtrip.rs` pins that the parser reads it. A text that
+  fails to parse with a matching hash is that test failing.
+- *Declined: hand-written codes in the three in-repo artifacts.* It makes the
+  migration a hand edit of a machine-written artifact, and leaves every platform
+  author, and every later grammar change, at the same dead end.
+- *Declined: keeping the parse error for the report.* It needs a second slot or a
+  changed `set_global_schema`, a public line, for a message whose remedy is the same.
+  It reopens if an author cannot tell the two causes apart in practice.
+- *Three questions.* Bounded context: yes; currency of the artifact is the host's
+  judgment, at the hash. Simple API: yes; one judge of staleness, not two
+  ([Principle 07](principles/07-single-source-of-truth.md)). Strongly typed: yes; no
+  type changes and the absent schema is the existing empty slot.
+- *Evidence, for `qa` to allocate.* A platform embedding a text that does not parse
+  loads at the REPL with the warning and is refused under `--run`; a `CLAdt`
+  operation on it ends the process with the remedy.
+- *Sequencing.* In Phase 5 the three in-repo schemas are regenerated after the
+  backend's generator writes the case and the binary builds, by loading each
+  platform at the REPL. No hand edit.
+
+### The backend's classifier (row SR-4a)
+
+`arch`, 2026-12-12, S129 Phase 3: the gate on the one line `design`(backend) returned
+beyond row SR-4
+([sum representation §11](../backend/sum-representation.md#11-public-lines)), and its
+reading of `IO` and `Vec`. Each answer is yes and the
+[backend's statement](bounded-contexts.md#3-backend-cratescranelisp-backend) keeps
+`classify` public for the binary's result exit, so the row is not escalated. It is
+reported at the Phase 5 checkpoint. `arch` opened
+`crates/cranelisp-backend/src/heap.rs`, the backend baseline, `src/result_owner.rs`,
+`crates/cranelisp-types/src/concrete.rs`, `heap.rs` and `types.rs`, and
+`crates/cranelisp-backend/src/compiler/control_flow/par_bind.rs`, and searched the
+workspace for callers; it ran nothing.
+
+| Baseline line | Effect |
+|---|---|
+| `pub fn cranelisp_backend::heap::HeapCategory::classify<C, L>(&cranelisp_types::concrete::ConcreteType, core::option::Option<&dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>>) -> cranelisp_backend::heap::HeapCategory where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore` | removed |
+| `pub fn cranelisp_backend::heap::HeapCategory::classify<C, L>(&cranelisp_types::concrete::ConcreteType, &dashmap::DashMap<cranelisp_types::newtype::ModuleFullPath, cranelisp_types::module::SymbolTable<C, L>>) -> core::option::Option<cranelisp_backend::heap::HeapCategory> where C: cranelisp_types::module::CodeStore, L: cranelisp_types::module::LinkerStore` | added |
+
+- *Verified at source.* Outside the backend, `classify` has three callers, all in
+  `src/result_owner.rs`: two in production and one unit test. Each passes
+  `Some(tables)`. Both production callers already return
+  `Result<_, CranelispError>` and hold the type they classify.
+- *Outcome.* `Some(category)` for every scalar, `String` and function type, for
+  `primitives/Vec` and `primitives/IO`, and for an ADT whose case `sum_repr` answers.
+  `None` only for an ADT whose case `sum_repr` refuses. The function's rustdoc states
+  this, and that `Mixed` is exactly a `TagOrBlock` type.
+- *Bounded context: yes.* The category stays the backend's fact, derived from
+  types' case. The tables are data the function cannot reach. No dependency and no
+  consumer edge is added.
+- *Simple API: yes.* One entry serves the backend's sites and the binary. A mode no
+  caller uses leaves the signature, and the answer has the shape of `sum_repr`'s,
+  which it forwards
+  ([Principle 24](principles/24-resolve-once.md)).
+- *Strongly typed: yes.* Today the signature can express two states the
+  [representation contract](../../sprints/s129-architecture-review.md#21-one-value-for-each-sum-type)
+  forbids: a classification without tables, and a category for a type whose case is
+  unknown. Neither can be written afterwards. This is
+  [rule R-1](safety-invariants.md#4-the-foundational-invariant-register) at the
+  classifier: a miss is the absence of a category, not `Mixed` (register rows R17
+  and R18).
+- *What no type carries.* A caller can still turn `None` into a category. The
+  backend's sites and the binary's two are the whole population, so `review` reads
+  them, and no census is added for it.
+- *Declined: the same line with a panic on a miss, and a crate-private fallible
+  form.* It keeps two entries to one derivation, and it ends the process without a
+  location for a fact both of the binary's callers can report as an error.
+- *`Vec` and `IO` by identity: approved, with no public line.* One crate-private
+  predicate in the backend names `primitives/Vec` and `primitives/IO`. It agrees
+  with types' spellings of the same identity, `Type::is_io` and
+  `ConcreteType::result_root`, and with
+  [total concreteness §3.1](total-concreteness.md#31-constructors): `IO` has no
+  constructor entry, so its category is not a fact `sum_repr` owns. No other crate
+  asks the question, so types publishes no predicate
+  ([Principle 02](principles/02-narrow-interfaces.md)).
+- *The binary is unaffected by the move of `IO`.* Its callers treat `AlwaysHeap` and
+  `Mixed` alike, and `result_root` removes one `IO` before they classify.
+- *"No `IO` word is a tag" is asserted, with a named falsifier,* as
+  [sum representation §12](../backend/sum-representation.md#12-evidence-grades-and-golden-acceptance)
+  grades it: a fault below address 1,040 in an emitted retain or release of an `IO`
+  value. It rests on the assumption the review's §5 already carries, that no
+  supported target maps that page. The category stays named from the word's static
+  type, so rule R-1 holds with the guards removed. `arch` records the claim with its
+  falsifier when it regrades register row R25 after the build.
+- *Carriers that change when the row is built.* [Heap Classification](#heap-classification)
+  and [concrete boundary type §3.1](concrete-boundary-type.md#31-backend-consumption)
+  say `classify` is total; it becomes total over the type's variants and refusing
+  over the tables.
+
+### The intrinsics reader and mints (rows SR-5 to SR-8)
+
+`arch`, 2026-12-12, S129 Phase 3: the gate on the lines `design`(intrinsics) returned
+([ownership and disposal §2.1.3](../intrinsics/ownership-and-disposal.md#213-public-api-lines-for-arch)),
+its question on the `Pure` witness, and two leads. None changes a
+[bounded-context statement](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
+and each answer is yes, so none is escalated. They are reported at the Phase 5
+checkpoint. `arch` opened `crates/cranelisp-intrinsics/src/handle.rs` and `rc.rs`, the
+intrinsics baseline, `crates/cranelisp-types/src/sum_repr.rs`,
+`crates/cranelisp-primitives/src/int.rs` and `marshal.rs`, `src/bootstrap.rs`,
+`src/marshal.rs`, `src/exe.rs`, `src/session_v4/test_runner/run.rs`,
+`crates/cranelisp-platform/src/lib.rs` and the exe-bundle memory, and searched the
+workspace for callers; it ran nothing.
+
+**Rows SR-5 and SR-6: the four lines.**
+
+| Baseline line | Row | Effect |
+|---|---|---|
+| `pub fn cranelisp_intrinsics::handle::Owned::is_nullary_tag(&self) -> bool` | SR-5 | removed |
+| `pub fn cranelisp_intrinsics::handle::Borrowed<'a>::classify(self, cranelisp_types::sum_repr::SumRepr) -> cranelisp_types::sum_repr::SumWord` | SR-5 | added |
+| `pub fn cranelisp_intrinsics::rc::rc_inc(i64)` | SR-6 | removed |
+| `pub fn cranelisp_intrinsics::handle::Borrowed<'a>::to_owned_as(self, cranelisp_types::sum_repr::SumRepr) -> cranelisp_intrinsics::handle::Owned` | SR-6 | added |
+
+- *Verified at source.* Outside intrinsics, `is_nullary_tag` has one caller
+  (`src/marshal.rs::take_clause_result`) and `rc_inc` has six, all in two backend test
+  files. Every `consume_shallow` call outside intrinsics releases a `String`.
+- *Consumers now.* `classify`: primitives' list walk and the binary's display and
+  marshaller. `to_owned_as`: primitives' `shallow_rc_inc`, where the design measured
+  `SNil` traffic.
+- *Bounded context: yes.* The handle vocabulary already owns reading and minting a
+  runtime word. The `SumRepr` parameter is data a `Borrowed` cannot reach. No
+  dependency is added: intrinsics' signatures newly name two types of a crate it
+  already depends on.
+- *Simple API: yes.* `Borrowed::classify` is the one way to ask of a handle; it
+  delegates to `SumRepr::classify`, which stays the one comparison, and it holds the
+  unsigned read that each consumer would otherwise write as a cast. One reader on
+  `Borrowed`, reached from an `Owned` through `as_borrowed`. Two mints, because a
+  `String` has no case to name. No sum-typed shallow release is published, because no
+  other crate needs one
+  ([Principle 02](principles/02-narrow-interfaces.md)).
+- *Strongly typed: yes.* A public retain over any `i64` leaves the surface, and the
+  mint that may meet a tag takes the case. The skip that `to_owned` loses was never
+  total: it decided without the type, and is wrong today for a `Tags` type's tag at or
+  above 1,024 (R25).
+- *What no type carries.* That a `Borrowed` given to `to_owned` is a block, and that
+  the case given to `to_owned_as` is the value's type's. Both have the standing a
+  handle's layout already has: asserted where the handle is adopted and enumerated by
+  the trusted-base lists. A block-typed borrow would carry the first. It is a larger
+  change that belongs with the allocation vocabulary of
+  [ACT-0959](../../sprints/actions/ACT-0959-public-allocation-api-redesign.md); the
+  row is not widened.
+- *Declined: marking the two mints `unsafe`.* The consuming entries are safe functions
+  with the same kind of layout obligation. A marker on two of them changes a line,
+  detects nothing, and leaves the surface inconsistent.
+- *Declined: renaming `to_owned` so the build finds every site.* Nine sites outside
+  tests call it (three in primitives' `marshal.rs`, three in `src/marshal.rs`, two in
+  intrinsics' `io.rs`, one in `trace.rs`). A permanent second name costs more than
+  listing nine sites once.
+
+**Conditions on row SR-6.**
+
+1. *The build does not find a `to_owned` site that holds a sum-type word.* The line
+   does not change, so a site left on `to_owned` compiles and faults only when a tag
+   arrives. `design`(primitives) and `design`(binary) each list their `to_owned`
+   sites with the type each holds, and `review` compares the lists with source.
+2. *Rustdoc states the obligations.* `to_owned`: the value is a block, and a sum-type
+   word goes through `to_owned_as`. `to_owned_as`: the case is the one derived for
+   the value's type. Each block-only consumer stops saying "or a bare nullary tag".
+3. *The trusted-base list gains `to_owned_as` in the same change-set*, as the design
+   states.
+4. *The per-value stamp is the backend's change* and lands in the change-set that
+   steps `CACHE_SCHEMA_VERSION`. Its discriminating evidence is a `TagOrBlock` payload
+   stamped once as a tag and once as a block; `qa` allocates it.
+5. *Build order.* The force loses its skip in the intrinsics step and the backend
+   stamps per value in a later step of the approved cascade. No emitted code runs
+   between them, because the workspace does not build until the binary's step. A
+   split that builds and runs between the two is refused: a tag payload stamped
+   `Owned(glue)` would be retained at address 8.
+
+**The `Pure` witness needs no `ABI_VERSION` step of its own.**
+
+- `ABI_VERSION` is the stamp between a platform and the host. A platform writes the
+  `0` sentinel at the witness offset and the host replaces it; that is unchanged, and
+  so are the node's words and size (`crates/cranelisp-platform/src/lib.rs`, the
+  witness offset's rustdoc).
+- What changes is between emitted code and the runtime: the stamp writes `Scalar`
+  over a tag, and the force retains without a test. A cached object stamped the old
+  way would be wrong to serve to the new runtime, so the obligation is the
+  `CACHE_SCHEMA_VERSION` step, which row SR-4 already makes; one step serves both
+  when they share a change-set.
+- The stamp agrees with what
+  [total concreteness §3.4](total-concreteness.md) already says the word means: what
+  the payload owes. Its sentence that the stamp site's type closes the wild write "by
+  construction" is true only once the stamp is per value; `arch` rewords it with the
+  backend change-set.
+- *Three questions, for the changed meaning.* Bounded context: yes; stamp authority
+  stays the backend's and the force stays intrinsics'. Simple API: yes; the type is
+  applied once, where it is held, and the node gains no word. Strongly typed: yes;
+  `Owned(glue)` has one meaning, a block that `glue` releases.
+
+**Row SR-7: `primitives/Option`.**
+
+- *The finding.* `option_int` builds `None` as the word 0 and `Some` with a private
+  `SOME_TAG` of 1. The binary registers the type by position in
+  `src/bootstrap.rs::register_option_type`. Two crates each hold the numbering, and
+  the producer asks no representation. `div-i64` and `parse-int` reach it.
+- *It corrects the review.* §2.4 named `SList` as the one runtime-known type with
+  both kinds of constructor. `Option` is a second.
+- *Delta.* The three constants of the row, in types, beside `SLIST_REPR`.
+  `OPTION_REPR` is derived from the two tags and the field counts 0 and 1 by the
+  private derivation.
+- *Three questions.* Bounded context: yes; types already holds the tags of the types
+  Rust code mirrors, primitives needs these now, and no dependency is added. Simple
+  API: yes; the constants replace a private copy and a literal
+  ([Principle 07](principles/07-single-source-of-truth.md)). Strongly typed: yes; the
+  producer asks a `SumRepr` and cannot build a word its type does not hold.
+- *Declined: a public derivation from constructor shapes.* One line instead of
+  three, but each caller would supply the determinants, which is the copy the row
+  removes.
+- *Declined: building the `Option` in emitted code.* It changes two primitives' ABI
+  for a constant's worth of benefit.
+- *Assurance.* That the binary's registration agrees with the constants is not
+  structural: registration numbers by position. Grade sought: measured, by a
+  bootstrap test comparing `sum_repr` of the registered type with `OPTION_REPR` and
+  each constructor's tag with its constant. The same test is owed for `SLIST_REPR`
+  (the `qa` lead in the sprint plan). `qa` allocates both.
+- *Build.* Built by `arch` in types with unit tests. `design`(primitives) designs
+  against it.
+
+**Row SR-8, declined: no stamp between the compiler and the runtime archive.**
+
+- *Measured.* `src/exe.rs::find_bundle_lib` returns the first archive that exists
+  among an environment path, the compiler's directory and its sibling profile
+  directories. Nothing compares it with the compiler. The linked start compares a
+  platform's stamp with the archive's `ABI_VERSION`; that is platform against
+  runtime, not compiler against runtime. So a linked executable can meet an archive
+  from another revision, as the exe-bundle memory already warns.
+- *Why S129 adds nothing.* The review's §5 proposed a refusal for an archive built
+  under another policy. Decision D2 leaves one policy for each revision, so two
+  policies meet only through a stale archive. That exposure is the existing one for
+  every change to the contract between emitted code and the runtime, and S129 does
+  not change its kind.
+- *Cost against the residual.* `ABI_VERSION` cannot be the stamp: by row SR-3b a
+  revised inline limit does not step it, yet the archive compiles the limit in. The
+  build identity cannot either: two builds of one commit share it, which is the
+  development case. A sufficient stamp is a new maintained value, a symbol in the
+  archive and a comparison in the stub, for a failure that the documented rebuild
+  already prevents and that release packaging can remove by shipping the two
+  together.
+- *What S129 does carry.*
+  - `arch`, with row SR-2: the inline limit's rustdoc says the runtime archive
+    compiles it in and is rebuilt with the compiler.
+  - `sprint`, Phase 5: the archive is rebuilt after the intrinsics and primitives
+    steps and before any link-mode evidence, by the existing build hook.
+- *Residual, for `sprint` to file as an action:* release packaging decides how a
+  compiler and its archive are kept together. Owner `ops`, at Phase H release
+  scoping.
+
+**Primitives' trusted base under rows SR-5 to SR-7.** `arch`, 2026-12-12, S129
+Phase 3, on two questions `design`(primitives) returned
+([primitives §2.7](../primitives/primitives.md#27-sum-type-words)). No public line
+changes. `arch` opened `crates/cranelisp-primitives/src/abi_facts.rs`,
+`crates/cranelisp-primitives/src/adt.rs`, `crates/cranelisp-primitives/src/int.rs`,
+`crates/cranelisp-primitives/src/marshal.rs`, both files' `tests.rs` under
+`abi_facts/` and `int/`, and `crates/cranelisp-intrinsics/src/drop.rs`; it ran
+nothing.
+
+- *Approved: one producer of a field-less constructor's value.* `crates/cranelisp-primitives/src/adt.rs` gains it;
+  `crates/cranelisp-primitives/src/int.rs::option_int` and
+  `crates/cranelisp-primitives/src/marshal.rs::build_runtime_list` stop calling the
+  produced-value adapter. The adapter's calling functions go from 16 to 15, counted
+  in the primitives guard. Its precondition becomes: a fresh RC=1 value, or the tag
+  of a field-less constructor of a type whose case holds it as a tag.
+  - *Why.* Today two sites each adopt a literal word and ask nothing, so a policy
+    revision would leave both wrong. One site that asks `fieldless_is_tag()` is the
+    one decision point ([Principle 07](principles/07-single-source-of-truth.md)). The
+    precondition's wording names a class where it named `None` and `SNil`; the sites
+    that may rely on it fall from two to one.
+  - *The user sees it before Phase 5.* Primitives' design routes an added site to
+    `arch` and the user. No operation is added and the site count falls, so `arch`
+    does not escalate it as a decision; `sprint` reports it at the Phase 3 to 4
+    checkpoint.
+- *Conditions.*
+  1. The producer holds one adapter call, for the tag. Its block arm adopts at the
+     node constructor's existing site.
+  2. The producer adopts a word its callers supply, so the guard also pins the
+     producer's calling functions: `option_int` and `build_runtime_list`. A third
+     caller is a trusted-base change.
+  3. Both in-repo cases are `TagOrBlock`, so no program reaches the block arm. A
+     unit test calls the producer with `SumRepr::Blocks` and reads the stored tag,
+     in the change-set that adds it.
+- *Declined: a paired case-and-tag value published by types.* It would make
+  condition 2 structural, at the cost of a public row for two crate-private callers.
+- *Declined: the fallback.* Keeping both sites, each asking the case, with a
+  field-less block builder open to both, keeps two tag adoptions and two copies of
+  the decision.
+- *Confirmed: a test may end an `Owned` that holds a tag with `into_raw()`, as the
+  tag arm of a release that asked the case.* It is not a fourth use of `into_raw`
+  and adds no operation: `consume_slist` does the same on `SNil`, destructuring and
+  decrementing nothing.
+  - An `Option Int` has no Rust release, because emitted glue releases it. Its units
+    share one test helper that asks `classify(OPTION_REPR)`: a tag is discarded, a
+    block goes to `consume_shallow`.
+  - An SList is released through `consume_slist`, never discarded.
+  - A bare `into_raw()` on a result the test expects to be a tag is refused: it
+    disarms the leak report for a block returned in error.
+- *Declined: a sum-typed release published by intrinsics.* No production code needs
+  one (row SR-6; [Principle 02](principles/02-narrow-interfaces.md)).
 
 ### An impl shell is published with its cluster (row SH-1)
 

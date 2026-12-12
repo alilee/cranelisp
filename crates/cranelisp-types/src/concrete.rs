@@ -6,24 +6,13 @@
 //! unrepresentable* as a `ConcreteType` — by construction of the enum, not by a
 //! downstream check (Principle 18 — enforce invariants structurally).
 //!
-//! **The target architecture this scaffold begins.** Today the typed AST carries
-//! `inferred_type: Option<Box<Type>>` on every node, and `Type` *has* a `Var`
-//! variant, so a generic IS representable at every codegen-reaching position; the
-//! entire S83/S84 defence is a pile of downstream guards (`contains_var`
-//! debug-assert, the §3.11.1 position-complete ambiguity check, the
-//! `classify == Mixed && is_representation_undetermined()` backstop, the
-//! `is_concrete()` slot gate) all enforcing "no `Type::Var` reaches codegen"
-//! *behaviourally*. The user ruling (2026-06-16): "remove passing generics to the
-//! backend — they shouldn't even be REPRESENTABLE there." This type is the
-//! structural foreclosure — the backend consumes only `ConcreteType`, so
-//! `HeapCategory::classify` becomes total (no `Var` arm, no panic case), and the
-//! four behavioural guards collapse to one structural property + one fallible
-//! conversion choke point ([`ConcreteType::from_type`]).
-//!
-//! **Phase 1 scaffold only.** This type is introduced additively and is dead code
-//! until the mono pass produces it (Phase 2) and the backend consumes it (Phase
-//! 3). The full arc — including generic-body-codegen elimination (Phase 4, the
-//! cause-fix for the FIXME-0381 317× backstop fire) — is
+//! The typed AST carries `inferred_type: Option<Box<Type>>`, and `Type` has a
+//! `Var` variant. The backend consumes only `ConcreteType`, carried on every
+//! [`MonoExpr`](crate::MonoExpr) node, so no backend match has a `Var` arm.
+//! [`ConcreteType::from_type`] is the one fallible conversion; its failure is
+//! the "type is not concrete here" error. Concreteness does not establish
+//! that the producer chose the right concrete type
+//! (`design/arch/total-concreteness.md`). The contract is
 //! `design/arch/concrete-boundary-type.md`.
 
 use serde::{Deserialize, Serialize};
@@ -41,7 +30,7 @@ use crate::{FQTypeName, Type, TypeId};
 /// unstably across inference runs) make `ConcreteType` a stable key for the mono
 /// `done`-set and the codegen cache key.
 ///
-/// **Constructibility — sealing DECLINED (S119 ruling, register row R-5;
+/// **Constructibility: not sealed (register row R-5;
 /// `design/arch/concrete-boundary-type.md` §1.2).** The variants stay `pub`
 /// and directly constructible: exhaustive backend matching over the closed sum
 /// is a Principle-18 safety feature (a `_ =>` arm compelled by privatised
@@ -67,15 +56,13 @@ pub enum ConcreteType {
 
 /// Why a [`Type`] could not be converted to a [`ConcreteType`].
 ///
-/// The conversion failure IS the unified expression of three errors that are
-/// currently three separate guards: the §3.11.1 "ambiguous type" error, the
-/// "monomorphisation could not produce a concrete type here" error, and the
-/// `classify(Type::Var)` panic. They are the same fact — *this position's type is
-/// not concrete* — surfaced at the one boundary where it is structurally caught.
+/// One fact, *this position's type is not concrete*, reported at the one
+/// boundary that catches it. It covers the §3.11.1 "ambiguous type" error and
+/// a monomorphisation that could not produce a concrete type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotConcrete {
     /// A residual unification variable — under full monomorphisation-from-roots a
-    /// free var in a codegen-reaching position means no root pins it (the 0373(ii)
+    /// free var in a codegen-reaching position means no root pins it (the
     /// ambiguity error).
     Var(TypeId),
     /// An unresolved higher-kinded type-constructor head.

@@ -40,7 +40,7 @@ impl Type {
     /// If the type is not IO or has no type arguments, returns `self` unchanged.
     pub fn unwrap_io(&self) -> &Type {
         match self {
-            Type::ADT(_, args) if !args.is_empty() => &args[0],
+            Type::ADT(_, args) if self.is_io() && !args.is_empty() => &args[0],
             _ => self,
         }
     }
@@ -71,9 +71,9 @@ impl Type {
     /// stronger* than "unconstrained" (no trait bounds): a generic-but-
     /// unconstrained def (`id : ∀a. a→a`, or a HOF whose result is `(Box a)`)
     /// carries **zero** trait constraints yet is **not** concrete. Gating GOT-slot
-    /// allocation on constraint-emptiness instead of concreteness was the leak that
-    /// let a non-concrete def reach codegen as a value (S84 — the `(Box a)`-through-
-    /// HOF SIGSEGV). The slot-allocation gate MUST test `is_concrete()`, not
+    /// allocation on constraint-emptiness instead of concreteness lets a
+    /// non-concrete def reach codegen as a value and crash (`(Box a)` through
+    /// a HOF). The slot-allocation gate MUST test `is_concrete()`, not
     /// `constraints.is_empty()`.
     ///
     /// `TyConApp` is treated as non-concrete because its `TypeId` head is an
@@ -245,7 +245,7 @@ pub fn type_var_names(ty: &Type) -> HashMap<TypeId, String> {
 /// heads number distinctly, and a head sharing an id with a `Var` elsewhere is
 /// seen once. The shared canonicalisation walk consumed by the typecheck
 /// signature-match predicates (`cranelisp-typecheck::signature_match`) and by
-/// `type_var_names` display both depend on the head being numbered (FIXME 0437).
+/// `type_var_names` display both depend on the head being numbered.
 pub fn collect_var_ids_ordered(ty: &Type, ids: &mut Vec<TypeId>) {
     match ty {
         Type::Var(id) => {
@@ -288,7 +288,7 @@ pub fn apply(subst: &Subst, ty: &Type) -> Type {
                 // Defensive cycle guard: a well-formed substitution never maps
                 // a variable (transitively) to a type containing itself — that
                 // is an occurs-check violation. If one is ever constructed
-                // (see FIXME 0279/0295: a cross-module instantiation building
+                // (for example a cross-module instantiation building
                 // an identity self-map `{id -> Var(id)}` when the fresh-var
                 // counter collides with an imported scheme's bound vars), the
                 // naive chase `apply(subst, mapped)` recurses forever and

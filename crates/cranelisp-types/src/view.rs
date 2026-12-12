@@ -1,43 +1,23 @@
-//! `View<'a, C, L>` — the cluster read surface (per Decision 44, amended FIXME 0167).
+//! `View<'a, C, L>` — the cluster read surface (Decision 44).
 //!
 //! A thin newtype that wraps either two `&SymbolTable<C, L>` references (staging
 //! + live) and routes lookups staging-first then live, or a single
-//!   `&SymbolTable<C, L>` (committed mode). It is the read surface that the two-pass
-//!   typecheck functions (`check_form_signatures` and `check_form_body`) see for
-//!   the current cluster's per-module read. Typecheck does not know whether a given
-//!   lookup hits staging, live, or unioned content; it just calls
-//!   `view.lookup(name)`.
+//!   `&SymbolTable<C, L>` (committed mode). It is the read surface typecheck
+//!   sees for the current module. A reader does not know whether a lookup hits
+//!   staging or live; it calls `view.lookup(name)`.
 //!
-//! Construction site: `View` is produced inside `ClusterContext::current_symbol_table()`
-//! (in `cranelisp-typecheck`). In `ClusterContext::Cluster` mode the accessor
-//! returns `View::union(staging, live)`; in `ClusterContext::Live` mode the
-//! accessor returns `View::single(live)`.
+//! Typecheck builds a `View::union(staging, live)` for a cluster and a
+//! `View::single(live)` for committed state; the binary builds
+//! `View::single` for macro recognition.
 //!
-//! This rustdoc IS the canonical specification of the view surface
+//! This rustdoc is the specification of the view surface
 //! (cross-surface narrative: `design/arch/bounded-contexts.md` §7).
 //!
-//! ## Shape — `struct` with private fields, NOT `pub enum` (S69 Submission 34)
+//! ## Shape
 //!
-//! `View` is a `struct` whose internal staging-vs-live distinction is hidden
-//! behind private fields. The shape is grounded in two places:
-//!
-//! - **Decision 44** (cluster-atomic typecheck via orchestrator-owned staging)
-//!   names the opacity intent + uses the term "newtype" (singular structural
-//!   shape) for `View`. The Decision's load-bearing claim — "typecheck reads
-//!   `ctx.current_symbol_table()` whenever it would have read `&SymbolTable`
-//!   directly; it cannot tell whether the view unions staging+live or hits live
-//!   alone" — is structurally enforced only by the struct form with private
-//!   fields. The prior `pub enum View { Single, Union }` form admitted
-//!   consumer-side `match view { View::Union { .. } => …, View::Single { .. } =>
-//!   … }`, which IS observable staging-vs-live distinction and defeats the
-//!   Decision's opacity rationale.
-//!
-//! - **Principle 18** (enforce architectural invariants structurally where
-//!   possible) directs that when both a structural option and a behavioural one
-//!   exist, the structural option is the right choice. The struct-with-private-
-//!   fields form prevents the cluster-mode shortcircuit by construction;
-//!   consumers consume `View` only through `lookup` / `iter`, which is the
-//!   read-side abstraction Decision 44 names.
+//! `View` is a `struct` with private fields, not a public enum, so a consumer
+//! cannot match on staging against live (Decision 44's opacity; Principle
+//! 18). Consumers read only through `lookup` and the iterators.
 //!
 //! Internal encoding: `staging: Option<&'a SymbolTable<C, L>>` — `Some` =
 //! cluster mode (staging consulted before live); `None` = committed mode (live
@@ -48,13 +28,12 @@ use crate::newtype::Symbol;
 use crate::{Binding, NameCandidate};
 
 /// A read-only view over a module's symbol-table, optionally unioned with a
-/// staging table. Constructed by `ClusterContext::current_symbol_table()`.
+/// staging table.
 ///
 /// Two construction forms:
 /// - `View::union(staging, live)` — staging shadows live; lookups dispatch
 ///   staging-first, then live.
-/// - `View::single(live)` — a single-source view over `live` alone, used by
-///   `ClusterContext::Live` (REPL introspection, fine-grained-test paths).
+/// - `View::single(live)` — a single-source view over `live` alone.
 ///
 /// `View` exposes no write methods; staging is mutated only through the
 /// orchestrator's `&mut SymbolTable` handle outside the typecheck call.
@@ -62,7 +41,7 @@ use crate::{Binding, NameCandidate};
 /// **Opacity is structural.** The fields below are private; consumers cannot
 /// observe whether a given `View` was constructed via `union` or `single`. This
 /// enforces Decision 44's opacity intent + Principle 18 (enforce invariants
-/// structurally). See module-level rustdoc above for the full grounding.
+/// structurally).
 ///
 /// `#[non_exhaustive]` is intentionally NOT applied — private fields already
 /// prevent external construction, so the structural non-exhaustivity is implicit.

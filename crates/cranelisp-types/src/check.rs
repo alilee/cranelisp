@@ -12,53 +12,15 @@ use crate::{
 /// Per-Span resolved-stage data produced by typecheck, consumed by backend.
 ///
 /// Each field maps an AST-node span to the resolved-stage information that
-/// typecheck materialised for that node. The original payload — `resolved_calls`
-/// — carries call-site resolution (which `Apply` expression resolved to which
-/// trait method / sig variant / curried wrapper / builtin). `pattern_ctors`
-/// (S70 finding #4) extends the same pattern to constructor patterns inside
-/// `match` arms: the syntactic-stage `Pattern::Constructor.name: SymbolRef`
-/// stays on the AST; the resolved-stage `FQSymbol` materialises here, keyed
-/// by the pattern's span.
+/// typecheck materialised for that node: call-site resolution, the
+/// constructor a `match` pattern names, and the typed verdict for each `Var`
+/// and `Apply`. The syntactic-stage spelling stays on the AST; the
+/// resolved-stage identity lives here, keyed by the node's span.
 ///
-/// **Why one struct rather than two.** Pattern-constructor resolution and
-/// call-site resolution share the same lifecycle (produced post-typecheck;
-/// consumed by backend codegen), the same access shape (per-Span lookup),
-/// and the same DTO discipline (data-record; field set IS the contract).
-/// Splitting into a sibling `PatternResolutions` would multiply the plumbing
-/// through `CheckResult` / `MonoDefn` / cache without adding semantic
-/// distinction. The sidecar choice (vs. embedding `Option<FQSymbol>` on
-/// `Pattern::Constructor`) was user-arbitrated to mirror the producer/consumer
-/// split for `TraitRef` and `TypeRef`: the syntactic-stage type stays on the
-/// AST, the resolved-stage data lives adjacent.
-///
-/// Data-record DTO per `design/arch/bounded-contexts.md` §7 ("Field-level access on state types is discouraged outside the types crate") —
-/// each field IS the public contract; serde round-trips structurally. Wrapped
-/// (rather than type-aliased) per the facade §"`#[non_exhaustive]` policy"
-/// (every public struct/enum MUST be `#[non_exhaustive]`; the policy intent —
-/// extensibility, allow adding fields without breaking consumers — cannot
-/// apply to a type alias because Rust forbids the attribute on aliases). The
-/// wrapper admits future-field additions without breaking the public-api
-/// baseline; the `pattern_ctors` field landed in S70 step 3 (finding #4) is
-/// the first such addition, vindicating the wrapper choice.
-///
-/// Grounded by:
-/// - `design/arch/bounded-contexts.md` §7 + crate-root `//!` `#[non_exhaustive]` policy (binding)
-/// - Decision 47 (FQ binding at resolved-stage boundaries — `pattern_ctors`)
-/// - Principle 8 (no interim implementations — the alias was a stand-in
-///   that committed the surface to `HashMap` forever)
-/// - Principle 13 (`interfaces.md` is auditable + `cargo-public-api`-gateable
-///   — the newtype struct is the auditable surface; a type alias to a
-///   foreign generic is not)
-///
-/// Illustrative future fields (not committed): per-call-site context (e.g.,
-/// monomorphisation environment carried alongside the resolution); explicit
-/// instance-context for trait resolution (e.g., dictionary-passing metadata).
-/// Such additions land as new `pub` fields on this struct without consumer
-/// churn.
-///
-/// Closes S69 Submission 31 (audit finding S-DRIFT-8); extended in S70 step 3
-/// (sweep finding #4) with `pattern_ctors` for `Pattern::Constructor` FQ
-/// resolution at the post-typecheck boundary.
+/// A data record: each field is the public contract. It is a
+/// `#[non_exhaustive]` struct, not an alias of a map, so a field can be
+/// added without breaking consumers. Not JSON-safe: the maps are
+/// `Span`-keyed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MethodResolutions {
@@ -68,23 +30,19 @@ pub struct MethodResolutions {
     /// fully-qualified symbol (module-defining-the-ADT-constructor +
     /// constructor name) as resolved by typecheck against the scrutinee
     /// type. The syntactic-stage `Pattern::Constructor.name: SymbolRef`
-    /// stays on the AST; backend codegen reads this map by pattern span to
-    /// recover the FQ identity for tag/layout lookup. Per Decision 47 —
-    /// pattern matching is a resolved-stage boundary, and the bare
-    /// `Symbol` slipping through was the D47-violation pattern flagged by
-    /// the S70 cranelisp-types solidness sweep finding #4.
+    /// stays on the AST; the view builder carries this identity onto
+    /// `MonoMatchArm.resolved_ctor` for tag and layout lookup (Decision 47:
+    /// pattern matching is a resolved-stage boundary).
     pub pattern_ctors: HashMap<Span, FQSymbol>,
-    /// Per-`Var`-span typed resolution verdict (S114 carrier flip;
-    /// `design/arch/interfaces.md` §"Method Resolutions") — TOTAL over the
+    /// Per-`Var`-span typed resolution verdict
+    /// (`design/arch/interfaces.md` §"Method Resolutions") — TOTAL over the
     /// check-run's `Var` references: typecheck's `infer_var` chokepoint
     /// records a [`VarRef`] for **every** successfully-typed `Var` — locals
     /// get `VarRef::Local { binder, binding_span }` (binder identity from the
     /// scope frame's binding-form provenance), table references get
-    /// `VarRef::Global(storage_fq)` ("whichever storage key HIT" — the 0620
-    /// rule; NOT a written spelling). The former `resolved_targets` map's
-    /// Global-or-nothing convention (`None` meant local OR producer bug) is
-    /// retired: "unresolved" has no representation, and a missing entry for a
-    /// real-span `Var` fails [`crate::MonoExpr::from_expr`] as the located
+    /// `VarRef::Global(storage_fq)` ("whichever storage key HIT", NOT a
+    /// written spelling). "Unresolved" has no representation: a missing entry
+    /// for a real-span `Var` fails [`crate::MonoExpr::from_expr`] as the located
     /// [`crate::ViewBuildError::Unresolved`] typecheck-phase error.
     pub var_refs: HashMap<Span, VarRef>,
     /// Per-`Apply`-span typed dispatch verdict — TOTAL over the check-run's
@@ -92,9 +50,8 @@ pub struct MethodResolutions {
     /// builtin) records [`ApplyRef::Dispatch`] with the SELECTED entry's
     /// storage FQ; **every other checked `Apply`** records the POSITIVE
     /// [`ApplyRef::ViaCallee`] verdict (the identity rides the callee
-    /// expression). Splitting the former shared `resolved_targets` keyspace
-    /// into `var_refs` + `apply_refs` also retires the latent Var-span /
-    /// Apply-span key-collision hazard (two key populations, two typed maps).
+    /// expression). `Var` and `Apply` spans are two key populations and have
+    /// two typed maps, so their keys cannot collide.
     pub apply_refs: HashMap<Span, ApplyRef>,
 }
 
@@ -106,26 +63,9 @@ impl MethodResolutions {
 
 /// How a function call was resolved by the typechecker.
 ///
-/// `#[non_exhaustive]` per `design/arch/bounded-contexts.md` §7 + crate-root `//!` `#[non_exhaustive]` policy
-/// (binding — every public struct/enum in `cranelisp-types` MUST be
-/// `#[non_exhaustive]`; the policy intent is extensibility, allowing new
-/// variants to be added without breaking consumers). Future variants — e.g.,
-/// distinct shapes for platform-effect dispatch, dictionary-passing trait
-/// resolution carriers, or speculative-inlining markers — land here without
-/// touching the `cargo-public-api` baseline at consumer crates.
-///
-/// Grounded by:
-/// - `design/arch/bounded-contexts.md` §7 + crate-root `//!` `#[non_exhaustive]` policy (binding)
-/// - Principle 13 (`interfaces.md` is auditable + `cargo-public-api`-gateable
-///   — the attribute is the structural enforcement of evolution discipline)
-///
-/// Per-variant field documentation: see each variant's struct-variant fields.
-/// `TraitMethod` carries `trait_name: FQTraitName` + `impl_type: FQTypeName`
-/// per Decision 47 (FQ binding at resolved-stage boundaries — see
-/// `design/arch/bounded-contexts.md` §7 "FQTypeName binding").
-///
-/// Closes S69 Submission 32 (audit finding S-DRIFT-9 + non_exhaustive policy
-/// catch-up).
+/// `#[non_exhaustive]` under the crate-root policy: a variant can be added
+/// without breaking consumers. `TraitMethod` carries fully qualified names
+/// (Decision 47; `design/arch/bounded-contexts.md` §7 "FQTypeName binding").
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ResolvedCall {
@@ -136,7 +76,7 @@ pub enum ResolvedCall {
         impl_type: FQTypeName,
         mangled_name: JitSymbol,
         /// The module whose table stores the selected mangled method `Def`
-        /// (the impl-WRITER's module — S110 W0.1b,
+        /// (the impl-WRITER's module,
         /// `design/arch/backend-keyed-consumer.md` §1.1.1). This is the
         /// resolution PRODUCT: `try_resolve_trait_method` reads it off the
         /// `Decl::ImplShell` that grounds the selected mangle, so
@@ -172,28 +112,16 @@ pub enum ResolvedCall {
 /// A monomorphised function definition — a thin wrapper over a fully-annotated
 /// `Defn`.
 ///
-/// **No side maps (S81 W-G, FIXME 0033).** This type previously carried
-/// `resolutions: MethodResolutions` and `expr_types: HashMap<Span, Type>` —
-/// Span-keyed side maps materialised by `recheck_body_for_mono`. After the
-/// Phase-1 AST-annotation migration those maps are redundant:
-/// `monomorphise_call` (in `cranelisp-typecheck::traits`) annotates `defn`
-/// in place via `annotate_defn_from_maps` + `apply_subst_to_defn`, so every
-/// typed expression carries its `inferred_type` and every `Expr::Apply` /
-/// `Expr::Var` carries its `resolved_call` directly on the AST. No consumer
-/// read the side maps for information not already on the annotated `defn`:
-/// backend codegen reads `mono.defn` (overlaying only the *global*
-/// `CheckResult` side maps for legacy scaffolding), and `register_mono_entry`
-/// reads `mono.defn` to build the symbol-table entry. The side maps were
-/// produced (set to `default()`/empty at construction) but never read —
-/// dropping them makes `MonoDefn` a single-field wrapper. Single source of
-/// truth (Principle 7): annotations live on the AST, not on a parallel side map.
+/// It carries no side maps: every typed expression of `defn` holds its
+/// `inferred_type`, and every `Expr::Apply` and `Expr::Var` its
+/// `resolved_call`, on the AST (Principle 7). Typecheck's mono collection
+/// produces it.
 #[derive(Debug, Clone)]
 pub struct MonoDefn {
     pub defn: Defn,
 }
 
 /// Display information for REPL output (inferred type and optional scheme).
-/// Present in CheckResult only when processing REPL input that should display a result.
 #[derive(Debug, Clone)]
 pub struct DisplayInfo {
     /// Inferred type of the expression or definition
@@ -202,8 +130,6 @@ pub struct DisplayInfo {
     pub scheme: Option<Scheme>,
 }
 
-// `CheckResult` relocated to `cranelisp-typecheck::result` per FIXME 0100
-// Phase 1 (Principle 15). See `crates/cranelisp-typecheck/src/result.rs`.
 
 /// Information about a user-defined type.
 ///
@@ -217,14 +143,8 @@ pub struct DisplayInfo {
 /// read the origin and scheme. No parallel storage; single source
 /// of truth.
 ///
-/// **No `docstring` field (S72 Phase B).** The docstring is owned directly by
-/// the wrapping `TypeRecord::Defined.docstring` field — single source of
-/// truth (Principle 7). Previously `TypeDefInfo.docstring` duplicated /
-/// nested the entry's docstring; the entry now owns it canonically and
-/// `TypeDefInfo` carries only the type's structural metadata (name,
-/// type-parameter binders, constructor names). This parallels the
-/// callable narrowing where `docstring` is a direct record field,
-/// not buried in the embedded AST wrapper.
+/// The docstring lives on the wrapping `TypeRecord::Defined.docstring`
+/// (Principle 7); this record carries only the type's structural metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TypeDefInfo {
     pub name: FQTypeName,
@@ -234,23 +154,9 @@ pub struct TypeDefInfo {
 
 /// Symbol-table-stage trait metadata — the slimmed payload of `TraitRecord`.
 ///
-/// **S72 Phase B.** The retired trait declaration entry embedded the full
-/// frontend AST node `crate::ast::TraitDecl`, which duplicated `visibility`
-/// and `docstring` (also carried directly on the entry / on the trait's own
-/// AST struct) and dragged the `span: Span` parser coordinate into the
-/// runtime symbol-table model. Following the callable-record precedent
-/// (which carries direct `scheme`/`visibility`/`docstring`/`seq` fields plus
-/// a slimmed `ast: Option<DefnVariant>` rather than embedding the full
-/// `Defn`), the entry now carries direct `docstring` + `visibility` fields
-/// and this slimmed `TraitDeclInfo` payload — only the structural metadata
-/// the symbol table actually needs.
-///
-/// Single source of truth (Principle 7): `docstring` and `visibility` live on
-/// the wrapping entry, NOT duplicated here. The frontend AST `TraitDecl`
-/// (in `crate::ast`) retains its own `visibility`/`docstring`/`span` — those
-/// record what the user wrote at the source layer and are legitimately
-/// per-parser-output. The fix is at the symbol-table layer: the entry stops
-/// embedding the AST node and stops nesting/duplicating the metadata.
+/// `docstring` and `visibility` live on the wrapping entry, not here
+/// (Principle 7). The frontend AST `TraitDecl` keeps its own
+/// `visibility`/`docstring`/`span`: those record what the user wrote.
 ///
 /// `methods: Vec<TraitMethodSig>` carries classified per-method signatures — the symbol table
 /// needs these to resolve trait-method references and typecheck impls against
@@ -263,27 +169,11 @@ pub struct TraitDeclInfo {
     pub methods: Vec<TraitMethodSig>,
 }
 
-// `pub struct ConstructorInfo { ... }` retired — constructor facts now live
-// on `CallableOrigin::Ctor` plus the surrounding callable record.
-//
-// Migration map:
-//   - .name           → the symbol-table key
-//   - .tag            → CallableOrigin::Ctor.tag
-//   - .fields[i].name → Callable.param_names[i]
-//   - .fields[i].ty   → folded into Callable.scheme
-//   - .docstring      → Callable.docstring
-//
-// `FieldInfo` retained — consumed by `HeapCategory::classify` for heap-layout
-// determination. After consumer-cascade migration completes, heap classifier
-// derives `FieldInfo` instances from constructor callables' schemes rather than
-// from a pre-built `ConstructorInfo.fields` vector.
-
-/// Information about a constructor field (resolved type, not TypeExpr).
+/// A constructor field's name and resolved type, as typecheck's ADT
+/// registration builds it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldInfo {
     pub name: Symbol,
     pub ty: Type,
 }
 
-// `ReplSnapshot` relocated to `cranelisp-typecheck::result` per FIXME 0100
-// Phase 1 (Principle 15). See `crates/cranelisp-typecheck/src/result.rs`.

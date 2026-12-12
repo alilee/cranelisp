@@ -12,7 +12,7 @@ use crate::{
 /// Type expression in annotations and trait signatures.
 ///
 /// Syntactic-stage shape. The `Named` / `Applied` variants carry a `TypeRef`
-/// (S69 Submission 27) — i.e. `(Option<ModuleFullPath>, TypeName)` — capturing
+/// — i.e. `(Option<ModuleFullPath>, TypeName)` — capturing
 /// **as-written** qualification structurally. At AST construction the optional
 /// module is whatever the user wrote (`Int` → `module: None`; `option/Option`
 /// → `module: Some("option")`; `core.option/Option` → full path). Typecheck
@@ -21,12 +21,9 @@ use crate::{
 /// producing `Type::ADT(FQTypeName, …)` at the resolved-stage boundary per
 /// Decision 47.
 ///
-/// The cascade from bare `TypeName` payloads to `TypeRef` payloads (S69
-/// Submission 27) sharpens Decision 47's producer/consumer split: the
-/// syntactic stage no longer carries "bare name slips through" — it carries
-/// the qualification structurally, and typecheck resolves it. The `head_ref`
-/// helper provides a uniform accessor for the head reference on `Named` and
-/// `Applied`.
+/// The syntactic stage carries the qualification structurally and typecheck
+/// resolves it (Decision 47). The `head_ref` helper is the uniform accessor
+/// for the head reference on `Named` and `Applied`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TypeExpr {
     /// Named type with as-written qualification: `Int`, `Bool`, `option/Option`
@@ -47,8 +44,8 @@ pub enum TypeExpr {
     /// *either* a concrete type (the other `TypeExpr` variants) *or* a set of
     /// trait bounds, never both. Holding one-of-{type, bounds} in the single
     /// `Option<TypeExpr>` param slot captures that exclusion by construction
-    /// (FIXME 0346 ruled option (a) over a sidecar `{ty, bounds}` struct, which
-    /// would model a state — both specified — that cannot exist). The
+    /// (a sidecar `{ty, bounds}` struct would model a state, both specified,
+    /// that cannot exist). The
     /// `TraitRef`s carry as-written qualification (`:fmt/Display`); typecheck
     /// resolves them and accumulates the bounds onto the type variable's
     /// `Scheme.constraints` (spec §3.9.3 try-type-then-trait).
@@ -85,18 +82,11 @@ pub enum Pattern {
     /// captured structurally rather than letting a "bare name slip
     /// through" the AST.
     ///
-    /// **Current parser status (S70):** the frontend `build_pattern`
-    /// preserves the source string verbatim — `(option/Some x)` lands
-    /// in `SymbolRef { module: None, name: "option/Some" }`, NOT
-    /// `module: Some("option"), name: "Some"`. The structural split at
-    /// `/` is a follow-on lift tracked under the FQTypeName /
-    /// qualified-pattern work (spec §6.2 EBNF currently treats
-    /// `symbol-with-slashes` as a single `symbol` token; the parser
-    /// follows). The `SymbolRef` shape on this variant is the
-    /// **destination** for that lift — the type slot is ready before
-    /// the parser populates it. Until the lift lands, qualified
-    /// pattern names round-trip through the unqualified arm of the
-    /// `SymbolRef` enum.
+    /// The frontend's `build_pattern` keeps the source string verbatim:
+    /// `(option/Some x)` is `SymbolRef { module: None, name:
+    /// "option/Some" }`, not `module: Some("option"), name: "Some"`
+    /// (spec §6.2 treats a symbol with slashes as one `symbol` token).
+    /// No producer writes `module: Some(..)` here.
     ///
     /// The resolved-stage `FQSymbol` for the constructor lives in a
     /// **sidecar** (`MethodResolutions.pattern_ctors`, keyed by `span`)
@@ -106,9 +96,7 @@ pub enum Pattern {
     /// consumed *post-typecheck* by backend codegen — that IS a
     /// resolved-stage boundary; the sidecar carries the FQ resolution
     /// without inflating the syntactic-stage AST shape. See
-    /// `design/arch/bounded-contexts.md` §7 "FQTypeName binding" and
-    /// `design/arch/cranelisp-types-solidness-sweep-s70.md` finding #4
-    /// for the design grounding.
+    /// `design/arch/bounded-contexts.md` §7 "FQTypeName binding".
     ///
     /// Ring 0: nullary constructors only (empty bindings).
     Constructor {
@@ -586,19 +574,12 @@ pub enum TraitMethodKind {
 /// the parser synthesises `TypeExpr::SelfType` for bare params at parse time
 /// so `params: Vec<(Symbol, TypeExpr)>` is unconditional (consumers always
 /// have a name + a syntactic type per param). This mirrors the
-/// `Vec<(Symbol, Option<TypeExpr>)>` shape on `DefnVariant` (S69 Submission 23)
-/// and `Expr::Lambda` (S69 Submission 24); for traits the synthesised-`SelfType`
-/// convention means the `Option` collapses — the second element is always
-/// some `TypeExpr` (either the user-written annotation or the synthesised
-/// `SelfType`).
+/// `Vec<(Symbol, Option<TypeExpr>)>` shape on `DefnVariant` and
+/// `Expr::Lambda`; for traits the second element is always some `TypeExpr`
+/// (the user-written annotation or the synthesised `SelfType`).
 ///
-/// Per Principle 18 (enforce invariants structurally), name + annotation
-/// belong together on each param rather than across parallel vectors. The
-/// prior 8-field shape carried an implicit lockstep invariant —
-/// `default_param_names.is_empty() == default_body.is_none()` — that no type
-/// rule enforced; fusing names into `params` and dropping the separate
-/// `default_param_names` field eliminates that invariant by construction.
-/// Names belong with the params, not with the default body.
+/// Name and annotation sit together on each param, with no parallel vector
+/// to keep in step (Principle 18).
 ///
 /// `hkt_param_index: Option<usize>` identifies the parameter position that
 /// uses the HKT constructor variable for higher-kinded traits per spec §5.3.2
@@ -608,8 +589,6 @@ pub enum TraitMethodKind {
 /// `span: Span` per Decision 39 (per-defn source coordinate system for
 /// diagnostics; substance manifested in `design/arch/bounded-contexts.md` §7
 /// and `repl/spec.md` §15.4).
-///
-/// The former parallel `ret_type` and `default_body` fields are absent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraitMethodSig {
     pub name: Symbol,
@@ -631,7 +610,7 @@ pub struct TraitDecl {
     pub span: Span,
 }
 
-/// Trait implementation — syntactic-stage shape (S69 Submission 27).
+/// Trait implementation — syntactic-stage shape.
 ///
 /// Per spec §5.4 EBNF the `impl_form` treats `target_type` as one grammatical
 /// unit:
@@ -645,10 +624,7 @@ pub struct TraitDecl {
 /// directly — the simple `target_type = qualified_symbol` case lowers to
 /// `TypeExpr::Named(TypeRef)` and the polymorphic
 /// `target_type = '(' qualified_symbol type_arg+ ')'` case lowers to
-/// `TypeExpr::Applied(TypeRef, Vec<TypeExpr>)`. The prior 6-field shape
-/// (`target_type: TypeName + type_args: Vec<Symbol>`) was an implementation
-/// detail with no Decision-level grounding and is replaced by the
-/// 5-field target.
+/// `TypeExpr::Applied(TypeRef, Vec<TypeExpr>)`.
 ///
 /// Per spec §4.2.2 + spec §2.3.4 qualified references like `fmt/Display` or
 /// `core.option/Option` resolve via the module system. Both `trait_name:
@@ -664,12 +640,11 @@ pub struct TraitDecl {
 /// constraints — `(impl :(Display a) (Option a) …)` produces
 /// `[("a", TraitRef::new(None, "Display"))]`. Constraints can themselves be
 /// qualified (`:(fmt/Display a)`); `TraitRef`'s optional module captures that
-/// uniformly. `type_args` (`Vec<Symbol>`) is no longer a separate field — the
-/// type-variable bindings live structurally inside `target` (any
+/// uniformly. The type-variable bindings live structurally inside `target` (any
 /// `TypeExpr::TypeVar` reachable from `target` is a polymorphic-impl
 /// type-var introduced by this impl).
 ///
-/// `head_con_var: Option<Symbol>` (S112 b0) carries the **written slot-1 head
+/// `head_con_var: Option<Symbol>` carries the **written slot-1 head
 /// shape** of the settled echo-the-head impl form (spec §7.3/§7.3.4): `None`
 /// for the bare-head form `(impl Display …)`; `Some(con_var)` when slot 1
 /// echoes the parenthesized `deftrait` head — `(impl (Functor f) …)` records

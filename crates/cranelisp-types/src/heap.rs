@@ -1,7 +1,3 @@
-// HeapCategory + classifier relocated to cranelisp-backend per S69 Sub 38
-// (bounded-context: backend-internal codegen classification). HeapHeader
-// retains as the cross-crate layout contract shared with the backend-emitted
-// runtime library (cranelisp-primitives / cranelisp-intrinsics).
 
 use std::collections::HashSet;
 use std::mem::{self, offset_of};
@@ -203,9 +199,9 @@ where
     C: CodeStore,
     F: Fn(&ModuleFullPath, &Symbol) -> Option<Binding<C>>,
 {
-    // `Vec` is a built-in heap collection (not registered via deftype) and has
-    // heap identity whatever its element type.
-    if fqtn.name.as_ref() == "Vec" {
+    // `primitives/Vec` is a built-in heap collection (not registered via
+    // deftype) and has heap identity whatever its element type.
+    if fqtn.module.as_ref() == "primitives" && fqtn.name.as_ref() == "Vec" {
         return None;
     }
 
@@ -262,9 +258,9 @@ where
 /// The constructor name-list for the type keyed at `fqtn.name` — from a
 /// `TypeDef` entry (sum/enum, or a product whose type-name differs from its
 /// ctor-name) or from a single-ctor product ctor `Def`'s `type_def` facet
-/// (type-name == ctor-name, S79 Option 3a). `None` for any non-type entry.
+/// (type-name == ctor-name). `None` for any non-type entry.
 ///
-/// # The single ctor-name resolver (FIXME 0528 — Principle-7 mirror cure)
+/// # The single ctor-name resolver (Principle 7)
 ///
 /// This table adapter shares one `Binding`→ctor-name-list projection with
 /// [`value_layout_with_lookup`]. The backend's heap classification delegates
@@ -286,10 +282,10 @@ fn type_ctor_names_from_binding<C: CodeStore>(
     contains: &impl Fn(&Symbol) -> bool,
 ) -> Option<Vec<Symbol>> {
     match &binding.declaration {
-        // **Obligation A (S109 W1, `dotted-ctor-canonical-keys.md` §2).** Return
+        // **Obligation A (`dotted-ctor-canonical-keys.md` §2).** Return
         // the *storage keys* of the ctor `Def`s, not display names.
         // `TypeDefInfo.constructors` carries bare display names; a sum ctor's real
-        // `Def` now lives under the canonical `member_key(Type, Ctor)` key
+        // `Def` lives under the canonical `member_key(Type, Ctor)` key
         // (`Maybe.Some`) with the bare name a poison-able `Import` alias — so
         // consumers probing `table.get(returned)` MUST get the canonical key. The
         // mapping happens HERE, in the ONE reader. The probe-canonical-else-bare
@@ -339,8 +335,8 @@ fn ctor_field_concrete_types<C: CodeStore>(binding: &Binding<C>) -> Option<Vec<C
 }
 
 // ---------------------------------------------------------------------------
-// The substituting ctor-field projection (S119 types-first slice; register
-// rows R-6/R-16; `design/arch/total-concreteness.md` §2.1).
+// The substituting ctor-field projection
+// (`design/arch/total-concreteness.md` §2.1).
 // ---------------------------------------------------------------------------
 
 /// Why [`ctor_field_types_at`] could not produce the instantiated field types.

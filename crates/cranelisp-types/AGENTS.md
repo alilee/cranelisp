@@ -198,9 +198,19 @@ Use the read-throughs; never re-pattern the lifecycle set:
   recursing: two guards on one shard deadlock.
 - `heap::ctor_field_types_at` is the only legal derivation of constructor
   field types at a concrete instantiation
-  ([total concreteness](../../design/arch/total-concreteness.md) §2.1).
-  It has no production consumer yet; backend adoption is designed in
-  [non-concrete release](../../design/backend/non-concrete-release-contract.md).
+  ([total concreteness](../../design/arch/total-concreteness.md) §2.1). The
+  backend's glue and binder paths and the binary's display read it; a
+  refusal is reported, never replaced by a guessed field type.
+- `sum_repr` is the one derivation of how a sum type's values are held
+  ([sum-type representation](../../design/arch/interfaces.md#sum-type-representation)).
+  - Ask it, or `SLIST_REPR`/`OPTION_REPR` where no table is in reach. Never
+    compare a word with a number: the floor and the inline limit are private
+    to `sum_repr.rs`.
+  - `None` is a refusal. Report it; do not choose a case.
+  - Pass the table of the type's own module. Another module's table is a
+    refusal, not a miss to retry elsewhere.
+  - The rustdoc on the two private constants says what a change to each
+    steps (`ABI_VERSION`, `CACHE_SCHEMA_VERSION`, the runtime archive).
 - `ConcreteType::result_root()` is the one IO-head strip (one hop,
   `primitives/IO` only), shared by backend `result_roots` and int's release
   key.
@@ -213,9 +223,12 @@ Use the read-throughs; never re-pattern the lifecycle set:
 - `render_type` is the single `Type`-to-string walk. `apply` carries a direct
   self-map cycle guard that debug-asserts and treats the variable as unbound
   in release.
-- `got_data_symbol_name` is injective, and alphanumeric paths are fixed points
-  (`__cranelisp_got_primitives` is a link-time ABI literal). Changing the
-  scheme renames every cached object's relocations, so it is a schema event.
+- `got_data_symbol_name` is injective over ordinary module paths, and
+  alphanumeric paths are fixed points (`__cranelisp_got_primitives` is a
+  link-time ABI literal). The synthetic `platform.*` namespace keeps the
+  platform's own export literal and is outside that guarantee; the rustdoc
+  names the residual. Changing the scheme renames every cached object's
+  relocations, so it is a schema event.
 
 ## Ownership vocabulary
 
@@ -253,6 +266,9 @@ Use the read-throughs; never re-pattern the lifecycle set:
 - The marshal tags' constructor order is authored by typecheck's
   `builtins::register_macros_module`, which this crate cannot assert
   (dependency direction). The local marshal tests guard only the constants.
+- `TAG_NONE` and `TAG_SOME` are numbered by the binary's
+  `register_option_type`, which this crate cannot assert either; the binary's
+  bootstrap tests compare its registration with them and with `OPTION_REPR`.
 
 ## Public-surface mechanics
 
@@ -281,7 +297,8 @@ Use the read-throughs; never re-pattern the lifecycle set:
     `TypeRecord`, `Life`, `TemplateBody`, `TemplateKind`, `CallableOrigin`,
     `Realization`, `RetireReason`); `AdtEntrySpec`; `QuoteHead`; the typed
     resolution sums `VarRef`/`ApplyRef`, for which "unresolved" has no
-    constructor; and `ViewBuildError`.
+    constructor; `ViewBuildError`; and the sum-type representation
+    `SumRepr`/`SumWord`.
 - Payload structs of those sums remain non-exhaustive, and cross-crate
   construction goes through the sanctioned constructors and funnels.
 - A variant added to `ResultMode` re-runs the `_ =>` and `== Fresh` escape

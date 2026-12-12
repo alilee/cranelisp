@@ -25,7 +25,7 @@ fn test_got_slots_initialize_null() {
     assert!(got.load_slot(1).is_null());
 }
 
-// spec: 12-runtime §12.2 — GOT static-backing construction (FIXME 0280)
+// spec: 12-runtime §12.2 — GOT static-backing construction
 #[test]
 fn test_with_static_backing_store_and_load() {
     // A process-lifetime writable static slab — the shape

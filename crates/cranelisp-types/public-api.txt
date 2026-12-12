@@ -589,6 +589,19 @@ pub cranelisp_types::StagedPublicationDecision::ChangeAbi
 pub cranelisp_types::StagedPublicationDecision::ChangeAbi::symbol: cranelisp_types::Symbol
 pub cranelisp_types::StagedPublicationDecision::PreserveAbi
 pub cranelisp_types::StagedPublicationDecision::PreserveAbi::symbol: cranelisp_types::Symbol
+pub enum cranelisp_types::SumRepr
+pub cranelisp_types::SumRepr::Blocks
+pub cranelisp_types::SumRepr::TagOrBlock
+pub cranelisp_types::SumRepr::Tags
+impl cranelisp_types::SumRepr
+pub const fn cranelisp_types::SumRepr::classify(self, u64) -> cranelisp_types::SumWord
+pub const fn cranelisp_types::SumRepr::code(self) -> u8
+pub const fn cranelisp_types::SumRepr::fieldless_is_tag(self) -> bool
+pub const fn cranelisp_types::SumRepr::from_code(u8) -> core::option::Option<Self>
+pub const fn cranelisp_types::SumRepr::tag_bound(self) -> core::option::Option<u64>
+pub enum cranelisp_types::SumWord
+pub cranelisp_types::SumWord::Block
+pub cranelisp_types::SumWord::Tag(u64)
 pub enum cranelisp_types::TemplateBody
 pub cranelisp_types::TemplateBody::Ast(cranelisp_types::DefnVariant)
 pub cranelisp_types::TemplateBody::Synth(cranelisp_types::SynthSpec)
@@ -1320,7 +1333,9 @@ impl cranelisp_types::WrittenTraitImpl
 pub fn cranelisp_types::WrittenTraitImpl::new(cranelisp_types::FQTraitName, cranelisp_types::FQTypeName, cranelisp_types::ModuleFullPath, alloc::vec::Vec<cranelisp_types::Symbol>, cranelisp_types::Visibility, cranelisp_types::Symbol) -> Self
 pub const cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT: usize
 pub const cranelisp_types::GOT_TABLE_SIZE: usize
-pub const cranelisp_types::NULLARY_TAG_THRESHOLD: usize
+pub const cranelisp_types::OPTION_REPR: cranelisp_types::SumRepr
+pub const cranelisp_types::SLIST_REPR: cranelisp_types::SumRepr
+pub const cranelisp_types::TAG_NONE: i64
 pub const cranelisp_types::TAG_SCONS: i64
 pub const cranelisp_types::TAG_SEXP_ANNOTATED: i64
 pub const cranelisp_types::TAG_SEXP_BOOL: i64
@@ -1331,6 +1346,7 @@ pub const cranelisp_types::TAG_SEXP_LIST: i64
 pub const cranelisp_types::TAG_SEXP_STR: i64
 pub const cranelisp_types::TAG_SEXP_SYM: i64
 pub const cranelisp_types::TAG_SNIL: i64
+pub const cranelisp_types::TAG_SOME: i64
 pub const cranelisp_types::VALUE_LAYOUT_MAX_WORDS: usize
 pub trait cranelisp_types::CodeStore: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static
 impl<T: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static> cranelisp_types::CodeStore for T
@@ -1368,6 +1384,7 @@ pub fn cranelisp_types::render_type(&cranelisp_types::Type, cranelisp_types::Pri
 pub fn cranelisp_types::resolve_module_by_name_chain<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &str) -> core::option::Option<cranelisp_types::ModuleFullPath> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::resolve_terminal_entry_and_home<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &str) -> core::option::Option<(cranelisp_types::Binding<C>, cranelisp_types::ModuleFullPath)> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::substitute_module_alias(&cranelisp_types::ModuleAliases, &cranelisp_types::ModuleFullPath, &cranelisp_types::ModuleFullPath) -> cranelisp_types::ModuleFullPath
+pub fn cranelisp_types::sum_repr<C, L>(&cranelisp_types::SymbolTable<C, L>, &cranelisp_types::FQTypeName) -> core::option::Option<cranelisp_types::SumRepr> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::trait_impl_key(&cranelisp_types::FQTypeName, &cranelisp_types::FQTraitName) -> cranelisp_types::Symbol
 pub fn cranelisp_types::type_ctor_names<C, L>(&cranelisp_types::SymbolTable<C, L>, &cranelisp_types::FQTypeName) -> core::option::Option<alloc::vec::Vec<cranelisp_types::Symbol>> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::type_var_names(&cranelisp_types::Type) -> std::collections::hash::map::HashMap<cranelisp_types::TypeId, alloc::string::String>

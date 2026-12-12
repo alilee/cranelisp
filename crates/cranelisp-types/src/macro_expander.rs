@@ -119,7 +119,7 @@ mod tests {
 
     // The user-facing Display of a macro-invocation error must name the macro
     // by its `module/symbol` form (FQSymbol's own Display), never leak the
-    // struct's `Debug` shape. Guards FIXME 0485.
+    // struct's `Debug` shape.
     #[test]
     fn malformed_display_uses_fq_display_not_debug() {
         let err = MacroInvokeError::Malformed {

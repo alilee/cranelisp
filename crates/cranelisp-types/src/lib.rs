@@ -24,8 +24,7 @@
 //!   `FQTypeName` / `FQSymbol` capturing **as-written** qualification before
 //!   typecheck lifts to the FQ form. `SymbolRef` is the syntactic-stage
 //!   payload for `Pattern::Constructor.name`; resolved-stage `FQSymbol` for
-//!   the constructor materialises in `MethodResolutions.pattern_ctors` per
-//!   Decision 47.
+//!   the constructor is recorded in `MethodResolutions.pattern_ctors`.
 //! - **AST** ([`Sexp`], [`Expr`], [`Pattern`], [`MatchArm`], [`Defn`],
 //!   [`DefnVariant`], [`FieldDef`], [`ConstructorDef`], [`TraitDecl`],
 //!   [`TraitImpl`], [`UnresolvedTraitMethodSig`], [`TraitMethodSig`],
@@ -35,15 +34,13 @@
 //! - **Resolved type system** ([`Type`], [`Scheme`], [`Subst`], [`TypeId`])
 //!   — output of typecheck; consumed by backend.
 //! - **Type rendering** ([`render_type`], [`PrimitiveNaming`], [`VarNaming`],
-//!   [`type_var_names`]) — the single parameterized `Type`-to-string walk
-//!   (S87, FIXME 0420), beside `Type`'s `Display` impl. Every renderer in the
-//!   workspace delegates to `render_type`; the two config enums select output
+//!   [`type_var_names`]) — the single parameterized `Type`-to-string walk,
+//!   beside `Type`'s `Display` impl. Every renderer in the workspace
+//!   delegates to `render_type`; the two config enums select the output
 //!   convention (`PrimitiveNaming::{Bare, Qualified}`,
-//!   `VarNaming::{Numbered, Lettered}`) so a new variant or rendering change
-//!   edits one walk, not five (Principles 7 + 15). The dead
-//!   `format_type_display` / `format_type_with_vars` free fns retired; their
-//!   lettered-var capability lives on as `VarNaming::Lettered`. See
-//!   `design/arch/interfaces.md` §"Type rendering".
+//!   `VarNaming::{Numbered, Lettered}`), so a new variant or rendering change
+//!   edits one walk (Principles 7 + 15). See `design/arch/interfaces.md`
+//!   §"Type rendering".
 //! - **Symbol table** ([`SymbolTable`], [`SymbolTables`], [`Binding`],
 //!   [`NameCandidate`], [`Decl`], [`Callable`], [`CallableArm`],
 //!   [`OverloadedCallable`], [`MacroDeclaration`], [`MacroClause`],
@@ -57,9 +54,9 @@
 //!   is private; free reads use lookup and iterator projections. Structural
 //!   declaration Vec fields (`imports`/`exports`/`platforms`/
 //!   `submodules`) are `pub` and ARE the append contract (direct push,
-//!   source/authorship order, no dedup — FIXME 0918 resolved the Decision-39
-//!   carrier question by deleting the unused enum carrier). [`SymbolTables<C, L>`] is the session-level collection
-//!   threaded across frontend, typecheck, and the integration layer.
+//!   source/authorship order, no dedup). [`SymbolTables<C, L>`] is the
+//!   session-level collection threaded across frontend, typecheck, and the
+//!   integration layer.
 //!   Generic over `C: CodeStore` (per-function
 //!   code carrier) and `L: LinkerStore` (per-module linker carrier);
 //!   both default to `()` so crates that don't handle compiled code work
@@ -76,24 +73,27 @@
 //!   qualified-name resolution walks this table with scoped keyed probes.
 //!   See `design/arch/bounded-contexts.md` §7 ("Module aliases live at
 //!   session level").
-//! - **Sealed marker traits** ([`CodeStore`], [`LinkerStore`]) — empty
-//!   marker traits with blanket impls per Decision 32. Crates implement
-//!   them by virtue of their concrete `C` and `L` satisfying the bounds;
-//!   there is no method surface to extend.
+//! - **Marker traits** ([`CodeStore`], [`LinkerStore`]) — empty public
+//!   bounds with blanket impls (Decision 32), so this crate never names a
+//!   code-generation type. Any `Clone + Send + Sync + 'static` type
+//!   satisfies them; they are not sealed and have no method surface.
 //! - **Ownership-inference contract** ([`Mode`], [`ModeSummary`],
 //!   [`ResultMode`], [`ParamFlow`],
-//!   [`ownership_analysis_off`]) — the typecheck→backend memory-model
-//!   carrier: the mode lattice plus per-callable summary riding
-//!   [`Life::Concrete`] (read via [`Binding::mode_summary`]); ⊤-on-absence accessors live on
-//!   `ModeSummary` — the ONE home for conservative reads), advisory site
-//!   facts on [`MonoExpr`] alloc/capture/projection nodes, the per-entry
-//!   value-use mark, and the
-//!   read-once `CRANELISP_NO_OWNERSHIP` master toggle. Carrier only — no
-//!   analysis logic. See `design/arch/ownership-inference.md` §3.
+//!   [`ownership_analysis_off`]) — the memory-model carrier typecheck
+//!   produces: the mode lattice plus the per-callable summary on
+//!   [`Life::Concrete`] (read via [`Binding::mode_summary`]; the ⊤-on-absence
+//!   accessors on `ModeSummary` are the one home for conservative reads),
+//!   advisory site facts on [`MonoExpr`] alloc/capture/projection nodes, the
+//!   per-entry value-use mark, and the read-once `CRANELISP_NO_OWNERSHIP`
+//!   master toggle. Carrier only — no analysis logic. Typecheck writes the
+//!   site facts and no backend emission reads them or a summary's mode half
+//!   today; ignoring them is always sound. No comparison of two summaries
+//!   is offered. See
+//!   `design/arch/ownership-inference.md` §3.
 //! - **GOT** ([`GotTable`], [`GOT_TABLE_SIZE`]) — per-module Global Offset
 //!   Table. Pure data — boxed array of `AtomicPtr<u8>` — with no backend-
 //!   specific dependencies. The single source of truth for callable
-//!   addresses per S66 post-rollback (`1dc57ae`).
+//!   addresses.
 //! - **Typecheck output** ([`MethodResolutions`], [`ResolvedCall`],
 //!   [`MonoDefn`], [`TypeDefInfo`], [`TraitDeclInfo`], [`FieldInfo`],
 //!   [`DisplayInfo`]) — produced by typecheck (in addition to in-place AST
@@ -101,7 +101,7 @@
 //! - **Parse-time transients** ([`ParsedEntry`], [`DefmacroInfo`],
 //!   [`MacroClause`]) — `cranelisp_frontend::build_form` output consumed
 //!   by `cranelisp_typecheck::check_forms`. NEVER lands in `SymbolTable`.
-//! - **Heap layout** ([`HeapHeader`], [`NULLARY_TAG_THRESHOLD`]) — the
+//! - **Heap layout** ([`HeapHeader`]) — the
 //!   `#[repr(C)]` header `(alloc_size, rc)` shared between backend codegen
 //!   and the intrinsics runtime; offsets are compile-time constants. Plus the
 //!   Copy/value-layout predicate ([`value_layout`],
@@ -114,7 +114,11 @@
 //!   projection, also consumed by the backend's heap classification. The
 //!   instantiation-substituting ctor-field projection
 //!   ([`ctor_field_types_at`], [`CtorFieldsAtError`]) — concrete-or-refuse,
-//!   never fabricating (S119; register rows R-6/R-16).
+//!   never fabricating.
+//! - **Sum-type representation** ([`SumRepr`], [`SumWord`], [`sum_repr`],
+//!   [`SLIST_REPR`], [`OPTION_REPR`]) — whether a sum type's values are
+//!   tags, blocks or either, derived from the type's constructors in one
+//!   place. [`TAG_NONE`] and [`TAG_SOME`] are `primitives/Option`'s tags.
 //! - **Errors and warnings** ([`CranelispError`], [`PlatformError`],
 //!   [`ErrorLocation`], [`LineCol`], [`LineColRange`], [`ResolutionGap`],
 //!   [`Warning`], [`WarningKind`]) — every error carries an
@@ -122,10 +126,8 @@
 //!   downstream by `int`'s display layer.
 //! - **Pipeline / orchestration** ([`CodegenBehaviour`],
 //!   [`ModuleStrategy`], [`CompileContext`]) — discrimination + carrier
-//!   types threaded between int and backend. (The former `CompileResult` +
-//!   `CallEdge`/`CallInfo`/`CallGraph` cluster was zero-consumer dead surface,
-//!   deleted S119 per FIXME 0918 — the live call-graph mechanism is the
-//!   per-callable lifecycle `callees` field, Decision 21.)
+//!   types threaded between int and backend. The call graph is the
+//!   per-callable lifecycle `callees` field (Decision 21).
 //! - **Marshal tags** ([`TAG_SNIL`], [`TAG_SCONS`], [`TAG_SEXP_INT`] …)
 //!   — fixed runtime tag layout for the `Sexp` / `SList` ADTs used by the
 //!   macro system. Authoritative constructor order in
@@ -145,10 +147,8 @@
 //!   over `SymbolTables` + `ModuleAliases`; generic over `<C, L>`; no
 //!   inference state. The caller supplies the first-hop [`View`] (committed
 //!   for int's Pass-1 macro recognition; staging ∪ live for typecheck's
-//!   Pass-2/3 body resolution). Consolidates int's former
-//!   `SymbolTableMacroResolver` and typecheck's `resolve_*` family onto one
-//!   walk. See `bounded-contexts.md` §7 + `interfaces.md` §"Resolution
-//!   primitive".
+//!   Pass-2/3 body resolution). See `bounded-contexts.md` §7 +
+//!   `interfaces.md` §"Resolution primitive".
 //! - **Span** ([`Span`]) — byte range in source text; carried on every
 //!   AST node and every error.
 //!
@@ -163,7 +163,8 @@
 //!   breaks every consumer match: [`Decl`],
 //!   [`TypeRecord`], [`Life`], [`TemplateBody`], [`TemplateKind`],
 //!   [`CallableOrigin`], [`Realization`], [`RetireReason`], [`AdtEntrySpec`],
-//!   [`QuoteHead`], [`VarRef`], [`ApplyRef`], and [`ViewBuildError`]. The
+//!   [`QuoteHead`], [`VarRef`], [`ApplyRef`], [`ViewBuildError`],
+//!   [`SumRepr`], and [`SumWord`]. The
 //!   ownership-mode vocabulary and `#[repr(C)]`/`#[repr(u32)]` ABI types are
 //!   likewise closed because exhaustive matching and stable layout are their
 //!   safety contracts. String newtypes and [`View`] need no
@@ -172,8 +173,8 @@
 //!   something in the language. The only bare `String` fields allowed
 //!   are error messages, documentation strings, source text, and
 //!   user-visible descriptions.
-//! - **Module structure** — every submodule is declared `pub(crate)` per
-//!   S69 Sub 41 (Principles 13 + 18). The crate-root re-exports below
+//! - **Module structure** — every submodule is declared `pub(crate)`
+//!   (Principles 13 + 18). The crate-root re-exports below
 //!   are the sole public surface; deep paths
 //!   (`cranelisp_types::module::SymbolTable`) are not reachable for
 //!   consumers.
@@ -191,9 +192,9 @@
 //! # Authoritative surface enumeration
 //!
 //! The full public surface is enumerated at
-//! `crates/cranelisp-types/public-api.txt` (regenerated by
-//! `cargo public-api` and gated at PR time per
-//! `design/arch/AGENTS.md` §"Baseline-diff discipline").
+//! `crates/cranelisp-types/public-api.txt`, regenerated at each phase
+//! checkpoint and compared by the public-API guard
+//! (`design/arch/AGENTS.md` §"Baseline-diff discipline").
 //!
 //! # See also
 //!
@@ -203,11 +204,6 @@
 //!   `#[non_exhaustive]` policy, baseline-diff discipline)
 //! - `src/AGENTS.md` — cross-cutting source conventions
 
-// Submodules narrowed to `pub(crate)` per S69 Sub 41 (C-HOLE-6) per
-// Principles 13 (interfaces.md auditable; cargo-public-api gateable) +
-// 18 (`pub(crate)` defaulting). Crate-root re-exports (further down) are
-// the sole public surface; deep paths (`cranelisp_types::module::SymbolTable`)
-// are no longer reachable for consumers.
 pub(crate) mod ast;
 pub(crate) mod check;
 pub(crate) mod concrete;
@@ -218,15 +214,6 @@ pub(crate) mod parsed;
 pub(crate) mod sexp;
 pub(crate) mod span;
 pub(crate) mod types;
-// `pub mod code` removed in Sprint 58 Wave 3b (Decision 35): the old
-// pointer-only `cranelisp_types::Code` struct dissolves in favour of the
-// integration layer's `Code` enum at `src/code.rs`, which carries
-// `Arc<Jit>` / `Arc<Linker>` retention roots directly. `cranelisp-types`
-// stays ignorant of `cranelift_jit::JITModule` (Principle 3); the
-// `SymbolTable<C: CodeStore, L: LinkerStore>` parameterisation is the
-// DAG-compatible mechanism that lets the integration layer place its
-// `Code` enum on `Realization::Body.code` without inverting the dependency
-// edge.
 pub(crate) mod adt_build;
 pub(crate) mod got;
 pub(crate) mod heap;
@@ -238,6 +225,7 @@ pub(crate) mod ownership;
 pub(crate) mod pipeline;
 pub(crate) mod resolve;
 pub(crate) mod scheduling;
+pub(crate) mod sum_repr;
 pub(crate) mod view;
 
 // Tier-2 test-support helpers: the symbol-table builder and the lenient
@@ -268,15 +256,10 @@ pub use types::{
     PrimitiveNaming, Scheme, Subst, Type, TypeId, VarNaming, apply, collect_var_ids_ordered,
     free_vars, max_type_var_id, render_type, type_var_names,
 };
-// The concrete-only codegen-boundary type (Phase 1 scaffold;
-// design/arch/concrete-boundary-type.md). No `Var`/`TyConApp` variant — a
-// generic is structurally unrepresentable at the typecheck→backend boundary.
+// The concrete-only codegen-boundary type: no `Var`/`TyConApp` variant, so a
+// generic is unrepresentable at the typecheck→backend boundary
+// (design/arch/concrete-boundary-type.md).
 pub use concrete::{ConcreteType, NotConcrete};
-// The post-monomorphisation codegen AST (Phase 2a; produces-but-unused).
-// `MonoExpr` mirrors `Expr` with `ty: ConcreteType` (non-optional) — a generic
-// is structurally unrepresentable on a codegen node. `MonoExpr::from_expr` is the
-// fallible builder; its failure is the unified ambiguity / could-not-mono error.
-// design/arch/concrete-boundary-type.md §2.4.
 pub use check::{
     DisplayInfo, FieldInfo, MethodResolutions, MonoDefn, ResolvedCall, TraitDeclInfo, TypeDefInfo,
 };
@@ -284,23 +267,7 @@ pub use mono_expr::{
     ApplyRef, MonoDefnVariant, MonoExpr, MonoMatchArm, VarRef, ViewBuildError,
     is_strict_type_concrete,
 };
-// `ConstructorInfo` retired — see crates/cranelisp-types/src/check.rs for the
-// migration map. `CheckResult` and `ReplSnapshot` relocated to
-// `cranelisp-typecheck` per FIXME 0100 Phase 1 — single-consumer types live
-// with their originating crate (Principle 15). `CheckError` was authored
-// directly in `cranelisp-typecheck` per the same FIXME (no transitional
-// cranelisp-types home).
-// `pub use code::Code` removed in Sprint 58 Wave 3b (Decision 35). See
-// the `pub mod code` block above for the rationale; the integration
-// layer's `Code` enum at `src/code.rs` is the replacement.
 pub use scheduling::SchedulingClass;
-// Unified-ABI effect-concurrency layout contracts (ABI v8) — CORE, ungated as of
-// the S96 single-ABI cutover (`design/arch/platform-interface.md` §6.8). One
-// platform ABI; each effect is blocking or poll-shape via its
-// `ConcurrencyDescriptor`. The host *reactor* that drives poll leaves stays
-// optional (`cranelisp-intrinsics`'s `concurrency-runtime` feature); these ABI
-// *types* are part of every build. See `crates/cranelisp-types/src/scheduling.rs`
-// and `design/arch/effect-concurrency.md` §5/§6/§12.
 pub use lifecycle::{
     Binding, Callable, CallableArm, CallableArmDraft, CallableArmId, CallableArmSettlement,
     CallableOrigin, CallableTarget, ConstrainedMeta, Decl, ImplShell, InstanceKeyError,
@@ -321,29 +288,11 @@ pub use module::{
     resolve_module_by_name_chain, resolve_terminal_entry_and_home,
 };
 pub use scheduling::{Acquire, ConcurrencyDescriptor, Poll, PollFn, ResourceRole};
-// ADT-entry builder (S110 R-2, the registration-mirror cure; Principle 24
-// "Resolve once"): the ONE derivation of the entry set an ADT registration
-// produces — product/sum split, ctor schemes + synthesised `ConstrADT` bodies,
-// canonical `member_key(Type, Ctor)` keying + bare-alias edges, the TypeDef.
-// Two thin callers: typecheck `adt.rs` (user `deftype`) and int
-// `src/bootstrap.rs` (synthetic seeds). Pure and slotless — callers settle
-// callable recipes through the table funnels and keep §8.6.5 contest policy.
-// `symbol-table-lifecycle.md` §5.8 controls the lifecycle bridge; the older
-// raw-slot wording in `interfaces.md` awaits standing-document reconciliation.
+// The one derivation of the entry set an ADT registration produces
+// (Principle 24). Pure and slotless: callers settle the callable recipes
+// through the table funnels (`symbol-table-lifecycle.md` §5.8).
 pub use adt_build::{AdtCallableSpec, AdtCtorSpec, AdtEntrySpec, build_adt_entries};
-// Ownership-inference carrier types (S102 CS-A) — the typecheck→backend
-// memory-model contract: the `Mode` lattice, per-callable `ModeSummary`
-// (ABI-bearing `param_modes`/`result` + advisory `param_flow`/`spark_ops`/
-// `result_unique`), and the read-once `CRANELISP_NO_OWNERSHIP` master toggle.
-// Carrier only — the producing pass is `cranelisp-typecheck`'s
-// `pass5_ownership`; consumers are backend emission + the R3 summary-diff
-// gate. `design/arch/ownership-inference.md` §3 (spine), BC §7.
 pub use ownership::{Mode, ModeSummary, ParamFlow, ResultMode, ownership_analysis_off};
-// `PrimitiveKind` enum retired (S69 Submission 36). PlatformEffect promoted
-// to its own `CallableOrigin::PlatformEffect { scheduling_class }` record;
-// the prior `Inline` / `Extern` variants were vestigial — see the retirement
-// rationale in `module.rs` (block comment where `pub enum PrimitiveKind` used
-// to live).
 pub use got::GotTable;
 pub use heap::HeapHeader;
 // The Copy/value-layout predicate: consumed by typecheck's `Copy` mode
@@ -352,28 +301,22 @@ pub use heap::HeapHeader;
 pub use heap::{
     VALUE_LAYOUT_MAX_WORDS, ValueLayout, type_ctor_names, value_layout, value_layout_with_lookup,
 };
-// The substituting ctor-field projection (S119 types-first slice; register
-// rows R-6/R-16): field types of a ctor AT a concrete instantiation, or a
-// refusal — the only legal derivation of instantiated ctor-field types for
-// category/glue purposes (the backend's hand-rolled walk retires onto it in
-// the S120 wash). Beside the preserved declaration-side model site
-// (`value_layout`'s `ctor_field_concrete_types` interior).
+// Field types of a constructor at a concrete instantiation, or a refusal: the
+// only legal derivation of instantiated constructor-field types.
 pub use heap::{CtorFieldsAtError, ctor_field_types_at};
-// `HeapCategory` relocated to `cranelisp-backend` per S69 Sub 38 — backend-internal
-// codegen classification, not a cross-crate substrate (canonical home: BC §3 +
-// the backend source rustdoc; the per-crate facade specs are retired).
 pub use macro_expander::{MacroExpander, MacroInvokeError};
 pub use marshal::{
     TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT,
     TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM, TAG_SNIL,
 };
-pub use pipeline::{
-    CodegenBehaviour, CompileContext, GOT_TABLE_SIZE, ModuleStrategy, NULLARY_TAG_THRESHOLD,
-};
+pub use pipeline::{CodegenBehaviour, CompileContext, GOT_TABLE_SIZE, ModuleStrategy};
 pub use resolve::{
     ResolutionScope, ResolveError, Resolved, bare_member_name, check_module_reachable,
     exposed_terminals, member_key, module_alias_key, substitute_module_alias, trait_impl_key,
 };
+// How a sum type's values are held: the one derivation producers and readers
+// ask.
+pub use sum_repr::{OPTION_REPR, SLIST_REPR, SumRepr, SumWord, TAG_NONE, TAG_SOME, sum_repr};
 pub use view::View;
 
 // String newtypes and fully-qualified name types

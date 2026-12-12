@@ -318,9 +318,10 @@ retention (binary); runtime helpers (intrinsics) and primitive bodies
    host-promised externs whose body lives in the binary (§7). It forks no
    constructor and adds no registry.
 9. **Reference counting requires static representation knowledge, so only
-   concrete types reach codegen.** Heap classification is total over
+   concrete types reach codegen.** Heap classification takes a
    `ConcreteType`; there is no type-variable arm and no runtime representation
-   guess. A concrete body realization carries its codegen view by
+   guess, and a type whose representation is refused has no category
+   ([heap classification](interfaces.md#heap-classification)). A concrete body realization carries its codegen view by
    construction. A binder's recorded type is concrete by representation,
    constructor field types are read at the reference's instantiation, and a
    residual is a located error owed by its producer
@@ -839,17 +840,20 @@ hash (backend); type-signature parsing (frontend and typecheck, driven by the
 binary); ADT declaration — a platform's data types are ordinary modules
 referenced by qualified name.
 
-**Contracts stated here.** The ABI 13 statements below (the stamp, the view,
-release by type) were approved by the user on 2026-12-11.
+**Contracts stated here.** The user approved the ABI 13 statements below (the
+stamp, the view, release by type) on 2026-12-11, and on 2026-12-12 the ABI 14
+statement that the view reads the type's case from the embedded schema.
 - **The calling convention, the value encodings and the callbacks are this
   implementation's**, stated in
   [platform interface §5.6–§5.8 and §6.6](platform-interface.md#56-the-calling-convention-and-the-value-encodings).
   The language specification requires only the `IO` return, that no function
   crosses, and the ownership responsibility (`spec/10-io.md` §10.10; user
   ruling, 2026-12-11).
-- **A heap value crosses as its allocation base.** An ADT word is a tag below
-  the nullary threshold for a field-less variant and a block's base otherwise;
-  the wrapper's view carries the two cases, so a field read on a tag does not
+- **A heap value crosses as its allocation base.** Whether an ADT word is a
+  tag or a block's base is decided by its type's
+  [representation](interfaces.md#sum-type-representation), which the wrapper
+  reads from the embedded schema; the wrapper's view carries the two cases,
+  so a field read on a tag does not
   compile. Wrapper increments and decrements match emitted-code atomicity, and
   a tag counts nothing. `CLOwned<T>` is the ownership wrapper; the
   consuming conversion follows the consuming convention.
@@ -868,7 +872,9 @@ release by type) were approved by the user on 2026-12-11.
   ([Principle 14](principles/14-ffi-layout-discipline.md)). Any layout-affecting
   change to a contract struct, to a constant a DLL reads by offset, or to a
   constant a DLL compiles in that fixes a shared layout or a crossing word's
-  meaning (`GOT_TABLE_SIZE`, `NULLARY_TAG_THRESHOLD`) bumps it; a transparent
+  meaning (`GOT_TABLE_SIZE`; the word below which no block's base lies and
+  the numbering of the representation cases, both read through
+  `cranelisp_types::SumRepr`) bumps it; a transparent
   wrapper or method alone does not. The current value and the
   per-version history live in the `ABI_VERSION` rustdoc only.
 - **The effect call is a poll-based async C ABI.** The platform is a leaf that
@@ -1261,7 +1267,7 @@ schemes, substitutions and the concrete boundary type; `Sexp` and the
 reader-quote classifier; the symbol table, its declarations and lifecycle;
 resolution; module aliases; typed resolution and ownership carriers; the
 post-monomorphisation codegen view; heap header and value-layout classification;
-the GOT table; marshal tags; scheduling and concurrency vocabulary; identifier
+the sum-type representation; the GOT table; marshal tags; scheduling and concurrency vocabulary; identifier
 newtypes; spans, errors and warnings; shared constants. Narrative companion:
 [boundary types](interfaces.md).
 
@@ -1335,6 +1341,14 @@ newtypes; spans, errors and warnings; shared constants. Narrative companion:
     resolve differently. A wrong grant there is silent, because the callee is
     gone. The pass's design names each such case with its falsifier, and the
     claim stays asserted until each falsifier runs as a committed test.
+- **The type decides how a sum-type value is held.** Types derives one
+  representation case for each sum type from its constructors and one private
+  inline policy; every producer and reader in every context asks it, and none
+  compares a word with a number of its own
+  ([sum-type representation](interfaces.md#sum-type-representation)). The
+  policy can be revised without touching a consumer. A consumer that cannot
+  obtain a type's case refuses; it does not choose one
+  ([Principle 24](principles/24-resolve-once.md)).
 - **An error location has no "file, no position" value.** Every
   `CranelispError` carries an `ErrorLocation` whose span is always present;
   `Span::SYNTHETIC` (`0..0`) means the producer had none. REPL §5.5 makes that

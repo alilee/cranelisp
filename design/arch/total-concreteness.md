@@ -230,7 +230,16 @@ family). No table entry carries the existential: `IO` has
   the payload owes no discharge — or the canonical `drop<T>` address
   (`Owned(glue)`), the same glue every other release site calls (release-contract
   reject criterion 5). The type is known at the stamp site, which closes the
-  wild-write-on-scalar class by construction. `1` is reserved and emitted by
+  wild-write-on-scalar class by construction.
+- **The witness is stamped for the value, not for the type alone.** A tag owes
+  nothing. A type that is never counted stamps `Scalar`; a type whose every
+  value is a block stamps `Owned(glue)`; a type held as a tag or a block
+  ([sum-type representation](interfaces.md#sum-type-representation)) compares
+  the payload with its case's bound and writes `Scalar` for a tag and the glue
+  for a block. So `Owned(glue)` means field 0 is a block, and the force's
+  retain tests no word
+  ([ownership and disposal §6.1](../intrinsics/ownership-and-disposal.md#61-the-pure-payload-witness--retain-on-force)).
+- `1` is reserved and emitted by
   nothing; its decode and report are intrinsics interior
   ([ownership and disposal §6.1](../intrinsics/ownership-and-disposal.md#61-the-pure-payload-witness--retain-on-force)).
 - Stamp authority is the backend's alone, over the closed set its design
@@ -389,8 +398,10 @@ otherwise            ⇒ no write                          # degrades like a nul
 - The `Pure` arm is the **adoption stamp**: the DLL cannot name a glue address
   (`HostCallbacks` carries the heap's entries and no glue address) and writes `0`; the backend knows
   `T` from the entry's `(Fn […] (IO T))` scheme and overwrites it with the
-  canonical `drop<T>` (`DropGlueRegistry::request_if_owning`; `iconst 0` when
-  the request declines; a residual `T` is a located refusal — R18). The store
+  witness for the returned payload, by the rule the `Pure` emitter uses: the
+  canonical `drop<T>` (`DropGlueRegistry::request_if_owning`) for a block,
+  `0` when the request declines or the payload is a tag of a type held as a
+  tag or a block; a residual `T` is a located refusal — R18. The store
   lands before the node can be forced or transferred. None of the platform
   crate's typed constructors accepts an IO node as a payload, so the supplied
   wrappers build no nested DLL `Pure`. That is a property of those wrappers,

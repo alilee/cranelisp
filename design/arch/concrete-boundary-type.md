@@ -174,8 +174,10 @@ them was the original leak; treat any new one as a defect.
 
 - `compile_to_module` receives `CallableTarget`s and walks `MonoExpr`; every type it reads is
   `MonoExpr::ty()`.
-- `HeapCategory::classify` (`crates/cranelisp-backend/src/heap.rs`) takes `&ConcreteType` and
-  is total, with no variable arm and no panic case.
+- `HeapCategory::classify` (`crates/cranelisp-backend/src/heap.rs`) takes `&ConcreteType`
+  and the session tables. It has no variable arm and no panic case. It returns `None` only
+  when a type's [sum-type representation](interfaces.md#sum-type-representation) is
+  refused, which the caller reports.
 - The user-facing ambiguity diagnostic stays in typecheck. The backend carries no scan of its
   own for the same fact.
 

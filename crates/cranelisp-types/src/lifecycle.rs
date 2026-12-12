@@ -450,6 +450,7 @@ pub struct CallableArmDraft {
 /// Legal fresh-settlement forms accepted by a declaration-family installer.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
 pub enum CallableArmSettlement {
     /// A non-concrete arm retained as a monomorphisation template.
     Template {
@@ -797,7 +798,9 @@ pub enum Life<C: crate::CodeStore = ()> {
         /// Optional declared ownership summary used at each lowered call site.
         mode_summary: Option<ModeSummary>,
     },
-    /// Concrete host symbol imported by name, with no slot.
+    /// A host-provided body reached by name, with no slot. Its scheme may be
+    /// polymorphic: the roster and its open status are
+    /// `design/arch/total-concreteness.md` §3.3.
     HostPromised,
 }
 

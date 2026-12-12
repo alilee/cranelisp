@@ -7,8 +7,6 @@
 //! iteration: `parse → ParsedEntry → check_form → checked Binding recipes →
 //! SymbolTable funnels`. The SymbolTable invariant ("if it's in the table,
 //! it's checked") is preserved.
-//!
-//! Per FIXME 0156 resolution (Sprint 66 Phase 3).
 
 use crate::{
     ConstructorDef, DefnVariant, FieldDef, MacroParam, Sexp, Span, Symbol, TraitDecl, TraitImpl,
@@ -41,13 +39,10 @@ pub enum ParsedEntry {
     /// The newtype-discipline rule (`lib.rs` §"String Newtypes",
     /// `design/arch/AGENTS.md §"String Newtypes"`) maps lowercase
     /// identifiers (locals, binders) to `Symbol` and uppercase identifiers
-    /// (ADT / builtin / constructor names) to `TypeName`. Using `TypeName`
-    /// here was a category error fixed in S70 Phase 3. Sibling sites
-    /// already correct: `TopLevel::TypeDef.type_params: Vec<Symbol>`
-    /// (`ast.rs`), `TraitDecl.type_params: Vec<Symbol>` (`ast.rs`),
-    /// `TypeDefInfo.type_params: Vec<Symbol>` (`check.rs`). This narrow
-    /// removes the prior marshalling churn at the `ast_builder` producer +
-    /// `form` consumer that converted `Symbol ↔ TypeName` round-trip.
+    /// (ADT / builtin / constructor names) to `TypeName`. The sibling
+    /// fields agree: `TopLevel::TypeDef.type_params`,
+    /// `TraitDecl.type_params` and `TypeDefInfo.type_params` are each
+    /// `Vec<Symbol>`.
     TypeDef {
         name: TypeName,
         type_params: Vec<Symbol>,
@@ -78,11 +73,9 @@ pub enum ParsedEntry {
 
 /// Parsed defmacro components (before compilation).
 ///
-/// Moved from `cranelisp-frontend` to `cranelisp-types` per FIXME 0156
-/// resolution — `int`'s post-`build_form` consumption path needs to name
-/// the type uniformly. The frontend retains the parsing functions
-/// (`parse_defmacro`, `synthesize_macro_clause_defn`) which now read/write
-/// this canonical shape.
+/// It lives in this crate because the binary names it after `build_form`.
+/// The frontend owns the functions that produce it (`parse_defmacro`,
+/// `synthesize_macro_clause_defn`).
 ///
 /// Carries `body_sexp` per clause because the frontend's
 /// `synthesize_macro_clause_defn` consumes it after parsing to produce a

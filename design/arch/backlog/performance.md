@@ -33,7 +33,7 @@ it.
 | Section | Entries | Common trigger |
 |---|---|---|
 | §1 Ownership-lattice precision residuals | 0528, 0526 | Increment-II uniqueness or index-specific-consumer machinery going live |
-| §2 Create-gate / lenient contention and density | 0534, 0535, 0536, 0408 | Contention-aware gate design, or the Phase-H RC/allocation cures |
+| §2 Create-gate / lenient contention and density | 0534, 0535, 0536, 0408 | Contention-aware gate design, or the Phase-H RC/allocation cures; 0408 also on a non-copying exemplar grid |
 | §3 Regen / capture specification holes | 0506, 0507 | The memory-model implementation sprint that reactivates these surfaces |
 | §4 GOT slot-hole reclamation | 0466 | Measured GOT slab growth from redefinition churn |
 | §5 QA verification-matrix growth | 0499 / L-M1 | The parked `fn_as_value` seam reactivating |
@@ -243,47 +243,58 @@ Common re-entry trigger: contention-aware gate design OR the Phase-H RC/allocati
   at D=4 today; after the fix D=4 must stay O(cores × depth)). Perf-lane (§8 F5 lane), not a nextest
   guard.
 
-#### 0408 — Sudoku exemplar copy-per-guess allocator/atomic-RC contention (the floor-violation exemplar)
+#### 0408 — Sudoku copy-per-guess cost, and the parallel-search floor violation it once showed
 - **Origin** — FIXME 0408 · filed_by `/sprint` · target `/port` · sprint 86; narrowed 2026-06-27
-  sprint 92 (the parallel-search EXPRESSION half is DONE S92; this tracks the PERF half only).
+  sprint 92 to the performance half; re-based 2026-12-12 sprint 129, when the exemplar's search became
+  sequential.
 - **`refers_to`** — `exemplar/solver.cl`, `exemplar/grid.cl`, `exemplar/plan-exemplar.md` §"Copy-per-guess
   performance" and §"Solving", `exemplar/AGENTS.md` §"Known Issues", `exemplar/tests.cl`;
-  cross-note `design/backend/lenient-eval.md` §3.6.3 (the never-slower-than-serial floor).
-- **Pinned analysis** — the S92 reshape parallelises the backtracking search **structurally**
-  (divide-and-conquer over candidate digits via `first-success` + `solve-range`; slice-1 lenient eval
-  auto-sparks the two independent recursive solves, zero `spark`/`par` in source), validated 40/40
-  green under both default-parallel and `NO_LENIENT`-serial. From S125 `solver/test-solve-parallel-equiv`
-  pins the full solution of a puzzle that needs search, and `solver/test-equiv-puzzle-needs-search`
-  asserts that propagation alone does not solve it; before S125 the pinned puzzle was solved by
-  propagation, so the 40/40 run did not cover parallel search. But parallel is **~10× SLOWER than serial** — a never-slower-than-serial **floor
-  VIOLATION** (S94: ~20s parallel vs ~1.9s serial, **sys-time dominated** ~21s sys parallel vs ~0.05s
-  serial; user ~43s = many cores spinning). Shape-independent (the S92 `solve-range` apply-arg shape
-  and the S94 stdlib `par-map-reduce` shape measure identically ~19.5s/~1.7s). Mechanism (S94,
-  free-standing repro ladder): the **immutable copy-per-edit grid** dominates —
-  `eliminate`/`set-cell`/`assoc` copy the full 81-cell Vec on every modification (quadratic), the Vec
-  holds heap-allocated RC-managed `Cell` ADTs so each copy atomically bumps 81 element RCs and each
-  guess allocates fresh `Cell`s; under the spark substrate this generates **allocator-lock +
-  atomic-RC contention** across workers — that contention (not the create-gate's spark *count*, which
-  it does bound) blows up `sys` time and breaks the floor. The repro ladder confirms the penalty
-  scales with allocation/RC not compute: pure compute 1.3s/0.9s (sys 0.04) → int-Vec copy 3.1s/2.85s
-  (sys 0.87) → ADT-Vec copy 6.9s/5.0s (sys 2.3) → Sudoku ~20s/~1.9s (sys ~21). Two compounding causes:
-  copy-per-guess representation (the dominant, fixable one — allocator/atomic-RC contention under
-  parallelism, which is *why* parallel is actively slower) + unoptimized debug backend (no
-  release/Tier-2 until Phase H). Cross-skill note (`/backend`): the create-gate's floor
-  (`lenient-eval.md` §3.6.3) holds for compute-bound sparks but is violated by allocation-bound sparks
-  (the gate bounds spark count, not the per-branch global-allocator / shared-value-atomic-RC
-  contention). Proposed resolution (perf half): (1) fix the copy-per-guess representation
-  (persistent/structural-share Vec or an in-place candidate-mask scheme); (2) Phase-H benchmark under a
-  release/Tier-2 backend; (3) re-include `test-hard-puzzle` once a hard puzzle solves in fast-test time
-  + refresh the `/repl` `sudoku.demo` showcase to a *measured* parallel speedup.
-- **Re-entry trigger** — a non-copying grid representation (the actionable trigger now — the dominant
-  fixable cause) + the Phase-H release/Tier-2 backend (for the headline numbers). Demo/showcase-quality
-  perf, deliberately carried.
-- **Reversibility** — the equivalence guard (`test-solve-parallel-equiv` with its premise
-  `test-equiv-puzzle-needs-search`, passing in both modes) protects the reshape while the perf carry is open; genuinely-hard puzzles still run minutes so
-  `solver/test-hard-puzzle` stays excluded from the runner. This is the **§3.1 floor-violation
-  EXEMPLAR** — the concrete workload behind the `effect-concurrency.md` §3.1 contention-bounded floor
-  scoping (former FIXME 0459).
+  `tests/fixtures/s99/f4_sudoku.cl`; `design/backend/lenient-eval.md` §2.8 (measured outcome) and §3.6.3;
+  `effect-concurrency.md` §3.1.
+- **What the exemplar still shows** — the serial copy-per-guess cost only.
+  - `eliminate`/`set-cell`/`assoc` copy the 81-cell Vec on every modification, and the Vec holds
+    heap-allocated RC-managed `Cell` ADTs, so each copy bumps 81 element RCs and each guess allocates
+    fresh `Cell`s.
+  - `solver/test-hard-puzzle` takes about 12 s and 10.2 M allocations warm serial on the debug backend
+    (2026-12-12; `exemplar/plan-exemplar.md` §"Copy-per-guess performance" owns the figures) and stays
+    out of `exemplar/tests.cl`.
+  - `exemplar/solver.cl::guess` tries the candidate digits in order and returns the first solution.
+    The exemplar's search holds no independent recursive solves, so it sparks nothing and no longer
+    exercises the floor violation. Its plan requires the search to stay sequential (§"Solving"):
+    lenient evaluation cannot stop a sparked branch.
+- **What still shows the floor violation** — `tests/fixtures/s99/f4_sudoku.cl` alone, and only as a
+  workload.
+  - F4 is a free-standing port of the exemplar's grid and solver that keeps the speculative search
+    (`first-success` over two independent `solve-range` halves, which lenient evaluation sparks).
+  - No committed check measures its parallel-to-serial ratio. `tests/s99_fixtures.rs` holds
+    result equality and heap balance on it, not time, and its committed `main` starts from a solved
+    grid; `tests/perf/s99_measure.py` substitutes the hard puzzle.
+  - The last recorded ratio is the F4-hard row of `design/backend/lenient-eval.md` §2.8 (measured outcome): 0.88 s
+    serial against about 2.3 s parallel. That document marks the row as predating RP-1 and not
+    re-measured. Re-measure before a decision rests on it.
+- **Pinned analysis** — measured in S94 on the exemplar while its search was parallel; the exemplar no
+  longer reproduces any of it.
+  - Parallel ran about 10× slower than serial: ~20 s against ~1.9 s, with ~21 s `sys` parallel
+    against ~0.05 s serial. The S92 `solve-range` shape and the stdlib `par-map-reduce` shape measured
+    the same (~19.5 s/~1.7 s).
+  - A free-standing repro ladder showed the penalty scaling with allocation and RC traffic, not
+    compute (parallel/serial): pure compute 1.3 s/0.9 s (`sys` 0.04) → int-Vec copy 3.1 s/2.85 s
+    (`sys` 0.87) → ADT-Vec copy 6.9 s/5.0 s (`sys` 2.3) → Sudoku ~20 s/~1.9 s (`sys` ~21).
+  - S94 attributed the gap to allocator-lock and atomic-RC contention across workers. The create-gate
+    bounds spark count, not that per-branch contention (`design/backend/lenient-eval.md` §3.6.3).
+    `effect-concurrency.md` §3.1 carries the later correction: on F4-hard the dominant term was
+    scheduler over-sparking, cured in S104, and the contention class is what remains above serial.
+  - Two causes compound in the serial cost: the copy-per-guess representation, which is the dominant
+    and fixable one, and the unoptimized debug backend.
+  - Proposed resolution: (1) replace the copy-per-guess representation with a persistent or
+    structurally shared Vec, or an in-place candidate-mask scheme; (2) benchmark under the release
+    backend; (3) re-include `solver/test-hard-puzzle` in `exemplar/tests.cl` once a hard puzzle solves
+    in fast-test time.
+- **Re-entry trigger** — a non-copying grid representation, or the release backend for headline
+  numbers. Both act on the serial cost. The floor violation re-enters through 0535, which carries
+  F4-hard, not through the exemplar.
+- **Reversibility** — ignoring it is sound: the cost is time, not correctness. `solver/test-hard-puzzle`
+  passes when run by itself.
 
 ### §3 — Regen / capture spec holes
 Re-entry trigger: the memory-model implementation sprint that reactivates these design surfaces.

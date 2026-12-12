@@ -1,4 +1,4 @@
-//! Minimal cover for the `check.rs` resolved-stage DTOs (FIXME 0498).
+//! Minimal cover for the `check.rs` resolved-stage DTOs.
 //!
 //! `check.rs` is mostly data-record DTOs. The load-bearing "logic" here is the
 //! serde shape of the resolved-call carriers (`ResolvedCall` / `TypeDefInfo`
@@ -25,7 +25,7 @@ fn fq_type(module: &str, name: &str) -> FQTypeName {
     FQTypeName::new(ModuleFullPath::from(module), TypeName::from(name))
 }
 
-// spec: design/arch/fixmes/0498 — new() is the empty resolution set
+// spec: design/arch/interfaces.md §Method Resolutions — new() is the empty resolution set
 #[test]
 fn method_resolutions_new_is_empty() {
     let mr = MethodResolutions::new();
@@ -36,7 +36,7 @@ fn method_resolutions_new_is_empty() {
     assert!(def.resolved_calls.is_empty() && def.pattern_ctors.is_empty());
 }
 
-// spec: design/arch/fixmes/0498 — each ResolvedCall variant round-trips through
+// spec: design/arch/interfaces.md §Method Resolutions — each ResolvedCall variant round-trips through
 // serde (the cache-restore contract), including the recursive AutoCurry edge.
 #[test]
 fn resolved_call_variants_serde_roundtrip() {
@@ -85,7 +85,7 @@ fn resolved_call_variants_serde_roundtrip() {
     }
 }
 
-// spec: design/arch/fixmes/0498 — the two Span-keyed maps are independent and
+// spec: design/arch/interfaces.md §Method Resolutions — the two Span-keyed maps are independent and
 // keyed by exact span; population + retrieval semantics (in-memory contract).
 #[test]
 fn method_resolutions_population_semantics() {
@@ -118,7 +118,7 @@ fn method_resolutions_population_semantics() {
     assert!(!mr.resolved_calls.contains_key(&Span::new(99, 100)));
 }
 
-// spec: design/arch/fixmes/0498 — TypeDefInfo (name + type_params + ctor names)
+// spec: design/arch/interfaces.md §Method Resolutions — TypeDefInfo (name + type_params + ctor names)
 // round-trips; the FQTypeName renders `module/name` and ctor order is preserved.
 #[test]
 fn type_def_info_serde_roundtrip_preserves_ctor_order() {

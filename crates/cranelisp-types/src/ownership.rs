@@ -1,12 +1,13 @@
 //! Ownership-inference carrier types — the typecheck→backend memory-model
-//! contract (increment I, S102 CS-A).
+//! contract.
 //!
 //! This module is **carrier definition only**: the [`Mode`] lattice, the
 //! per-callable [`ModeSummary`], and the master analysis-off toggle. No
 //! analysis logic lives here — the fixpoint that *produces* summaries is
 //! `cranelisp-typecheck`'s `pass5_ownership`
-//! (`design/typecheck/ownership-inference.md`); the mechanisms that *consume*
-//! them are backend emission (`design/backend/ownership-codegen.md`). The
+//! (`design/typecheck/ownership-inference.md`); the mechanisms designed to
+//! *consume* them are backend emission (`design/backend/ownership-codegen.md`),
+//! none of which reads a summary's mode half today. The
 //! architectural spine — the two-class contract (ABI-bearing vs advisory),
 //! monotone soundness, and the field-by-field rationale — is
 //! `design/arch/ownership-inference.md` §3 (esp. §3.3, the designed carrier).
@@ -38,7 +39,7 @@
 //! a fallback: it is publishable only as the output of a converged transfer
 //! walk — non-convergence publishes nothing
 //! (`design/typecheck/ownership-inference.md` §19.5). The result axis's own
-//! ⊤ is [`ResultMode::MayAliasAny`] (S121).
+//! ⊤ is [`ResultMode::MayAliasAny`].
 //!
 //! Inside a present summary, absence on the per-parameter vectors is
 //! conservative: an empty/short vector, or an old cache with no field at all,
@@ -65,10 +66,9 @@
 //! that let a missed variant default silently — the unsound direction for a
 //! leak/double-free contract. An equality read (`== ResultMode::Fresh`)
 //! survives a variant addition WITHOUT a compile error, so it must
-//! individually be safe-direction for ANY new variant. No production
-//! equality read exists (census 2026-11-18), and every variant-adding
-//! change-set re-runs the escape grep (`_ =>` / `== Fresh` over
-//! `ResultMode`) to confirm none has appeared.
+//! individually be safe-direction for ANY new variant. Every variant-adding
+//! change-set runs the escape search (`_ =>` / `== Fresh` over `ResultMode`)
+//! to confirm that no production equality read exists.
 //!
 //! # The master toggle
 //!
@@ -78,9 +78,7 @@
 //! pass entry) and consumers (backend's cache-manifest global key + emission
 //! gates) must observe one consistent polarity, and `cranelisp-types` is the
 //! only shared root (Principle 7 — two independent readers of one env name is
-//! the mirror class; typecheck cannot depend on backend). Relocated from
-//! `cranelisp-backend/src/cache/manifest.rs` at S102 CS-A (the needs-list
-//! item-12 ruling, `design/typecheck/ownership-inference.md` §13.1).
+//! the mirror class; typecheck cannot depend on backend).
 
 use std::sync::OnceLock;
 
@@ -89,9 +87,8 @@ use serde::{Deserialize, Serialize};
 /// Per-parameter access mode — the lattice `Copy ⊑ Borrowed ⊑ Owned`
 /// (`design/arch/ownership-inference.md` §2.1).
 ///
-/// All three points exist from day one even though the increment-I classifier
-/// mints `Copy` for scalars only — the contract never migrates, only emitted
-/// precision grows (spine §3.5/§7). `Unique` is deliberately NOT a mode:
+/// The lattice is fixed; only emitted precision grows (spine §3.5/§7).
+/// `Unique` is deliberately NOT a mode:
 /// uniqueness is call-site-dynamic, not static ABI (spine R4).
 ///
 /// Widening toward `Owned` is always sound (monotone soundness, spine §6.1);
@@ -117,34 +114,28 @@ pub enum Mode {
 ///
 /// ABI-bearing exactly as the param vector is: whether a returned reference is
 /// owned by the caller (caller decs) or a borrowed view (caller must not dec)
-/// is a caller/callee agreement (spine §3.3, the 0467 folding rationale).
-/// `Fresh` is the `Default` — the Decision-24 as-built convention for a
+/// is a caller/callee agreement (spine §3.3).
+/// `Fresh` is the `Default` — the Decision-24 convention for a
 /// serde-absent field, NOT the axis's conservative point: a present `Fresh`
 /// is the strongest claim on this axis (it is what would let a consumer
 /// elide a return protect). The axis's ⊤ is [`MayAliasAny`](Self::MayAliasAny); the
 /// conservative spelling of a whole summary is absence (module docs
 /// §Monotone defaults).
 ///
-/// **`MayAliasOf(usize)` — the COW point (S111 Phase 5, schema-20 ownership
-/// wave):** "the result EITHER is a fresh value OR reaches into param *i* — the
+/// **`MayAliasOf(usize)` — the COW point:** "the result EITHER is a fresh value OR reaches into param *i* — the
 /// param itself or a view rooted in it — decided at runtime" — the COW pair
 /// (`vec-set`/`vec-push`: copy arm vs rc==1 in-place arm) and the conditional
 /// projection. The consumer must never elide protection on it and must never
 /// assume it reaches the param; `AliasOf`/`ProjectionOf` remain reserved for
 /// provable UNCONDITIONAL claims (both `MayParam` producer arms —
-/// `projection: false|true` — publish `MayAliasOf`; S111 Phase-3 ruling). The
-/// variant is serde-visible on persisted summaries, so `CACHE_SCHEMA_VERSION`
-/// 19→20 rode the landing change-set (with the 0621 `callees`→`storage_fq()`
-/// rider inside the one bump window). Ruling + consumer semantics:
-/// `design/arch/ownership-inference.md` §3.7/§3.7.1; exact diff + consumer
-/// census: `design/arch/interfaces.md` §"Ownership-inference carriers".
+/// `projection: false|true` — publish `MayAliasOf`). Every variant is
+/// serde-visible on persisted summaries. Consumer semantics:
+/// `design/arch/ownership-inference.md` §3.7/§3.7.1.
 ///
-/// **`MayAliasAny` — the result axis's ⊤ (S121, schema 26→27):** the join of
-/// may-alias claims on DISTINCT parameters. Before it, "the result reaches
-/// some parameter, which one undetermined" had no representation, so the
-/// producer's lowest-index representative oscillated on a parameter-permuting
-/// self-call (no fixed point) and discarded reaching parameters in a caller's
-/// composition (a false present `Fresh`). With it the axis is a finite
+/// **`MayAliasAny` — the result axis's ⊤:** the join of may-alias claims on
+/// DISTINCT parameters: "the result reaches some parameter, which one
+/// undetermined". Without it the producer has no fixed point on a
+/// parameter-permuting self-call. The axis is a finite
 /// join-semilattice: `Fresh` and the unconditional per-index claims are the
 /// atoms, `MayAliasOf(i)` sits above `Fresh` and above both unconditional
 /// claims on `i`, and `MayAliasAny` is above everything
@@ -153,7 +144,7 @@ pub enum Mode {
 /// §Exhaustiveness discipline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ResultMode {
-    /// The result is a fresh caller-owned value (Decision-24 as-built).
+    /// The result is a fresh caller-owned value (the Decision-24 convention).
     #[default]
     Fresh,
     /// The result is a borrowed view rooted in param *i* (e.g. an accessor's
@@ -167,7 +158,7 @@ pub enum ResultMode {
     /// copy arm vs rc==1 in-place arm; a conditional projection). The consumer
     /// must never elide protection on it, and must never assume it reaches the
     /// param. `AliasOf`/`ProjectionOf` are reserved for provable UNCONDITIONAL
-    /// claims. (§3.7/§3.7.1; S111.)
+    /// claims. (§3.7/§3.7.1.)
     MayAliasOf(usize),
     /// The result EITHER is a fresh value OR reaches into SOME parameter —
     /// which one is not determined (the join of may-alias claims on distinct
@@ -176,9 +167,7 @@ pub enum ResultMode {
     /// Carries no index, so the cache's persisted-index (`k < arity`) check
     /// does not apply to it. Never a fallback literal: like every point on
     /// this axis it is published only by a converged walk (module docs
-    /// §Monotone defaults). (`design/typecheck/ownership-inference.md` §19.2;
-    /// S121 — the ⊤ FIXME 0521 deferred, triggered by the producer's own
-    /// self-call composition.)
+    /// §Monotone defaults). (`design/typecheck/ownership-inference.md` §19.2.)
     MayAliasAny,
 }
 
@@ -249,8 +238,10 @@ pub struct ModeSummary {
     /// [`Self::spark_op`] (missing/short ⇒ `true`).
     #[serde(default)]
     pub spark_ops: Vec<bool>,
-    /// Increment II (result-uniqueness chaining, spine §10 item 5(b));
-    /// emitted `false` throughout increment I.
+    /// Whether the result is a fresh, uniquely referenced value
+    /// (result-uniqueness chaining, spine §10 item 5(b)), written by
+    /// typecheck's uniqueness walk. Absent reads `false`, the conservative
+    /// point.
     #[serde(default)]
     pub result_unique: bool,
 }
@@ -287,15 +278,15 @@ impl ModeSummary {
 /// is **producer-primary** — with the toggle set, typecheck's
 /// `pass5_ownership` returns at entry and emits NOTHING (no summaries ⇒ every
 /// consumer is at the Decision-24 conservative point with zero consumer-side
-/// branching; `.meta.json` is field-identical to the pre-analysis shape —
-/// `design/typecheck/ownership-inference.md` §13.5). Backend consumers: the
-/// cache-manifest global key (`CacheManifest::ownership_disabled`,
+/// branching; `design/typecheck/ownership-inference.md` §13.5). Backend
+/// consumers: the cache-manifest global key
+/// (`CacheManifest::ownership_disabled`,
 /// `cranelisp-backend/src/cache/manifest.rs` — polarity flip ⇒ wholesale
-/// invalidation) and the increment-I emission gates, both delegating here.
+/// invalidation) and the emission gates, both delegating here.
 ///
-/// Hosted in `cranelisp-types` (not backend) per the S102 CS-A item-12
-/// ruling: both typecheck and backend read one polarity through one function
-/// (Principle 7); this crate is their only shared root.
+/// It lives in this crate because typecheck and backend read one polarity
+/// through one function (Principle 7), and this crate is their only shared
+/// root.
 pub fn ownership_analysis_off() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
     *E.get_or_init(|| std::env::var_os("CRANELISP_NO_OWNERSHIP").is_some())

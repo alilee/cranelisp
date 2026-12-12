@@ -1,5 +1,4 @@
-//! Minimal cover for the string-newtype macro and the qualified-name types
-//! (FIXME 0498).
+//! Minimal cover for the string-newtype macro and the qualified-name types.
 //!
 //! `newtype.rs` is *logic*, not pure data: the `string_newtype!` macro emits
 //! the `Deref`/`Borrow`/`From`/`PartialEq`/`Display` impls that the whole
