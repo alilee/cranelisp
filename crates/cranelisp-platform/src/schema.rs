@@ -27,9 +27,9 @@
 //! ```text
 //! ;; layout-hash: <hex>
 //! (schema
-//!   (shapes/Rectangle
+//!   (shapes/Rectangle 1
 //!     (Rectangle 0 ((w primitives/Int) (h primitives/Int))))
-//!   (geometry/Point
+//!   (geometry/Point 1
 //!     (Point 0 ((x primitives/Int) (y primitives/Int)))))
 //! ```
 //!
@@ -37,10 +37,14 @@
 //!   hash is exported separately as `__cranelisp_layout_hash_<name>`, so the
 //!   parser ignores the comment).
 //! - The outer list is `(schema <entry>…)`.
-//! - Each `<entry>` is `(<typekey> <ctor>…)` where `<typekey>` is the
+//! - Each `<entry>` is `(<typekey> <case> <ctor>…)` where `<typekey>` is the
 //!   structured type-expression key (a bare FQ name `module/Type`, or an
 //!   applied form `(module/Type <fieldtype>…)` for a concrete instantiation,
-//!   `platform-interface.md` §5.5.3 — never a mangle).
+//!   `platform-interface.md` §5.5.3 — never a mangle), and `<case>` is the
+//!   decimal [`SumRepr::code`] of how the type's values are held. The atom is
+//!   mandatory and read with [`SumRepr::from_code`]; a missing or unknown
+//!   code is [`SchemaParseError::UnexpectedToken`]
+//!   (`design/platform/platform.md` §6.2).
 //! - Each `<ctor>` is `(<CtorName> <tag> (<field>…))`; `<field>` is
 //!   `(<name> <fieldtype>)`.
 //! - `<fieldtype>` ::= `module/Type` (scalar or zero-arg ADT, bare FQ name)
@@ -48,9 +52,10 @@
 //!   | `(Vec <fieldtype>)`.
 //!
 //! [`crate::schema_declares_type`] is the compile-time reader of the bare-FQ
-//! entry subset used by `declare_platform!`'s `adts:` assertions. A grammar
-//! change here is therefore a named two-site change: update that scanner as
-//! well as this runtime parser.
+//! entry subset used by `declare_platform!`'s `adts:` assertions. It reads
+//! only an entry's first token, so the case atom does not change what it
+//! finds. A grammar change here is still a named two-site change: update that
+//! scanner as well as this runtime parser.
 //!
 //! # Replication, not dependency
 //!
@@ -73,6 +78,8 @@
 
 use std::collections::HashMap;
 
+use cranelisp_types::SumRepr;
+
 // ---------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------
@@ -86,9 +93,8 @@ pub struct ParseLoc {
     pub offset: usize,
 }
 
-/// Parsed schema — owned by the DLL via a `LazyLock<Schema>` static
-/// (`declare_platform!`'s `schema:` embed arm parses the embedded artifact
-/// once), consulted by [`crate::CLAdt`]'s field-access methods to map a field
+/// Parsed schema — installed once per DLL by `declare_platform!`'s `schema:`
+/// embed arm ([`crate::set_global_schema`]), consulted by [`crate::CLAdt`]'s field-access methods to map a field
 /// name to its byte offset + declared [`FieldType`].
 ///
 /// Keyed by the **structured type-expression key string** (`shapes/Rectangle`,
@@ -96,8 +102,16 @@ pub struct ParseLoc {
 /// backend's generator emits (`platform-interface.md` §5.5.3).
 #[derive(Debug, Default)]
 pub struct Schema {
-    types: Vec<TypeShape>,
+    types: Vec<Entry>,
     by_key: HashMap<String, usize>,
+}
+
+/// One parsed entry: the shape and the case it is held by. The case is kept
+/// here, not on [`TypeShape`], because the ADT view is its only reader.
+#[derive(Debug)]
+struct Entry {
+    shape: TypeShape,
+    case: SumRepr,
 }
 
 /// One schema entry — a type-expression key and its constructor list.
@@ -274,9 +288,10 @@ impl Schema {
     /// `;; layout-hash:` header for a platform that marshals no ADTs) parses to
     /// an empty [`Schema`].
     ///
-    /// The grammar is the `(schema (key (Ctor tag (fields)) …) …)` form
-    /// emitted by backend's `generate_schema` (module rustdoc). `;;` comment
-    /// lines (including the `;; layout-hash:` header) are skipped.
+    /// The grammar is the one emitted by backend's `generate_schema`, stated
+    /// in this module's rustdoc under *Artifact grammar*: each entry carries a
+    /// mandatory case atom after its type key. `;;` comment lines (including
+    /// the `;; layout-hash:` header) are skipped.
     pub fn parse(src: &str) -> Result<Self, SchemaParseError> {
         let mut parser = Parser::new(src);
         let mut schema = Schema::default();
@@ -311,17 +326,18 @@ impl Schema {
                 }
                 _ => {}
             }
-            let (shape, at) = parser.parse_type_entry()?;
-            if let Some(first_at) = key_locs.get(&shape.key) {
+            let (entry, at) = parser.parse_type_entry()?;
+            let key = &entry.shape.key;
+            if let Some(first_at) = key_locs.get(key) {
                 return Err(SchemaParseError::DuplicateTypeKey {
-                    key: shape.key.clone(),
+                    key: key.clone(),
                     at,
                     first_at: *first_at,
                 });
             }
-            key_locs.insert(shape.key.clone(), at);
-            schema.by_key.insert(shape.key.clone(), schema.types.len());
-            schema.types.push(shape);
+            key_locs.insert(key.clone(), at);
+            schema.by_key.insert(key.clone(), schema.types.len());
+            schema.types.push(entry);
         }
 
         parser.skip_ws_and_comments();
@@ -344,14 +360,26 @@ impl Schema {
     /// Look up a schema entry by its structured type-expression key
     /// (`shapes/Rectangle`, `(Option shapes/Rectangle)`).
     pub fn lookup_type(&self, key: &str) -> Option<&TypeShape> {
-        self.by_key.get(key).map(|idx| &self.types[*idx])
+        self.lookup_entry(key).map(|(shape, _)| shape)
+    }
+
+    /// The entry for `key` and the case its values are held by.
+    pub(crate) fn lookup_entry(&self, key: &str) -> Option<(&TypeShape, SumRepr)> {
+        self.by_key.get(key).map(|idx| {
+            let entry = &self.types[*idx];
+            (&entry.shape, entry.case)
+        })
     }
 
     /// Sorted type keys for crate-internal diagnostics. Keeping this projection
     /// on the parsed schema avoids a second parser or access to map internals at
     /// the field-resolution seam.
     pub(crate) fn known_type_keys(&self) -> Vec<&str> {
-        let mut keys: Vec<_> = self.types.iter().map(|shape| shape.key.as_str()).collect();
+        let mut keys: Vec<_> = self
+            .types
+            .iter()
+            .map(|entry| entry.shape.key.as_str())
+            .collect();
         keys.sort_unstable();
         keys
     }
@@ -559,10 +587,11 @@ impl<'a> Parser<'a> {
         Ok(Atom { text, at })
     }
 
-    /// Parse one `(typekey ctor…)` entry. The cursor is at the opening `(`.
-    fn parse_type_entry(&mut self) -> Result<(TypeShape, ParseLoc), SchemaParseError> {
+    /// Parse one `(typekey case ctor…)` entry. The cursor is at the opening `(`.
+    fn parse_type_entry(&mut self) -> Result<(Entry, ParseLoc), SchemaParseError> {
         let open = self.expect_lparen("'(' starting a type entry")?;
         let key = self.parse_type_key()?;
+        let case = self.parse_case()?;
 
         let mut ctors = Vec::new();
         loop {
@@ -577,7 +606,27 @@ impl<'a> Parser<'a> {
             }
             ctors.push(self.parse_ctor()?);
         }
-        Ok((TypeShape { key, ctors }, open))
+        Ok((
+            Entry {
+                shape: TypeShape { key, ctors },
+                case,
+            },
+            open,
+        ))
+    }
+
+    /// Parse the entry's case atom: a decimal [`SumRepr::code`].
+    fn parse_case(&mut self) -> Result<SumRepr, SchemaParseError> {
+        const EXPECTED: &str = "the type's case code (0, 1 or 2)";
+        let atom = self.parse_atom(EXPECTED)?;
+        match atom.text.parse::<u8>().ok().and_then(SumRepr::from_code) {
+            Some(case) => Ok(case),
+            None => Err(SchemaParseError::UnexpectedToken {
+                found: atom.text,
+                expected: EXPECTED,
+                at: atom.at,
+            }),
+        }
     }
 
     /// Parse a type-expression **key** — a bare FQ name or an applied

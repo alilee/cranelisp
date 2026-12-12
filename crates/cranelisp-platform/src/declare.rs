@@ -82,7 +82,9 @@ pub const fn extract_layout_hash(artifact: &str) -> &str {
 /// the runtime parser and grammar authority remain [`crate::Schema::parse`] and
 /// `crate::schema`'s module documentation. Any grammar change must update both
 /// readers. The scan tracks parenthesis depth and skips `;;` comments, so a key
-/// mentioned only as a field type or in commentary is not a declaration.
+/// mentioned only as a field type or in commentary is not a declaration. It
+/// reads only an entry's first token, so the case atom after the key does not
+/// change what it finds.
 ///
 /// Only bare keys such as `shapes/Rectangle` are accepted. Empty keys, applied
 /// forms and keys containing ASCII whitespace or parentheses return `false`;
@@ -192,8 +194,11 @@ pub const fn schema_declares_type(artifact: &str, type_key: &str) -> bool {
 ///    It does nothing until it is called.
 /// 3. **The embedded schema + layout hash** (optional `schema:` arm) — the
 ///    `/platform-schema`-generated artifact text, embedded via `include_str!`,
-///    parsed once into the per-DLL [`crate::Schema`] (a block's field read
-///    resolves names against it); the artifact's `;; layout-hash:` header text
+///    parsed once into the per-DLL [`crate::Schema`] when the entry is called
+///    (every `CLAdt` operation but `from_raw` reads it). A text that does not
+///    parse is not installed and the entry continues: such a text is stale, and
+///    the host's layout-hash check is the judge of a stale artifact. The
+///    artifact's `;; layout-hash:` header text
 ///    is exported as the data symbol `__cranelisp_layout_hash_<name>`: its
 ///    bytes followed by one NUL (§5.5.4). A header-less artifact exports a lone
 ///    NUL, which the layout-hash gate compares as an empty hash.
@@ -529,14 +534,15 @@ macro_rules! __declare_platform_body {
             // Initialize the host context (stores callbacks, sets global alloc).
             unsafe { $host.init(callbacks); }
 
-            // Install the embedded generated schema (if this platform marshals
-            // ADTs) so a block's field read resolves offsets by name (§5.5).
+            // Install the embedded generated schema, if it parses. A text that
+            // does not parse is stale, so its layout hash is too: the host's
+            // hash check refuses it under --run and --link, and the REPL loads
+            // it with a warning so /platform-schema can regenerate it. A
+            // `CLAdt` operation then ends the process naming the remedy.
             if let ::core::option::Option::Some(schema_text) = $schema_text {
-                let schema = $crate::Schema::parse(schema_text).expect(
-                    "embedded platform schema artifact failed to parse — \
-                     regenerate it with /platform-schema and rebuild",
-                );
-                $crate::set_global_schema(schema);
+                if let ::core::result::Result::Ok(schema) = $crate::Schema::parse(schema_text) {
+                    $crate::set_global_schema(schema);
+                }
             }
 
             // Populate the exported GOT: slot i ← fn pointer of functions[i].
@@ -669,6 +675,42 @@ mod tests {
         );
     }
 
+    // -- condition 67, C-HEADER-NOT-PREAMBLE (S129 L-3): author text above
+    //    the header does not change the extracted hash. The comment preamble
+    //    above the generated region is the author's text
+    //    (design/int/sum-type-words.md §7 step 4). Which line counts as the
+    //    header is open in design (arch, §5.5.4), so these cells pin only a
+    //    marker quoted mid-line, never a line that begins with it.
+
+    /// The generated region both cells put under a preamble.
+    const GENERATED_REGION: &str = ";; layout-hash: a441b1316f0c2660\n(schema)\n";
+
+    // spec: design/arch/platform-interface.md §5.5.4 — the hash is extracted from the artifact's header; a preamble quoting the marker mid-line does not change it
+    // defect: class=unanchored-marker-match locus=crates/cranelisp-platform/src/declare.rs::extract_layout_hash found=S129 owner=/dev
+    // DEFECT (open, carried by user ruling 2026-12-12): the scanner matches the
+    // marker anywhere, so it returns the rest of the preamble's comment line.
+    #[test]
+    fn extract_layout_hash_ignores_marker_quoted_mid_line_in_preamble() {
+        let artifact = format!(
+            ";; Everything from the `;; layout-hash:` line to the end is generated.\n{GENERATED_REGION}"
+        );
+        assert_eq!(
+            elh(&artifact),
+            "a441b1316f0c2660",
+            "C-HEADER-NOT-PREAMBLE: a preamble quoting the marker mid-line changed the extracted hash",
+        );
+    }
+
+    // spec: design/arch/platform-interface.md §5.5.4 — control: a preamble that does not spell the marker leaves the header's hash
+    #[test]
+    fn extract_layout_hash_plain_comment_preamble_keeps_header_hash() {
+        assert_eq!(elh(GENERATED_REGION), "a441b1316f0c2660");
+        let artifact = format!(
+            ";; The web platform's schema. Do not edit below the header.\n{GENERATED_REGION}"
+        );
+        assert_eq!(elh(&artifact), "a441b1316f0c2660");
+    }
+
     // negatives: what must NOT be matched.
     #[test]
     fn extract_layout_hash_empty_input_is_empty() {
@@ -692,9 +734,9 @@ mod tests {
     const SCHEMA_WITH_NESTED_REFERENCE: &str = "\
 ;; layout-hash: marker-tests
 (schema
-  (shapes/Outer
+  (shapes/Outer 1
     (Outer 0 ((inner shapes/Inner))))
-  (shapes/Other
+  (shapes/Other 0
     (Other 0 ())))";
 
     #[test]
@@ -716,7 +758,7 @@ mod tests {
     #[test]
     fn schema_declares_type_skips_comment_occurrences() {
         assert!(!sdt(
-            ";; (shapes/Commented (Commented 0 ()))\n(schema)",
+            ";; (shapes/Commented 0 (Commented 0 ()))\n(schema)",
             "shapes/Commented",
         ));
     }
@@ -730,7 +772,7 @@ mod tests {
     #[test]
     fn schema_declares_type_rejects_applied_or_non_bare_keys() {
         assert!(!sdt(
-            "(schema ((shapes/Box primitives/Int) (Box 0 ())))",
+            "(schema ((shapes/Box primitives/Int) 0 (Box 0 ())))",
             "(shapes/Box primitives/Int)",
         ));
         assert!(!sdt(SCHEMA_WITH_NESTED_REFERENCE, "shapes /Outer"));
@@ -879,7 +921,7 @@ mod tests {
             name: "headerless",
             version: "0.1.0",
             host: HOST,
-            schema: "(schema (t/Unit (Unit 0 ())))",
+            schema: "(schema (t/Unit 0 (Unit 0 ())))",
             functions: []
         }
 

@@ -47,9 +47,9 @@ fn install_schema() {
         let artifact = "\
 ;; layout-hash: products
 (schema
-  (geometry/Point
+  (geometry/Point 1
     (Point 0 ((x primitives/Int) (y primitives/Int))))
-  (geometry/Bounds
+  (geometry/Bounds 1
     (Bounds 0 ((tl geometry/Point) (br geometry/Point)))))";
         set_global_schema(Schema::parse(artifact).expect("artifact parses"));
     });

@@ -3,8 +3,8 @@
 **Status:** adopted and implemented. `arch` approved the selected mechanism
 (§4) because it touches the crate's public surface; `CLAdtType` itself is
 unchanged, `cranelisp-types` is untouched, and the host load path and artifact
-grammar are unchanged. The release row of §1.1 and the witness row describe ABI
-13, which is built; `platform.md` §6.1 records where the witness is narrower.
+grammar are unchanged. §1.1 describes ABI 14, the built contract;
+`platform.md` §6.1 records where the witness is narrower.
 
 Scope is exactly one question: how a platform DLL binds a Rust marker type to a
 cranelisp fully-qualified type name. It reopens no settled platform
@@ -27,19 +27,20 @@ compared them until runtime. That is the whole of the defect surface.
 
 | Path | Consults `TYPE_NAME`? | Effect of a wrong name |
 |---|---|---|
-| `read_field` / `own_field` | yes — the field lookup keys the schema by it | panic on lookup miss |
+| `read_field` / `own_field` | yes — the field lookup keys the schema by it | unreachable with a key the schema lacks: the `view` that yields the block aborted first |
 | nested-ADT field witness | yes — compared with the declared field type's schema key (`platform.md` §6.1) | panic on witness mismatch |
-| the last release of a block | yes — passed to the host as the release key (`platform.md` §4.6) | the host ends the process with a report naming the key |
-| `read_tag`, `view` | **no** — the word or a fixed offset, no schema | none |
-| `construct` | **no** — tag and fields come from the author | none at construction |
+| `view`, `read_tag`, `inc_rc` / `dec_rc` | yes — the type's case is looked up by it (`platform.md` §4.5) | the process aborts at the first use, with a report naming the key |
+| `construct` | yes — the case and the constructor are looked up by it before any host call (`platform.md` §4.5) | the process aborts before allocating |
+| the last release of a block | yes — passed to the host as the release key (`platform.md` §4.6) | unreachable with a key the schema lacks, which aborted at first use; the host ends the process for a schema key it does not hold |
 | `from_raw`, `Debug` | no / display only | none |
 
 Two consequences follow, and neither is obvious:
 
-1. **A marker used only for construction is validated only at the value's last
-   release**, and there by ending the process. A wrong name on such a marker
-   passes every read-free path, so "accept runtime failure" means a process
-   ending far from the mistake.
+1. **Every runtime check of the name ends the process.** A wrong name is met at
+   the marker's first use — for a marker used only for construction, at
+   `construct`, before the host allocates — and the ending cannot be contained
+   (§2). So "accept runtime failure" means a process ending wherever the marker
+   is first exercised, never where the name was written.
 2. **The layout-hash gate does not cover this.** That gate proves the artifact
    matches the host's live tables; it says nothing about whether a hand-written
    marker string names an entry the artifact declares. The two gates compose and
@@ -49,30 +50,40 @@ Two consequences follow, and neither is obvious:
 
 ## 2. Why runtime detection is not the cheap option
 
-The observable failure mode depends on which call shape dereferences the marker,
-and the two shapes differ sharply.
+A key the installed schema lacks ends the process at the marker's first use,
+whatever the call shape. The ending is deliberate: the first use can be a
+capture's drop at discharge, where a contained panic would leak the value, so
+the miss is raised where it cannot unwind (`platform.md` §4.5). The report
+names the marker's key and the schema's keys, so the failure is attributed,
+but nothing recovers from it.
 
-| Call shape | Fault containment | Observed failure on a name mismatch |
-|---|---|---|
-| Blocking effect thunk | DLL-local panic catch, monomorphised into the DLL, returned as an `EffectOutcome` fault | one report carrying the message and the effect's name, then process exit (`spec/12-runtime.md` §12.7.6) |
-| **Poll-shape leaf** | **none** — there is no panic catch anywhere on this crate's poll path, and the host does not wrap the call | an unwind out of an `extern "C"` frame ⇒ **process abort, no attribution** |
-| Construct-only marker | n/a | never detected |
+| Call shape | Observed failure on a name mismatch |
+|---|---|
+| Blocking effect thunk | process abort at the first `CLAdt` operation; the thunk's panic catch (`spec/12-runtime.md` §12.7.6) never sees it |
+| Poll-shape leaf | process abort at the first `CLAdt` operation |
+| Construct-only marker | process abort at `construct`, before the host allocates |
+| Capture dropped at discharge | process abort at the drop |
 
-This asymmetry is the load-bearing finding. On the one production multi-ADT
-platform, most markers are dereferenced *on the poll path*, where a disagreement
-aborts the process. "Accept runtime failure with clear diagnostics" would
-therefore first require adding fault containment to the poll boundary, or a
-non-panicking read API — strictly more work and more surface than making the name
-agreement structural.
+This is the load-bearing finding. Runtime detection gives a clear message and
+no containment, on whichever path first exercises the marker, so it protects a
+platform only as far as its tests exercise every marker on every path. Making
+the name agreement structural is cheaper than that coverage obligation.
+
+A field read's own refusals are different: a field-name miss, a wrong
+constructor and a witness mismatch on a key the schema holds are ordinary
+panics. A blocking thunk's DLL-local catch turns one into a fault report
+carrying the message and the effect's name; a poll leaf has no catch, and the
+host does not wrap the call, so the same panic unwinds out of an `extern "C"`
+frame and aborts the process unattributed.
 
 ---
 
 ## 3. Alternatives rejected
 
-**Keep explicit marker impls and compensate with tests and diagnostics.** The
-compensation package, not the status quo, is the cost: a production-path negative
-witness is only meaningful once the poll path can be observed at all (§2), so the
-containment work comes first. Retained as the documented fallback only if the
+**Keep explicit marker impls and compensate with tests.** The compensation
+package, not the status quo, is the cost: because a miss ends the process
+wherever it is first met (§2), each marker needs a cell on every path that can
+first use it, each observing an abort. Retained as the documented fallback only if the
 const-scanner premise is ever falsified — not as a live alternative.
 
 **A derive macro.** Reduces boilerplate but leaves agreement at runtime unless a
@@ -122,7 +133,7 @@ legal.
 
 - **Proves:** every marker emitted through `adts:` names a type the embedded
   artifact declares, at build time, for every consuming path — *including
-  construct-only markers, which runtime checks only at their last release*.
+  construct-only markers, which the runtime checks only at their first use*.
 - **Does not prove** that the artifact is current. That is the layout-hash gate's
   job: `adts:` is name agreement at build time, the layout hash is layout
   agreement at load time.
@@ -157,8 +168,8 @@ the known keys, distinctly from a field miss.
   exceeding roughly a dozen distinct field names.
 - **Applied instantiation keys** — the first production marker that needs one.
 - **The Option-1 fallback** — only if a paren-depth byte scan over the embedded
-  artifact proves not to be const-evaluable and exact. Its full compensation
-  package would then be owed, poll-boundary fault containment included.
+  artifact proves not to be const-evaluable and exact. Its compensation
+  package (§3) would then be owed.
 
 Per-marker generated field accessors are deliberately not designed here;
 complexity has a budget (Principle 6), and each of these is a separate trigger
@@ -172,7 +183,7 @@ away.
 |---|---|
 | **Simplicity** | One `const fn` and one macro key; no crate, no dependency, no trait change — the same idiom the crate already uses for the layout hash. |
 | **Maintainability** | Blast radius is the production markers plus the macro. `CLAdtType` stays hand-implementable, so nothing out of tree breaks. |
-| **Observability** | A build error naming the marker and the key replaces a runtime panic — or, on the poll path, an unattributed abort. |
+| **Observability** | A build error naming the marker and the key replaces a process abort at the marker's first use. |
 | **Testability** (Principle 5) | The predicate is a pure total function over `&str`, unit-testable to its boundary and negative cells with no host, no DLL and no schema install. |
 | **Concurrency-safety** | Untouched: no change to the poll ABI, `HostCtx` or the reactor boundary. |
 | **Performance** | Untouched; the check is const-evaluated at zero runtime cost. |

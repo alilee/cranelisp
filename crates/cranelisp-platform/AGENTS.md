@@ -29,28 +29,38 @@ then the payload. The count is at base+8 and the payload at base+16.
 
 ## An ADT word is a tag or a block
 
-- `CLAdt<T>` holds one word: a field-less variant's tag, or a block's base
-  (`design/arch/platform-interface.md` §5.6). `CLAdt::view` is the one place the
-  word is classed, unsigned against `cranelisp_types::NULLARY_TAG_THRESHOLD`.
-  Never restate the threshold or compare against it elsewhere in this crate.
+- `CLAdt<T>` holds one word: a constructor's tag, or a block's base
+  (`design/arch/platform-interface.md` §5.6). Which one is decided by the
+  type's case, a `cranelisp_types::SumRepr` the schema entry carries
+  (`design/platform/platform.md` §4.5). `CLAdt::view` is the one place the word
+  is classed, by the case's `classify`. Hold no policy and compare against no
+  bound in this crate: the case is read from the schema, never derived here.
+- Every `CLAdt` operation but `from_raw` looks `T::TYPE_NAME` up in the
+  installed schema. A miss (no schema installed, or a key it lacks) ends the
+  process through the crate-private `extern "C"` `end_on_schema_miss`, so it
+  cannot unwind into a contained capture drop. Keep the message one line.
 - Field reads live on `CLAdtBlock<T>` only, so a field read on a tag does not
   compile. Do not add a reader, or a "block or panic" helper, to `CLAdt<T>`.
 - `CLAdt<T>` overrides `inc_rc`/`dec_rc`: a tag is never counted, and a
   block's last reference goes to `release`. Every count reaches the
   crate-private `heap_inc_rc`/`heap_dec_rc`; add no second copy.
-- `construct` with no fields returns the tag and calls no host entry; it panics
-  on a tag at or above the threshold.
+- `construct` panics unless the tag names a constructor of `T` whose field
+  count is `fields.len()` (row SR-3a). With no fields it returns the tag when
+  the case's `fieldless_is_tag()` says so, and otherwise builds a block of no
+  fields through `alloc_with_tag`.
 - A field read checks the block's constructor tag, then the witness. An ADT
   witness passes only on the field type's whole schema key, rendered by
   `src/schema.rs::render_field_type`, the same renderer that produces the keys.
 
 ## ABI_VERSION is the single layout-discipline gate (Principle 14)
 
-`ABI_VERSION` (currently **13**) is the only host↔DLL compatibility
+`ABI_VERSION` (currently **14**) is the only host↔DLL compatibility
 mechanism — there is no `#[non_exhaustive]` on any `#[repr(C)]`/`#[repr(transparent)]`
 boundary type (they are exempt; a field change IS a breaking change → bump). The
 bump-rule enumeration lives in the `ABI_VERSION` rustdoc; read it before touching any
-layout. A node layout is ABI-governed when a DLL constructs or reads it. Thus
+layout. The block floor and the case numbering in `cranelisp-types` are under
+rule (ii); `src/tests.rs::block_floor_is_1024` pins the floor beside the version
+pin because the layout hash cannot see it. A node layout is ABI-governed when a DLL constructs or reads it. Thus
 `Pure` and `Effect` changes require a bump; host-only `EffectPoll`, `Launch`, and
 `Select` changes do not. **History caveat**: the numeric version and the doc
 "v4 async-leaf" label diverge — v7 is "the ABI-v4 cascade, recorded numerically as 6→7."
@@ -153,6 +163,11 @@ parses it once into a per-DLL `Schema` installed as the process-global
 **by name** — no host round-trip per read. Only `construct` with fields touches
 host state (`alloc_with_tag`).
 
+- Each entry is `(<key> <case> <ctor>…)`; the case atom is `SumRepr::code`,
+  read with `SumRepr::from_code`, and is kept privately beside the shape.
+- An embedded text that does not parse is not installed, and the entry
+  continues (row SR-3c): the host's layout-hash gate is the one judge of a
+  stale artifact. Do not restore a parse-or-abort in the entry.
 - Field offset rule: u32 tag at payload+0 (+4 pad), field `i` at `8 + i*8`
   (`Schema::field_offset_of_index`). Sum fields are dot-qualified (`"Some.val"`);
   a product self-qualifier (`"Rectangle.w"`) strips to the bare field.
@@ -194,7 +209,8 @@ Don't relax it for "performance."
 The crate-root `src/tests.rs` is intentionally a **single flat marshaling-boundary file**
 (audit-blessed one-concern, S106 — not split per the S101 reorg). Additionally,
 `crates/cranelisp-platform/tests/*.rs` are the crate's own **integration** tests
-(macro end-to-end expansion, `CLAdt` products and sums) — these belong to this crate,
+(macro end-to-end expansion, `CLAdt` products and sums, and in its own binary the
+entry of a platform whose schema does not parse) — these belong to this crate,
 distinct from the project-root `tests/`. The real worked examples are
 `platforms/shapes` and `platforms/adt-probe`, which cross the real loader.
 

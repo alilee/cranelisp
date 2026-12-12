@@ -7,8 +7,8 @@ what the host does with the result, and why each mechanism is the one chosen.
 Canonical per-item truth is the source rustdoc. Struct fields, constructor
 signatures and constant values are named here only where a shape is being
 explained; the source is authoritative and this document does not mirror it.
-This document describes ABI 13, which is built; the status paragraph at the
-head of `platform.md` records where the source is narrower.
+This document describes ABI 14, the built contract; the status paragraph at
+the head of `platform.md` records where the source is narrower.
 
 ## Architectural context
 
@@ -121,7 +121,7 @@ encapsulated in this crate.
 | `CLBool` | `0` / `1` | |
 | `CLFloat` | `f64` bit pattern | |
 | `CLString` | base pointer to `[header][len: i64][bytes…]` | RC-participating |
-| `CLAdt<T>` | a tag, or the base pointer of a tagged block (`platform.md` §4.5) | RC-participating when a block; `T` is the marker; `view()` tells the cases apart |
+| `CLAdt<T>` | a tag, or the base pointer of a tagged block, as the type's case in the embedded schema says (`platform.md` §4.5) | RC-participating when a block; `T` is the marker; `view()` tells the cases apart |
 | `CLIO<T>` | base pointer to a heap IO node | **not** a `CLType` |
 
 `CLIO<T>` is not a `CLType`. What that exclusion guarantees, and what it does
@@ -129,18 +129,38 @@ not, is stated once, in the `CLType` and `CLIO` rustdoc.
 
 ### Reading and building an ADT
 
-An author reads an ADT argument by matching its view: `CLAdtView::Tag` carries a
-field-less variant's tag, and `CLAdtView::Block` carries a block whose
-`read_field` and `own_field` read fields by name. A field read on a tag does not
-compile. A read names a sum's field with its constructor (`"Tint.v"`), and a
-read against a block of another constructor is refused at runtime
-(`platform.md` §6.1). `read_tag` answers for either case.
+A platform that handles any ADT value embeds its generated schema with the
+macro's `schema:` arm, and every marker it uses names an entry of that schema.
+Every `CLAdt` operation except `from_raw` reads the type's case from the
+schema, and a type the schema lacks ends the process at its first use
+(`platform.md` §4.5). Markers written by `adts:` are checked at build time; a
+hand-written marker for an applied key is not, so its key is copied from the
+artifact exactly.
 
-`CLAdt::construct(tag, fields)` with no fields returns the tag and allocates
-nothing; with fields it asks the host for a block. Either way the result is an
-owned value; a platform hands it back to the program with `CLOwned::into_raw`,
-which gives up the wrapper without releasing, so the word carries the
-reference.
+An author dispatches on the constructor with `read_tag`, which answers for
+every value, and reaches fields through the view: `CLAdtView::Block` carries a
+block whose `read_field` and `own_field` read fields by name, and
+`CLAdtView::Tag` carries a value held as a tag. A field read on a tag does not
+compile. Which constructors are held as tags is the type's case, not a
+property the author can rely on from the constructor alone: a field-less
+constructor of a type held as blocks views as a block with no fields. Code
+that matches `Tag` to mean "a field-less constructor" is therefore wrong for
+such a type; matching on `read_tag` is right for every type. A read names a
+sum's field with its constructor (`"Tint.v"`), and a read against a block of
+another constructor is refused at runtime (`platform.md` §6.1).
+
+`CLAdt::construct(tag, fields)` refuses unless `tag` names a constructor of the
+type with exactly `fields.len()` fields. With fields it asks the host for a
+block. With none it returns the tag, or asks the host for a block with no fields
+when the type is held as blocks. Either way the result is an owned value; a platform hands it back to
+the program with `CLOwned::into_raw`, which gives up the wrapper without
+releasing, so the word carries the reference.
+
+After a change to the schema grammar, such as ABI 14's case atom, an old
+artifact does not parse and is not installed. The REPL still loads the platform,
+with its stale-hash warning, so the author regenerates with `/platform-schema`
+and rebuilds; until then a `CLAdt` operation ends the process with that remedy
+(`platform.md` §6.2).
 
 ### Constructing an IO node
 
@@ -202,8 +222,12 @@ pub extern "C" fn print_string(s: CLString) -> CLIO<CLInt> {
 
 When the `CLOwned` holds the last reference, its drop releases the whole value:
 a string's one block, or an ADT block together with everything it refers to,
-through the host's release for that type (`platform.md` §4.6). A field-less
-variant is a tag and releases nothing.
+through the host's release for that type (`platform.md` §4.6). A value held as
+a tag releases nothing. Whether a field-less constructor is held as a tag is
+the type's case, not the constructor's: in a type held as blocks it is a block
+with no fields and owns an allocation (`platform.md` §4.5). An author therefore
+releases every ADT value it owns, through its `CLOwned`, whatever its
+constructor; the drop does nothing for a tag.
 
 `CLHeap::own(&self)` increments, so its `CLOwned` holds a reference of its own.
 It is correct only for a reference the function does not own, such as a heap
@@ -317,7 +341,9 @@ at load, from its own side:
 2. Its entry point is called once, through intrinsics' one function, only after
    the stamp matched, with a `HostCallbacks` of the layout it was built against.
    The entry installs the callbacks, parses and installs the embedded schema,
-   fills the GOT in manifest order and returns the manifest.
+   fills the GOT in manifest order and returns the manifest. An artifact that
+   does not parse is not installed; the layout hash, compared after the entry,
+   judges it stale (`platform.md` §6.2).
 3. The host then lifts the descriptors into owned values with
    `manifest_to_descriptors`, wraps the GOT in place, and keeps the library
    loaded for the session (bounded contexts §5 invariant 6).

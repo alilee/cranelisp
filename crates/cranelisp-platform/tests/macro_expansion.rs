@@ -43,7 +43,7 @@ cranelisp_platform::declare_platform! {
     schema: "\
 ;; layout-hash: macrotesthash
 (schema
-  (shapes/Rectangle
+  (shapes/Rectangle 1
     (Rectangle 0 ((w primitives/Int) (h primitives/Int)))))",
     functions: [
         noop_fn {
@@ -186,7 +186,7 @@ fn macro_installs_schema_for_name_based_read() {
     // Belt-and-braces: a freshly parsed copy of the same artifact agrees.
     let _ = set_global_schema; // surface witness — the installer is public
     let schema = Schema::parse(
-        ";; layout-hash: x\n(schema (shapes/Rectangle (Rectangle 0 ((w primitives/Int)))))",
+        ";; layout-hash: x\n(schema (shapes/Rectangle 1 (Rectangle 0 ((w primitives/Int)))))",
     )
     .unwrap();
     assert!(schema.lookup_type("shapes/Rectangle").is_some());

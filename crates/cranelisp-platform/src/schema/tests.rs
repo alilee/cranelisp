@@ -8,7 +8,7 @@ fn parse_product_rectangle() {
     let artifact = "\
 ;; layout-hash: deadbeef
 (schema
-  (shapes/Rectangle
+  (shapes/Rectangle 1
     (Rectangle 0 ((w primitives/Int) (h primitives/Int)))))";
     let schema = Schema::parse(artifact).expect("parses");
     assert!(!schema.is_empty());
@@ -34,7 +34,7 @@ fn parse_sum_option() {
     let artifact = "\
 ;; layout-hash: abc
 (schema
-  (shapes/OptionInt
+  (shapes/OptionInt 2
     (None 0 ())
     (Some 1 ((val primitives/Int)))))";
     let schema = Schema::parse(artifact).expect("parses");
@@ -61,9 +61,9 @@ fn parse_nested_adt_field() {
     let artifact = "\
 ;; layout-hash: 00
 (schema
-  (shapes/Box
+  (shapes/Box 1
     (Box 0 ((origin geometry/Point))))
-  (geometry/Point
+  (geometry/Point 1
     (Point 0 ((x primitives/Int) (y primitives/Int)))))";
     let schema = Schema::parse(artifact).expect("parses");
     assert_eq!(
@@ -81,7 +81,7 @@ fn parse_concrete_instantiation_key() {
     let artifact = "\
 ;; layout-hash: 11
 (schema
-  ((Option shapes/Rectangle)
+  ((Option shapes/Rectangle) 2
     (None 0 ())
     (Some 1 ((val shapes/Rectangle)))))";
     let schema = Schema::parse(artifact).expect("parses");
@@ -93,7 +93,7 @@ fn parse_concrete_instantiation_key() {
 fn parse_vec_field_type() {
     let artifact = "\
 (schema
-  (shapes/Poly
+  (shapes/Poly 1
     (Poly 0 ((verts (Vec primitives/Int))))))";
     let schema = Schema::parse(artifact).expect("parses");
     assert_eq!(
@@ -119,4 +119,62 @@ fn parse_header_only_is_empty() {
 fn reject_missing_schema_keyword() {
     let err = Schema::parse("(notschema)").unwrap_err();
     assert!(matches!(err, SchemaParseError::MissingSchemaKeyword { .. }));
+}
+
+// spec: design/platform/platform.md §6.2 — each entry carries its type's case
+// as one decimal atom between the key and the constructors.
+#[test]
+fn parse_reads_the_case_code_of_each_entry() {
+    let artifact = "\
+;; layout-hash: cases
+(schema
+  (probe/Colour 0
+    (Red 0 ())
+    (Green 1 ()))
+  (probe/Pair 1
+    (Pair 0 ((a primitives/Int))))
+  ((probe/Shade primitives/Int) 2
+    (Plain 0 ())
+    (Tint 1 ((v primitives/Int)))))";
+    let schema = Schema::parse(artifact).expect("an artifact with case codes parses");
+    let case_of = |key| schema.lookup_entry(key).map(|(_, case)| case);
+    assert_eq!(case_of("probe/Colour"), Some(SumRepr::Tags));
+    assert_eq!(case_of("probe/Pair"), Some(SumRepr::Blocks));
+    assert_eq!(
+        case_of("(probe/Shade primitives/Int)"),
+        Some(SumRepr::TagOrBlock)
+    );
+    let shade = schema
+        .lookup_type("(probe/Shade primitives/Int)")
+        .expect("the applied entry is keyed by its rendered key");
+    assert_eq!(
+        shade.ctors.len(),
+        2,
+        "the atom is not read as a constructor"
+    );
+}
+
+// spec: design/platform/platform.md §6.2 — the atom is mandatory: an entry
+// without it (an ABI 13 artifact) is a parse error carried by `UnexpectedToken`.
+#[test]
+fn reject_an_entry_without_a_case_code() {
+    let err = Schema::parse("(schema (probe/Pair (Pair 0 ((a primitives/Int)))))").unwrap_err();
+    assert!(
+        matches!(err, SchemaParseError::UnexpectedToken { .. }),
+        "{err:?}"
+    );
+}
+
+// spec: design/platform/platform.md §6.2 — an atom that `SumRepr::from_code`
+// does not read is a parse error carried by `UnexpectedToken`.
+#[test]
+fn reject_a_case_atom_that_is_not_a_code() {
+    for atom in ["3", "-1", "x", "256"] {
+        let artifact = format!("(schema (probe/Pair {atom} (Pair 0 ((a primitives/Int)))))");
+        let err = Schema::parse(&artifact).unwrap_err();
+        assert!(
+            matches!(&err, SchemaParseError::UnexpectedToken { found, .. } if found == atom),
+            "{atom}: {err:?}"
+        );
+    }
 }

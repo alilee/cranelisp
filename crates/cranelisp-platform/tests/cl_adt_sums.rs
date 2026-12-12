@@ -33,10 +33,10 @@ fn install_schema() {
         let artifact = "\
 ;; layout-hash: sums
 (schema
-  (data/OptionInt
+  (data/OptionInt 2
     (None 0 ())
     (Some 1 ((val primitives/Int))))
-  (data/ListInt
+  (data/ListInt 2
     (Nil 0 ())
     (Cons 1 ((head primitives/Int) (tail data/ListInt)))))";
         set_global_schema(Schema::parse(artifact).expect("artifact parses"));

@@ -1,31 +1,35 @@
 //! `CLAdt<T>` — the platform-DLL ADT-marshalling wrapper.
 //!
-//! An ADT value crosses the FFI boundary as one word, and the word is one of
-//! two things (`design/arch/platform-interface.md` §5.6): a field-less
-//! variant is its constructor's tag, and a variant with fields is the base of
-//! a tagged heap block. [`CLAdt<T>`] holds the word; [`CLAdt::view`] decides
-//! which it is, answering [`CLAdtView::Tag`] or [`CLAdtView::Block`]. Field
-//! reads exist only on [`CLAdtBlock<T>`], so a field read on a tag does not
-//! compile.
+//! An ADT value crosses the FFI boundary as one word, and the word is a
+//! constructor's tag or the base of a tagged heap block
+//! (`design/arch/platform-interface.md` §5.6). Which one is decided by the
+//! type's case, a [`SumRepr`] the embedded schema records for each type: a
+//! constructor with fields is always a block, and a field-less one is a tag
+//! unless the case holds every value as a block. [`CLAdt<T>`] holds the word;
+//! [`CLAdt::view`] decides which it is, answering [`CLAdtView::Tag`] or
+//! [`CLAdtView::Block`]. Field reads exist only on [`CLAdtBlock<T>`], so a
+//! field read on a tag does not compile.
 //!
 //! The marker type `T` carries the type's schema key
 //! ([`CLAdtType::TYPE_NAME`]). A platform does not declare its ADTs: its data
 //! types are ordinary `.cl` modules, and the DLL embeds the compiler-generated
 //! schema artifact (`declare_platform! { schema: include_str!(…), … }`), which
-//! the macro parses once and installs with [`set_global_schema`]. A block's
-//! field read resolves the field's offset and declared [`FieldType`] from that
-//! schema **by name**, with no host call. [`CLAdt::construct`] with fields
-//! allocates through [`crate::HostCallbacks::alloc_with_tag`], and a block's last
-//! reference goes to [`crate::HostCallbacks::release`] with the marker's key.
+//! the macro parses once and installs with [`set_global_schema`]. Every
+//! operation but [`CLAdt::from_raw`] looks `T` up there, and a miss ends the
+//! process. A block's field read resolves the field's offset and declared
+//! [`FieldType`] from that schema **by name**, with no host call.
+//! [`CLAdt::construct`] allocates a block through
+//! [`crate::HostCallbacks::alloc_with_tag`], and a block's last reference goes
+//! to [`crate::HostCallbacks::release`] with the marker's key.
 //!
-//! See `design/platform/platform.md` §4.5 and §6.1.
+//! See `design/platform/platform.md` §4.5, §6.1 and §6.2.
 
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 
-use cranelisp_types::NULLARY_TAG_THRESHOLD;
+use cranelisp_types::{SumRepr, SumWord};
 
-use crate::schema::{Ctor, FieldType, Schema, render_field_type};
+use crate::schema::{Ctor, FieldType, Schema, TypeShape, render_field_type};
 use crate::{CLHeap, CLOwned, CLType, HEAP_HEADER_SIZE};
 
 // ---------------------------------------------------------------------
@@ -51,9 +55,10 @@ pub trait CLAdtType: 'static {
     /// applied (`"(probe/Maybe probe/Named)"`), exactly as the schema
     /// generator writes it. It keys every field read and release: the lookup
     /// of this type's layout, the witness check when this type is a field's
-    /// type, and the host's release of a block's last reference
-    /// ([`crate::HostCallbacks::release`]). A key that is not in the
-    /// platform's schema ends the process at that release.
+    /// type, the type's case, and the host's release of a block's last
+    /// reference ([`crate::HostCallbacks::release`]). A key that is not in the
+    /// platform's schema ends the process at the first operation that looks
+    /// it up.
     const TYPE_NAME: &'static str;
 }
 
@@ -62,8 +67,9 @@ pub trait CLAdtType: 'static {
 // ---------------------------------------------------------------------
 
 /// The DLL's embedded, parsed schema. Installed once by the `declare_platform!`
-/// `schema:` embed arm (which parses `include_str!("<name>.platform-schema")`);
-/// read by `CLAdt`'s field-access methods.
+/// `schema:` embed arm (which parses `include_str!("<name>.platform-schema")`),
+/// and left empty when the text does not parse; read by every `CLAdt`
+/// operation but `from_raw`.
 ///
 /// Each DLL is its own compilation unit, so this static is per-DLL. The schema
 /// is a single artifact per platform (the transitive closure of every ADT the
@@ -77,27 +83,59 @@ pub fn set_global_schema(schema: Schema) {
     let _ = GLOBAL_SCHEMA.set(schema);
 }
 
-/// The DLL's embedded schema. Panics if the DLL did not embed one (a
-/// programmer error: `read_field` was called on a platform that declared no
-/// `schema:` arm). Construction-only / scalar-only DLLs never reach this.
-fn global_schema() -> &'static Schema {
-    GLOBAL_SCHEMA.get().unwrap_or_else(|| {
-        panic!(
-            "CLAdt field access requires an embedded schema, but this platform \
-             DLL did not embed one. Add `schema: include_str!(\"<name>.platform-schema\")` \
-             to declare_platform! and regenerate the artifact with /platform-schema. \
-             See design/arch/platform-interface.md §5.5."
-        )
-    })
+/// The installed schema, or the process ends naming `key`, the marker that
+/// needed it.
+fn installed_schema(key: &str) -> &'static Schema {
+    match GLOBAL_SCHEMA.get() {
+        Some(schema) => schema,
+        None => end_on_schema_miss(&format!(
+            "CLAdt: no schema is installed for {key}: this platform embeds none, or its \
+             embedded schema did not parse; regenerate the artifact with \
+             /platform-schema <name>, embed it with declare_platform!'s schema: arm, \
+             and rebuild (design/platform/platform.md §4.5)"
+        )),
+    }
+}
+
+/// `T`'s entry in the installed schema and the case its values are held by,
+/// or the process ends naming `T`'s key.
+fn entry_of<T: CLAdtType>() -> (&'static TypeShape, SumRepr) {
+    let key = T::TYPE_NAME;
+    let schema = installed_schema(key);
+    match schema.lookup_entry(key) {
+        Some(entry) => entry,
+        None => end_on_schema_miss(&format!(
+            "CLAdt: the installed schema has no entry {key}; its keys are [{}]; copy the \
+             marker's key from the artifact exactly (design/platform/platform.md §4.5)",
+            schema.known_type_keys().join(", ")
+        )),
+    }
+}
+
+/// End the process with `message`, one line.
+///
+/// A schema miss can first be met in a capture's drop at discharge, where an
+/// unwinding panic would be contained and the value leaked (§4.2). So the
+/// panic is raised inside an `extern "C"` function: it cannot unwind out, and
+/// the runtime aborts.
+fn end_on_schema_miss(message: &str) -> ! {
+    extern "C" fn end(message: *const u8, len: usize) -> ! {
+        // SAFETY: the caller below passes a live `&str`'s pointer and length.
+        let message =
+            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(message, len)) };
+        panic!("{message}")
+    }
+    end(message.as_ptr(), message.len())
 }
 
 // ---------------------------------------------------------------------
 // CLAdt<T> wrapper
 // ---------------------------------------------------------------------
 
-/// An ADT value crossing the FFI boundary: one word that is a field-less
-/// variant's tag or the base of a tagged heap block
-/// (`[total_size: i64][rc: i64][tag: u32][pad: u32][fields…]`).
+/// An ADT value crossing the FFI boundary: one word that is a constructor's
+/// tag or the base of a tagged heap block
+/// (`[total_size: i64][rc: i64][tag: u32][pad: u32][fields…]`), as the type's
+/// case in the embedded schema decides.
 ///
 /// [`view`](Self::view) says which, and only its block offers field reads.
 /// [`read_tag`](Self::read_tag), the count operations and
@@ -151,30 +189,43 @@ impl<T: CLAdtType> CLHeap for CLAdt<T> {
 }
 
 impl<T: CLAdtType> CLAdt<T> {
-    /// Wrap a word handed across the FFI boundary: a field-less variant's tag
-    /// or a block's base.
+    /// Wrap a word handed across the FFI boundary: a tag or a block's base.
+    /// Reads nothing.
     pub fn from_raw(word: i64) -> Self {
         CLAdt(word, PhantomData)
     }
 
-    /// Say whether the word is a tag or a block. The word, read as unsigned,
-    /// is a tag exactly when it is below
-    /// [`cranelisp_types::NULLARY_TAG_THRESHOLD`], so a tag always fits `u32`.
-    /// Reads no memory.
+    /// Say whether the word is a tag or a block, from `T`'s case in the
+    /// embedded schema: under `Tags` every word is a tag, under `Blocks` every
+    /// word is a block, and under `TagOrBlock` the case's
+    /// [`classify`](SumRepr::classify) separates them. Reads no memory.
+    ///
+    /// # Panics
+    ///
+    /// When the case calls the word a tag and it does not fit `u32`: no value
+    /// of the type is such a word, and truncating it would name another
+    /// constructor. A schema miss ends the process instead.
     pub fn view(&self) -> CLAdtView<T> {
-        let word = self.0 as u64;
-        if word < NULLARY_TAG_THRESHOLD as u64 {
-            CLAdtView::Tag(word as u32)
-        } else {
-            CLAdtView::Block(CLAdtBlock {
+        let (_, case) = entry_of::<T>();
+        match case.classify(self.0 as u64) {
+            SumWord::Tag(word) => match u32::try_from(word) {
+                Ok(tag) => CLAdtView::Tag(tag),
+                Err(_) => panic!(
+                    "CLAdt::view: word {word:#x} of {} is held as a tag but does not fit \
+                     a u32 tag, so it is not a value of the type \
+                     (design/platform/platform.md §4.5)",
+                    T::TYPE_NAME
+                ),
+            },
+            SumWord::Block => CLAdtView::Block(CLAdtBlock {
                 base: self.0,
                 marker: PhantomData,
-            })
+            }),
         }
     }
 
-    /// The constructor's tag: the word itself for a field-less variant, the
-    /// `u32` at payload+0 for a block. No schema lookup.
+    /// The constructor's tag: the word itself for a tag, the `u32` at
+    /// payload+0 for a block.
     pub fn read_tag(&self) -> u32 {
         match self.view() {
             CLAdtView::Tag(tag) => tag,
@@ -184,32 +235,40 @@ impl<T: CLAdtType> CLAdt<T> {
 
     /// Build a value of constructor `tag` holding `fields`, and own it.
     ///
-    /// With no fields the value is the tag itself and no host entry is
-    /// called. With fields, the host's
+    /// A field-less constructor of a type whose case keeps field-less
+    /// constructors as tags is the tag itself, and no host entry is called.
+    /// Otherwise the host's
     /// [`alloc_with_tag`](crate::HostCallbacks::alloc_with_tag) builds the
-    /// block with a count of 1, which the returned `CLOwned` holds. Each field
+    /// block, with no fields for a field-less constructor of a `Blocks` type,
+    /// and with a count of 1, which the returned `CLOwned` holds. Each field
     /// word is stored as given and not counted: a counted field passes its
     /// reference to the block.
     ///
     /// # Panics
     ///
-    /// With no fields, when `tag` is at or above
-    /// [`cranelisp_types::NULLARY_TAG_THRESHOLD`]: such a word would read
-    /// back as a block's base. The language does not keep every tag below
-    /// the threshold: a field-less constructor of a type with a parameter, at
-    /// position 1,024 or later, receives one (safety-invariant row R25 in
-    /// `design/arch/safety-invariants.md`, open with the user). This check
-    /// refuses such a tag here; it does not stop the compiler emitting one.
+    /// Unless `tag` names a constructor of `T` in the embedded schema whose
+    /// field count is `fields.len()`: a block of another size would be read
+    /// past its end, or leak, at its release. The fields themselves are
+    /// untyped words and are not checked. A schema miss ends the process
+    /// instead.
     pub fn construct(tag: u32, fields: &[i64]) -> CLOwned<CLAdt<T>> {
-        if fields.is_empty() {
-            assert!(
-                (tag as usize) < NULLARY_TAG_THRESHOLD,
-                "CLAdt::construct: field-less tag {tag} for {} is at or above \
-                 NULLARY_TAG_THRESHOLD ({NULLARY_TAG_THRESHOLD}); such a word reads \
-                 as a block's base. See design/arch/platform-interface.md §5.6.",
-                T::TYPE_NAME
+        let (shape, case) = entry_of::<T>();
+        let named = shape
+            .ctors
+            .iter()
+            .any(|ctor| ctor.tag == tag && ctor.fields.len() == fields.len());
+        if !named {
+            let count = fields.len();
+            panic!(
+                "CLAdt::construct: {} has no constructor with tag {tag} and {count} field{}; \
+                 construct one of the type's constructors with each of its fields \
+                 (design/platform/platform.md §4.5)",
+                T::TYPE_NAME,
+                if count == 1 { "" } else { "s" },
             );
-            return CLAdt::<T>::from_raw(tag as i64).into_owned_consuming();
+        }
+        if fields.is_empty() && case.fieldless_is_tag() {
+            return CLAdt::<T>::from_raw(i64::from(tag)).into_owned_consuming();
         }
         let alloc_with_tag = crate::get_host_alloc_with_tag();
         let base = alloc_with_tag(tag, fields.len() as u32, fields.as_ptr());
@@ -217,12 +276,13 @@ impl<T: CLAdtType> CLAdt<T> {
     }
 }
 
-/// What a [`CLAdt<T>`] word is: a field-less variant's tag, or a block.
+/// What a [`CLAdt<T>`] word is: a value held as a tag, or a block.
 /// Produced only by [`CLAdt::view`].
 pub enum CLAdtView<T: CLAdtType> {
-    /// A field-less variant, which is its constructor's tag. It has no fields.
+    /// A value held as its constructor's tag. It has no fields.
     Tag(u32),
-    /// A variant with fields, held in a heap block.
+    /// A value held in a heap block: a constructor with fields, or a
+    /// field-less one of a type held as blocks.
     Block(CLAdtBlock<T>),
 }
 
@@ -447,21 +507,11 @@ struct ResolvedField {
 }
 
 /// Resolve a field name (dot-qualified for a sum) against the embedded schema.
-/// Panics on a schema miss.
+/// Panics on a field-name miss; a type-key miss ends the process.
 fn resolve_field<T: CLAdtType>(field_name: &str) -> ResolvedField {
-    let schema = global_schema();
     let type_key = T::TYPE_NAME;
-
-    let Some(shape) = schema.lookup_type(type_key) else {
-        let known = schema.known_type_keys().join(", ");
-        panic!(
-            "CLAdt::read_field schema type-key miss:\n  \
-             type:        {type_key}\n  \
-             known keys:  [{known}]\n  \
-             cause:       type key not in this platform's embedded schema\n  \
-             see:         design/arch/platform-interface.md §5.5"
-        );
-    };
+    let (shape, _) = entry_of::<T>();
+    let schema = installed_schema(type_key);
 
     // Dot-qualified form — `"Some.val"` names a sum-type constructor; a
     // self-qualified `"Rectangle.w"` on a product strips to the bare field.
@@ -513,4 +563,4 @@ fn type_key_tail(key: &str) -> &str {
 // ---------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

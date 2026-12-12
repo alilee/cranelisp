@@ -51,7 +51,7 @@ cranelisp_platform::declare_platform! {
     schema: "\
 ;; layout-hash: fullarmtest
 (schema
-    (shapes/Rectangle
+    (shapes/Rectangle 1
     (Rectangle 0 ((w primitives/Int) (h primitives/Int)))))",
     adts: [
         /// Compile-fixture marker emitted and checked against the schema above.

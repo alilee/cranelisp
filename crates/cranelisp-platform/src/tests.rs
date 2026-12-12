@@ -224,7 +224,10 @@ extern "C" fn recording_release(base: i64, type_key: *const u8, type_key_len: us
     test_free(base);
 }
 
+/// Wire the recording host and install the crate's test schema, which names
+/// `seam/Pair`: every `CLAdt` operation but `from_raw` looks its type up.
 fn wire_recording_host() {
+    crate::adt::tests::ensure_test_schema();
     let cb = HostCallbacks {
         alloc: effect_force_test_alloc,
         alloc_with_tag: null_alloc_with_tag,
@@ -251,6 +254,8 @@ fn release_keys_of(base: i64) -> Vec<String> {
         .collect()
 }
 
+/// Held as tag or block in the test schema, so 3 is a tag and a block's base
+/// is a block.
 struct SeamPair;
 impl CLAdtType for SeamPair {
     const TYPE_NAME: &'static str = "seam/Pair";
@@ -441,13 +446,26 @@ fn decision24_capture_effect_pattern_balanced() {
 // `tests/plan/PLAN.md` §Platform structural and crossing evidence.
 // ---------------------------------------------------------------------
 
-// ABI_VERSION is 13: `HostCallbacks` gained `release`, the manifest lost its
-// version and `PlatformFn` its `drop_state`, and an ADT word may be a tag (rows
-// TB-1, HR-1, VA-1, DS-1). The pin makes a bump deliberate.
+// ABI_VERSION is 14: whether an ADT word is a tag or a block is read from the
+// type's case in the schema (row SR-3). The pin makes a bump deliberate.
 // spec: design/platform/platform.md §4.3
 #[test]
-fn abi_version_is_13() {
-    assert_eq!(ABI_VERSION, 13);
+fn abi_version_is_14() {
+    assert_eq!(ABI_VERSION, 14);
+}
+
+// The block floor is compiled into every platform through
+// `SumRepr::classify`, and no schema text carries it, so the layout hash
+// cannot see it move. This pin is the detector (row SR-3b).
+// spec: design/platform/platform.md §4.3
+#[test]
+fn block_floor_is_1024() {
+    assert_eq!(
+        cranelisp_types::SumRepr::TagOrBlock.tag_bound(),
+        Some(1024),
+        "the block floor moved: step ABI_VERSION and CACHE_SCHEMA_VERSION with it \
+         (design/arch/interfaces.md row SR-3b), then update this pin"
+    );
 }
 
 // The macro's `concat!("cranelisp_platform_manifest_", name)` export-name

@@ -4,24 +4,35 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// Install a schema for the test process. OnceLock means the first install
-// in this test binary wins; all fixtures share one combined schema.
-fn ensure_test_schema() {
+/// Install the crate's one test schema. The slot is a `OnceLock`, so every
+/// test in this binary, the crate-root seam tests included, shares this one
+/// artifact. Each entry's case atom is chosen for the cell that reads it; the
+/// parser does not check it against the constructors.
+pub(crate) fn ensure_test_schema() {
     let artifact = "\
 ;; layout-hash: test
 (schema
-  (shapes/Rectangle
+  (shapes/Colour 0
+    (Red 0 ())
+    (Green 1 ()))
+  (shapes/Unfit 1
+    (Nil 0 ())
+    (Cell 1 ((v primitives/Int))))
+  (seam/Pair 2
+    (Unit 0 ())
+    (Pair 1 ((a primitives/Int) (b primitives/Int))))
+  (shapes/Rectangle 1
     (Rectangle 0 ((w primitives/Int) (h primitives/Int))))
-  (shapes/OptionInt
+  (shapes/OptionInt 2
     (None 0 ())
     (Some 1 ((val primitives/Int))))
-  (shapes/Pick
+  (shapes/Pick 1
     (Left 0 ((l primitives/Int)))
     (Right 1 ((r primitives/Int) (extra primitives/Int))))
-  ((shapes/Wrap shapes/Rectangle)
+  ((shapes/Wrap shapes/Rectangle) 2
     (Empty 0 ())
     (Full 1 ((item shapes/Rectangle))))
-  (shapes/Holder
+  (shapes/Holder 1
     (Holder 0 ((wrapped (shapes/Wrap shapes/Rectangle)) (label primitives/String)))))";
     let schema = Schema::parse(artifact).expect("test schema parses");
     set_global_schema(schema);
@@ -68,6 +79,8 @@ fn read_rc(base: i64) -> i64 {
 // `free` records the base it is handed, and whose `release` records the base
 // and key. The mock blocks hold no counted words, so a release is one free.
 static ALLOC_WITH_TAG_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// The `(tag, field_count)` of every `alloc_with_tag` call, in call order.
+static ALLOCATED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 static FREED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 static RELEASED: Mutex<Vec<(i64, String)>> = Mutex::new(Vec::new());
 
@@ -77,6 +90,7 @@ extern "C" fn unused_alloc(_size: i64) -> i64 {
 
 extern "C" fn test_alloc_with_tag(tag: u32, field_count: u32, fields_ptr: *const i64) -> i64 {
     ALLOC_WITH_TAG_CALLS.fetch_add(1, Ordering::SeqCst);
+    ALLOCATED.lock().unwrap().push((tag, field_count));
     // SAFETY: `construct` passes its field slice's pointer and length.
     let fields = unsafe { std::slice::from_raw_parts(fields_ptr, field_count as usize) };
     alloc_block(tag, fields)
@@ -95,7 +109,10 @@ extern "C" fn recording_release(base: i64, type_key: *const u8, type_key_len: us
     free_block(base);
 }
 
+/// Wire the mock host and install the test schema: every `CLAdt` operation
+/// but `from_raw` looks its type up.
 fn wire_test_host() {
+    ensure_test_schema();
     let cb = HostCallbacks {
         alloc: unused_alloc,
         alloc_with_tag: test_alloc_with_tag,
@@ -187,22 +204,66 @@ impl CLAdtType for MissingType {
     const TYPE_NAME: &'static str = "shapes/Missing";
 }
 
+/// A type held as tags: every word is a tag.
+struct Colour;
+impl CLAdtType for Colour {
+    const TYPE_NAME: &'static str = "shapes/Colour";
+}
+
+/// A type held as blocks that has a field-less constructor.
+struct Unfit;
+impl CLAdtType for Unfit {
+    const TYPE_NAME: &'static str = "shapes/Unfit";
+}
+
 // ---------------------------------------------------------------------
-// The view: a word is a tag or a block (row TB-1)
+// The view: the type's case decides (rows TB-1, SR-3)
 // ---------------------------------------------------------------------
 
-// spec: design/arch/platform-interface.md §5.6 — a word read as unsigned below
-// NULLARY_TAG_THRESHOLD is a tag; at or above it, a block. The view reads no
-// memory, so no block is needed for any of these words.
+// spec: design/platform/platform.md §4.5 — under `Tags` every word is a tag,
+// however large. The view reads no memory, so no block is needed.
 #[test]
-fn view_classes_words_at_the_threshold_boundary() {
-    let threshold = cranelisp_types::NULLARY_TAG_THRESHOLD as i64;
+fn view_reads_every_word_of_a_tags_type_as_a_tag() {
+    wire_test_host();
+    assert_eq!(tag_of(CLAdt::<Colour>::from_raw(0)), Some(0));
+    assert_eq!(tag_of(CLAdt::<Colour>::from_raw(5_000)), Some(5_000));
+}
+
+// spec: design/platform/platform.md §4.5 — a word the case calls a tag that
+// does not fit `u32` is refused, not truncated to another constructor's tag.
+#[test]
+fn view_refuses_a_tag_too_wide_for_u32() {
+    wire_test_host();
+    let text = panic_text(catch_unwind(|| {
+        let _ = CLAdt::<Colour>::from_raw(-1).view();
+    }));
+    assert!(text.contains("shapes/Colour"), "names the type: {text}");
+}
+
+// spec: design/platform/platform.md §4.5 — under `Blocks` every word is a
+// block, a small one included. The view reads no memory.
+#[test]
+fn view_reads_every_word_of_a_blocks_type_as_a_block() {
+    wire_test_host();
+    assert_eq!(tag_of(CLAdt::<Unfit>::from_raw(0)), None);
+    assert_eq!(tag_of(CLAdt::<Unfit>::from_raw(7)), None);
+}
+
+// spec: design/platform/platform.md §4.5 — under `TagOrBlock` the case's
+// `classify` separates them: below the bound a tag, at or above it a block,
+// read unsigned. The view reads no memory.
+#[test]
+fn view_classes_a_tag_or_block_word_either_side_of_the_bound() {
+    wire_test_host();
+    let bound = SumRepr::TagOrBlock
+        .tag_bound()
+        .expect("TagOrBlock has a bound") as i64;
     assert_eq!(tag_of(CLAdt::<OptionInt>::from_raw(0)), Some(0));
     assert_eq!(
-        tag_of(CLAdt::<OptionInt>::from_raw(threshold - 1)),
-        Some(threshold as u32 - 1)
+        tag_of(CLAdt::<OptionInt>::from_raw(bound - 1)),
+        Some(bound as u32 - 1)
     );
-    assert_eq!(tag_of(CLAdt::<OptionInt>::from_raw(threshold)), None);
+    assert_eq!(tag_of(CLAdt::<OptionInt>::from_raw(bound)), None);
     // Unsigned: a negative word is not a tag, so `Tag(u32)` never truncates.
     assert_eq!(tag_of(CLAdt::<OptionInt>::from_raw(-1)), None);
 }
@@ -253,44 +314,113 @@ fn block_counts_and_its_last_reference_is_released_once() {
 }
 
 // ---------------------------------------------------------------------
-// `construct` (rows TB-1, TB-1a)
+// `construct` (rows TB-1, SR-3, SR-3a)
 // ---------------------------------------------------------------------
 
-// spec: design/arch/platform-interface.md §5.6 — `construct` with no fields
-// returns the tag and calls no host entry.
+// spec: design/platform/platform.md §4.5 — with no fields, a case that keeps
+// field-less constructors as tags gets the tag, and no host entry is called.
 #[test]
-fn construct_without_fields_returns_the_tag_without_the_host() {
+fn construct_without_fields_returns_the_tag_when_the_case_keeps_tags() {
     wire_test_host();
     let before = ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst);
-    let below = cranelisp_types::NULLARY_TAG_THRESHOLD as u32 - 1;
-    for tag in [0, 2, below] {
-        let owned = CLAdt::<OptionInt>::construct(tag, &[]);
-        assert_eq!(owned.to_raw(), tag as i64);
-        assert_eq!(tag_of(*owned), Some(tag));
-        drop(owned);
-        assert_eq!(frees_of(tag as i64), 0);
-        assert!(release_keys_of(tag as i64).is_empty());
-    }
+    let built = [
+        CLAdt::<OptionInt>::construct(0, &[]).to_raw(),
+        CLAdt::<Colour>::construct(0, &[]).to_raw(),
+        CLAdt::<Colour>::construct(1, &[]).to_raw(),
+    ];
+    assert_eq!(built, [0, 0, 1]);
     assert_eq!(ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst), before);
+    for tag in [0, 1] {
+        assert_eq!(frees_of(tag), 0);
+        assert!(release_keys_of(tag).is_empty());
+    }
 }
 
-// spec: design/platform/platform.md §4.5 (row TB-1a) — a field-less tag at the
-// threshold would read back as a block's base, so `construct` refuses it,
-// naming the tag and the type, before any host call.
+// spec: design/platform/platform.md §4.5 — with no fields, a `Blocks` type gets
+// one block of no fields from one `alloc_with_tag` call; it views as a block,
+// reads its tag back, and its last reference is released by its type.
 #[test]
-fn construct_without_fields_refuses_a_tag_at_the_threshold() {
+fn construct_without_fields_builds_one_block_for_a_blocks_type() {
     wire_test_host();
     let before = ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst);
-    let threshold = cranelisp_types::NULLARY_TAG_THRESHOLD as u32;
-    let text = panic_text(catch_unwind(|| {
-        drop(CLAdt::<OptionInt>::construct(threshold, &[]));
-    }));
+    let built = CLAdt::<Unfit>::construct(0, &[]);
+    assert_eq!(ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst), before + 1);
+    assert_eq!(ALLOCATED.lock().unwrap().last(), Some(&(0, 0)));
+    let base = built.to_raw();
+    assert!(matches!(built.view(), CLAdtView::Block(_)));
+    assert_eq!(built.read_tag(), 0);
+    drop(built);
+    assert_eq!(release_keys_of(base), vec!["shapes/Unfit".to_string()]);
+    assert_eq!(frees_of(base), 0);
+}
+
+/// Run `construct` and return its refusal, asserting it called no host entry.
+fn construct_refusal<T: CLAdtType>(tag: u32, fields: &[i64]) -> String {
+    let before = ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst);
+    let text = panic_text(catch_unwind(AssertUnwindSafe(|| {
+        drop(CLAdt::<T>::construct(tag, fields));
+    })));
+    assert_eq!(
+        ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst),
+        before,
+        "a refused construct builds nothing"
+    );
+    text
+}
+
+/// Assert a refusal names the tag, the count given and the type.
+#[track_caller]
+fn assert_names(text: &str, tag: u32, count: usize, type_key: &str) {
     assert!(
-        text.contains(&threshold.to_string()),
+        text.contains(&format!("tag {tag}")),
         "names the tag: {text}"
     );
-    assert!(text.contains("shapes/OptionInt"), "names the type: {text}");
-    assert_eq!(ALLOC_WITH_TAG_CALLS.load(Ordering::SeqCst), before);
+    assert!(
+        text.contains(&format!("{count} field")),
+        "names the count: {text}"
+    );
+    assert!(text.contains(type_key), "names the type: {text}");
+}
+
+// spec: design/platform/platform.md §4.5 (row SR-3a) — `construct` refuses a
+// constructor given fewer fields than it has; the matching count builds.
+#[test]
+fn construct_refuses_too_few_fields() {
+    wire_test_host();
+    let text = construct_refusal::<OptionInt>(1, &[]);
+    assert_names(&text, 1, 0, "shapes/OptionInt");
+    let text = construct_refusal::<Pick>(1, &[5]);
+    assert_names(&text, 1, 1, "shapes/Pick");
+    // Control: the matching count.
+    let built = CLAdt::<OptionInt>::construct(1, &[7]);
+    assert_eq!(built.read_tag(), 1);
+}
+
+// spec: design/platform/platform.md §4.5 (row SR-3a) — `construct` refuses a
+// constructor given more fields than it has; the matching count builds.
+#[test]
+fn construct_refuses_too_many_fields() {
+    wire_test_host();
+    let text = construct_refusal::<OptionInt>(1, &[7, 8]);
+    assert_names(&text, 1, 2, "shapes/OptionInt");
+    let text = construct_refusal::<OptionInt>(0, &[7]);
+    assert_names(&text, 0, 1, "shapes/OptionInt");
+    // Control: the matching count.
+    let built = CLAdt::<Pick>::construct(1, &[5, 9]);
+    assert_eq!(built.read_tag(), 1);
+}
+
+// spec: design/platform/platform.md §4.5 (row SR-3a) — a tag that names no
+// constructor of the type is refused on either path; a known tag builds.
+#[test]
+fn construct_refuses_a_tag_that_names_no_constructor() {
+    wire_test_host();
+    let text = construct_refusal::<OptionInt>(2, &[]);
+    assert_names(&text, 2, 0, "shapes/OptionInt");
+    let text = construct_refusal::<OptionInt>(1_023, &[7]);
+    assert_names(&text, 1_023, 1, "shapes/OptionInt");
+    // Control: a tag the type has, with its count.
+    assert_eq!(CLAdt::<OptionInt>::construct(0, &[]).to_raw(), 0);
 }
 
 // spec: tests/plan/s128-evidence-delta.md §7 — `construct` with fields makes
@@ -466,16 +596,6 @@ fn sum_unqualified_field_rejected() {
     let _ = opt.read_field::<CLInt>("val");
 }
 
-// spec: design/platform/adt-marker-binding.md §6 — an unknown marker key is
-// diagnosed as a type-key miss and lists the artifact's known keys, rather
-// than blaming the requested field with an empty constructor list.
-#[test]
-#[should_panic(expected = "schema type-key miss")]
-fn unknown_type_key_is_not_misattributed_to_the_field() {
-    ensure_test_schema();
-    let _ = resolve_field::<MissingType>("anything");
-}
-
 // CLAdt is #[repr(transparent)] — round-trips through i64.
 #[test]
 fn cladt_repr_transparent_roundtrips() {
@@ -485,5 +605,138 @@ fn cladt_repr_transparent_roundtrips() {
     assert_eq!(
         std::mem::size_of::<CLAdt<Rectangle>>(),
         std::mem::size_of::<i64>()
+    );
+}
+
+// ---------------------------------------------------------------------
+// A schema miss ends the process (design/platform/platform.md §4.5)
+// ---------------------------------------------------------------------
+
+/// Names the child body a re-executed test binary runs; every body returns at
+/// once unless it is named, so the ordinary suite runs each one inertly.
+const CHILD_SELECTOR: &str = "CRANELISP_PLATFORM_TEST_CHILD";
+
+/// Printed by a child before the operation, so the parent can tell the test
+/// harness's own stdout from anything the ending writes.
+const CHILD_START: &str = "-- child operation starts --";
+
+fn child_selected(name: &str) -> bool {
+    std::env::var(CHILD_SELECTOR).as_deref() == Ok(name)
+}
+
+fn announce_child_start() {
+    use std::io::Write;
+    println!("{CHILD_START}");
+    std::io::stdout().flush().expect("flush stdout");
+}
+
+/// How a child ended: its signal, its stdout after [`CHILD_START`], its stderr.
+struct ChildEnding {
+    signal: Option<i32>,
+    code: Option<i32>,
+    stdout_after_start: Option<String>,
+    stderr: String,
+}
+
+fn run_child(name: &str) -> ChildEnding {
+    use std::os::unix::process::ExitStatusExt;
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+        cmd.env("LD_LIBRARY_PATH", path);
+    }
+    cmd.env(CHILD_SELECTOR, name).args([
+        &format!("adt::tests::{name}"),
+        "--exact",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let out = cmd.output().expect("spawn the child");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    ChildEnding {
+        signal: out.status.signal(),
+        code: out.status.code(),
+        stdout_after_start: stdout
+            .split_once(CHILD_START)
+            .map(|(_, after)| after.trim_start_matches('\n').to_string()),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+impl ChildEnding {
+    /// Assert the §4.5 ending: `SIGABRT`, nothing on stdout from the operation,
+    /// and exactly one stderr line naming `key`, which that line returns.
+    #[track_caller]
+    fn assert_aborted_naming(&self, key: &str) -> String {
+        assert_eq!(
+            (self.signal, self.code),
+            (Some(6), None),
+            "killed by SIGABRT, with no exit status:\n{}",
+            self.stderr
+        );
+        assert_eq!(
+            self.stdout_after_start.as_deref(),
+            Some(""),
+            "the child started its operation and the ending wrote nothing to stdout"
+        );
+        let lines: Vec<&str> = self.stderr.lines().filter(|l| l.contains(key)).collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly one stderr line names {key}:\n{}",
+            self.stderr
+        );
+        lines[0].to_string()
+    }
+}
+
+// The child body for `operation_with_no_schema_installed_ends_the_process`.
+#[test]
+fn child_operation_with_no_schema_installed() {
+    if !child_selected("child_operation_with_no_schema_installed") {
+        return;
+    }
+    announce_child_start();
+    let _ = CLAdt::<OptionInt>::from_raw(0).view();
+}
+
+// spec: design/platform/platform.md §4.5 — a `CLAdt` operation on a platform
+// with no installed schema aborts with one message line naming the marker's
+// key, that no schema is installed, and the regeneration command.
+#[test]
+fn operation_with_no_schema_installed_ends_the_process() {
+    let ending = run_child("child_operation_with_no_schema_installed");
+    let line = ending.assert_aborted_naming("shapes/OptionInt");
+    assert!(
+        line.contains("no schema is installed"),
+        "says no schema is installed: {line}"
+    );
+    assert!(
+        line.contains("/platform-schema"),
+        "names the remedy: {line}"
+    );
+}
+
+// The child body for `operation_on_a_key_the_schema_lacks_ends_the_process`.
+#[test]
+fn child_operation_on_a_key_the_schema_lacks() {
+    if !child_selected("child_operation_on_a_key_the_schema_lacks") {
+        return;
+    }
+    ensure_test_schema();
+    announce_child_start();
+    let _ = CLAdt::<MissingType>::from_raw(0).view();
+}
+
+// spec: design/platform/platform.md §4.5 — a `CLAdt` operation whose marker key
+// the installed schema lacks aborts with one message line naming the marker's
+// key and the keys the schema holds.
+#[test]
+fn operation_on_a_key_the_schema_lacks_ends_the_process() {
+    let ending = run_child("child_operation_on_a_key_the_schema_lacks");
+    let line = ending.assert_aborted_naming("shapes/Missing");
+    assert!(
+        line.contains("shapes/Rectangle"),
+        "names a key the schema holds: {line}"
     );
 }

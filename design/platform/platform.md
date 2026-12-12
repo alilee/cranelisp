@@ -16,12 +16,14 @@ invariants and predictably decay.
 `poll-leaf-authoring.md` (the poll-shape contract), `adt-marker-binding.md` (the
 marker mechanism decision).
 
-**Status: built at ABI 13.** The user approved rows TB-1, HR-1 and VA-1 as one
-ABI step, 12 → 13, on 2026-12-11, and the S128 change-sets build them: an ADT
-word is read as a tag or a block (§4.5), a last ADT reference is released
-through the host (§4.6), and both loaders compare the stamp before the entry
-is called (§4.3, §4.7). The source matches this document except for one
-narrowing, recorded where it applies (§6.1, 2026-12-11).
+**Status: current at ABI 14.** The source matches this document except for one
+narrowing, recorded where it applies (§6.1).
+
+Three choices here are `arch`'s
+([rows SR-3a to SR-3c](../arch/interfaces.md#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c)):
+`construct` builds only a value of its type (SR-3a, §4.5); the block floor and
+the case's numbering are ABI-governed (SR-3b, §4.3); an embedded schema that
+does not parse is not installed (SR-3c, §6.2).
 
 ---
 
@@ -36,9 +38,10 @@ no thread, runs no state machine, and makes no scheduling decision.
 - **ABI value wrappers** — the `CLType` trait and `CLInt`/`CLBool`/`CLFloat`/
   `CLString`, `CLIO<T>`, `CLOwned<T>`, the `CLHeap` trait.
 - **ADT marshalling** — `CLAdt<T>` and its tag-or-block view
-  (`CLAdtView<T>`, `CLAdtBlock<T>`), the `CLAdtType` marker trait,
+  (`CLAdtView<T>`, `CLAdtBlock<T>`), decided by the type's case in the
+  embedded schema; the `CLAdtType` marker trait,
   `CLTypeWitness`/`ExpectedFieldType`, and name-keyed field access over the
-  embedded schema.
+  same schema.
 - **C-ABI contract types** — `PlatformManifest`, `PlatformFn`, `HostCallbacks`,
   `EffectOutcome`, all `#[repr(C)]`, and `PlatformManifestEntry`, the one
   statement of the entry point's type.
@@ -90,7 +93,8 @@ S71, the third instance of that pattern. The shape:
   not, is stated once, in the `CLType` and `CLIO` rustdoc. `CLHeap: CLType +
   Copy` marks the RC-participating subset: `CLString` and `CLAdt<T>`.
 - **The ADT view.** A `CLAdt<T>` word is a tag or a block's base, and
-  `view()` says which; only the block offers field reads (§4.5).
+  `view()` says which, from the case the schema records for `T`; only the
+  block offers field reads (§4.5).
 - **Ownership vocabulary.** `CLHeap::own(&self)` increments (a borrowed read
   becomes an owned reference); `CLHeap::into_owned_consuming(self)` does not (a
   transferred reference becomes the `CLOwned`'s). `CLOwned<T>` decrements on
@@ -150,7 +154,7 @@ Per spec §10.10.1 every value crosses the boundary as a single `i64`.
 | `Bool` | 0 / 1 | `CLBool` |
 | `Float` | `f64::to_ne_bytes` reinterpreted | `CLFloat` |
 | `String` | base pointer to a heap allocation | `CLString` |
-| ADT | a tag, for a field-less variant; otherwise the base pointer of a tagged heap block (§4.5) | `CLAdt<T>` |
+| ADT | a tag or the base pointer of a tagged heap block, as the type's case says (§4.5) | `CLAdt<T>` |
 | `IO a` | base pointer to a heap IO node | `CLIO<T>` |
 
 `Fn a b` has no row and will not gain one: there is **no closure-callback
@@ -315,8 +319,17 @@ host-interpreted and never cross the boundary. A change to what a word denotes
 is governed even when no offset moves, as the repeatable `Effect` thunk was. So
 is any constant a platform compiles in that fixes a shared layout or the meaning
 of a crossing word: for example `GOT_TABLE_SIZE`, which sizes the exported table
-the host wraps in place, and `NULLARY_TAG_THRESHOLD`, which the ADT view reads
-(§4.5). The enumerated bump rules and the per-version history are the
+the host wraps in place, and the tag bound that `SumRepr::classify` reads for
+the ADT view (§4.5), although `cranelisp-types` keeps the bound private. So is
+the numbering the case's codes take in the schema, which a platform compiles in
+through `SumRepr::from_code`. The inline policy is not: a platform compiles in
+none, because it reads each type's case from its schema, and a changed case
+changes the schema's text and hash
+([row SR-3b](../arch/interfaces.md#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c)).
+The floor is the one of these the layout hash cannot see, so the crate's tests
+pin `SumRepr::TagOrBlock.tag_bound()` to its literal value beside the
+`ABI_VERSION` pin, with a message naming the step; a change to the floor fails
+that pin until the version steps with it. The enumerated bump rules and the per-version history are the
 `ABI_VERSION` rustdoc's alone.
 
 **The stamp is read before anything is exchanged** (row VA-1). Each platform
@@ -389,74 +402,159 @@ independent absolute-offset pin and the tag-dispatched emission.
 
 ### 4.5 ADT words: a tag or a block
 
-An ADT value crosses as one word, and the word is one of two things
-([spec §12.1.4](../../spec/12-runtime.md#1214-algebraic-data-types)): a
-field-less variant is a bare tag, and a variant with fields is the base of a
-tagged heap block. The word says which. A word below
-`cranelisp_types::NULLARY_TAG_THRESHOLD` is a tag. Emitted code, the generated
-release and intrinsics' count entries all decide by that constant, and the
-wrapper reads the same constant from `cranelisp-types` and never restates it
-([Principle 07](../arch/principles/07-single-source-of-truth.md)).
+An ADT value crosses as one word, and the word is a tag or the base of a tagged
+heap block ([spec §12.1.4](../../spec/12-runtime.md#1214-algebraic-data-types)).
+Which one is not written in the word. It is decided by the type's *case*, one
+value of `cranelisp-types`' `SumRepr` derived from the type's constructors and
+one private policy ([S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation)):
 
-**The view compares unsigned.** It treats the word as a `u64` and asks whether
-it is below the threshold, as emitted code's one guard does (`icmp ult` in
-`crates/cranelisp-backend/src/heap.rs`). Intrinsics' count entries compare
-signed (`crates/cranelisp-intrinsics/src/drop.rs`). The two forms differ only on
-a negative word, which no program holds: a tag is small and non-negative, and a
-block's base is a user-space address. The view takes the unsigned form because
-a word it calls a tag then always fits `Tag(u32)` exactly, so the conversion
-cannot truncate and needs no second check, whereas a signed test would class
-every negative word as a tag and leave the narrowing to be guarded separately
-([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
-Aligning intrinsics' form is not this crate's; the difference is noted for
-`design`(intrinsics).
+| Case | Every word of the type is | `view()` answers |
+|---|---|---|
+| `Tags` | a tag | `Tag(tag)` |
+| `Blocks` | a block's base; a field-less constructor is a block with no fields | `Block(block)` |
+| `TagOrBlock` | a tag for a field-less constructor, a block otherwise; the case's `classify` separates them | either |
+
+A constructor with fields is a block in every case. Emitted code, the host's
+generated releases and intrinsics ask the same value; this crate reads it from
+the schema and asks it nothing else.
+
+**The case travels in the schema.** The schema generator writes each type's
+case into the type's entry as the code `SumRepr::code` gives, and the parser
+turns it back with `SumRepr::from_code` (§6.2). The layout hash is computed over
+that text, so a schema generated under another policy, or from a table whose
+case differs, has another hash and is refused at load like any stale schema
+(§6). The platform therefore holds no policy: nothing compiled into it says
+which types keep their field-less constructors as tags. What it does compile in
+is the tag bound inside `classify`, which is ABI-governed (§4.3).
+
+- *Rejected: the platform derives the case from the schema's constructor list.*
+  The derivation needs the policy, so the platform would compile one in, and a
+  host and a platform built under different policies would read one word two
+  ways with the same hash.
+- *Rejected: the marker carries the case,* as a constant `adts:` would write
+  from the artifact. It adds an item to `CLAdtType`, a second carrier of a fact
+  the schema already holds, and a hand-written marker could state it wrongly.
+
+**The view looks the case up and classifies.** `view()` finds `T::TYPE_NAME`'s
+case in the embedded schema and answers from it. Under `Tags` every word is a
+tag and the view reads no memory; under `Blocks` every word is a block; under
+`TagOrBlock` it asks the case's `classify`, the one comparison this crate makes
+and one it does not restate
+([Principle 07](../arch/principles/07-single-source-of-truth.md)). A word the
+case calls a tag becomes `Tag(u32)`, the width the schema and the block give a
+tag. A word too wide for that is not a value a program holds; the view refuses
+it rather than truncating it to some other constructor's tag.
+
+`CLAdtView::Tag` means *a value held as a tag*, not *a field-less variant*.
+The two differ only for a `Blocks` type that has a field-less constructor,
+whose values view as blocks with no fields; and they agree on every type whose
+field-less tags fit the policy, which includes every type an in-repo platform
+handles.
 
 **The wrapper's type carries both cases** (row TB-1). `CLAdt<T>` holds the word,
-and `view()` is the one place the comparison is made. It answers
-`CLAdtView::Tag(tag)` or `CLAdtView::Block(block)`. A `CLAdtBlock<T>` exists only
+and `view()` is the one place it is classed. A `CLAdtBlock<T>` exists only
 inside that answer: its fields are private, it has no public constructor, and it
 is not a `CLType`, so it cannot cross as a value or be read as a field. The field
 readers live on the block alone, so a field read on a tag has no receiver and
 does not compile
 ([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
-What works on either case stays on `CLAdt<T>`:
+What works on either case stays on `CLAdt<T>`, and each decides through the
+view:
 
 | Operation | On a tag | On a block |
 |---|---|---|
 | `read_tag` | the word itself | the `u32` at payload+0 |
 | `inc_rc` / `dec_rc` | nothing: a tag is not counted | the count at base+8; the last decrement releases (§4.6) |
-| `construct(tag, fields)` | no fields: returns the tag, never calls the host | fields: one `alloc_with_tag` call, below |
+| `construct(tag, fields)` | a field-less constructor, and the case keeps field-less constructors as tags: returns the tag, never calls the host | a constructor with fields, or a field-less one in a `Blocks` type: one `alloc_with_tag` call, below |
 | `from_raw` | takes the word | takes the word |
 
-`construct` with no fields refuses a tag at or above the threshold, with a panic
-naming the tag and the type. Such a word would read back as a block's base, and
-every count operation on it would write through a wild address. The check costs
-one comparison on a path that otherwise does no work.
+**`construct` builds only a value of its type** (row SR-3a). It finds `tag`
+among `T`'s constructors in the schema and refuses, with a panic naming the
+tag, the count given and the type, unless that constructor's field count equals
+`fields.len()`. One check covers both paths and a tag that names no constructor.
+For a count of zero the case's `fieldless_is_tag` then says whether the value
+is the tag or a block with no fields. Under `TagOrBlock` every field-less
+constructor's tag is below the bound by the case's derivation, so a value built
+this way reads back as what it is. With fields, the check keeps the block's size equal to what the
+host's release for `T` reads for that constructor: fewer fields would be read
+past the block's end at release, and more would leak their references. A block
+with no fields is the block below with a field count of zero, and the host's
+release for `T` frees it.
 
-The check guards only what an author builds. The premise that every field-less
-variant's word is below the threshold is falsified: a type with a parameter
-numbers its constructors with no bound, so a field-less constructor at position
-1,024 or later is emitted as a word at or above the threshold, and a match or
-release in emitted code reads it as a block's base
-([safety register R25](../arch/safety-invariants.md), measured in
-[S128 evidence delta §18](../../tests/plan/s128-evidence-delta.md)). Such a word
-can reach a platform from the host as an argument or a field. `view()` would
-then answer `Block` and its readers and count operations would dereference the
-word; this follows from the comparison above and has not been probed. What holds
-is narrower: a type without a parameter stays below the threshold because its
-module's slot table is no larger than the threshold, and the field-less tags a
-platform builds are refused at the threshold by `construct`. The bound itself is
-open with the user, and until it lands R25 carries no grade, so this design
-claims none for it.
+The check does not type the fields: they are untyped words, and a word of the
+wrong type in the right position still builds. The marker extension in §8 is
+where that would be answered.
+
+**Every `CLAdt` operation needs its type in the schema.** `from_raw` and
+`to_raw` read nothing; every other operation above, a block's field reads, and
+the drop of a `CLOwned<CLAdt<T>>` look `T::TYPE_NAME` up. A platform that
+handles an ADT must therefore embed its schema, and each marker's key must be
+an entry of it. A miss **aborts the process**, wherever it is first met: in a
+blocking thunk, in a poll leaf, or in a capture's drop at discharge, where an
+unwinding panic would be contained and the value leaked (§4.2). A miss has two
+causes, and one ending:
+
+| Cause | The report's message names | Remedy in the message |
+|---|---|---|
+| *No schema installed*: the platform embeds none, or its embedded text did not parse (§6.2) | the marker's key, and that no schema is installed | regenerate the artifact with `/platform-schema <name>`, embed it with the `schema:` arm, and rebuild |
+| *A key the installed schema lacks*: a hand-written marker whose key is not an entry | the marker's key and the schema's keys | copy the key from the artifact exactly |
+
+**The ending, exactly.** The miss is reported by a panic inside a crate-private
+`extern "C"` function, the mechanism of the uninstalled-host fallbacks (§4.6),
+so it cannot unwind and the Rust runtime aborts. For both causes:
+
+- The process is killed by `SIGABRT`; it has no exit status.
+- Standard error carries the platform's panic report, which is several lines:
+  the runtime's framing (the panicking thread and location, the backtrace
+  note and the non-unwinding abort notice) around the message. The message is
+  one line, and exactly one line of the report contains the marker's key. The
+  framing is the Rust runtime's and is not part of this contract; a check
+  should match the message line, not count lines.
+- Nothing reaches stdout from the ending, and no host terminator runs.
+
+This differs on purpose from the host's ending for an unknown key at release,
+which is status 1 and one line from intrinsics' terminator. The platform has
+no channel to that terminator (bounded contexts §5 invariant 3), and a second
+terminator inside the crate that writes one line and exits would duplicate the
+host's one report (§5, *Attributed faults*;
+[bounded contexts §4b](../arch/bounded-contexts.md) invariant 14). The host's ending remains
+reachable for a key the installed schema holds and the host does not register,
+for example in a stale schema the REPL has loaded with its warning (§6.2). A
+marker absent from the schema now meets the platform's ending first:
+`tests/s127_platform_adt_boundary.rs::unknown_release_key_ends_the_process`,
+whose `probe/Ghost` value is dropped at discharge, observes `SIGABRT` and a
+message line naming `probe/Ghost`, no longer status 1 and one line.
+
+- A macro-written marker cannot miss: `adts:` checks its key against the
+  artifact at build time (§6).
+- A marker passed as a field witness cannot miss either: the witness compares
+  it with the declared field type, and the schema is the transitive closure of
+  the types a platform reaches, so the field's type is an entry.
+- *Measured at `43a34ad3`, by source search over every `declare_platform!`
+  platform:* the three in-repo platforms that name `CLAdt`, under
+  `platforms/adt-probe`, `platforms/shapes` and `exemplar/platforms/web`, all
+  embed a schema. Every marker key is an entry of its platform's schema except
+  `probe/Ghost`, which `adt-probe` leaves out on purpose to reach the host's
+  unknown-key ending; under this design that cell meets the platform's ending
+  first, at the captured value's drop. Two unit tests outside a platform build
+  `CLAdt` values
+  with no schema installed: this crate's release seam tests and intrinsics'
+  platform-host cell 2.
+
+**A view costs a schema lookup.** It was one comparison; it is now one
+key lookup in the parsed schema, then the case. The view is not cached per
+type: a generic static is not expressible, and a cache keyed by the marker's
+type identity is itself a lookup of the same cost. The trigger for a cache is
+a profile of a platform workload in which the lookup is material.
 
 `own_field` hands back a `CLOwned` of a field that may itself be a tag; its
 increment and decrement then do nothing, which is why the count operations
 belong to `CLAdt<T>` and consult the view rather than the block.
 
 A product's author still writes the tag arm of the view, which is unreachable for
-a type with no field-less variant. Removing it is the marker extension in §8.
+a `Blocks` type. Removing it is the marker extension in §8.
 
-- *Rejected: a threshold test inside the existing methods.* It stops the crash
+- *Rejected: a tag-or-block test inside one-case methods.* It stops the crash
   but leaves a field read on a tag as a runtime refusal
   ([platform interface §5.6](../arch/platform-interface.md#56-the-calling-convention-and-the-value-encodings)).
   A helper that returns the block or panics is the same refusal under another
@@ -467,12 +565,14 @@ a type with no field-less variant. Removing it is the marker extension in §8.
   ([platform interface §5.6](../arch/platform-interface.md#56-the-calling-convention-and-the-value-encodings)).
 
 **The block.** A block is the one heap shape a DLL *asks the host to build*
-rather than building itself. `CLAdt::<T>::construct` with fields calls the
-`alloc_with_tag` host callback, which allocates
+rather than building itself. `CLAdt::<T>::construct` with fields, or with none
+in a `Blocks` type, calls the `alloc_with_tag` host callback, which allocates
 `HEAP_HEADER_SIZE + 8 + 8 × field_count` bytes, writes the header, writes the
 variant tag as a `u32` at payload+0 (four bytes of pad follow, so fields stay
 8-byte aligned), writes the `i64` fields from payload+8 upward, and returns the
-**alloc base** pointer:
+**alloc base** pointer. A field count of zero is a block of header, tag and
+pad only; the entry's provider in `cranelisp-intrinsics` states today that it
+never builds one, which row SR-3 changes:
 
 ```
 base + 0   [alloc_size: i64][rc: i64 = 1]   ; HeapHeader
@@ -532,20 +632,26 @@ schema or frees a block that can refer to others.
 - *Rejected: `release` falls back to `free` when it cannot be served.* That was
   the ABI 12 behaviour, which leaked what a block refers to.
 
-**The key must be the schema's key, exactly.** The host maps the key text it
-regenerates from its own tables, so a marker's `TYPE_NAME` that is not a key of
-the platform's schema ends the process at the value's last release, with a
-report naming the key. A macro-written marker cannot reach that ending: `adts:`
+**The key must be the schema's key, exactly.** Every `CLAdt` operation but
+`from_raw` first looks the marker's `TYPE_NAME` up in the installed schema, so
+a key that is not an entry aborts the process at the value's first use, with a
+report naming the key (§4.5): `construct` aborts before it calls the host, and
+a value received from the program aborts at its first view, `read_tag` or
+count operation. It never reaches the host's release, which maps the key text
+it regenerates from its own tables and ends the process on a key it does not
+hold; that ending remains for a key the installed schema holds and the host
+does not (§4.5). A macro-written marker cannot reach either ending: `adts:`
 checks its key against the embedded artifact at build time, and the layout hash
 binds the artifact to the host's tables. A hand-written marker can be wrong in
 two ways:
 
-- *A misspelled key.* Field reads already refuse it with a type-key miss. A
-  marker used only for construction is refused at its last release.
+- *A misspelled key.* It aborts at its first use, as above, whether the marker
+  is used to construct, to read or only to hold a value.
 - *A head-only key on an applied field type,* such as a marker for
   `core/Option` used to own a field declared `(core/Option shapes/Rectangle)`.
   The field witness compares the whole type (§6.1), so `own_field` refuses the
-  marker where the mistake is made, before a release could end the process.
+  marker where the mistake is made; if the head-only key is not itself an
+  entry, the marker aborts at its first use instead.
 
 **The slots.** `free` and `release` are the third and fourth host entries and
 take the shape of the two allocation entries: `HostContext::init` copies each
@@ -592,8 +698,16 @@ asserts on its own block, so a test sharing the process cannot confuse it:
 - the count operations on a tag call neither and touch no memory: the tag is a
   small integer, so any access through it faults;
 - `construct` with no fields returns the tag without calling `alloc_with_tag`
-  (wired to an entry that fails the test if called), and refuses a field-less
-  tag at the threshold.
+  (wired to an entry that fails the test if called) when the case keeps
+  field-less constructors as tags, calls it once with a field count of zero for
+  a `Blocks` type, and refuses too few fields, too many and an unknown tag,
+  each beside a matching count as its control (row SR-3a);
+- each of the three cases views its words as the case table says, a
+  `TagOrBlock` word on either side of the bound included, and a marker whose key
+  the schema lacks ends the process.
+
+Every seam test that builds or drops a `CLAdt` installs a schema naming its
+marker, since every operation but `from_raw` looks the case up.
 
 Every crate test that drops a last reference wires test entries that release
 the mock block through the size its header records, the inverse of the mock
@@ -612,10 +726,16 @@ the crate's seam test with its two plants, four print-balance cells seen red
 and then green, and an alloc-parity run. The application-scale workload is
 measured too: its cell reads 0 retained, unmasked
 ([§19.63](../../tests/plan/s127-evidence-delta.md#1963-the-run-after-the-runner-move-read-against-1942-three-cells-asked-too-much)).
-For ADTs, *measured* once row HR-1 is built: the two parent-with-heap-child
+For ADTs, *measured*: the two parent-with-heap-child
 cells of `tests/s127_platform_adt_boundary.rs` and their two controls
 ([§19.67](../../tests/plan/s127-evidence-delta.md#1967-audit-leads-r1-and-r2-reproduced-attribution)).
-The unknown-key ending needs a planted cell of its own. That the host side is
+The schema-miss ending is *measured*: cell N26 and the platform's two ending
+cells observe the abort and its one line naming the key
+([evidence delta §9.2](../../tests/plan/s129-evidence-delta.md#92-design-answers-this-delta-rests-on)).
+The host's ending, for a key the installed schema holds and the host does not
+register, has a module cell in intrinsics and no end-to-end cell
+([§9.3](../../tests/plan/s129-evidence-delta.md#93-residuals-for-the-user)).
+That the host side is
 wired is *structural*: a `HostCallbacks` literal does not compile without each
 entry, and its one production builder is intrinsics'. That the crate holds no
 second release path is *asserted, with a named falsifier*: a call to a Rust
@@ -707,9 +827,9 @@ bounded-contexts number; cite an item here by its name.
   layer lower, with the callback written in the platform's own language and only
   a poll-shaped effect exposed.
 - **One word per wrapper** (invariant 4). §4 gives each type's word, and §4.5
-  the ADT's two cases. The header size is derived from
-  `cranelisp_types::HeapHeader` and the tag threshold read from
-  `cranelisp_types::NULLARY_TAG_THRESHOLD`; neither is restated.
+  the ADT's cases. The header size is derived from
+  `cranelisp_types::HeapHeader`, and a type's case is read from the schema and
+  classified by `cranelisp_types::SumRepr`; neither is restated.
 - **Installed once** (invariant 5). `HostContext::init` runs inside the entry and
   fills each per-DLL slot once; nothing in the crate writes a slot afterwards.
 - **No unloading** (invariant 6). It keeps GOT slot pointers valid and bounds
@@ -821,7 +941,8 @@ things the schema already knows:
   with the declared type rendered by the renderer the parser already uses to
   produce the schema's keys, so a marker passes exactly when it is the schema key
   of the field's type. A head-only marker on an applied field is refused here,
-  where the mistake is made, rather than at its last release (§4.6).
+  where the mistake is made, rather than when the owned value is next used or
+  released (§4.6).
 
   *As built, narrower (2026-12-11).* The whole-key comparison runs only when the
   declared field is an ADT. The crate has no `Vec` witness, so a field declared
@@ -841,6 +962,71 @@ wrong one refuses; the full key passes and the head-only key refuses.
   compile-time schema reader that knows constructors and fields, the same growth
   as compile-time field-name checking. It is recorded in §8 with that trigger.
 
+### 6.2 What the schema says about a type's case
+
+Each entry of the artifact carries its type's case as one decimal atom between
+the key and the constructors:
+
+```text
+(schema
+  (probe/Shade 2
+    (Red 0 ())
+    (Tint 1 ((v primitives/Int)))))
+```
+
+The number is `SumRepr::code` of the type's case (the `2` above is
+illustrative; `cranelisp-types` owns the numbering), written by the backend's
+generator from `sum_repr` for the entry's type (row SR-4); for an applied key
+it is the case of the key's head type, since tags and field counts do not
+depend on type arguments. The atom is mandatory, and the parser reads it with
+`SumRepr::from_code`. A missing atom, or one that is not a code, is a parse
+error carried by the existing `UnexpectedToken` variant, so the grammar change
+adds no public line. A dedicated error variant would be a public line and
+returns to `arch` if it is wanted.
+
+- **Held privately.** The parsed schema keeps each entry's case beside its
+  shape; `TypeShape` gains no field and the schema no accessor, because the
+  view is the case's only reader and an author has no use for it. `TypeShape`'s
+  fields stay public and constructible, as they are today.
+- **Not checked against the constructors.** The parser does not verify that a
+  `Tags` entry has no constructor with fields. The platform holds no policy, so
+  it could check only part of the derivation, and the generator writes both from
+  one table under a hash that binds them.
+- **The const scanner is unaffected.** `schema_declares_type` reads only an
+  entry's first token, so a second atom does not change what it finds. The
+  grammar change is still made at both readers' documentation, as the parser's
+  module documentation requires.
+- **The generator and the parser are pinned together** by
+  `tests/platform_schema_roundtrip.rs`, which runs the one through the other; the
+  case joins what it compares.
+
+**An embedded schema that does not parse is not installed** (row SR-3c). The
+entry parses the embedded text and, on a failure, installs no schema and
+continues; nothing else in the expansion changes, because the layout-hash
+export is computed from the bytes at build time. The layout hash is then the
+one judge of whether the artifact is current
+([Principle 07](../arch/principles/07-single-source-of-truth.md)):
+
+- A text that does not parse has a stale hash, since a text with a matching
+  hash is the host generator's own output, which the roundtrip test pins the
+  parser to read.
+- `--run`, `--link` and a linked start refuse the platform at the hash gate.
+- The REPL warns with the regeneration command and loads it, which is what
+  lets `/platform-schema` regenerate the artifact from the loaded platform's
+  signatures.
+- On a loaded platform with no schema, any `CLAdt` operation but `from_raw`
+  ends the process with the no-schema remedy (§4.5). A platform that marshals
+  no ADT is unaffected.
+
+So an artifact written under an earlier grammar does not stop a rebuilt
+platform from loading at the REPL: the author loads it, regenerates and
+rebuilds. The in-repo schemas are regenerated the same way; none is edited by
+hand.
+
+- *Declined: keeping the parse error for the report.* It needs a second slot
+  or a changed `set_global_schema`, a public line, for a message whose remedy
+  is the same as a missing schema's.
+
 ---
 
 ## 7. Quality attributes
@@ -852,7 +1038,7 @@ wrong one refuses; the full key passes and the head-only key refuses.
 | **Testability** (Principle 5) | Strong. Nothing in the crate requires a live DLL: `manifest_to_descriptors` takes a reference and returns owned data, the schema parser is a total function over `&str`, and the const scanners are pure. The `#[repr(C)]` layout pins make a field-order change conspicuous. |
 | **Observability** | Adequate. Load failures carry `PlatformError` with a location rather than a bare string, and a mismatched platform is refused with both versions before it runs (§4.3); a dispatch fault carries its cause and the effect's name to the terminator's one report (§5, *Attributed faults*). The weak axis is field reads: a field-name miss, a wrong constructor and a wrong marker are runtime panics, unattributed on the poll path (§6.1). |
 | **Concurrency-safety** | The crate has no threads. Its invariants: the host-entry slots and the callbacks pointer are `AtomicPtr`/`SeqCst`; RC is `SeqCst` deliberately, because `Relaxed` is unsound here (a dec reordering before a field read is a read-after-free); the last decrement hands the block to the host from whatever thread drops the wrapper, and holds nothing across that call, which may re-enter the crate (§4.6); DLL handles are session-global (bounded contexts §5 invariant 6), which is what justifies the `unsafe impl Send + Sync` on `PlatformFn`. |
-| **Performance** | `i64` passthrough where possible; only strings, ADTs with fields and IO nodes allocate, and a field-less variant is a tag that is never counted. An owned wrapper is one atomic increment on construct and one decrement on drop — the deliberate cost of RC compatibility with a concurrent runtime. A last drop adds one call into the host, the same counted release emitted code makes. A field read adds one tag comparison to its schema lookup. |
+| **Performance** | `i64` passthrough where possible; only strings, ADT blocks and IO nodes allocate, and a value held as a tag is never counted; a field-less constructor allocates only in a `Blocks` type. An owned wrapper is one atomic increment on construct and one decrement on drop — the deliberate cost of RC compatibility with a concurrent runtime. A last drop adds one call into the host, the same counted release emitted code makes. Every ADT operation but `from_raw` adds one schema lookup for the type's case (§4.5); a field read adds one tag comparison to its own lookup. |
 
 ---
 
@@ -864,8 +1050,10 @@ scheduled.
 | Extension | Trigger |
 |---|---|
 | Compile-time field-name checking for `read_field`, and with it a block view typed by constructor (§6.1) | a reported field-string mismatch or wrong-constructor read, or a platform exceeding roughly a dozen distinct field names |
-| A marker that states at compile time that its type has no field-less variant, checked against the embedded schema, so a product's view needs no tag arm (§4.5) | the rewritten platforms showing the unreachable arm to be a real cost; it grows the compile-time schema reader and is an `arch` row |
-| Marker support for applied instantiation keys in `adts:` | the first production marker that needs one; today all are bare `module/Type`, and a hand-written marker's key must equal the schema's key exactly, which §6.1 checks at the first field read and the host at the last release (§4.6). No ABI change |
+| A marker that states at compile time that its type's case is `Blocks`, checked against the case the embedded schema records, so a product's view needs no tag arm (§4.5) | the rewritten platforms showing the unreachable arm to be a real cost; it grows the compile-time schema reader and is an `arch` row |
+| A per-type cache of the case behind `view()` (§4.5) | a profile of a platform workload in which the schema lookup is material |
+| Keeping the parse error of an uninstalled schema for the no-schema report (§6.2), at the cost of a public line | an author unable, in practice, to tell an unparsed schema from an absent one |
+| Marker support for applied instantiation keys in `adts:` | the first production marker that needs one; today all are bare `module/Type`, and a hand-written marker's key must equal the schema's key exactly, which the wrapper checks at the value's first use (§4.5). No ABI change |
 | A build-time concreteness check on manifest signatures | a second class of manifest-sig error surfacing only at load, or the load-time refusal's distance from the declaration proving to be the real cost |
 | Removing `PlatformFn.ptr` (redundant with the GOT) | a consumer that needs the field gone. The removal is a layout change with its own `arch` row and its own `ABI_VERSION` bump; it never rides a bump taken for another cause, so each refusal has one explanation ([row HF-1](../arch/interfaces.md#the-host-free-callback-row-hf-1)) |
 | Renaming `inc_rc`/`dec_rc` to match the intrinsics spelling | a consumer cascade being paid for another reason |

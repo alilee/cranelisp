@@ -41,7 +41,7 @@
 //! | [`CLFloat`] | IEEE 754 `f64` bit-cast | No |
 //! | [`CLString`] | Base pointer to `[total_size][rc][len][bytes...]` | Yes ([`CLHeap`]) |
 //! | [`CLIO<CL>`] | Base pointer to an IO node (`Pure`/`Effect`/`Bind`/`Par`) | Yes |
-//! | [`CLAdt<T>`] | A field-less variant's tag, or the base pointer to `[total_size][rc][tag][pad][fields...]`; [`CLAdt::view`] says which | A block is ([`CLHeap`]); a tag is never counted |
+//! | [`CLAdt<T>`] | A constructor's tag, or the base pointer to `[total_size][rc][tag][pad][fields...]`; [`CLAdt::view`] says which, from the type's case in the schema | A block is ([`CLHeap`]); a tag is never counted |
 //!
 //! [`CLOwned<T>`] is the host-side RAII wrapper that holds a heap-typed
 //! value with correct RC discipline across multiple host-callback
@@ -96,8 +96,8 @@
 //! header as the data symbol `__cranelisp_layout_hash_<name>` for the host's
 //! load/link staleness gate (`design/arch/platform-interface.md` §5.5).
 //!
-//! An ADT word is a field-less variant's tag or a block's base, and
-//! [`CLAdt::view`] says which. Field reads exist only on the block
+//! An ADT word is a constructor's tag or a block's base, and [`CLAdt::view`]
+//! says which, from the case the schema records for the type. Field reads exist only on the block
 //! ([`CLAdtBlock::read_field`]), so a field read on a tag does not compile:
 //!
 //! ```ignore
@@ -107,8 +107,8 @@
 //!
 //! Field reads are **callback-free**: the block resolves the field's byte
 //! offset and declared [`FieldType`] **by name** from the embedded schema — no
-//! host round-trip per access. Construction with fields
-//! ([`CLAdt::construct`]) routes through [`HostCallbacks::alloc_with_tag`].
+//! host round-trip per access. Construction of a block ([`CLAdt::construct`])
+//! routes through [`HostCallbacks::alloc_with_tag`].
 //!
 //! The Sprint 71 schema *declaration* dialect (the `LazyLock<Schema>`-as-DSL
 //! static, marker-type auto-emission, `GetSchema`, `schema_types:`) is
@@ -204,11 +204,18 @@ pub use std::sync::atomic::AtomicPtr as MacroAtomicPtr;
 /// (i)  Any field added/removed/reordered in `HostCallbacks`,
 ///      `PlatformFn`, `PlatformManifest`: BUMP.
 /// (ii) Any change to `HEAP_HEADER_SIZE`, `STRING_HEADER_BYTES`, `IO_TAG_*`,
-///      `GOT_TABLE_SIZE`, `NULLARY_TAG_THRESHOLD`, or a node layout that a DLL
-///      constructs or reads (including `IO_PURE_GLUE_OFFSET` and the
-///      `IO_EFFECT_*_OFFSET` family): BUMP. A platform compiles each in: the
-///      GOT size fixes the table the host wraps in place, and the threshold
-///      decides whether an ADT word is a tag or a block.
+///      `GOT_TABLE_SIZE`, the block floor or the case numbering in
+///      `cranelisp-types`, or a node layout that a DLL constructs or reads
+///      (including `IO_PURE_GLUE_OFFSET` and the `IO_EFFECT_*_OFFSET`
+///      family): BUMP. A platform compiles each in: the GOT size fixes the
+///      table the host wraps in place; the floor, which
+///      [`cranelisp_types::SumRepr::classify`] reads and no schema text
+///      carries, separates a tag from a block under `TagOrBlock`; and the
+///      numbers [`cranelisp_types::SumRepr::code`] writes are how a platform
+///      reads each type's case from its schema. The crate's tests pin the
+///      floor beside this version. The inline policy is not on this list: a
+///      platform compiles in none, and a type whose case changes has another
+///      schema text and layout hash.
 /// (iii) Any new `CL_TYPE_TAG_*` const value: BUMP (DLLs built against
 ///       the old ABI don't know to populate the new tag).
 /// (iv) Adding a new pub `CL<T>` wrapper variant — alone — does NOT
@@ -337,7 +344,15 @@ pub use std::sync::atomic::AtomicPtr as MacroAtomicPtr;
 /// before the entry is called, and [`PlatformFn`] loses its `drop_state` hook,
 /// which no host called (rule (i)). The layout-hash export becomes the hash's
 /// bytes and a NUL, where a v12 DLL exports a Rust `&str`.
-pub const ABI_VERSION: u32 = 13;
+/// v14 (Sprint 129, rows SR-3 to SR-3c) — whether an ADT word is a tag or a
+/// block is read from the type's case, which each schema entry now carries as
+/// a [`cranelisp_types::SumRepr::code`], where a v13 DLL compared every word
+/// with one threshold (rule (ii)): a field-less constructor of a type held as
+/// blocks is a block with no fields. The floor and the case numbering join
+/// rule (ii) in place of the threshold. [`CLAdt::construct`] refuses a tag and
+/// field count that name no constructor of its type, and an embedded schema
+/// that does not parse is not installed rather than ending the process.
+pub const ABI_VERSION: u32 = 14;
 
 /// The exported-symbol name of a platform's manifest entry point, namespaced by
 /// the platform's raw `name:` literal (`cranelisp_platform_manifest_<name>`).
@@ -671,7 +686,9 @@ pub struct HostCallbacks {
     /// 3. Writes the 4-byte tag at payload+0 (payload = alloc_base + 16).
     /// 4. Writes `field_count` i64 values from `fields_ptr` at sequential
     ///    8-byte offsets starting payload+8 (8-byte align after the u32 tag
-    ///    with 4 bytes pad).
+    ///    with 4 bytes pad). `field_count` may be zero: a field-less
+    ///    constructor of a type held as blocks is a block of header, tag and
+    ///    pad only.
     /// 5. Returns the **alloc base pointer** as i64 (matching `CLString`'s
     ///    base-pointer convention — `CLAdt<T>::from_raw` expects alloc base).
     ///
@@ -1464,7 +1481,7 @@ impl From<&str> for CLString {
 /// Currently only [`CLString`] and [`CLAdt<T>`] implement `CLHeap`.
 /// `CLInt` / `CLBool` / `CLFloat` are value types (no heap allocation,
 /// no RC). `CLAdt<T>` overrides the two count operations, because its word
-/// may be a field-less variant's tag, which is never counted
+/// may be a tag, which is never counted
 /// ([`CLAdt::view`]). DLL authors do not implement `CLHeap` directly —
 /// they use the existing wrappers.
 pub trait CLHeap: CLType + Copy {
