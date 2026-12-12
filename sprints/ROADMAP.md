@@ -15,7 +15,7 @@ owns technical contracts, and the [test plan](../tests/plan/PLAN.md) owns assura
 | E | Ring 2 — Abstraction: traits, modules, constrained polymorphism | COMPLETE |
 | F | Ring 3 — Meta: macros, derive, standard library | COMPLETE |
 | G | Ring 4 — Effects: IO, platforms, parallelism, REPL, caching | COMPLETE (S80 closeout; pre-H mainline cleared through S83; **full IO auto-parallelism wired + witnessed S85** — FIXME 0367 resolved, the deferral closed) |
-| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S128 closed 2026-12-12, S129 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
+| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S129 closed 2026-12-12, S130 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
 
 ## Sprints
 
@@ -32,44 +32,55 @@ roadmap.
 
 ## Forward Plan
 
-### Next sprint — S129
+### Next sprint — S130
 
-S128 closed on 2026-12-12 ([record](archive/sprint-128.md)). Its focus module,
-`cranelisp-platform`, closed with ABI 13: a typed tag-or-block view, release
-through the host, and versions matched before any exchange. The final run had
-23 failing tests, each carried with an owner
-([S128 evidence delta §20](../tests/plan/s128-evidence-delta.md)). Phase 1 of
-S129 chooses the focus module and the scope. Candidates:
+S129 closed on 2026-12-12 ([record](archive/sprint-129.md)). Its focus module,
+`cranelisp-types`, now owns the sum-type representation: the type decides tag
+or block behind one encapsulated `SumRepr`, and platforms read the case at ABI
+14. The run of record had 19 failing tests, and an accepted cell after it makes
+20, each carried with an owner
+([S129 evidence delta §21](../tests/plan/s129-evidence-delta.md)). Phase 1 of
+S130 chooses the focus module and the scope. Candidates:
 
-1. **"The type decides" tag or block**
-   ([ACT-1141](actions/ACT-1141-the-type-decides-tag-or-block.md)), ruled by the
-   user on 2026-12-12, with no interim limit. Six failing cells hold R25. It
-   spans types, backend, intrinsics, the binary and platform, in two
-   tranches. It is the precondition for stack-placed values in `--release`.
-2. **Disposition of the [S128 types audit](../audits/cranelisp-types-s128.md)**
-   with the user: R2, the dormant linker parameter; R3, stale contract text;
-   R4, the `unwrap_io` contract.
-3. **Typecheck's carries:**
+1. **Typecheck's carries** (the S129 exclusions named typecheck the candidate
+   focus):
    - [ACT-1134](actions/ACT-1134-build-the-impl-fixed-trait-variable.md), the
      impl-fixed trait variable (ten cells);
    - the function result from an overloaded call (two cells, older than S127);
    - [ACT-1135](actions/ACT-1135-typecheck-large-error-results.md),
-     `result_large_err`, scheduled by the user for the next sprint with
-     typecheck as its focus;
-   - [ACT-1138](actions/ACT-1138-typecheck-builtin-docstring-copy.md).
-4. **`src/` carries:**
+     `result_large_err`, scheduled by the user for a sprint with typecheck as
+     its focus;
+   - [ACT-1138](actions/ACT-1138-typecheck-builtin-docstring-copy.md);
+   - [ACT-1098](actions/ACT-1098-typecheck-maintenance-economy-findings-from-the-s124-audit.md) R5.
+2. **`src/` carries, with the S129 `src/` audit** ([assessment](../audits/src-s129.md)):
+   - the S129 cells: L1, a late save pairs one `mod` list with another body
+     (condition 65, grade B); L-7, a mixed `begin`'s definitions are not
+     written (condition 72, grade C);
    - [ACT-1127](actions/ACT-1127-partial-module-after-refused-turn-retry.md);
    - [ACT-1132](actions/ACT-1132-scheduler-reports-not-gated-by-registration.md);
    - [ACT-1133](actions/ACT-1133-repl-only-refusal-does-not-name-the-importing-module.md);
    - [ACT-1128](actions/ACT-1128-generated-definition-chain-compile-cost.md);
-   - [ACT-1126](actions/ACT-1126-chunked-quote-lowering.md).
-5. **Platform carries:**
-   - [ACT-1139](actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md),
-     a platform rebuild does not invalidate the cache;
+   - [ACT-1126](actions/ACT-1126-chunked-quote-lowering.md);
+   - [ACT-1144](actions/ACT-1144-retire-the-no-op-cluster-commit.md), at the
+     next publication-seam change;
+   - [ACT-1145](actions/ACT-1145-consolidate-the-int-master-open-obligations.md),
+     about a sprint of `design` work.
+3. **Platform carries:**
+   - L3, a schema preamble that quotes the hash marker (condition 67, grade
+     C), through `arch`'s public-API gate;
+   - [ACT-1139](actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md);
    - [ACT-1140](actions/ACT-1140-link-a-platform-built-outside-the-workspace.md),
-     packaging and linking a platform built outside the workspace. The user
-     ruled on 2026-12-12 that this is required; it is due by Phase H release
-     scoping.
+     due by Phase H release scoping.
+4. **Release provenance:**
+   [ACT-1143](actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md),
+   `ops`, at Phase H release scoping.
+5. **Deferred to a related change:**
+   [ACT-1142](actions/ACT-1142-remove-the-unused-linker-axis.md), the unused
+   linker axis.
+
+The S129 working packet `sprints/s129-architecture-review.md` is past its
+sprint; `sprint` retires it at the S130 close, after its owners pin the nine
+inbound links (`arch` confirmed every standing policy already has a home).
 
 Carried without a date:
 - [ACT-0995](actions/ACT-0995-repl-later-submodule-declaration-resolution.md)

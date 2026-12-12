@@ -9,7 +9,7 @@ sprint: 128
 filed_at: 2026-12-12
 refers_to:
   - design/arch/platform-interface.md §2.1
-  - sprints/s128-architecture-review.md §13.3
+  - https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md §13.3
 ---
 
 ## Request
