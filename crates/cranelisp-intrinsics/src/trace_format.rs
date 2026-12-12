@@ -17,6 +17,8 @@
 
 use std::ptr::{self, NonNull};
 
+use cranelisp_types::{SumRepr, SumWord};
+
 use crate::alloc::HeapAdt;
 use crate::handle::Borrowed;
 
@@ -46,7 +48,7 @@ pub enum DescriptorKind {
     /// `[e1 e2 …]`. Exactly ONE child descriptor (the element renderer);
     /// `child0` is its self-relative offset. Value is a `HeapVec` pointer.
     Vec = 5,
-    /// `Type.Ctor` (nullary) / `(Type.Ctor f1 f2 …)` (data) per spec §1.5.
+    /// `Type.Ctor` (field-less) / `(Type.Ctor f1 f2 …)` (data) per spec §1.5.
     /// Carries the type-name string + a per-constructor table baked into the
     /// blob; see [`DisplayDescriptor`] for the Adt encoding.
     Adt = 6,
@@ -107,10 +109,12 @@ pub enum DescriptorKind {
 /// # `CtorTable` — the Adt per-constructor table inside the blob
 ///
 /// Referenced from `ctors_off`. Layout:
-/// `[ n_ctors: i32 | single_match: i32 | CtorEntry[n_ctors] ]` where
-/// `single_match` is `1` iff the type has exactly one constructor whose name
-/// equals the type name (the `Type.` prefix is suppressed per spec §1.5), else
-/// `0`. Each `CtorEntry` is:
+/// `[ n_ctors: i32 | single_match: i32 | case: i32 | CtorEntry[n_ctors] ]`
+/// where `single_match` is `1` iff the type has exactly one constructor whose
+/// name equals the type name (the `Type.` prefix is suppressed per spec §1.5),
+/// else `0`, and `case` is the type's `SumRepr::code()`: how its values are
+/// held, as tags, as blocks or as either. The walk reads a value by its case
+/// and refuses a code it does not know. Each `CtorEntry` is:
 /// `[ tag: i32 | n_fields: i32 | name_off: i32 | fields_off: i32 ]`
 /// — `tag` is the runtime constructor tag, `name_off` is a self-relative offset
 /// (from the `CtorEntry`'s `name_off` field) to a `BlobStr` (ctor name), and
@@ -223,13 +227,9 @@ unsafe fn render_value(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> S
         k if k == DescriptorKind::Bool as i32 => render_bool(word != 0),
         k if k == DescriptorKind::Float as i32 => render_float(f64::from_bits(word as u64)),
         k if k == DescriptorKind::String as i32 => {
-            if crate::handle::is_tag_word(word) {
-                format!("<invalid-string:{word}>")
-            } else {
-                // SAFETY: the value is a live HeapString (guarded above).
-                let s = unsafe { crate::heap_string::read_string_as_str(value) };
-                format!("\"{s}\"")
-            }
+            // SAFETY: the descriptor's kind says the value is a live HeapString.
+            let s = unsafe { crate::heap_string::read_string_as_str(value) };
+            format!("\"{s}\"")
         }
         k if k == DescriptorKind::Fn as i32 => "#closure".to_string(),
         k if k == DescriptorKind::Io as i32 => "#io".to_string(),
@@ -243,14 +243,10 @@ unsafe fn render_value(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> S
 /// Render a `HeapVec` value as `[e1 e2 …]` using the single child descriptor.
 ///
 /// # Safety
-/// `desc.kind == Vec`; `value` is a `HeapVec` pointer or nullary.
+/// `desc.kind == Vec`; `value` is a live `HeapVec` block.
 unsafe fn render_vec(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> String {
-    let word = value.raw_for_read();
-    if crate::handle::is_tag_word(word) {
-        return "[]".to_string();
-    }
-    let base = word as *const u8;
-    // SAFETY: value is a heap HeapVec pointer (guarded above).
+    let base = value.raw_for_read() as *const u8;
+    // SAFETY: value is a live HeapVec block.
     let len = unsafe { *(base.add(crate::vec_runtime::LEN_OFFSET) as *const i64) } as usize;
     if len == 0 {
         return "[]".to_string();
@@ -278,11 +274,13 @@ unsafe fn render_vec(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> Str
 
 /// Render an Adt value per spec §1.5 using the baked constructor table.
 ///
-/// Nullary: `Type.Ctor` (or bare `Ctor` if single-match). Data:
-/// `(Type.Ctor f1 f2 …)` (or `(Ctor …)` if single-match).
+/// Field-less: `Type.Ctor` (or bare `Ctor` if single-match). Data:
+/// `(Type.Ctor f1 f2 …)` (or `(Ctor …)` if single-match). A case code the walk
+/// does not know renders `<unknown-repr:N>` and reads no heap word.
 ///
 /// # Safety
-/// `desc.kind == Adt`; `value` is a nullary tag or a `HeapAdt` pointer.
+/// `desc.kind == Adt`; `value` is a value of the described type: a tag or a
+/// `HeapAdt` block, as the descriptor's case says.
 unsafe fn render_adt(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> String {
     let word = value.raw_for_read();
     // Type name (for the Type.Ctor prefix). May be absent defensively.
@@ -298,17 +296,24 @@ unsafe fn render_adt(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> Str
         // No ctor table -> bare value fallback.
         return render_int(word);
     };
-    // CtorTable: [ n_ctors:i32 | single_match:i32 | CtorEntry[n] ]
+    // CtorTable: [ n_ctors:i32 | single_match:i32 | case:i32 | CtorEntry[n] ]
     let n_ctors = unsafe { *ctab } as usize;
     let single_match = unsafe { *ctab.add(1) } != 0;
+    let case = unsafe { *ctab.add(2) };
     // CtorEntry stride = 4 i32s (tag, n_fields, name_off, fields_off).
-    let entries_base = unsafe { ctab.add(2) };
+    let entries_base = unsafe { ctab.add(3) };
 
-    let is_nullary = crate::handle::is_tag_word(word);
-    let runtime_tag: i64 = if is_nullary {
-        word
-    } else {
-        unsafe { *((word as *const u8).add(HeapAdt::TAG_OFFSET as usize) as *const i64) }
+    let Some(repr) = u8::try_from(case).ok().and_then(SumRepr::from_code) else {
+        return format!("<unknown-repr:{case}>");
+    };
+    let (runtime_tag, is_block) = match value.classify(repr) {
+        SumWord::Tag(tag) => (tag as i64, false),
+        // SAFETY: a block of this type stores its constructor tag after its
+        // header.
+        SumWord::Block => (
+            unsafe { *((word as *const u8).add(HeapAdt::TAG_OFFSET as usize) as *const i64) },
+            true,
+        ),
     };
 
     // Find the CtorEntry whose tag matches.
@@ -337,8 +342,8 @@ unsafe fn render_adt(value: Borrowed<'_>, desc: *const DisplayDescriptor) -> Str
         format!("{type_name}.{ctor_name}")
     };
 
-    if n_fields == 0 || is_nullary {
-        // Nullary constructor: just the constructor display.
+    if n_fields == 0 || !is_block {
+        // A field-less constructor, a tag or a block: no field is read.
         return ctor_display;
     }
 

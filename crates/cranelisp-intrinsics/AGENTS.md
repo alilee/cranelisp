@@ -55,14 +55,16 @@ the consuming dec sequences (those stay per-module by design).
   `host_callbacks_alloc_is_payload_returning`.
 - `cranelisp_alloc_with_tag` builds `[hdr|tag@16|field_0@24|…]` byte-identical
   to the backend's `HeapAdt` emission so a host-built ADT is indistinguishable
-  from a JIT-built one; data-constructor layout only (nullary ctors are bare
-  i64 tags, never allocated).
+  from a JIT-built one. A field count of 0 builds a field-less constructor's
+  block, for a type whose case holds it as a block; the platform asks its
+  schema's case which to build.
 
 ## RC discipline (BC §4b invariant 3)
 
-- **Blessed entry points**: inc → `rc::rc_inc`; shallow dec → `rc::consume_shallow`.
-  Open-coded `fetch_add`/`fetch_sub` at extern sites must route through these
-  (Principle 7). Inc uses `fetch_add(1, Release)` — the NFR C.4.1 floor
+- **Blessed entry points**: inc → `rc::rc_inc` (crate-private; other crates
+  mint through `Borrowed::to_owned` / `to_owned_as`); shallow dec →
+  `rc::consume_shallow`. Open-coded `fetch_add`/`fetch_sub` at extern sites
+  must route through these (Principle 7). Inc uses `fetch_add(1, Release)` — the NFR C.4.1 floor
   (`spec/appendix-c-nfr.md` §C.4.1); dec uses `Release` + an `Acquire` fence on
   the free path.
 - **`consume_shallow` is NOT safe for Vec (separate data buffer), closures
@@ -70,10 +72,14 @@ the consuming dec sequences (those stay per-module by design).
   `drop::consume_{slist,sexp,vec_of_heap,io_tree}`, which mirror the backend's
   inline drop glue (`emit_rc_dec_with_inline_drop_glue`). Pick the wrong
   consume fn and you leak or dangle.
-- **Nullary-tag guard**: every RC entry no-ops on a bare Mixed-category tag, decided
-  by the one predicate `handle::is_tag_word` (unsigned, as emitted code compares;
-  `ownership-and-disposal.md` §2.1). Call it in any new RC path; never compare
-  against `NULLARY_TAG_THRESHOLD` elsewhere.
+- **The type decides tag or block** (`ownership-and-disposal.md` §2.1): the
+  crate holds no bound and tests no word itself. `rc_inc`, `consume_shallow`,
+  `to_owned` and every consuming entry but `consume_slist` take a block only —
+  a tag there faults; it is not skipped. A word of a sum type is read through
+  `Borrowed::classify(repr)` and minted through `to_owned_as(repr)`, with the
+  type's `SumRepr` (`SLIST_REPR` for `SList`; a trace ADT's case from its
+  descriptor). An `SList` block's stored tag decides its fields: `SNil` held as
+  a block has none.
 - **An `Effect` node owns its platform thunk** (`ownership-and-disposal.md`
   §6.2): a force borrows it; the IO teardown tail discharges it once through
   `cranelisp_platform::drop_effect_thunk`. Build test `Effect` nodes with

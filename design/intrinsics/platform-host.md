@@ -6,7 +6,7 @@
 2026-12-11 as one ABI change at version 13 and built in S128 as the
 `platform_host` module (`crates/cranelisp-intrinsics/src/platform_host.rs`)
 and the layout-hash reader (`layout.rs`). The public lines are `arch`'s
-([S128 architecture review](../../sprints/s128-architecture-review.md) §11.1,
+([S128 architecture review](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md) §11.1,
 rows VA-1 and HR-1b); §7 lists them as built.
 
 **Authority:** the platform's half is

@@ -9,16 +9,17 @@
 //! drop glue (see `emit_rc_dec_with_inline_drop_glue` in
 //! `cranelisp-backend::compiler::mod::rs`). Each function:
 //!
-//! 1. Skips if `ptr` is a bare nullary tag (read as unsigned, below
-//!    `NULLARY_TAG_THRESHOLD`).
-//! 2. Atomically dec's the RC with Release ordering.
-//! 3. If the old RC was 1 (sole reference): issues an Acquire fence, walks
+//! 1. Atomically dec's the RC with Release ordering. Every entry but
+//!    `consume_slist` takes a block; `consume_slist` asks `SLIST_REPR`
+//!    whether its word is the `SNil` tag (`ownership-and-disposal.md` §2.1).
+//! 2. If the old RC was 1 (sole reference): issues an Acquire fence, walks
 //!    the heap-typed fields of the value, dec's each via the appropriate
 //!    consume function, then frees the allocation.
 //!
 //! Supported types:
 //!
-//! - `consume_slist` — SList (SCons chain; SNil is a nullary tag)
+//! - `consume_slist` — SList (an SCons chain ending in SNil, which is a tag or
+//!   a block with no fields as `SLIST_REPR` says)
 //! - `consume_sexp` — Sexp ADT (tag-dispatched: SexpInt/Float/Bool have no
 //!   heap sub-refs; SexpStr/Sym have a String field; SexpList/Bracket have
 //!   an SList field; SexpAnnotated has two Sexp fields). These two share
@@ -47,8 +48,9 @@ use cranelisp_platform::{
     IO_TAG_PURE, IO_TAG_SELECT,
 };
 use cranelisp_types::{
-    HeapHeader, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT,
-    TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM,
+    HeapHeader, SLIST_REPR, SumWord, TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL,
+    TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT, TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM,
+    TAG_SNIL,
 };
 
 use crate::alloc::{self, HeapAdt, HeapClosure};
@@ -163,6 +165,24 @@ impl SexpTag {
     }
 }
 
+/// The tag an `SList` block stores. `SNil` held as a block has no fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SListTag {
+    Nil,
+    Cons,
+    Unknown(i64),
+}
+
+impl SListTag {
+    fn decode(raw: i64) -> Self {
+        match raw {
+            TAG_SNIL => Self::Nil,
+            TAG_SCONS => Self::Cons,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SexpFieldKind {
     Shallow,
@@ -272,7 +292,7 @@ fn owned_field(base: i64, offset: isize) -> Owned {
     // owner of `base`; destroying that parent transfers this field reference.
     let raw = unsafe { heap_access::read_i64(base, offset) };
     // SAFETY: the parent transfer above supplies exactly the owned reference
-    // adopted here. Bare nullary fields are valid owners with no allocation.
+    // adopted here. A field holding a tag of its type is a valid owned value.
     unsafe { Owned::from_abi(raw) }
 }
 
@@ -286,8 +306,8 @@ unsafe fn atomic_dec_rc(ptr: i64) -> i64 {
     // A3 PREcheck (design §7.5): the env-gated seam validation runs FIRST — before
     // the `fetch_sub` below and before the always-on debug twin. This is the funnel
     // every recursive drop-glue leaf routes through, so the recursive-free seams
-    // inherit validation-before-mutation. Callers have already applied the
-    // nullary-tag guard. Off ⇒ one cached bool load (byte-identical-off).
+    // inherit validation-before-mutation. Callers pass a block. Off ⇒ one
+    // cached bool load (byte-identical-off).
     crate::diagnostics::seam_precheck(ptr, "atomic_dec_rc (drop glue)");
     // Stale-dec localization (A3, `design/intrinsics/diagnostic-modes.md` §5): a
     // dec of an already-freed (stale) heap pointer writes
@@ -313,8 +333,8 @@ unsafe fn atomic_dec_rc(ptr: i64) -> i64 {
         unsafe { rc::nonatomic_rc_rmw(ptr, -1) }
     } else {
         // SAFETY: this fn's `# Safety` contract requires `ptr` be a valid heap
-        // base with `rc > 0`, and every caller below applies the nullary-tag
-        // guard first, so `ptr` is a real allocation base. `RC_OFFSET` (8) lies
+        // base with `rc > 0`; every caller passes a block, so `ptr` is a real
+        // allocation base. `RC_OFFSET` (8) lies
         // inside the 16-byte header that `alloc::alloc_with_rc` writes on every
         // allocation, and the base is 8-aligned, so the cell is a valid,
         // correctly-aligned `AtomicI64`. The borrow lives only for the
@@ -349,44 +369,30 @@ unsafe fn atomic_dec_rc(ptr: i64) -> i64 {
 /// Consume an `SList` (an `SCons` chain of `Sexp` heads ending in `SNil`).
 ///
 /// Releases the caller's one reference; on the last reference, everything the
-/// chain solely owns is released too. Stack use does not grow with the
-/// value's nesting depth or length.
-///
-/// # Safety
-/// `ptr` must be a valid SList pointer (SCons with rc > 0) or a bare SNil tag.
+/// chain solely owns is released too. `handle` holds an `SList` value, read as
+/// `SLIST_REPR` says: the `SNil` tag is a no-op, and a block's stored tag
+/// decides its fields. Stack use does not grow with the value's nesting depth
+/// or length.
 pub fn consume_slist(handle: Owned) {
-    release_walk(ReleaseItem::SList(handle));
+    if let Some(item) = slist_item(handle) {
+        release_walk(item);
+    }
 }
 
 /// Consume a `Sexp` (tag-dispatched; releases its declared fields on the last
 /// reference — see `sexp_fields`).
 ///
-/// Stack use does not grow with the value's nesting depth.
-///
-/// # Safety
-/// `ptr` must be a valid Sexp heap pointer (rc > 0) or a bare nullary tag.
+/// `handle` holds a block: every `Sexp` constructor has a field. Stack use
+/// does not grow with the value's nesting depth.
 pub fn consume_sexp(handle: Owned) {
     release_walk(ReleaseItem::Sexp(handle));
 }
 
-/// One pending release: exactly one owned reference of the named family.
+/// One pending release: exactly one owned reference to a block of the named
+/// family. An `SList` item is never the `SNil` tag (`slist_item`).
 enum ReleaseItem {
     Sexp(Owned),
     SList(Owned),
-}
-
-impl ReleaseItem {
-    fn owned(&self) -> &Owned {
-        match self {
-            Self::Sexp(owned) | Self::SList(owned) => owned,
-        }
-    }
-
-    fn into_raw(self) -> i64 {
-        match self {
-            Self::Sexp(owned) | Self::SList(owned) => owned.into_raw(),
-        }
-    }
 }
 
 /// The one `Sexp`/`SList` teardown walk. Children become items rather than
@@ -398,11 +404,9 @@ fn release_walk(first: ReleaseItem) {
     #[cfg(test)]
     let mut peak = 0;
     while let Some(item) = next.take().or_else(|| deferred.pop()) {
-        let mut queue = |child: ReleaseItem| {
-            if child.owned().is_nullary_tag() {
-                // A bare nullary child owns no allocation: its discharge is a no-op.
-                let _ = child.into_raw();
-            } else if next.is_none() {
+        let mut queue = |child: Option<ReleaseItem>| {
+            let Some(child) = child else { return };
+            if next.is_none() {
                 next = Some(child);
             } else {
                 deferred.push(child);
@@ -428,8 +432,8 @@ fn release_walk(first: ReleaseItem) {
                     let value = owned_field(ptr, field.offset);
                     match field.kind {
                         SexpFieldKind::Shallow => rc::consume_shallow(value),
-                        SexpFieldKind::SList => queue(ReleaseItem::SList(value)),
-                        SexpFieldKind::Sexp => queue(ReleaseItem::Sexp(value)),
+                        SexpFieldKind::SList => queue(slist_item(value)),
+                        SexpFieldKind::Sexp => queue(Some(ReleaseItem::Sexp(value))),
                     }
                 }
                 // SAFETY: this walk dropped the last reference and no other
@@ -442,10 +446,25 @@ fn release_walk(first: ReleaseItem) {
                 let Some(ptr) = take_last_reference(handle) else {
                     continue;
                 };
-                queue(ReleaseItem::Sexp(owned_field(ptr, FIELD0_OFFSET)));
-                queue(ReleaseItem::SList(owned_field(ptr, FIELD1_OFFSET)));
-                // SAFETY: as for the Sexp node above; head and tail have moved
-                // out.
+                // SAFETY: as for the Sexp node above; every SList block
+                // carries its tag directly after the header.
+                let tag = SListTag::decode(unsafe { heap_access::read_i64(ptr, TAG_OFFSET) });
+                match tag {
+                    SListTag::Cons => {
+                        queue(Some(ReleaseItem::Sexp(owned_field(ptr, FIELD0_OFFSET))));
+                        queue(slist_item(owned_field(ptr, FIELD1_OFFSET)));
+                    }
+                    SListTag::Nil => {}
+                    SListTag::Unknown(unknown) => {
+                        if crate::diagnostics::rc_check_release_enabled() {
+                            crate::diagnostics::seam_hard_fail(&format!(
+                                "consume_slist: unknown SList tag {unknown} at ptr {ptr:#x}"
+                            ));
+                        }
+                    }
+                }
+                // SAFETY: as for the Sexp node above; a cons cell's head and
+                // tail have moved out, and SNil and unknown tags declare none.
                 unsafe { alloc::dealloc(ptr as *mut u8) };
             }
         }
@@ -458,16 +477,25 @@ fn release_walk(first: ReleaseItem) {
     RELEASE_PEAK.with(|cell| cell.set(peak));
 }
 
-/// Release `handle`'s reference. Returns the node when that was the last
-/// reference, after the Acquire fence that makes the caller its sole owner;
-/// otherwise the node's fields stay with their other holders.
+/// The walk's item for an `SList` value, or `None` for the `SNil` tag, whose
+/// release is a no-op.
+fn slist_item(handle: Owned) -> Option<ReleaseItem> {
+    match handle.as_borrowed().classify(SLIST_REPR) {
+        SumWord::Tag(_) => {
+            let _ = handle.into_raw();
+            None
+        }
+        SumWord::Block => Some(ReleaseItem::SList(handle)),
+    }
+}
+
+/// Release `handle`'s reference to a block. Returns the node when that was the
+/// last reference, after the Acquire fence that makes the caller its sole
+/// owner; otherwise the node's fields stay with their other holders.
 fn take_last_reference(handle: Owned) -> Option<i64> {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return None;
-    }
-    // SAFETY: `ptr` passed the nullary-tag guard and names a live node whose
-    // one reference `handle` transferred here.
+    // SAFETY: `ptr` names a live block whose one reference `handle`
+    // transferred here.
     if unsafe { atomic_dec_rc(ptr) } != 1 {
         return None;
     }
@@ -504,18 +532,13 @@ fn sexp_fields(tag: SexpTag) -> &'static [SexpField] {
 /// On last ref: walk `len` live elements, call `elem_consume` on each;
 /// free the data buffer with the stdlib allocator; dealloc the Vec struct.
 ///
-/// # Safety
-/// `ptr` must be a valid Vec struct base pointer (rc > 0) or bare nullary
-/// tag. The element consume function must be safe to call on the in-Vec
-/// i64 values.
+/// `handle` must hold a live Vec struct block. The element consume function
+/// must be safe to call on the in-Vec i64 values.
 pub fn consume_vec_with(handle: Owned, elem_consume: fn(Owned)) {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return;
-    }
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // passed the nullary-tag guard above and, per this fn's `# Safety` contract,
-    // is a live Vec-struct base. This call releases the caller's reference.
+    // is a live Vec-struct base per this fn's contract. This call releases the
+    // caller's reference.
     let old_rc = unsafe { atomic_dec_rc(ptr) };
     if old_rc != 1 {
         return;
@@ -574,16 +597,12 @@ pub fn consume_vec_of_string(handle: Owned) {
 /// On the last reference, every field the node's tag declares is discharged
 /// (`ownership-and-disposal.md` §6 table) and the node is freed.
 ///
-/// # Safety
-/// `ptr` must be a valid IO tree root pointer (rc > 0) or bare nullary tag.
+/// `handle` must hold a live IO node block.
 pub fn consume_io_tree(handle: Owned) {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return;
-    }
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // passed the nullary-tag guard and is a live IO node per this fn's
-    // `# Safety` contract. This call releases the caller's one reference.
+    // is a live IO node per this fn's contract. This call releases the
+    // caller's one reference.
     let old_rc = unsafe { atomic_dec_rc(ptr) };
     if old_rc != 1 {
         return;
@@ -727,11 +746,8 @@ pub(crate) extern "C" fn free_io_node(ptr: i64) {
 /// the `Structural` walk only in skipping `Bind`'s two fields. This is not
 /// `rc::consume_shallow`, which discharges no fields.
 ///
-/// A bare nullary tag is a no-op.
-///
-/// # Safety
-/// `ptr` must be either a valid IO ADT heap pointer with `rc > 0`, or a
-/// bare nullary tag. Every field this tag declares as *transferred* — `Bind`'s
+/// `handle` must hold a live IO node block. Every field its tag declares as
+/// *transferred* — `Bind`'s
 /// inner and continuation, the only such fields — must already have been
 /// re-owned elsewhere. Fields the node still owns are not part of that
 /// assertion: a `Pure` payload and an `Effect` thunk are never transferred,
@@ -740,12 +756,9 @@ pub(crate) extern "C" fn free_io_node(ptr: i64) {
 /// §6.1, §6.2).
 pub fn dec_shallow_io(handle: Owned) {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return;
-    }
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // passed the nullary-tag guard and is a live IO node per this fn's
-    // `# Safety` contract. This call releases the caller's one reference.
+    // is a live IO node per this fn's contract. This call releases the
+    // caller's one reference.
     let old_rc = unsafe { atomic_dec_rc(ptr) };
     if old_rc != 1 {
         return; // other references remain; outer allocation stays live.
@@ -764,15 +777,11 @@ pub fn dec_shallow_io(handle: Owned) {
 ///
 /// This mirrors the backend's `emit_closure_dec_inline`.
 ///
-/// # Safety
-/// `ptr` must be a valid closure heap pointer (rc > 0) or bare nullary tag.
+/// `handle` must hold a live closure block.
 pub fn consume_closure(handle: Owned) {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return;
-    }
-    // SAFETY: `ptr` cleared the nullary-tag guard above, so per this fn's
-    // `# Safety` contract it is a live closure base, and the dec below has not
+    // SAFETY: per this fn's contract `ptr` is a live closure base, and the dec
+    // below has not
     // run — the caller's reference still holds the allocation. Every closure
     // has the `HeapClosure` layout, so the drop-glue word is an in-bounds,
     // 8-aligned cell present on every closure, capture-carrying or not. Reading
@@ -781,8 +790,8 @@ pub fn consume_closure(handle: Owned) {
     let drop_glue_ptr = unsafe { heap_access::read_i64(ptr, CLOSURE_DROP_GLUE_OFFSET) };
 
     // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // passed the nullary-tag guard and is a live closure per this fn's
-    // `# Safety` contract. This call releases the caller's one reference.
+    // is a live closure per this fn's contract. This call releases the
+    // caller's one reference.
     let old_rc = unsafe { atomic_dec_rc(ptr) };
     if old_rc != 1 {
         return;

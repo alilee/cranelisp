@@ -1,6 +1,9 @@
 use super::*;
 use crate::test_child::{self, selected};
-use cranelisp_platform::{CLAdt, CLAdtType, CLHeap, CLString, CLType, HostCallbacks, HostContext};
+use cranelisp_platform::{
+    CLAdt, CLAdtType, CLHeap, CLString, CLType, HostCallbacks, HostContext, Schema,
+    set_global_schema,
+};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -141,6 +144,18 @@ extern "C" fn cell2_release(base: i64) {
 
 static PLATFORM: HostContext = HostContext::new();
 
+/// Install the schema entry `Probe`'s operations look up: one constructor,
+/// tag 1, with one field. A one-constructor type with fields is held as
+/// blocks under every policy.
+fn install_probe_schema() {
+    let artifact = "\
+;; layout-hash: test
+(schema
+  ((intrinsics-test/Probe core/Int) 1
+    (Probe 1 ((value primitives/Int)))))";
+    set_global_schema(Schema::parse(artifact).expect("the probe schema parses"));
+}
+
 /// The part of a platform's entry this crate's tests need: install the host's
 /// callbacks.
 unsafe extern "C" fn wiring_entry(callbacks: *const HostCallbacks) -> PlatformManifest {
@@ -160,6 +175,7 @@ fn wire_platform() {
 #[test]
 fn a_platform_adt_block_reaches_the_release_registered_for_its_key() {
     wire_platform();
+    install_probe_schema();
     unsafe { register_platform_release(Probe::TYPE_NAME, cell2_release, owner()) };
     let value = CLAdt::<Probe>::construct(1, &[7]);
     let base = value.to_raw();

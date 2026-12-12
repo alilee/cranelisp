@@ -643,20 +643,21 @@ extern "C" fn drop_shallow_payload(payload: i64) {
     crate::rc::consume_shallow(crate::handle::test_owned(payload));
 }
 
-/// Nullary-tag skips taken by [`drop_mixed_payload`]. A `Mixed`-category
-/// payload can be a bare tag rather than a pointer, and the emitted glue skips
-/// it with the same polarity `rc_inc` does; the counter makes the skip observed
-/// rather than assumed.
-static MIXED_GLUE_SKIPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Tags met by [`drop_tag_or_block_payload`], so the tag arm is observed rather
+/// than assumed.
+static TAG_ARMS_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The `Mixed`-category glue shape: the below-threshold skip, then the ordinary
-/// shallow release.
-extern "C" fn drop_mixed_payload(payload: i64) {
-    if payload < cranelisp_types::NULLARY_TAG_THRESHOLD as i64 {
-        MIXED_GLUE_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Release);
-        return;
+/// The glue shape of a `TagOrBlock` type: the type's own discriminant, then the
+/// ordinary shallow release of a block.
+extern "C" fn drop_tag_or_block_payload(payload: i64) {
+    match cranelisp_types::SumRepr::TagOrBlock.classify(payload as u64) {
+        cranelisp_types::SumWord::Tag(_) => {
+            TAG_ARMS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        cranelisp_types::SumWord::Block => {
+            crate::rc::consume_shallow(crate::handle::test_owned(payload));
+        }
     }
-    crate::rc::consume_shallow(crate::handle::test_owned(payload));
 }
 
 /// Allocate an ABI-10 `Pure` node whose witness is an `Owned(glue)` address —
@@ -800,20 +801,18 @@ fn scalar_pure_node_forced_twice_yields_its_word_with_no_rc_operation() {
     assert_eq!(crate::alloc::dealloc_count() - deallocs_before, 1);
 }
 
-// spec: spec/10-io.md §10.8.1 — T4: an `Owned(glue)` witness over a bare
-// nullary-tag payload. `rc_inc` and the emitted glue carry the same
-// below-threshold skip, so neither the mint nor either discharge can write at
-// `tag + 8`; this cell pins that the skip is the path actually taken on both
-// discharges and that the node is the only allocation in play.
+// spec: spec/10-io.md §10.8.1 — T4: a tag payload of a `TagOrBlock` type is
+// stamped `Scalar` for the value (row SR-6), so neither force nor the node's
+// teardown touches a count. Each consumer releases its value through the type's
+// glue, which takes its own tag arm; the node is the only allocation.
 #[test]
-fn pure_glue_over_a_bare_nullary_tag_payload_touches_no_count() {
+fn a_tag_payload_stamped_scalar_touches_no_count() {
     let allocs_before = crate::alloc::alloc_count();
     let deallocs_before = crate::alloc::dealloc_count();
-    let skips_before = MIXED_GLUE_SKIPS.load(std::sync::atomic::Ordering::Acquire);
+    let tag_arms_before = TAG_ARMS_TAKEN.load(std::sync::atomic::Ordering::Acquire);
 
-    let tag = 3i64; // a bare nullary-constructor tag, not a heap pointer
-    assert!(tag < cranelisp_types::NULLARY_TAG_THRESHOLD as i64);
-    let node = make_pure_node_with_glue(tag, drop_mixed_payload);
+    let tag = 3i64; // a field-less constructor's tag, not a block's base
+    let node = make_pure_node(tag);
 
     assert_eq!(force_pure_node(node, false), tag);
     assert_eq!(force_pure_node(node, false), tag);
@@ -823,15 +822,14 @@ fn pure_glue_over_a_bare_nullary_tag_payload_touches_no_count() {
         "the force allocates nothing"
     );
 
-    // Both consumers release what they were handed, then the node tears down.
-    drop_mixed_payload(tag);
-    drop_mixed_payload(tag);
+    drop_tag_or_block_payload(tag);
+    drop_tag_or_block_payload(tag);
     crate::drop::dec_shallow_io(crate::handle::test_owned(node));
     assert_eq!(
-        MIXED_GLUE_SKIPS.load(std::sync::atomic::Ordering::Acquire) - skips_before,
-        3,
-        "the two consumer releases and the node's teardown each ran the glue and \
-         took the nullary skip"
+        TAG_ARMS_TAKEN.load(std::sync::atomic::Ordering::Acquire) - tag_arms_before,
+        2,
+        "the two consumer releases took the glue's tag arm; the `Scalar` node's \
+         teardown called no glue"
     );
     assert_eq!(
         crate::alloc::dealloc_count() - deallocs_before,
@@ -2456,50 +2454,74 @@ fn fault_in_a_detached_strand_ends_the_process() {
     assert_dispatch_fault(&end, "<unknown>", "eff-boom");
 }
 
-/// Build a degenerate empty `IO_TAG_SELECT` node — `[header | tag=6 | branch_vec]`
-/// with a NULL branch-vec pointer (field 0 = 0), which `read_select_branches`
-/// reads back as zero branches (the `(select [])` shape).
+/// `(select [])`: the carrier is an empty `Vec` block, as `runtime/vec_new`
+/// builds every `Vec` literal; a `Vec` is never a tag.
 fn make_empty_select_node() -> i64 {
-    let base = alloc_with_rc(24);
-    unsafe {
-        *((base as isize + TAG_OFFSET) as *mut i64) = IO_TAG_SELECT;
-        *((base as isize + FIELD_0_OFFSET) as *mut i64) = 0; // null vec ⇒ empty
-        *((base as isize + FIELD_1_OFFSET) as *mut i64) = 0; // result disposer
-    }
-    base as i64
+    make_select_node(&[], ResultDisposer::NONE)
 }
 
 fn make_select_node(branches: &[i64], result_disposer: ResultDisposer) -> i64 {
-    let branch_vec = alloc_with_rc(24) as i64;
-    let data = crate::vec_runtime::alloc_data_buffer(branches.len() as i64);
+    make_select_node_over(
+        make_branch_carrier(branches, branches.len()),
+        result_disposer,
+    )
+}
+
+/// A `Vec (IO a)` holding `branches`, with room for `cap` of them.
+fn make_branch_carrier(branches: &[i64], cap: usize) -> i64 {
+    let carrier = crate::vec_runtime::vec_new(cap).into_raw();
     unsafe {
+        let data =
+            crate::heap_access::read_i64(carrier, crate::vec_runtime::DATA_PTR_OFFSET as isize);
+        for (index, branch) in branches.iter().copied().enumerate() {
+            crate::heap_access::write_i64(data, (index as isize) * 8, branch);
+        }
         crate::heap_access::write_i64(
-            branch_vec,
+            carrier,
             crate::vec_runtime::LEN_OFFSET as isize,
             branches.len() as i64,
         );
-        crate::heap_access::write_i64(
-            branch_vec,
-            crate::vec_runtime::CAP_OFFSET as isize,
-            branches.len() as i64,
-        );
-        crate::heap_access::write_i64(
-            branch_vec,
-            crate::vec_runtime::DATA_PTR_OFFSET as isize,
-            data as i64,
-        );
-        for (index, branch) in branches.iter().copied().enumerate() {
-            crate::heap_access::write_i64(data as i64, (index as isize) * 8, branch);
-        }
     }
+    carrier
+}
 
+fn make_select_node_over(carrier: i64, result_disposer: ResultDisposer) -> i64 {
     let node = alloc_with_rc(24) as i64;
     unsafe {
         crate::heap_access::write_i64(node, TAG_OFFSET, IO_TAG_SELECT);
-        crate::heap_access::write_i64(node, FIELD_0_OFFSET, branch_vec);
+        crate::heap_access::write_i64(node, FIELD_0_OFFSET, carrier);
         crate::heap_access::write_i64(node, FIELD_1_OFFSET, result_disposer.0);
     }
     node
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §2.1.1 — a `Select`'s
+// field 0 is always a `Vec` block, never zero. The branches are its first
+// `len` slots: the empty carrier (`runtime/vec_new(0)`, no data buffer) reads
+// as none, a carrier with spare capacity reads as its length, and each node
+// is released whole.
+#[test]
+fn select_branches_are_the_length_of_their_vec_carrier() {
+    let allocs_before = crate::alloc::alloc_count();
+    let deallocs_before = crate::alloc::dealloc_count();
+
+    let empty = make_empty_select_node();
+    assert_eq!(unsafe { read_select_branches(empty) }, Vec::<i64>::new());
+    release_io(empty);
+
+    let (first, second) = (make_pure_node(1), make_pure_node(2));
+    let spare = make_select_node_over(
+        make_branch_carrier(&[first, second], 4),
+        ResultDisposer::NONE,
+    );
+    assert_eq!(unsafe { read_select_branches(spare) }, vec![first, second]);
+    release_io(spare);
+
+    assert_eq!(
+        crate::alloc::alloc_count() - allocs_before,
+        crate::alloc::dealloc_count() - deallocs_before,
+        "a released Select node leaked"
+    );
 }
 
 // spec: spec/10-io.md §10.12.9 item 4 — Select's common disposer guards

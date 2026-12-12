@@ -138,8 +138,10 @@ program ([`process-lifecycle.md`](process-lifecycle.md) §2).
 
 Each seam has an always-on `debug_assert!` twin and a release face gated by
 `CRANELISP_RC_DEC_CHECK`. The release face is the shared precheck (§7.5),
-which runs first. Every seam keeps the nullary-tag guard ahead of both: a bare
-tag is not a heap pointer.
+which runs first. Every seam receives a block: its caller has decided tag or
+block from the value's type
+([ownership and disposal §2.1](ownership-and-disposal.md#21-the-tag-or-block-test)),
+so no seam tests the word.
 
 | Row | Seam | Release face | Debug twin |
 |---|---|---|---|
@@ -153,8 +155,8 @@ tag is not a heap pointer.
   case; the post-RMW check covers a concurrent race.
 - Both faces emit the prefix `[CRANELISP RC/ALLOC SEAM VIOLATION]`.
 - **The backend's pre-decrement check `runtime/rc_dec_check` judges every
-  word at or above the nullary threshold that is not a live tracked
-  allocation as stale.** It has no exemption for an immortal header: every
+  word it is given that is not a live tracked allocation as stale.** Every
+  emitting site calls it in its block arm, after the type's own tag test. It has no exemption for an immortal header: every
   construction allocates on the RC heap
   ([ownership codegen](../backend/ownership-codegen.md) §4), so no stack-placed
   value reaches it and the check keeps a single verdict with no value class
@@ -433,7 +435,7 @@ for each fact:
 | `diagnostics` precheck | a well-formed live base passes, including a ragged `HeapString` size | size exactly `HeapHeader::SIZE`; smallest and largest legal sizes; non-multiple-of-8 accepted | poisoned word, undersized, Layout-invalid, `rc == 0` and `rc < 0` rejected; the RC word is unchanged after a rejection |
 | `diagnostics` modes | clean M1/M2/M3 children exit normally | odd-byte scrub tail; quarantine cap 0, exact and over, FIFO release order | both M3 polarities; the plant line present when armed, absent when clean |
 | `alloc` | normal cycle; counters monotonic | header-integrity and double-free twins fire in debug | `M1StaleReuse`, `M2StaleRead`, both M3 plants; A4 rejection before `Layout` |
-| `rc` | nullary tags no-op; live inc and dec unchanged | the 1 → 0 transition; non-atomic RC composition | `A1ZeroRc`, `A2InteriorPointer`; no mutation before rejection |
+| `rc` | live inc and dec unchanged | the 1 → 0 transition; non-atomic RC composition | `A1ZeroRc`, `A2InteriorPointer`; no mutation before rejection |
 | `drop` | every `consume_*` unchanged | Vec with zero length or capacity; heap elements; recursive `SList`/`Sexp`/IO walks | `A3FreedPointer` through the precheck |
 | `heap_access`, `vec_runtime` | accessor round trip; typed Vec field reads | largest field offset; the data pointer | the M2 stale read uses the shared accessor |
 | catalog and facade | exact expected name set; surviving counter accessors | missing, duplicate or unexpected names | `reset_counts` and `bytes_peak` absent |

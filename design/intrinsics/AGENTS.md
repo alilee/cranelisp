@@ -37,7 +37,7 @@ This memory establishes one collection:
 
 | File | Purpose |
 |---|---|
-| [`ownership-and-disposal.md`](ownership-and-disposal.md) | Counted references in Rust bodies, the blessed increment, structural teardown of the `Sexp` and IO families, trampoline ownership transitions and result-disposal authority |
+| [`ownership-and-disposal.md`](ownership-and-disposal.md) | Counted references in Rust bodies, how each site decides tag or block from the type, the blessed increment, structural teardown of the `Sexp` and IO families, trampoline ownership transitions and result-disposal authority |
 | [`reactor.md`](reactor.md) | The reactor, async trampoline and executor; the `ctx` vtable and permit pool; `Par`, launch, supervisor and `race`/`select`; cancellation release paths; liveness |
 | [`intrinsics-table.md`](intrinsics-table.md) | The published `intrinsics_table()` import catalog and its consumer contract |
 | [`diagnostic-modes.md`](diagnostic-modes.md) | The M1/M2/M3 allocator modes, the A1–A4 seam checks and their precheck ordering, and the test-only fault-plant protocol with its arming discipline |

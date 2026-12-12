@@ -378,19 +378,11 @@ pub(crate) extern "C" fn extern_adapt_str_len_stat() -> i64 {
 /// glue), or ADTs with heap fields (need drop glue to recursively dec fields).
 /// Those have specialised code paths.
 ///
-/// No-op for a word that, read as unsigned, is below `NULLARY_TAG_THRESHOLD`
-/// (a bare nullary tag of a Mixed-category ADT).
-///
-/// # Safety
-///
-/// `ptr` must be either a valid heap base pointer whose RC is > 0, or a
-/// bare nullary tag (< NULLARY_TAG_THRESHOLD).
+/// `handle` must hold a block, never a tag: a tag here is decremented as if it
+/// were a block's base and faults.
 #[inline]
 pub fn consume_shallow(handle: crate::handle::Owned) {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return; // bare tag — no heap alloc to dec
-    }
     // A2 PREcheck (design §7.5): the env-gated seam validation runs FIRST —
     // before the `fetch_sub` below and before the always-on debug twin, so a
     // stale/interior/poisoned target is rejected instead of mutated. Off ⇒ one
@@ -439,16 +431,12 @@ pub fn consume_shallow(handle: crate::handle::Owned) {
 
 /// Increment the reference count of a heap value (shallow).
 ///
-/// The blessed extern-Rust RC-inc entry point — the inc-half mirror of
-/// [`consume_shallow`]. Use this anywhere a Rust-implemented extern creates a
-/// new reference to a heap value it received or is sharing (e.g. an item
-/// copied into a fresh ADT cell, or an identity-share that returns its arg
-/// with a fresh count). Single owner for the shallow-inc discipline
-/// (Principle 7) — open-coded `fetch_add` / `*rc_ptr += 1` at extern call
-/// sites must route through here.
-///
-/// No-op for a word that, read as unsigned, is below `NULLARY_TAG_THRESHOLD`
-/// (a bare nullary tag of a Mixed-category ADT, not a heap pointer).
+/// The crate's one RC-inc — the inc-half mirror of [`consume_shallow`], and
+/// the retain behind [`Borrowed::to_owned`](crate::handle::Borrowed::to_owned)
+/// and [`Borrowed::to_owned_as`](crate::handle::Borrowed::to_owned_as), through
+/// which code outside this crate mints. Single owner for the shallow-inc
+/// discipline (Principle 7): an open-coded `fetch_add` / `*rc_ptr += 1` routes
+/// through here.
 ///
 /// # Ordering
 ///
@@ -460,15 +448,11 @@ pub fn consume_shallow(handle: crate::handle::Owned) {
 /// count is observed by another thread (the symmetric counterpart to the dec's
 /// Release + free-path Acquire fence in `consume_shallow`).
 ///
-/// # Safety
-///
-/// `ptr` must be either a valid heap base pointer whose RC is > 0, or a bare
-/// nullary tag (< `NULLARY_TAG_THRESHOLD`).
+/// `ptr` must be the base of a live block whose RC is > 0, never a tag; its
+/// callers know a block by the value's type or a `Pure` node's witness
+/// (`ownership-and-disposal.md` §3).
 #[inline]
-pub fn rc_inc(ptr: i64) {
-    if crate::handle::is_tag_word(ptr) {
-        return; // bare tag — no heap alloc to inc
-    }
+pub(crate) fn rc_inc(ptr: i64) {
     // A1 PREcheck (design §7.5): the env-gated seam validation runs FIRST —
     // before the `fetch_add` below and before the always-on debug twin, so an
     // inc of a freed/poisoned/zero-RC target is rejected rather than
@@ -527,7 +511,9 @@ pub fn rc_inc(ptr: i64) {
 pub(crate) extern "C" fn rc_dec_check(ptr: i64) -> i64 {
     #[cfg(debug_assertions)]
     {
-        if !crate::handle::is_tag_word(ptr) && !alloc::is_live(ptr as usize) {
+        // Every emitting site calls this in its block arm, after the type's
+        // own test, so `ptr` is a block's base.
+        if !alloc::is_live(ptr as usize) {
             let info = alloc::freed_info(ptr as usize);
             panic!(
                 "STALE RC DEC (JIT inline): about to dec non-live heap pointer {ptr:#x} \

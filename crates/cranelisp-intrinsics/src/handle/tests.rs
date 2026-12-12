@@ -1,5 +1,6 @@
 use super::*;
 use crate::source_census::{expected, production_sources, token_sites};
+use cranelisp_types::{SumRepr, SumWord};
 use std::path::Path;
 
 // spec: design/runtime/s119-typed-consume-funnel.md §5 — dropping an armed
@@ -57,6 +58,7 @@ fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
             ("drop.rs::consume_vec_with", 1),
             ("drop.rs::owned_field", 1),
             ("handle.rs::Borrowed::to_owned", 1),
+            ("handle.rs::Borrowed::to_owned_as", 1),
             ("handle.rs::test_owned", 1),
             ("heap_string.rs::alloc_owned_string", 1),
             ("io.rs::ProducedValue::drop", 1),
@@ -69,9 +71,8 @@ fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
             ("reactor.rs::ForceState::release", 1),
             ("reactor.rs::supervised", 1),
             ("trace.rs::alloc_adt", 1),
-            ("trace.rs::consume_slist_of_string", 2),
-            ("trace.rs::consume_slist_of_trace", 2),
             ("trace.rs::consume_trace_call", 4),
+            ("trace.rs::release_list", 2),
             ("vec_runtime.rs::UnpublishedVecStrings::publish", 1),
             ("vec_runtime.rs::new_vec", 1),
         ])
@@ -93,6 +94,11 @@ fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
             ("trace.rs::take_field", 1),
         ])
     );
+    // The sum-typed mint.
+    assert_eq!(
+        token_sites(&sources, ".to_owned_as("),
+        expected(&[("trace.rs::take_field", 1)])
+    );
 
     assert_eq!(
         token_sites(&sources, "mem::forget"),
@@ -112,22 +118,90 @@ fn typed_handle_trusted_base_matches_the_approved_intrinsics_allow_list() {
     assert!(!sources[Path::new("drop.rs")].contains("pub type ElemConsumeFn"));
 }
 
-// spec: design/intrinsics/ownership-and-disposal.md §2.1 — a word is a tag
-// exactly when, read as unsigned, it is below the threshold: one below is a
-// tag, the threshold itself is a block, and a negative word is a block.
-#[test]
-fn a_word_is_a_tag_exactly_when_unsigned_below_the_threshold() {
-    let threshold = cranelisp_types::NULLARY_TAG_THRESHOLD as i64;
-    assert!(is_tag_word(0));
-    assert!(is_tag_word(threshold - 1));
-    assert!(!is_tag_word(threshold));
-    assert!(!is_tag_word(-1));
-    assert!(!is_tag_word(i64::MIN));
+/// The count word of a live block.
+fn count_of(base: i64) -> i64 {
+    // SAFETY: callers pass a live block, whose header holds the count.
+    unsafe { crate::heap_access::read_i64(base, cranelisp_types::HeapHeader::RC_OFFSET as isize) }
+}
 
-    let negative = unsafe { Owned::from_abi(-1) };
-    assert!(
-        !negative.is_nullary_tag(),
-        "the public test is the predicate"
+// spec: design/intrinsics/ownership-and-disposal.md §2.1, §8 — the reader asks
+// the case: `Tags` reads every word as a tag, `Blocks` every word as a block,
+// and `TagOrBlock` reads a word below its bound as a tag and the bound, a live
+// block and a negative word as a block.
+#[test]
+fn classify_reads_a_word_as_its_case_says() {
+    let bound = SumRepr::TagOrBlock
+        .tag_bound()
+        .expect("the mixed case has a bound") as i64;
+    let block = crate::heap_string::alloc_string(b"block") as i64;
+    let words = [0, bound - 1, bound, block, -1];
+    let read = |repr: SumRepr| -> Vec<SumWord> {
+        words
+            .iter()
+            .map(|word| {
+                // SAFETY: each word is a tag or the live fixture block.
+                unsafe { Borrowed::from_abi(word) }.classify(repr)
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        read(SumRepr::Tags),
+        words.map(|word| SumWord::Tag(word as u64)).to_vec(),
+        "every value of a `Tags` type is a tag, with no bound"
     );
-    std::mem::forget(negative);
+    assert_eq!(read(SumRepr::Blocks), vec![SumWord::Block; words.len()]);
+    assert_eq!(
+        read(SumRepr::TagOrBlock),
+        vec![
+            SumWord::Tag(0),
+            SumWord::Tag(bound as u64 - 1),
+            SumWord::Block,
+            SumWord::Block,
+            SumWord::Block,
+        ],
+        "the bound is a block, and a negative word read unsigned is a block"
+    );
+    crate::rc::consume_shallow(crate::handle::test_owned(block));
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §2.1.2, §8 — the sum-typed
+// mint takes no count for a tag and one for a block, and allocates nothing.
+#[test]
+fn to_owned_as_retains_a_block_and_takes_no_count_for_a_tag() {
+    let block = crate::heap_string::alloc_string(b"block") as i64;
+    let allocs = crate::alloc::alloc_count();
+    let deallocs = crate::alloc::dealloc_count();
+
+    // A tag: a word no allocation backs, which a retain would write through.
+    let tag = 0i64;
+    // SAFETY: `tag` is a value of a `TagOrBlock` type.
+    let minted = unsafe { Borrowed::from_abi(&tag) }.to_owned_as(SumRepr::TagOrBlock);
+    assert_eq!(minted.into_raw(), tag, "a tag mints as itself");
+
+    // The live block read as a `Tags` value is a tag, so its count stays.
+    // SAFETY: the block is live for the borrow.
+    let as_tag = unsafe { Borrowed::from_abi(&block) }.to_owned_as(SumRepr::Tags);
+    assert_eq!(
+        count_of(block),
+        1,
+        "a word classified as a tag takes no count"
+    );
+    let _ = as_tag.into_raw();
+
+    for repr in [SumRepr::TagOrBlock, SumRepr::Blocks] {
+        // SAFETY: the block is live for the borrow.
+        let retained = unsafe { Borrowed::from_abi(&block) }.to_owned_as(repr);
+        assert_eq!(count_of(block), 2, "{repr:?}: a block is retained once");
+        crate::rc::consume_shallow(retained);
+        assert_eq!(count_of(block), 1);
+    }
+
+    assert_eq!(
+        crate::alloc::alloc_count() - allocs,
+        0,
+        "the mint allocates nothing"
+    );
+    assert_eq!(crate::alloc::dealloc_count() - deallocs, 0);
+    crate::rc::consume_shallow(crate::handle::test_owned(block));
 }

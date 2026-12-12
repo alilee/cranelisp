@@ -232,22 +232,6 @@ fn consume_sexp_annotated_discharges_both_sexp_fields() {
     );
 }
 
-// spec: design/intrinsics/ownership-and-disposal.md §5 — either Annotated
-// half may be a bare nullary Sexp tag.
-#[test]
-fn consume_sexp_annotated_accepts_nullary_halves() {
-    let allocs = alloc_count();
-    let deallocs = dealloc_count();
-
-    consume_sexp(crate::handle::test_owned(make_sexp_annotated(
-        TAG_SEXP_INT,
-        TAG_SEXP_BOOL,
-    )));
-
-    assert_eq!(alloc_count() - allocs, 1);
-    assert_eq!(dealloc_count() - deallocs, 1);
-}
-
 // spec: design/intrinsics/ownership-and-disposal.md §5 — scalar Sexp tags
 // never interpret field 0 as an owned heap reference.
 #[test]
@@ -325,6 +309,7 @@ fn unknown_sexp_tag_gate_child() {
     match family.as_deref() {
         Some("sexp") => consume_sexp(unknown_tag_node()),
         Some("io") => consume_io_tree(unknown_tag_node()),
+        Some("slist") => consume_slist(unknown_tag_node()),
         Some("reserved-pure") => {
             consume_io_tree(crate::handle::test_owned(make_reserved_witness_pure().0))
         }
@@ -347,6 +332,7 @@ fn unknown_tags_hard_fail_under_the_diagnostic_gate() {
     for (family, expected) in [
         ("sexp", "unknown Sexp tag 999"),
         ("io", "unknown IO tag 999"),
+        ("slist", "unknown SList tag 999"),
         ("reserved-pure", "reserved Pure payload witness"),
     ] {
         let mut command = std::process::Command::new(&exe);
@@ -637,20 +623,6 @@ fn dec_shallow_io_frees_outer_only() {
     assert_eq!(dealloc_count() - deallocs, 3);
 }
 
-// spec: design/backend/ring2-rc.md §3.5.4 — dec_shallow_io is a no-op on bare nullary tags
-#[test]
-fn dec_shallow_io_skips_nullary() {
-    let allocs = alloc_count();
-    let deallocs = dealloc_count();
-    dec_shallow_io(crate::handle::test_owned(0));
-    dec_shallow_io(crate::handle::test_owned(1));
-    dec_shallow_io(crate::handle::test_owned(
-        (cranelisp_types::NULLARY_TAG_THRESHOLD as i64) - 1,
-    ));
-    assert_eq!(alloc_count() - allocs, 0);
-    assert_eq!(dealloc_count() - deallocs, 0);
-}
-
 // spec: design/backend/ring2-rc.md §3.5.4 — dec_shallow_io tears down only on the last reference
 #[test]
 fn dec_shallow_io_preserves_shared_reference() {
@@ -735,18 +707,94 @@ fn re2_consume_slist_stops_at_a_live_interior_reference() {
     );
 }
 
-// spec: design/arch/AGENTS.md Decision 24 — nullary tag is a no-op
+// spec: design/intrinsics/ownership-and-disposal.md §5.1 — an `SList` that
+// `SLIST_REPR` reads as a tag is `SNil`, and its release is a no-op.
 #[test]
-fn decision24_consume_slist_skips_nullary() {
+fn consume_slist_of_a_tag_is_a_no_op() {
     let allocs = alloc_count();
     let deallocs = dealloc_count();
-    consume_slist(crate::handle::test_owned(0)); // SNil
-    consume_sexp(crate::handle::test_owned(0));
-    consume_vec_of_string(crate::handle::test_owned(0));
-    consume_io_tree(crate::handle::test_owned(0));
-    consume_closure(crate::handle::test_owned(0));
+    consume_slist(crate::handle::test_owned(cranelisp_types::TAG_SNIL));
     assert_eq!(alloc_count() - allocs, 0);
     assert_eq!(dealloc_count() - deallocs, 0);
+}
+
+/// An `SNil` held as a block, as a producer builds it when `SNil` is not a
+/// tag. Its two words past the tag hold `decoy`, a live `Sexp` the cell does
+/// not own: a release that reads the cell as a cons cell consumes the decoy.
+fn make_snil_block_over(decoy: i64) -> i64 {
+    let base = alloc_slot(24);
+    write_field(base, TAG_OFFSET, cranelisp_types::TAG_SNIL);
+    write_field(base, FIELD0_OFFSET, decoy);
+    write_field(base, FIELD1_OFFSET, 0);
+    base
+}
+
+/// The decoy is live with its one reference; then release it.
+fn assert_decoy_untouched_and_release(decoy: i64) {
+    assert_eq!(
+        // SAFETY: the decoy is live while the assertion holds.
+        unsafe { crate::heap_access::read_i64(decoy, HeapHeader::RC_OFFSET as isize) },
+        1,
+        "the SNil block's release read no field"
+    );
+    consume_sexp(crate::handle::test_owned(decoy));
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1, §8 — an `SNil` held
+// as a block is freed on its last reference, with no field read, and balances.
+#[test]
+fn consume_slist_frees_an_snil_block_without_reading_a_field() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let decoy = make_sexp_sym(alloc_string(b"decoy") as i64);
+    let snil = make_snil_block_over(decoy);
+
+    consume_slist(crate::handle::test_owned(snil));
+
+    assert!(
+        !crate::alloc::is_live(snil as usize),
+        "the SNil block is freed"
+    );
+    assert_decoy_untouched_and_release(decoy);
+    assert_eq!(alloc_count() - allocs, dealloc_count() - deallocs);
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §5.1, §8 — the same
+// `SNil` block as a cons cell's tail ends the list.
+#[test]
+fn consume_slist_ends_at_an_snil_block_tail() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let decoy = make_sexp_sym(alloc_string(b"decoy") as i64);
+    let snil = make_snil_block_over(decoy);
+    let head = make_sexp_sym(alloc_string(b"head") as i64);
+
+    consume_slist(crate::handle::test_owned(make_scons(head, snil)));
+
+    assert!(
+        !crate::alloc::is_live(snil as usize),
+        "the SNil tail is freed"
+    );
+    assert_decoy_untouched_and_release(decoy);
+    assert_eq!(alloc_count() - allocs, dealloc_count() - deallocs);
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4, §5.1 — without the
+// diagnostic gate, an `SList` cell with an unknown stored tag is freed and
+// none of its words is read as a field.
+#[test]
+fn unknown_slist_tag_releases_only_the_cell_ordinarily() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let decoy = make_sexp_sym(alloc_string(b"decoy") as i64);
+    let cell = make_snil_block_over(decoy);
+    write_field(cell, TAG_OFFSET, 999);
+
+    consume_slist(crate::handle::test_owned(cell));
+
+    assert!(!crate::alloc::is_live(cell as usize));
+    assert_decoy_untouched_and_release(decoy);
+    assert_eq!(alloc_count() - allocs, dealloc_count() - deallocs);
 }
 
 // design: design/intrinsics/ownership-and-disposal.md §6.3 — the `IO_TAG_LAUNCH`
@@ -1070,7 +1118,8 @@ fn sexp_node_payload(fields: &[SexpField]) -> usize {
 #[test]
 fn every_recursive_field_in_the_decode_table_releases_at_depth() {
     let mut rows = 0;
-    for raw in 0..(cranelisp_types::NULLARY_TAG_THRESHOLD as i64) {
+    // Past the highest tag the decode table names; unknown tags declare none.
+    for raw in 0..256 {
         let fields = sexp_fields(SexpTag::decode(raw));
         for (through, field) in fields.iter().enumerate() {
             if matches!(field.kind, SexpFieldKind::Shallow) {
@@ -1088,7 +1137,8 @@ fn every_recursive_field_in_the_decode_table_releases_at_depth() {
                                 (true, SexpFieldKind::SList) => make_scons(value, 0),
                                 (true, _) => value,
                                 (false, SexpFieldKind::Shallow) => alloc_string(b"f") as i64,
-                                (false, _) => 0,
+                                (false, SexpFieldKind::SList) => cranelisp_types::TAG_SNIL,
+                                (false, SexpFieldKind::Sexp) => leaf_str(),
                             };
                             write_field(node, other.offset, word);
                         }

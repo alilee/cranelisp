@@ -200,8 +200,8 @@ pub(crate) fn seam_precheck_verdict(alloc_size: i64, rc: i64) -> Option<&'static
 /// No-op unless [`rc_check_release_enabled`]; on rejection, a located
 /// [`seam_hard_fail`] naming `site`, the pointer, and which predicate failed.
 ///
-/// Callers MUST have applied the nullary-tag guard first (a bare Mixed-category
-/// tag is not a heap pointer and has no header to read).
+/// Callers pass a block: a tag is not a block's base and has no header to
+/// read (`ownership-and-disposal.md` §2.1).
 ///
 /// Fault risk is a signal, not a regression: the armed precheck dereferences
 /// the alleged base's first two words, so a wholly wild pointer may fault at
@@ -219,8 +219,7 @@ pub(crate) fn seam_precheck(ptr: i64, site: &'static str) {
 /// cached bool load.
 #[inline(never)]
 fn seam_precheck_armed(ptr: i64, site: &'static str) {
-    // SAFETY: `ptr` is the alleged base of a heap allocation at an RC seam
-    // (past the nullary-tag guard). Reading the two header words is exactly
+    // SAFETY: `ptr` is the alleged base of a block at an RC seam. Reading the two header words is exactly
     // what the seam is about to do to the RC field; see the fault-risk note.
     let alloc_size =
         unsafe { crate::heap_access::read_i64(ptr, HeapHeader::ALLOC_SIZE_OFFSET as isize) };

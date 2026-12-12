@@ -23,7 +23,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
-use cranelisp_types::{GOT_TABLE_SIZE, HeapHeader};
+use cranelisp_types::{GOT_TABLE_SIZE, HeapHeader, SLIST_REPR, SumRepr, SumWord};
 
 use crate::alloc::{HeapAdt, alloc_with_rc};
 use crate::handle::{Borrowed, Owned};
@@ -155,9 +155,19 @@ fn alloc_adt(tag: i64, fields: &[i64]) -> Owned {
     unsafe { Owned::from_abi(base) }
 }
 
+/// The empty list of a list type held as `repr`: the `SNil` tag, or a block
+/// with no fields.
+fn empty_list(repr: SumRepr) -> i64 {
+    if repr.fieldless_is_tag() {
+        TAG_SNIL
+    } else {
+        alloc_adt(TAG_SNIL, &[]).into_raw()
+    }
+}
+
 /// Build a runtime SList that takes `items`, in order.
 fn build_runtime_list(items: Vec<Owned>) -> i64 {
-    let mut list = TAG_SNIL;
+    let mut list = empty_list(SLIST_REPR);
     for item in items.into_iter().rev() {
         list = alloc_adt(TAG_SCONS, &[item.into_raw(), list]).into_raw();
     }
@@ -524,15 +534,28 @@ const TRACE_TRESULT_OFFSET: usize = HeapAdt::field_offset(2) as usize;
 const TRACE_TCHILDREN_OFFSET: usize = HeapAdt::field_offset(3) as usize;
 const TRACE_TNANOS_OFFSET: usize = HeapAdt::field_offset(4) as usize;
 
+/// The type of a counted `TraceCall` field, which decides how it is minted.
+#[derive(Clone, Copy)]
+enum FieldType {
+    /// A `String`: always a block.
+    String,
+    /// An `SList`: read as `SLIST_REPR` says.
+    SList,
+}
+
 /// Take a counted field of a `TraceCall`: acquire the field, then consume the
 /// node.
 ///
 /// # Safety
-/// `offset` must be one of the node's counted fields.
-unsafe fn take_field(trace: Owned, offset: usize) -> Owned {
+/// `offset` must be one of the node's counted fields, of type `field_type`.
+unsafe fn take_field(trace: Owned, offset: usize, field_type: FieldType) -> Owned {
     // SAFETY: `trace` is a live TraceCall holding a counted reference at
     // `offset`.
-    let field = unsafe { trace.as_borrowed().field(offset) }.to_owned();
+    let borrowed = unsafe { trace.as_borrowed().field(offset) };
+    let field = match field_type {
+        FieldType::String => borrowed.to_owned(),
+        FieldType::SList => borrowed.to_owned_as(SLIST_REPR),
+    };
     consume_trace_call(trace);
     field
 }
@@ -541,28 +564,28 @@ unsafe fn take_field(trace: Owned, offset: usize) -> Owned {
 #[unsafe(no_mangle)]
 pub extern "C" fn cranelisp_trace_name(trace: Owned) -> Owned {
     // SAFETY: `name` is a counted field.
-    unsafe { take_field(trace, TRACE_TNAME_OFFSET) }
+    unsafe { take_field(trace, TRACE_TNAME_OFFSET, FieldType::String) }
 }
 
 /// The `params` accessor: the SList of rendered argument Strings.
 #[unsafe(no_mangle)]
 pub extern "C" fn cranelisp_trace_params(trace: Owned) -> Owned {
     // SAFETY: `params` is a counted field.
-    unsafe { take_field(trace, TRACE_TPARAMS_OFFSET) }
+    unsafe { take_field(trace, TRACE_TPARAMS_OFFSET, FieldType::SList) }
 }
 
 /// The `result` accessor: the rendered result String.
 #[unsafe(no_mangle)]
 pub extern "C" fn cranelisp_trace_result(trace: Owned) -> Owned {
     // SAFETY: `result` is a counted field.
-    unsafe { take_field(trace, TRACE_TRESULT_OFFSET) }
+    unsafe { take_field(trace, TRACE_TRESULT_OFFSET, FieldType::String) }
 }
 
 /// The `children` accessor: the SList of child `TraceCall`s.
 #[unsafe(no_mangle)]
 pub extern "C" fn cranelisp_trace_children(trace: Owned) -> Owned {
     // SAFETY: `children` is a counted field.
-    unsafe { take_field(trace, TRACE_TCHILDREN_OFFSET) }
+    unsafe { take_field(trace, TRACE_TCHILDREN_OFFSET, FieldType::SList) }
 }
 
 /// The `nanos` accessor: the elapsed time, an `Int`.
@@ -601,46 +624,70 @@ unsafe fn trace_atomic_dec_rc(ptr: i64) -> i64 {
 }
 
 /// Consume an SList whose elements are heap Strings (TraceCall's `tparams`
-/// field). On last ref: walks the SCons chain, calling
-/// `intrinsics_rc::consume_shallow` on each head, and frees each SCons node.
+/// field).
 fn consume_slist_of_string(handle: Owned) {
-    let mut ptr = handle.into_raw();
-    loop {
-        if crate::handle::is_tag_word(ptr) {
-            return;
-        }
-        let old_rc = unsafe { trace_atomic_dec_rc(ptr) };
-        if old_rc != 1 {
-            return;
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
-        let head = unsafe { Owned::from_abi(read_i64(ptr, FIELD0_OFFSET)) };
-        let tail = unsafe { Owned::from_abi(read_i64(ptr, FIELD1_OFFSET)) };
-        intrinsics_rc::consume_shallow(head);
-        unsafe { intrinsics_alloc::dealloc(ptr as *mut u8) };
-        ptr = tail.into_raw();
-    }
+    release_list(
+        handle,
+        intrinsics_rc::consume_shallow,
+        "consume_slist_of_string",
+    );
 }
 
 /// Consume an SList whose elements are TraceCall ADTs (TraceCall's
-/// `tchildren` field). On last ref: walks the SCons chain, recursively
-/// consuming each head TraceCall, and frees each SCons node.
+/// `tchildren` field).
 fn consume_slist_of_trace(handle: Owned) {
-    let mut ptr = handle.into_raw();
+    release_list(handle, consume_trace_call, "consume_slist_of_trace");
+}
+
+/// Release an `SList` read as `SLIST_REPR` says, each head through
+/// `release_head`. The `SNil` tag ends the list. A block is decremented, and
+/// on its last reference its stored tag decides: `SCons` releases its head and
+/// continues with its tail; `SNil` held as a block has no fields; an unknown
+/// tag reads no field and is reported, naming `site`, under the diagnostic
+/// gate. The cell is then freed (`trace-runtime.md` §9).
+fn release_list(mut list: Owned, release_head: fn(Owned), site: &str) {
     loop {
-        if crate::handle::is_tag_word(ptr) {
+        if let SumWord::Tag(_) = list.as_borrowed().classify(SLIST_REPR) {
+            let _ = list.into_raw();
             return;
         }
-        let old_rc = unsafe { trace_atomic_dec_rc(ptr) };
-        if old_rc != 1 {
+        let ptr = list.into_raw();
+        // SAFETY: `ptr` is a live list block whose one reference `list` held.
+        if unsafe { trace_atomic_dec_rc(ptr) } != 1 {
             return;
         }
         std::sync::atomic::fence(Ordering::Acquire);
-        let head = unsafe { Owned::from_abi(read_i64(ptr, FIELD0_OFFSET)) };
-        let tail = unsafe { Owned::from_abi(read_i64(ptr, FIELD1_OFFSET)) };
-        consume_trace_call(head);
+        // SAFETY: the last decrement and the fence make this the sole owner of
+        // the still-allocated cell, which stores its tag after the header.
+        let tail = match unsafe { read_i64(ptr, TAG_OFFSET) } {
+            TAG_SCONS => {
+                // SAFETY: a cons cell holds its head and tail, whose
+                // references move out of the dying cell.
+                let (head, tail) = unsafe {
+                    (
+                        Owned::from_abi(read_i64(ptr, FIELD0_OFFSET)),
+                        Owned::from_abi(read_i64(ptr, FIELD1_OFFSET)),
+                    )
+                };
+                release_head(head);
+                Some(tail)
+            }
+            TAG_SNIL => None,
+            unknown => {
+                if crate::diagnostics::rc_check_release_enabled() {
+                    crate::diagnostics::seam_hard_fail(&format!(
+                        "{site}: unknown SList tag {unknown} at ptr {ptr:#x}"
+                    ));
+                }
+                None
+            }
+        };
+        // SAFETY: sole owner; every field the tag declares has moved out.
         unsafe { intrinsics_alloc::dealloc(ptr as *mut u8) };
-        ptr = tail.into_raw();
+        match tail {
+            Some(tail) => list = tail,
+            None => return,
+        }
     }
 }
 
@@ -654,11 +701,10 @@ fn consume_slist_of_trace(handle: Owned) {
 ///
 /// Leaf consumer of `crate::rc::consume_shallow` + `crate::alloc::dealloc`;
 /// intrinsics' `drop` module does NOT reference this fn (`tracing.md` §4.1).
+///
+/// `handle` holds a block: a `TraceCall` has one constructor, with fields.
 pub fn consume_trace_call(handle: Owned) {
     let ptr = handle.into_raw();
-    if crate::handle::is_tag_word(ptr) {
-        return;
-    }
     let old_rc = unsafe { trace_atomic_dec_rc(ptr) };
     if old_rc != 1 {
         return;

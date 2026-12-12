@@ -601,20 +601,19 @@ async fn launch_continue(
 /// the same liveness model `read_par_branches` uses for a `Par` node.
 ///
 /// # Safety
-/// `node` is the live `IO_TAG_SELECT` node base pointer; field 0 is a valid
-/// `Vec (IO a)` (header + len@16 + cap@24 + data_ptr@32, `vec_runtime.rs`).
+/// `node` is the live `IO_TAG_SELECT` node base pointer; field 0 is a
+/// `Vec (IO a)` block (header + len@16 + cap@24 + data_ptr@32,
+/// `vec_runtime.rs`), never zero: an empty `(select [])` carries an empty `Vec`.
 unsafe fn read_select_branches(node: i64) -> Vec<i64> {
     // The Select node owns the Vec at its own field 0.
     let vec_ptr = unsafe { read_node_field(node, FIELD_0_OFFSET) };
-    if vec_ptr == 0 {
-        return Vec::new();
-    }
     let len =
         unsafe { crate::heap_access::read_i64(vec_ptr, crate::vec_runtime::LEN_OFFSET as isize) }
             as usize;
     let data_ptr = unsafe {
         crate::heap_access::read_i64(vec_ptr, crate::vec_runtime::DATA_PTR_OFFSET as isize)
     };
+    // A zero-capacity `Vec` has no data buffer.
     if data_ptr == 0 {
         return Vec::new();
     }

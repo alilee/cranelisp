@@ -28,14 +28,17 @@ module's constants and writes no offset of its own.
 | Header | `alloc_size`, `rc` | `cranelisp_types::HeapHeader` | everything below |
 | String | header, `len`, bytes | `heap_string::HeapString`, `pub(crate)` under row SL-1 (§2) | `heap_string` only; every other reader, in this crate, primitives, the backend, the platform or the binary, goes through its functions (`alloc_string`, `read_string_as_str`), never its offsets |
 | Vec | header, `len`, `cap`, `data_ptr`; separate buffer | `vec_runtime` | `drop`, `io`, `trace_format`, the backend, the binary's display and test runner; primitives only through `vec_runtime`'s functions, never its offsets |
-| Data-constructor ADT | header, `tag`, fields | `alloc::HeapAdt` (§2) | `alloc_with_tag`, `drop`, `io` (IO nodes have this shape), `trace`, `trace_format`, the backend, primitives' marshalling, the binary's display, test runner and macro marshalling |
+| Data-constructor ADT | header, `tag`, fields; none for a field-less constructor of a type held as blocks | `alloc::HeapAdt` (§2) | `alloc_with_tag`, `drop`, `io` (IO nodes have this shape), `trace`, `trace_format`, the backend, primitives' marshalling, the binary's display, test runner and macro marshalling |
 | Closure | header, `code_ptr`, `drop_glue_ptr`, captures | `alloc::HeapClosure` (§2) | `drop`, `ivar`, `io`, the backend, the binary's test runner |
 | IVar cell | header, `state`, `value`, `thunk` | `ivar`, private | `ivar` only |
 | `TraceCall` | an ADT with five fields | `trace`, derived from `HeapAdt::field_offset` | `trace` only |
 
 - **The ADT and closure layouts belong to `alloc`.** `alloc` already builds the
   ADT layout for host-built values: `cranelisp_alloc_with_tag` must produce
-  what an emitted constructor produces. BC §4b invariant 2 names the allocator
+  what an emitted constructor produces. Under row SR-3 a platform calls it
+  with a field count of zero for a field-less constructor of a type its schema
+  holds as blocks, and it builds a header and a tag. Its rustdoc's statement
+  that a field-less constructor is never built through it is stale. BC §4b invariant 2 names the allocator
   module as a layout owner. A new module would add a home without a distinct
   invariant. Rejected:
   - *`drop`*, which holds the ADT offsets and the closure drop-glue offset

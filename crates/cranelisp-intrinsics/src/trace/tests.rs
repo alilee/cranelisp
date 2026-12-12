@@ -1,4 +1,6 @@
 use super::*;
+use crate::test_child::{self, selected};
+use cranelisp_types::{SLIST_REPR, SumRepr, SumWord};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -32,14 +34,190 @@ fn test_build_runtime_list_empty() {
 fn test_build_runtime_list_items() {
     let items = vec![alloc_owned_string(b"10"), alloc_owned_string(b"20")];
     let list = build_runtime_list(items);
-    assert!(
-        !crate::handle::is_tag_word(list),
-        "list head should be heap pointer"
-    );
+    assert!(!is_snil_tag(list), "list head should be heap pointer");
     assert_eq!(unsafe { read_i64(list, TAG_OFFSET) }, TAG_SCONS);
     let head = unsafe { read_i64(list, FIELD0_OFFSET) };
     assert_eq!(string_at(head), "10");
     consume_slist_of_string(crate::handle::test_owned(list));
+}
+
+// spec: design/intrinsics/trace-runtime.md §9 — a case that does not hold
+// `SNil` as a tag gets an `SNil` block with no fields, which the list releases
+// free.
+#[test]
+fn the_empty_list_of_a_blocks_case_is_a_block_with_no_fields() {
+    let allocs = crate::alloc::alloc_count();
+    let deallocs = crate::alloc::dealloc_count();
+    let snil = empty_list(SumRepr::Blocks);
+    assert_eq!(unsafe { read_i64(snil, TAG_OFFSET) }, TAG_SNIL);
+    assert_eq!(
+        unsafe { read_i64(snil, 0) } as usize,
+        HeapHeader::SIZE + HeapAdt::payload_size(0),
+        "a header and a tag, no fields"
+    );
+    assert_eq!(
+        empty_list(SLIST_REPR),
+        TAG_SNIL,
+        "the in-repo case holds a tag"
+    );
+    consume_slist_of_string(crate::handle::test_owned(snil));
+    assert_eq!(
+        crate::alloc::alloc_count() - allocs,
+        crate::alloc::dealloc_count() - deallocs
+    );
+}
+
+/// Whether a list word is the `SNil` tag, as `SLIST_REPR` reads it.
+fn is_snil_tag(list: i64) -> bool {
+    matches!(SLIST_REPR.classify(list as u64), SumWord::Tag(_))
+}
+
+// ── The two list releases (`trace-runtime.md` §9) ─────────────────────────
+
+/// A list release, named as its gated report names it, with a maker of a live
+/// element of its list's type.
+type ListRelease = (&'static str, fn(Owned), fn() -> i64);
+
+/// The two list releases.
+fn list_releases() -> [ListRelease; 2] {
+    fn string_element() -> i64 {
+        alloc_owned_string(b"decoy").into_raw()
+    }
+    fn trace_element() -> i64 {
+        build_trace_call(
+            TraceFrame::open("decoy".into(), Instant::now()),
+            alloc_owned_string(b"r"),
+            0,
+        )
+        .into_raw()
+    }
+    [
+        (
+            "consume_slist_of_string",
+            consume_slist_of_string,
+            string_element,
+        ),
+        (
+            "consume_slist_of_trace",
+            consume_slist_of_trace,
+            trace_element,
+        ),
+    ]
+}
+
+/// A list cell stored with `tag`, whose two words past the tag hold `decoy`, a
+/// live element the cell does not own, and the `SNil` tag. A release that
+/// reads the cell as a cons cell consumes the decoy.
+fn cell_over(tag: i64, decoy: i64) -> i64 {
+    alloc_adt(tag, &[decoy, TAG_SNIL]).into_raw()
+}
+
+/// The decoy kept its one reference; then release it as its list would.
+fn assert_decoy_untouched(name: &str, decoy: i64) {
+    assert_eq!(read_rc(decoy), 1, "{name}: no field of the cell was read");
+}
+
+/// Release `decoy` through a fresh one-element list of the same type.
+fn release_decoy(release: fn(Owned), decoy: i64) {
+    release(crate::handle::test_owned(
+        alloc_adt(TAG_SCONS, &[decoy, TAG_SNIL]).into_raw(),
+    ));
+}
+
+// spec: design/intrinsics/trace-runtime.md §9; ownership-and-disposal.md §8 —
+// an `SNil` held as a block, alone and as a cons cell's tail, is freed with no
+// field read, and each list release balances.
+#[test]
+fn the_list_releases_free_an_snil_block_without_reading_a_field() {
+    for (name, release, element) in list_releases() {
+        for as_tail in [false, true] {
+            let allocs = crate::alloc::alloc_count();
+            let deallocs = crate::alloc::dealloc_count();
+            let decoy = element();
+            let snil = cell_over(TAG_SNIL, decoy);
+            let list = if as_tail {
+                alloc_adt(TAG_SCONS, &[element(), snil]).into_raw()
+            } else {
+                snil
+            };
+
+            release(crate::handle::test_owned(list));
+
+            assert!(
+                !crate::alloc::is_live(snil as usize),
+                "{name}: the SNil block is freed (tail: {as_tail})"
+            );
+            assert_decoy_untouched(name, decoy);
+            release_decoy(release, decoy);
+            assert_eq!(
+                crate::alloc::alloc_count() - allocs,
+                crate::alloc::dealloc_count() - deallocs,
+                "{name}: balances (tail: {as_tail})"
+            );
+        }
+    }
+}
+
+// spec: design/intrinsics/trace-runtime.md §9; ownership-and-disposal.md §4 —
+// without the diagnostic gate, a list cell with an unknown stored tag is freed
+// and none of its words is read as a field.
+#[test]
+fn the_list_releases_free_an_unknown_tag_cell_ordinarily() {
+    for (name, release, element) in list_releases() {
+        let decoy = element();
+        let cell = cell_over(999, decoy);
+        release(crate::handle::test_owned(cell));
+        assert!(
+            !crate::alloc::is_live(cell as usize),
+            "{name}: the cell is freed"
+        );
+        assert_decoy_untouched(name, decoy);
+        release_decoy(release, decoy);
+    }
+}
+
+#[test]
+fn child_string_list_with_an_unknown_tag() {
+    if selected("child_string_list_with_an_unknown_tag") {
+        let [(_, release, element), _] = list_releases();
+        release(crate::handle::test_owned(cell_over(999, element())));
+    }
+}
+
+#[test]
+fn child_trace_list_with_an_unknown_tag() {
+    if selected("child_trace_list_with_an_unknown_tag") {
+        let [_, (_, release, element)] = list_releases();
+        release(crate::handle::test_owned(cell_over(999, element())));
+    }
+}
+
+// spec: design/intrinsics/trace-runtime.md §9; ownership-and-disposal.md §4 —
+// under CRANELISP_RC_DEC_CHECK the unknown tag is a located hard failure.
+#[test]
+fn an_unknown_list_tag_hard_fails_under_the_diagnostic_gate() {
+    for (child, name) in [
+        (
+            "child_string_list_with_an_unknown_tag",
+            "consume_slist_of_string",
+        ),
+        (
+            "child_trace_list_with_an_unknown_tag",
+            "consume_slist_of_trace",
+        ),
+    ] {
+        let path = test_child::child_path(module_path!(), child);
+        let end = test_child::run(&path, &[("CRANELISP_RC_DEC_CHECK", "1")]);
+        assert_ne!(end.code, Some(0), "{name}: the gated child must fail");
+        assert!(
+            end.stderr.contains("[CRANELISP RC/ALLOC SEAM VIOLATION]")
+                && end
+                    .stderr
+                    .contains(&format!("{name}: unknown SList tag 999")),
+            "{name}: the failure is located: {}",
+            end.stderr
+        );
+    }
 }
 
 // ── Reading a TraceCall ───────────────────────────────────────────────────
@@ -77,7 +255,7 @@ fn nanos_of(node: &Owned) -> i64 {
 /// The Strings an SList of rendered Strings holds, in order.
 fn strings_in(mut list: i64) -> Vec<String> {
     let mut strings = vec![];
-    while !crate::handle::is_tag_word(list) {
+    while !is_snil_tag(list) {
         strings.push(string_at(unsafe { read_i64(list, FIELD0_OFFSET) }));
         list = unsafe { read_i64(list, FIELD1_OFFSET) };
     }
@@ -87,7 +265,7 @@ fn strings_in(mut list: i64) -> Vec<String> {
 /// The names of the `TraceCall`s in an SList of children, in order.
 fn child_names(mut list: i64) -> Vec<String> {
     let mut names = vec![];
-    while !crate::handle::is_tag_word(list) {
+    while !is_snil_tag(list) {
         let child = unsafe { read_i64(list, FIELD0_OFFSET) };
         names.push(string_at(unsafe { read_i64(child, TRACE_TNAME_OFFSET) }));
         list = unsafe { read_i64(list, FIELD1_OFFSET) };
@@ -607,6 +785,29 @@ fn accessors_return_their_field_and_consume_the_node() {
             crate::alloc::alloc_count() - allocs,
             crate::alloc::dealloc_count() - deallocs,
             "the node and field balance at offset {offset}"
+        );
+    }
+}
+
+// spec: design/intrinsics/trace-runtime.md §9 — the list accessors mint their
+// field as an `SList`: an empty list is the `SNil` tag, minted with no count.
+#[test]
+fn list_accessors_of_empty_lists_return_snil_and_balance() {
+    type Accessor = extern "C" fn(Owned) -> Owned;
+    for accessor in [cranelisp_trace_params as Accessor, cranelisp_trace_children] {
+        let allocs = crate::alloc::alloc_count();
+        let deallocs = crate::alloc::dealloc_count();
+        let trace = build_trace_call(
+            TraceFrame::open("empty".into(), Instant::now()),
+            alloc_owned_string(b"r"),
+            0,
+        );
+        let got = accessor(trace);
+        assert_eq!(got.raw_for_read(), TAG_SNIL);
+        consume_slist_of_string(got);
+        assert_eq!(
+            crate::alloc::alloc_count() - allocs,
+            crate::alloc::dealloc_count() - deallocs
         );
     }
 }

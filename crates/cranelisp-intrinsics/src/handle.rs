@@ -6,13 +6,7 @@
 
 use std::marker::PhantomData;
 
-/// Whether a counted value's word is a field-less variant's tag rather than a
-/// heap block's base: read as unsigned, it is below
-/// [`cranelisp_types::NULLARY_TAG_THRESHOLD`], as emitted code compares. The
-/// crate's one form of the test.
-pub(crate) fn is_tag_word(word: i64) -> bool {
-    (word as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64
-}
+use cranelisp_types::{SumRepr, SumWord};
 
 /// One owned counted reference to a Cranelisp runtime value.
 ///
@@ -31,13 +25,14 @@ pub struct Owned(i64);
 impl Owned {
     /// Adopt a raw word whose owned reference has transferred to this frame.
     ///
-    /// Nullary tags are valid owned values and carry no heap allocation.
+    /// A tag of a type that holds a constructor as a tag is a valid owned
+    /// value and carries no allocation.
     ///
     /// # Safety
     ///
-    /// `raw` must represent one live transferred counted reference, or a valid
-    /// bare nullary tag. The caller must not discharge the transferred
-    /// reference after adoption.
+    /// `raw` must represent one live transferred counted reference, or such a
+    /// tag. The caller must not discharge the transferred reference after
+    /// adoption.
     pub unsafe fn from_abi(raw: i64) -> Self {
         Self(raw)
     }
@@ -58,13 +53,6 @@ impl Owned {
     /// Return the raw word for read-only layout access.
     pub fn raw_for_read(&self) -> i64 {
         self.0
-    }
-
-    /// Whether this value is a bare nullary tag rather than a heap pointer:
-    /// its word, read as unsigned, is below
-    /// [`cranelisp_types::NULLARY_TAG_THRESHOLD`].
-    pub fn is_nullary_tag(&self) -> bool {
-        is_tag_word(self.0)
     }
 }
 
@@ -93,8 +81,8 @@ impl<'a> Borrowed<'a> {
     /// # Safety
     ///
     /// The word in `raw` must remain live for every use of the returned
-    /// borrow, or be a valid bare nullary tag. The ABI caller owns that
-    /// lifetime assertion.
+    /// borrow, or be a tag of a type that holds a constructor as a tag. The
+    /// ABI caller owns that lifetime assertion.
     pub unsafe fn from_abi(raw: &'a i64) -> Borrowed<'a> {
         Borrowed(*raw, PhantomData)
     }
@@ -106,8 +94,7 @@ impl<'a> Borrowed<'a> {
     ///
     /// # Safety
     ///
-    /// This value must be a live heap value whose layout holds a counted
-    /// reference, or a bare nullary tag, at `offset`.
+    /// This value must be a live block whose layout holds a word at `offset`.
     pub unsafe fn field(self, offset: usize) -> Borrowed<'a> {
         // SAFETY: the caller asserts `offset` lies within this live value's
         // layout.
@@ -115,12 +102,39 @@ impl<'a> Borrowed<'a> {
         Borrowed(child, PhantomData)
     }
 
-    /// Acquire a new counted reference from this live borrow.
+    /// What this word is, read as a value of a type held as `repr`: a tag, or
+    /// a block that stores its tag.
+    ///
+    /// `repr` must be the case derived for the value's type; no other case
+    /// gives the word a meaning, and a wrong one is not detected.
+    pub fn classify(self, repr: SumRepr) -> SumWord {
+        repr.classify(self.0 as u64)
+    }
+
+    /// Acquire a new counted reference to this block.
+    ///
+    /// The value must be a block. A word of a sum type that may hold a tag
+    /// goes through [`to_owned_as`](Self::to_owned_as) instead; a tag here is
+    /// retained as if it were a block's base and faults.
     pub fn to_owned(self) -> Owned {
         crate::rc::rc_inc(self.0);
-        // SAFETY: `rc_inc` just established the reference this value adopts;
-        // bare nullary tags are valid and `rc_inc` intentionally leaves them
-        // unchanged.
+        // SAFETY: `rc_inc` just established the reference this value adopts.
+        unsafe { Owned::from_abi(self.0) }
+    }
+
+    /// Acquire a new owned value of a type held as `repr`: a tag is returned
+    /// with no count taken, and a block is retained.
+    ///
+    /// `repr` must be the case derived for the value's type, as for
+    /// [`classify`](Self::classify).
+    pub fn to_owned_as(self, repr: SumRepr) -> Owned {
+        match self.classify(repr) {
+            SumWord::Tag(_) => {}
+            SumWord::Block => crate::rc::rc_inc(self.0),
+        }
+        // SAFETY: a tag read from a live borrow of a value of this type is a
+        // valid owned value; for a block, `rc_inc` just established the
+        // reference this value adopts.
         unsafe { Owned::from_abi(self.0) }
     }
 

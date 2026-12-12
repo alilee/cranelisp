@@ -112,22 +112,22 @@
 //! `io_trace` ring buffer (IO observation) STAYS in int via the [`io_observer`]
 //! callback contract; this crate keeps only the extension-point API.
 //!
-//! ## Consumed surface (the verified real set)
+//! ## Consumed surface
 //!
-//! Intrinsics imports only:
-//! - **`cranelisp-types`** — `HeapHeader`, `NULLARY_TAG_THRESHOLD`, and the
-//!   marshaling tags `TAG_SCONS` / `TAG_SEXP_INT` / `TAG_SEXP_STR` /
-//!   `TAG_SEXP_SYM` / `TAG_SEXP_LIST` / `TAG_SEXP_BRACKET` (used by the Sexp
-//!   drop walk). No types-crate trait implementations; no `FQTypeName`/`TypeName`
-//!   at the surface.
-//! - **`cranelisp-platform`** — the IO node tags `IO_TAG_PURE` / `IO_TAG_EFFECT`
-//!   / `IO_TAG_BIND` / `IO_TAG_PAR` and `call_effect_thunk` for the IO
-//!   trampoline's `Effect` dispatch. Effect dispatch is GOT-slot-mediated
-//!   (Decision 26), **not** a Rust-path `HostContext` call — no `HostContext`,
-//!   `Symbol`, `ErrorLocation`, `Span`, `CranelispError`, or `SchedulingClass`
-//!   is imported.
+//! Intrinsics depends on two workspace crates and re-exports nothing from
+//! either (Principle 15).
+//! - **`cranelisp-types`** — `HeapHeader`; the sum-type representation
+//!   `SumRepr` / `SumWord` / `SLIST_REPR`, which `handle::Borrowed::classify`
+//!   and `to_owned_as` name in their signatures; the `SList` and `Sexp`
+//!   marshal tags, for the drop walk and the trace reader; and
+//!   `GOT_TABLE_SIZE`. No types-crate trait is implemented, and no symbol
+//!   table, type name or error type is read.
+//! - **`cranelisp-platform`** — the boundary contract this runtime serves:
+//!   `ABI_VERSION`, the IO node tags and field offsets, the effect-thunk
+//!   entries, the poll, waker and `HostCtx` contract types, and the manifest
+//!   and `HostCallbacks` types `platform_host` hands across.
 //!
-//! No re-exports of dependency-crate items (Principle 15).
+//! The `use` lines are the inventory; this note names the kinds only.
 //!
 //! ## The published Import-catalog (`intrinsics_table()`, BC §4b invariant 11)
 //!

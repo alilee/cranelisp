@@ -91,9 +91,9 @@ fn test_extern_c_interface() {
     assert!(dealloc_count() - deallocs_before >= 1);
 }
 
-// spec: 12-runtime §12.3.1 / design/platform/platform.md §4.5 —
-// cranelisp_alloc_with_tag produces the backend ConstrADT heap layout for a
-// zero-field data constructor: [total_size | rc=1 | tag@16].
+// spec: 12-runtime §12.3.1 / design/intrinsics/heap-layout.md §1 (row SR-3) —
+// with a field count of zero, cranelisp_alloc_with_tag builds a field-less
+// constructor's block, as a type held as blocks needs: [total_size | rc=1 | tag@16].
 //
 // Offsets cross-checked against cranelisp-backend `HeapAdt`: TAG_OFFSET = 16
 // (HeapHeader::SIZE), FIELDS_START = 24. payload_size(0) = 8 (tag only).

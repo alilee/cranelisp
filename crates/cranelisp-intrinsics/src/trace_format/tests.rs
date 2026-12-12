@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloc::alloc_with_rc;
 use crate::heap_string::alloc_string;
+use cranelisp_types::SumRepr;
 
 /// Allocate a base-pointer ADT cell `[alloc_size | rc=1 | tag | f0 | f1 …]`
 /// for the formatter tests (a local minimal copy of trace.rs's `alloc_adt`,
@@ -207,11 +208,13 @@ fn descriptor_adt_nullary_enum() {
     let root = b.reserve_desc();
     b.set_desc_kind(root, DescriptorKind::Adt);
     let type_name = b.append_str("Color");
-    // CtorTable: [n_ctors=3 | single_match=0 | 3 x CtorEntry(4 i32)].
+    // CtorTable: [n_ctors=3 | single_match=0 | case | 3 x CtorEntry(4 i32)].
     b.align4();
     let ctab = b.pos();
     b.buf.extend_from_slice(&3i32.to_le_bytes()); // n_ctors
     b.buf.extend_from_slice(&0i32.to_le_bytes()); // single_match
+    b.buf
+        .extend_from_slice(&i32::from(SumRepr::Tags.code()).to_le_bytes()); // case
     // Reserve 3 entries (4 i32 each).
     let entries_at = b.pos();
     b.buf.extend_from_slice(&[0u8; 3 * 16]);
@@ -246,11 +249,13 @@ fn descriptor_adt_nested_data() {
     b.set_desc_kind(root, DescriptorKind::Adt);
     b.set_desc_kind(int_field, DescriptorKind::Int);
     let type_name = b.append_str("Option");
-    // CtorTable: [n=2 | single_match=0 | 2 entries].
+    // CtorTable: [n=2 | single_match=0 | case | 2 entries].
     b.align4();
     let ctab = b.pos();
     b.buf.extend_from_slice(&2i32.to_le_bytes());
     b.buf.extend_from_slice(&0i32.to_le_bytes());
+    b.buf
+        .extend_from_slice(&i32::from(SumRepr::TagOrBlock.code()).to_le_bytes());
     let entries_at = b.pos();
     b.buf.extend_from_slice(&[0u8; 2 * 16]);
     let none_name = b.append_str("None");
@@ -307,6 +312,8 @@ fn descriptor_adt_single_match_product() {
     let ctab = b.pos();
     b.buf.extend_from_slice(&1i32.to_le_bytes()); // n_ctors
     b.buf.extend_from_slice(&1i32.to_le_bytes()); // single_match = 1
+    b.buf
+        .extend_from_slice(&i32::from(SumRepr::Blocks.code()).to_le_bytes()); // case
     let entries_at = b.pos();
     b.buf.extend_from_slice(&[0u8; 16]);
     let point_name = b.append_str("Point");
@@ -326,6 +333,158 @@ fn descriptor_adt_single_match_product() {
     let pt = alloc_adt(0, &[3, 4]);
     assert_eq!(read_format_result(pt, b.ptr_at(root) as i64), "(Point 3 4)");
     unsafe { crate::alloc::dealloc(pt as *mut u8) };
+}
+
+/// One constructor of [`adt_descriptor`]: its tag, its name and the kind of
+/// each field.
+struct Ctor<'a> {
+    tag: i32,
+    name: &'a str,
+    fields: &'a [DescriptorKind],
+}
+
+/// Build an ADT descriptor named `type_name` whose table records `case` and
+/// `ctors`, with no single-match suppression; return the root's offset.
+fn adt_descriptor(b: &mut BlobBuilder, type_name: &str, case: i32, ctors: &[Ctor]) -> usize {
+    let root = b.reserve_desc();
+    b.set_desc_kind(root, DescriptorKind::Adt);
+    let name_at = b.append_str(type_name);
+    b.set_self_rel(root + 8, name_at);
+    b.align4();
+    let ctab = b.pos();
+    b.buf.extend_from_slice(&(ctors.len() as i32).to_le_bytes());
+    b.buf.extend_from_slice(&0i32.to_le_bytes()); // single_match
+    b.buf.extend_from_slice(&case.to_le_bytes());
+    let entries_at = b.pos();
+    b.buf.extend_from_slice(&vec![0u8; ctors.len() * 16]);
+    b.set_self_rel(root + 16, ctab);
+    for (i, ctor) in ctors.iter().enumerate() {
+        let entry = entries_at + i * 16;
+        b.write_i32(entry, ctor.tag);
+        b.write_i32(entry + 4, ctor.fields.len() as i32);
+        let ctor_name = b.append_str(ctor.name);
+        b.set_self_rel(entry + 8, ctor_name);
+        if ctor.fields.is_empty() {
+            continue;
+        }
+        let descs: Vec<usize> = ctor
+            .fields
+            .iter()
+            .map(|&kind| {
+                let d = b.reserve_desc();
+                b.set_desc_kind(d, kind);
+                d
+            })
+            .collect();
+        b.align4();
+        let offsets = b.pos();
+        b.buf.extend_from_slice(&vec![0u8; descs.len() * 4]);
+        for (k, d) in descs.into_iter().enumerate() {
+            b.set_self_rel(offsets + k * 4, d);
+        }
+        b.set_self_rel(entry + 12, offsets);
+    }
+    root
+}
+
+const EMPTY_AND_CELL: [Ctor<'static>; 2] = [
+    Ctor {
+        tag: 0,
+        name: "Empty",
+        fields: &[],
+    },
+    Ctor {
+        tag: 1,
+        name: "Cell",
+        fields: &[DescriptorKind::Int],
+    },
+];
+
+// spec: design/intrinsics/trace-runtime.md §9 — a `Blocks` type's field-less
+// constructor is a block with no fields: its tag is read from the block, and
+// it renders its name and reads no field.
+#[test]
+fn descriptor_adt_blocks_reads_a_fieldless_constructor_from_its_block() {
+    let mut b = BlobBuilder::new();
+    let root = adt_descriptor(
+        &mut b,
+        "Box",
+        SumRepr::Blocks.code().into(),
+        &EMPTY_AND_CELL,
+    );
+    let empty = alloc_adt(0, &[]);
+    let cell = alloc_adt(1, &[42]);
+    assert_eq!(
+        read_format_result(empty, b.ptr_at(root) as i64),
+        "Box.Empty"
+    );
+    assert_eq!(
+        read_format_result(cell, b.ptr_at(root) as i64),
+        "(Box.Cell 42)"
+    );
+    unsafe {
+        crate::alloc::dealloc(empty as *mut u8);
+        crate::alloc::dealloc(cell as *mut u8);
+    }
+}
+
+// spec: design/intrinsics/trace-runtime.md §9 — every value of a `Tags` type is
+// a tag, with no bound: a tag at or above the mixed case's bound reads no heap.
+#[test]
+fn descriptor_adt_tags_reads_every_word_as_a_tag() {
+    let bound = SumRepr::TagOrBlock.tag_bound().expect("a bound") as i32;
+    let ctors = [
+        Ctor {
+            tag: 0,
+            name: "Low",
+            fields: &[],
+        },
+        Ctor {
+            tag: bound,
+            name: "High",
+            fields: &[],
+        },
+    ];
+    let mut b = BlobBuilder::new();
+    let root = adt_descriptor(&mut b, "Wide", SumRepr::Tags.code().into(), &ctors);
+    assert_eq!(read_format_result(0, b.ptr_at(root) as i64), "Wide.Low");
+    assert_eq!(
+        read_format_result(bound.into(), b.ptr_at(root) as i64),
+        "Wide.High"
+    );
+}
+
+// spec: design/intrinsics/trace-runtime.md §9 — a `TagOrBlock` type's word
+// below the bound is a tag and a block carries its tag.
+#[test]
+fn descriptor_adt_tag_or_block_reads_by_the_bound() {
+    let mut b = BlobBuilder::new();
+    let root = adt_descriptor(
+        &mut b,
+        "Maybe",
+        SumRepr::TagOrBlock.code().into(),
+        &EMPTY_AND_CELL,
+    );
+    let cell = alloc_adt(1, &[7]);
+    assert_eq!(read_format_result(0, b.ptr_at(root) as i64), "Maybe.Empty");
+    assert_eq!(
+        read_format_result(cell, b.ptr_at(root) as i64),
+        "(Maybe.Cell 7)"
+    );
+    unsafe { crate::alloc::dealloc(cell as *mut u8) };
+}
+
+// spec: design/intrinsics/trace-runtime.md §9 — a case code the walk does not
+// know is refused, and no heap word is read: the value here is not a valid
+// base, so a read would fault.
+#[test]
+fn descriptor_adt_unknown_case_is_refused_without_a_read() {
+    let mut b = BlobBuilder::new();
+    let root = adt_descriptor(&mut b, "Odd", 7, &EMPTY_AND_CELL);
+    assert_eq!(
+        read_format_result(0x7FFF_0000_0000, b.ptr_at(root) as i64),
+        "<unknown-repr:7>"
+    );
 }
 
 // ── Self-relative offset round-trip ───────────────────────────────────────

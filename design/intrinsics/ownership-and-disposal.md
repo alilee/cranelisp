@@ -14,6 +14,20 @@ binary's temporary releaser is deleted: `src/marshal.rs` releases a refused
 macro result through `consume_sexp`. `qa` rules the evidence adequate
 ([S127 evidence delta §19.38](../../tests/plan/s127-evidence-delta.md#1938-adequacy-of-the-depth-independent-release)).
 
+**S129 status:** §2.1 is the S129 Phase 3 design for rows SR-5 and SR-6
+([S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows)):
+every reader and producer on this surface decides tag or block from the
+value's type, and §6.1's witness is stamped per value. Not in source. SR-6's
+public-API lines return to `arch` (§2.1.3).
+
+**Open questions for `arch` (S129).**
+
+- Approve SR-6's two lines and SR-5's reader line exactly as §2.1.3 states
+  them, including the name `to_owned_as`.
+- The per-value witness of §6.1 changes what the backend's two `Pure`
+  stamping sites emit, and no node layout. Confirm that it needs no step of
+  `ABI_VERSION` of its own: the platform writes only the `0` sentinel.
+
 Consumes without restating: [intrinsics bounded context](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics), invariants 2
 (intrinsics owns the runtime heap layout) and 3 (the atomic-RC discipline and
 its per-site ordering table); `design/runtime/s119-typed-consume-funnel.md` (the
@@ -54,21 +68,24 @@ Out of scope here: reactor scheduling and executor lifetime
    environment (§6.4).
 7. Releasing a `Sexp` or `SList` value uses stack that does not grow with the
    value's nesting depth (§5.1).
-8. A word is a tag or a block by one predicate, `handle::is_tag_word`, which
-   compares unsigned as emitted code does (§2.1).
+8. Whether a word is a tag or a block is decided from the value's type, by
+   asking `cranelisp_types::SumRepr`. A value whose type has no field-less
+   constructor held as a tag reaches only block operations, which test
+   nothing (§2.1).
 
 ## 2. The typed handle vocabulary
 
 `crates/cranelisp-intrinsics/src/handle.rs` publishes two types with closed
 operation sets, which are not widened here:
 
-- `Owned::{from_abi, into_raw, as_borrowed, raw_for_read, is_nullary_tag}` —
+- `Owned::{from_abi, into_raw, as_borrowed, raw_for_read}` —
   transparent, `#[must_use]`, neither `Copy` nor `Clone`, with a debug-only,
   unwind-safe drop bomb. Discharge it by consuming it, by storing it into a
   structure whose glue will discharge it, or by returning it across an ABI shim.
   The move checker enforces *not twice*; the drop bomb reports *not never*.
-- `Borrowed<'a>::{from_abi, field, to_owned, raw_for_read}` — the copyable
-  read view, with no discharge operation.
+- `Borrowed<'a>::{from_abi, field, classify, to_owned, to_owned_as,
+  raw_for_read}` — the copyable read view, with no discharge operation.
+  `classify` and `to_owned_as` take the value's `SumRepr` (§2.1).
 
 **No public function returns a `'static` borrow of a runtime value** (row
 [B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) part 5; in the
@@ -118,6 +135,7 @@ passing a glue word that may be zero.
 Nine consuming entries take `Owned`: `rc::consume_shallow`;
 `drop::{consume_slist, consume_sexp, consume_vec_with, consume_vec_of_string,
 consume_io_tree, consume_closure, dec_shallow_io}`; `trace::consume_trace_call`.
+Each but `consume_slist` takes a block (§2.1.2).
 `consume_vec_with` additionally takes a `fn(Owned)` element callback; its only
 producers are `rc::consume_shallow` (Vec-of-String) and `drop::consume_io_tree`
 (`Select`'s Vec-of-IO carrier), and no callback alias is published.
@@ -165,62 +183,226 @@ redefined here.
 
 ### 2.1 The tag-or-block test
 
-Every word this crate holds for a counted value is either a field-less
-variant's tag or a heap block's base. One crate-private predicate,
-`handle::is_tag_word`, decides which: the word, read as unsigned, is below
-`cranelisp_types::NULLARY_TAG_THRESHOLD`. `Owned::is_nullary_tag` and every raw
-seam that skips a tag call it — the consuming entries of `drop` and `rc`
-(`consume_shallow` among them), `rc_inc`, the liveness check in `rc`, `trace`
-and `trace_format` — and the crate's source keeps no other comparison against
-the threshold. Row TP-1 of the
-[S128 architecture review §12.2](../../sprints/s128-architecture-review.md#122-row-tp-1-one-unsigned-tag-or-block-test-approved)
-approved this form; it is built, uncommitted (read 2026-12-11).
+A word this crate holds for a value is a tag or a block's base because of the
+value's type, and only the type says which
+([S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation)).
+`cranelisp-types` derives one `SumRepr` for each sum type; this crate asks it
+and holds no number of its own. Every site falls into one of three kinds:
 
-- **Why unsigned.** Emitted code's guard and the generated releases compare
-  with `icmp ult` (`crates/cranelisp-backend/src/heap.rs`, `drop_glue.rs`), and
-  the platform wrapper's view compares unsigned
-  ([platform design §4.5](../platform/platform.md#45-adt-words-a-tag-or-a-block)).
-  One fact stated in two forms across the runtime is what
-  [Principle 07](../arch/principles/07-single-source-of-truth.md) forbids.
-- **What it decides on a corrupt word.** Signed and unsigned forms differ only
-  on a negative word, and no tag or user-space base is negative, so no program
-  observes the choice. On such a word, which only corruption produces, a
-  signed form would class it a tag and skip it: a count silently not taken or
-  not released. The unsigned form classes it a block, so a debug build's
-  liveness check reports it
-  ([diagnostic modes §5](diagnostic-modes.md#5-seam-checks-a1a5)), and
-  otherwise the first header access faults and the process ends on the signal.
-  Failing stopped is the crate's rule for a broken precondition
-  ([platform host §6](platform-host.md#6-failure-behaviour)).
-- **Public meaning.** `Owned::is_nullary_tag`, which the binary's macro
-  marshalling reads, and the public consuming entries skip a word that, read
-  as unsigned, is below the threshold; their rustdoc says so. The public-API
-  baseline carries no line for it.
-- *Rejected: a signed form.* It is cheaper by a handful of casts, and leaves
-  two forms of one test across the runtime and a silent skip on corruption.
-- *Rejected: a public predicate in `cranelisp-types` beside the constant.*
-  Emitted code cannot call it, and primitives and the platform already read
-  the constant. It becomes worth an `arch` row when a third Rust crate needs the
-  test.
+- **Always a block.** A `String`, `Vec`, closure, `IO` node, `TraceCall`,
+  `Par` result buffer, IVar cell and `Sexp` node. None is a sum type with a
+  field-less constructor (`Sexp`'s eight constructors all have fields, so it
+  is `Blocks` under every policy, as `SumRepr` states). An operation on one
+  tests nothing.
+- **A sum type the code knows by name.** `macros/SList`, held as
+  `cranelisp_types::SLIST_REPR`, is the one such type here. Its readers ask
+  `SLIST_REPR`, and its producer asks it whether `SNil` is a word or a block.
+- **A sum type the code knows only by a record.** A trace value of an ADT
+  reads its case from the display descriptor (row SR-5;
+  [trace runtime §9](trace-runtime.md#9-the-case-in-the-descriptor-and-the-traces-lists-rows-sr-5-sr-6)).
+  A `Pure` payload's witness is stamped for the value, not the type (§6.1), so
+  the force needs no case.
 
-**Grade.** *Asserted, with a named falsifier:* a comparison against the
-threshold in this crate's non-test source outside the predicate, found by a
-source search (`review` runs it on the change-set). The predicate's own
-verdict is measured by a module cell (§8).
+No comparison with a bound is written in this crate. The one comparison is
+`SumRepr::classify`, reached through `Borrowed::classify`, which reads the
+word unsigned. Signed and unsigned forms differ only on a negative word, which
+only corruption produces; read unsigned, such a word is a block, so the first
+header access faults or a debug build's liveness check names it
+([diagnostic modes §5](diagnostic-modes.md#5-seam-checks-a1a5)), rather than
+a count being silently skipped.
+
+#### 2.1.1 Every reader and producer
+
+| Site | The value | Decided by |
+|---|---|---|
+| `rc::consume_shallow` | a block: `String`, `TraceCall` field, `Par` buffer | its type; no test |
+| the crate-private retain behind `to_owned` (today `rc::rc_inc`) | a block | its caller (§3); no test |
+| `Borrowed::to_owned_as` | a word of a sum type | `repr.classify`; a tag mints with no count |
+| `drop::{consume_vec_with, consume_vec_of_string, consume_io_tree, dec_shallow_io, consume_closure}` | a block | its type; no test |
+| `drop::consume_sexp` and the walk's `Sexp` items | a `Sexp` block | `Blocks` under every policy; no test |
+| `drop::consume_slist` and the walk's `SList` items (§5.1) | an `SList` value | `SLIST_REPR.classify`: a tag is the no-op `SNil` |
+| `rc::rc_dec_check` | the word an emitted decrement is about to release | every emitting site calls it in its block arm, after the type's own test; no test |
+| `trace::consume_trace_call` | a `TraceCall` block | its type; no test |
+| `trace`'s two list releases and `take_field` on `params` and `children` | an `SList` value | `SLIST_REPR` |
+| `trace`'s list builder | an `SList` value it produces | `SLIST_REPR.fieldless_is_tag()`: `SNil` is the word, or a block with no fields |
+| `trace_format`'s `String` and `Vec` arms | a block | its descriptor kind; no test, and no `<invalid-string>` rendering |
+| `trace_format`'s ADT arm | a value of any ADT | the case in its descriptor (row SR-5) |
+| `io`'s force of a `Pure` node | its payload | the witness, stamped per value (§6.1): `Owned` means a block |
+| `io`'s `Launch` and `EffectPoll` mints, and `read_bind_transition` | an `IO` node or a closure | its type; no test |
+| `io::read_select_branches`, field 0 of a `Select` node | the branch carrier, a `Vec (IO a)` block | its type; no test. Its `vec_ptr == 0` early return goes (§2.1.2) |
+| `cranelisp_alloc_with_tag` | a block of a constructor the platform builds | the platform, from its schema's case (row SR-3); a field count of zero builds a field-less constructor's block |
+
+#### 2.1.2 The rc split (row SR-6)
+
+The untyped helpers split by what the caller knows
+([ACT-1141](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/actions/ACT-1141-the-type-decides-tag-or-block.md)
+tranche B):
+
+- **The caller knows a block.** `Borrowed::to_owned` and `rc::consume_shallow`
+  keep their signatures and lose their skip: each now requires a block. The
+  consuming entries that each take one layout (`consume_sexp`,
+  `consume_vec_with`, `consume_vec_of_string`, `consume_io_tree`,
+  `consume_closure`, `dec_shallow_io`, `consume_trace_call`) lose theirs the
+  same way. Their rustdoc stops saying "or a bare nullary tag".
+- **The caller knows a sum type's case.** `Borrowed::to_owned_as(repr)` mints
+  a reference to a word of a type held as `repr`: a tag is returned as an
+  `Owned` with no count taken, a block is retained. It is the one mint for a
+  word that may be a tag; the classified tag came from a live borrow of a value
+  of that type, so it is a valid owned value. `consume_slist` is the release
+  for the one sum type this crate releases, and decides through `SLIST_REPR`.
+- **`rc::rc_inc` leaves the public surface.** It becomes crate-private and
+  block-only, and is the retain behind both mints and `io`'s raw sites (§3).
+  Outside the crate, only backend test code calls it, which mints through
+  `Borrowed` instead.
+- **No public sum-typed shallow release.** Every external `consume_shallow`
+  call releases a `String` (primitives' string and `Int` operations, the
+  binary's held names and probes).
+- **`Owned::from_abi` and `Borrowed::from_abi` keep "or a tag".** A tag is a
+  valid value of a type that holds it as a tag; adoption does not test it.
+- **`read_select_branches` loses its zero test on the carrier.** It returns
+  no branches when field 0 is `0`, a word read without its type. Field 0 is
+  a `Vec`, which is always an allocated block: the backend's
+  `compile_select` and `compile_race` always store a built vector, and nothing
+  writes the node after publication. So `0` is not a state of the row
+  (Principle 20), as for the `Launch` sub-tree (§6.3). The test also hides a
+  defect rather than refusing it: a zero carrier would make the select never
+  complete (the no-branch rule), where teardown's `consume_vec_with`, which
+  no longer tests, faults. Removal is scheduled for `dev` with row SR-6's
+  change-set; no line or meaning of a public item changes. Its `data_ptr == 0`
+  test stays: it is the `Vec` layout's own fact, a null buffer at capacity
+  zero, not a tag-or-block decision.
+- **The trusted-base allow-list (§2) enumerates `to_owned_as` beside
+  `to_owned`**, in the same change-set: it is a mint.
+
+#### 2.1.3 Public-API lines for `arch`
+
+Rendered as `public-api.txt` renders them; `SumRepr` and `SumWord` print
+through the types crate's private module path, as `HeapHeader` does.
+
+| Row | Line | Change |
+|---|---|---|
+| SR-5 | `pub fn cranelisp_intrinsics::handle::Owned::is_nullary_tag(&self) -> bool` | removed |
+| SR-5 | `pub fn cranelisp_intrinsics::handle::Borrowed<'a>::classify(self, cranelisp_types::sum_repr::SumRepr) -> cranelisp_types::sum_repr::SumWord` | added: the reader |
+| SR-6 | `pub fn cranelisp_intrinsics::rc::rc_inc(i64)` | removed: crate-private |
+| SR-6 | `pub fn cranelisp_intrinsics::handle::Borrowed<'a>::to_owned_as(self, cranelisp_types::sum_repr::SumRepr) -> cranelisp_intrinsics::handle::Owned` | added: the sum-typed mint |
+| SR-6 | `Borrowed<'a>::to_owned`, `rc::consume_shallow`, `drop::{consume_sexp, consume_vec_with, consume_vec_of_string, consume_io_tree, consume_closure, dec_shallow_io}`, `trace::consume_trace_call` | meaning: a block; no line changes |
+| SR-5 | `DisplayDescriptor`'s rustdoc: the constructor table gains the case's code after `single_match` | layout of a documented ABI; no line changes |
+
+Intrinsics nets +0 lines: two removed, two added. The new consumer edge is
+intrinsics' signatures naming `SumRepr` and `SumWord`; intrinsics already
+depends on `cranelisp-types`. No catalog row, emitted symbol, schema or node
+layout changes.
+
+- **One reader on `Borrowed`, not on `Owned`.** An `Owned` holder reads
+  through `as_borrowed()`, so there is one path, and the word's unsigned read
+  happens in one place.
+- **Two mints rather than one taking a case for every value.** A `String`
+  is not a sum type; passing `SumRepr::Blocks` for one would stretch the
+  types crate's meaning and make every block mint name a case it does not
+  have.
+- *Rejected: a public "tag" constructor on `Owned`.* It cannot know that the
+  number is a tag of the caller's type. `to_owned_as` takes the word from a
+  live borrow, so it can.
+
+#### 2.1.4 Measurement: no small word reaches a removed test
+
+*Method.* `gdb` (aarch64 debug build of `main` `43a34ad3` plus the additive
+row SR-1) broke on every call of the crate's one predicate,
+`handle::is_tag_word`, without stopping the program. It tallied each call by
+its calling site, counted words below 1,024 read unsigned, and kept every
+distinct five-frame path for those. The corpus: the 41 learning-sequence
+programs (cold `--run`, the scripted inputs of `examples/AGENTS.md`), `--test`
+on example 19, the exemplar's `user.cl`, `smoke.cl` and `tests.cl` with the
+standard library, and one probe tracing a `String`, a `Vec`, an enum, an
+`Option` of `String` and of an enum, and a one-constructor record. Every
+program reached its documented exit. The script and the raw tallies are
+scratch, not repository evidence.
+
+*Result.* No small word reached a test §2.1.2 removes:
+
+| Site whose test goes | Calls | Small words |
+|---|---:|---:|
+| `rc::consume_shallow` | 28,490 | 0 |
+| `drop::consume_io_tree` | 326 | 0 |
+| `drop::consume_closure` | 315 | 0 |
+| `drop::dec_shallow_io` | 143 | 0 |
+| `trace::consume_trace_call` | 26 | 0 |
+| `trace_format`'s `String` arm | 11 | 0 |
+| `trace_format`'s `Vec` arm | 6 | 0 |
+| `drop::consume_vec_with` | 8 | 0 |
+| the walk's `Sexp` items and `Sexp`-kind fields | shared with `SList`: 16,707 decrements, 18,667 queued children | 0 |
+
+Every small word that was seen is a value whose type decides it, at a site
+that keeps a decision:
+
+- word 0, an `SNil`, at the walk's `SList` items (3,203 times, through
+  `sconcat` and the binary's clause-result release), at `trace`'s two list
+  releases (41) and at `to_owned` reached from `sconcat`'s `shallow_rc_inc`
+  (51) and `take_field` on `params` and `children` (2);
+- words 0 and 1, enum and `Option` tags, at `trace_format`'s ADT arm (14);
+- word 0 once at `io::force_pure_node`, in example 40's `select`: a `Pure`
+  payload of a type with both kinds whose witness names its glue. This is why
+  the force needs §6.1's per-value stamp, and why removing that test alone
+  would retain at address 8.
+
+The small words seen are the instrument's positive leg. Where they occurred
+it fired 3,300 times, and it stayed silent at the sites above, which ran
+about 29,300 times besides the walk.
+
+*Limits.* `rc::rc_dec_check` runs only under `CRANELISP_RC_DEC_CHECK` and was
+not exercised. Its claim rests on its four emitting sites, each in a block
+arm (`crates/cranelisp-backend/src/heap.rs`, `drop_glue.rs` twice,
+`compiler/vec_codegen.rs`). `consume_vec_with` had 8 calls. Emitted guards are
+not visible to this instrument.
+
+#### 2.1.5 Grades
+
+| Claim | Grade |
+|---|---|
+| No reader in this crate compares a word with a bound | *Structural* once row SR-2 lands: the threshold is private to `cranelisp-types`, and the one comparison is `SumRepr::classify` |
+| An `SList` or ADT word is read as its type's case says | *Structural by convergence:* each such site asks `SLIST_REPR` or the descriptor's case |
+| A block-only operation never receives a tag | *Asserted, with a named falsifier,* backed by §2.1.4's measurement. Falsifier: a fault at an address below 1,040 inside one of §2.1.2's block operations, or a debug liveness assertion there naming a word below 1,024. A tag there fails stopped, never silently |
+| A `Pure` payload whose witness names a release is a block | *Asserted, with a named falsifier* (§6.1) |
+
+*Rejected: keeping the skips as cheap defence.* A skip is a decision taken
+without the type. It turns a wrong word into a silent missed count where the
+absence of a skip fails stopped, and it hides the next reader that assumes a
+case. The measurement found no traffic for it to absorb.
+
+#### 2.1.6 What the neighbours need from this design
+
+- **Primitives** (a later dispatch): `Borrowed::classify(SLIST_REPR)` for its
+  list walk, which tests `raw_for_read() != TAG_SNIL` today;
+  `to_owned_as(SLIST_REPR)` in `shallow_rc_inc`, the measured `SNil` traffic;
+  `to_owned` for `String` fields; `consume_shallow` for `String`s only, as
+  today. Its empty-list producer asks `SLIST_REPR.fieldless_is_tag()`. *Lead,
+  not this surface's:* `int.rs::option_int` builds `None` as the word 0 for
+  `primitives/Option`, with no representation constant to ask; it is the same
+  unasked assumption as `SList`'s.
+- **Backend:** the per-value `Pure` stamp at its two writing sites (§6.1); the
+  descriptor's case word (row SR-4); calling `rc_dec_check` only in a block
+  arm, as all four sites do today.
+- **The binary:** `Borrowed::classify` in place of its own `is_tag_word`
+  copy and of `Owned::is_nullary_tag`. `take_clause_result` tests a `Sexp`
+  result, which is a block under every policy; whether that check stays is
+  the binary's design (226 calls, no small word).
 
 ## 3. `rc_inc` — the blessed inc entry point
 
 `rc::rc_inc(ptr: i64)` is the single extern-Rust RC-increment, the inc-half
-mirror of `rc::consume_shallow`'s dec: the same `NULLARY_TAG_THRESHOLD` skip for
-bare tags, the same RC field derived from `HeapHeader::RC_OFFSET`, an atomic
-`fetch_add(1, Release)`, and `rc_trace("inc", ptr, new_count)`. Release is the
+mirror of `rc::consume_shallow`'s dec: a block's base only, as for the dec
+(§2.1.2), the same RC field derived from `HeapHeader::RC_OFFSET`, an atomic
+`fetch_add(1, Release)`, and `rc_trace("inc", ptr, new_count)`. Under row
+SR-6 it is crate-private and tests no word. Release is the
 NFR §C.4.1 floor and is no weaker than the backend's inline SeqCst `atomic_rmw`
 inc, so a value incremented on both paths sees one consistent discipline. Its
 env-gated seam validation runs as a *precheck*, per
 [`diagnostic-modes.md`](diagnostic-modes.md) §7.5.
 
-`Borrowed::to_owned` is the single typed mint and delegates here; `io.rs` and
-`trace.rs` retain direct raw calls (§9).
+`Borrowed::to_owned` mints a reference to a block and `Borrowed::to_owned_as`
+one to a word of a sum type; both delegate here for a block. `io.rs` keeps
+direct raw calls for a closure, an `IO` node and a `Pure` payload whose witness
+names a release, each a block by its type or its stamp (§2.1.1, §6.1).
 
 One deliberate, owned divergence: `ivar.rs`'s spark inc keeps SeqCst, because
 the IVar cell's RC and state transitions share one uniform total order
@@ -268,8 +450,9 @@ generalise, not a reason to pre-generalise.
 
 ## 5. The `Sexp` family
 
-`consume_sexp` is: nullary guard, decrement, fence, one exhaustive walk,
-deallocate. There is no pre-decrement field snapshot, because the premise that
+`consume_sexp` is: decrement, fence, one exhaustive walk, deallocate. Every
+`Sexp` constructor has a field, so a `Sexp` value is a block under every
+policy and the entry tests no word (§2.1). There is no pre-decrement field snapshot, because the premise that
 justified one — that every heap-allocated `Sexp` constructor is unary — is false
 for `SexpAnnotated`.
 
@@ -283,7 +466,7 @@ for `SexpAnnotated`.
 
 Field 1 is readable only under the tag-7 arm: every other heap `Sexp` node is a
 one-field, 32-byte allocation, so reading offset 32 on one is out of bounds.
-Either `Annotated` half may itself be a bare nullary `Sexp` tag.
+Each `Annotated` half is a `Sexp`, so a block.
 
 ### 5.1 Release at any depth
 
@@ -304,16 +487,24 @@ holding exactly one `Owned` reference. `consume_sexp` starts the walk with a
 change. Each item is processed with the steps §5 already states, and its
 children become new items instead of calls:
 
-- *`Sexp` item:* nullary guard, decrement, fence and the one tag decode. A
+- *`Sexp` item:* decrement, fence and the one tag decode. A
   `Shallow` field (`SexpStr`, `SexpSym`) is discharged in place through
   `rc::consume_shallow`, which cannot reach another `Sexp`. An `SList` field
   becomes an `SList` item and a `Sexp` field (both `Annotated` halves) becomes
   a `Sexp` item. Then the node is freed.
-- *`SList` item:* nullary guard, decrement, fence. The head becomes a `Sexp`
-  item and the tail an `SList` item, and the cell is freed.
+- *`SList` item:* classified by `SLIST_REPR`; a tag is `SNil` and ends the
+  item. A block is decremented and fenced, and on the last reference its
+  stored tag decides, as for a `Sexp` node: `SCons` yields the head as a
+  `Sexp` item and the tail as an `SList` item; `SNil` held as a block (a
+  `Blocks` case, as primitives and the binary build it) has no fields to
+  read. Either way the cell is then freed. A block is never assumed to be a
+  cons cell: under `TagOrBlock` every block is `SCons`, but only the stored
+  tag says so under every case, and reading fields of a field-less block
+  would read past it.
 - *A non-last decrement ends the item.* Its fields are not read.
-- *The unknown tag* keeps §4's handling: no fields, gated report, the node
-  freed.
+- *The unknown tag*, of either family, keeps §4's handling: no fields, gated
+  report, the node freed. `SList`'s decode is closed over `SNil`, `SCons` and
+  the unknown tag, beside `Sexp`'s.
 
 **Exactly once, and only at zero.** Every counted reference has one holder at
 a time: the caller's handle, then the item built from it. A child becomes an
@@ -333,8 +524,9 @@ items:
 - the first child a node yields is the next item, and any further child is
   pushed (an `SCons` tail, an `Annotated` `sform`); the next item is otherwise
   popped;
-- a bare nullary child (an `SNil` tail, a nullary `Annotated` half) is
-  discharged as the no-op it is, never queued.
+- an `SList` child that `SLIST_REPR` classifies as a tag (an `SNil` tail or
+  an empty `SexpList`) is discharged as the no-op it is, never queued. A
+  `Sexp` child is always queued.
 
 The stack then holds at most one deferred item for each open list or annotated
 level above the item in hand, so its peak is bounded by the value's nesting
@@ -413,11 +605,34 @@ A reused IO value forces each time it runs ("Task Tree Construction" in
 `spec/10-io.md`), so forcing a `Pure` node must leave the node able to yield
 its payload again.
 
-The ABI-10 `Pure` node carries a witness word at field 1 describing what field 0
-owes: `Scalar` (`0`) — a scalar or value-flattened payload owing nothing — or
+The ABI-10 `Pure` node carries a witness word at field 1 describing what this
+node's field 0 owes: `Scalar` (`0`) — a payload owing nothing — or
 `Owned(glue)`, the canonical `drop<T>` address for the payload's concrete type,
 the same glue every other release site calls. No IO-specific releaser symbol is
-minted. `1` is reserved and emitted by nothing. It decodes to a *named*
+minted.
+
+**The witness is stamped for the value, not the type** (row SR-6). A tag owes
+nothing, so the stamp writes `Scalar` for a payload that is a tag and
+`Owned(glue)` only for one that is a block. The two stamping sites, the
+backend's `pure` construction and its platform-return adoption stamp, each
+hold the payload's static type:
+
+- a type that is never counted (scalars, `Value`-flattened ADTs and `Tags`
+  types) stamps `Scalar`, as today;
+- a `Blocks` type, or a counted type that is not a sum type, stamps
+  `Owned(glue)`, as today;
+- a `TagOrBlock` type stamps by its case: the emitted code compares the
+  payload with the case's `tag_bound()`, the type's own discriminant, and
+  writes `Scalar` below it and the glue otherwise.
+
+So `Owned(glue)` means field 0 is a block, and the force's retain tests no
+word. The type is not lost at the force; it was applied where it is known.
+The consumer's disposal is unchanged: the edge disposer is the type's glue,
+which keeps its own discriminant. No node word, size or platform write
+changes: a platform still writes the `0` sentinel and the host still stamps
+it. Example 40's `select` is the measured case: a `TagOrBlock` payload that was
+a tag, stamped `Owned(glue)` and retained only because `rc_inc` skipped it
+(§2.1.4). `1` is reserved and emitted by nothing. It decodes to a *named*
 `Reserved` variant so the word can never become a call target or an increment
 target:
 
@@ -443,8 +658,8 @@ post-publication modification order to linearise and no claim to arbitrate.
 
 - **Run lane — force mints, it does not move.** The trampoline reads field 0 and
   the witness. For `Owned(glue)` it takes its own counted reference to the
-  payload through the blessed inc entry point (§3) and hands *that* reference to
-  the consumer; the node keeps its own. For `Scalar` it hands the word on with
+  payload, a block, through the blessed inc entry point (§3) and hands *that*
+  reference to the consumer; the node keeps its own. For `Scalar` it hands the word on with
   no RC operation. Either way the consumer receives exactly what it received
   before — one reference it discharges through the edge disposer — so every
   downstream path (continuation call, terminal result, `ProducedValue`'s armed
@@ -487,14 +702,14 @@ liveness cost, not a lifetime hazard.
 **The mint is the exact inverse of the discharge.** Read at source, 2026-09-21.
 `DropGlueRegistry::request_if_owning` declines exactly `NeverHeap` and `Value`,
 so an `Owned(glue)` payload is `String`, a closure, a `Vec`, a nested IO node,
-or an `AlwaysHeap`/`Mixed` ADT. All five emitted glue shapes share one skeleton:
-an optional nullary-tag skip, one atomic decrement at `HeapHeader::RC_OFFSET`,
-and *every* structural act — element decs, capture decs, field decs, the IO
-teardown tail, `dealloc` — strictly inside the `old_rc == 1` branch. `rc_inc`'s
-threshold skip has the same polarity as the glue's, and the glue emits its skip
-exactly for the `Mixed` types whose payload can be a bare tag. So one `rc_inc`
-adds one reference at `+8` and one `drop<T>` removes one, for every payload
-category that can carry a witness. This is not a new balance premise: it is the
+or an ADT held as blocks or as tag-or-block. All five emitted glue shapes share
+one skeleton: the type's own tag test where its case has one, one atomic
+decrement at `HeapHeader::RC_OFFSET`, and *every* structural act — element
+decs, capture decs, field decs, the IO teardown tail, `dealloc` — strictly
+inside the `old_rc == 1` branch. The per-value stamp hands the force only a
+block, which the glue's tag test also classes a block. So one `rc_inc` adds one
+reference at `+8` and one `drop<T>` removes one, for every payload that can
+carry `Owned(glue)`. This is not a new balance premise: it is the
 same inc/dec pairing every `let`-bound heap value already uses, and adopting it
 here *removes* a distinct ownership story rather than adding one.
 
@@ -512,6 +727,7 @@ classified `NeverHeap`-equivalent, stamps `Scalar`, and is handed on untouched.
 | Teardown discharges the payload once under both dispositions | *Measured*: §8 |
 | No write to a published node's words | *Asserted, with a named falsifier.* It is an as-built fact: the claim writer was deleted and `review` confirmed its absence at source once. Nothing enforces it against re-introduction, so it is **not** structural. Falsifier: any new write to a published `Pure` node's field 1 |
 | One `rc_inc` inverts one `drop<T>` | *Asserted, with a named falsifier*: a `GlueShape` whose emitted body discharges owned substructure or deallocates outside its `old_rc == 1` branch. That observation belongs to the backend's own glue evidence; this crate depends on the property no more than every inline release site already does |
+| `Owned(glue)` is stamped only over a block (row SR-6) | *Asserted, with a named falsifier*: a force faulting at an address below 1,040 in the retain, or the debug A1 check naming a word below 1,024 there. The stamp's discriminating evidence is the backend's: a `TagOrBlock` payload stamped once as a tag and once as a block |
 
 **Cost, derived rather than measured.** Counting atomic read-modify-writes over
 a node's life, this rule is never worse than the claim rule and is strictly
@@ -755,15 +971,21 @@ Module-tier evidence and its detection limits:
   is silent and balanced, and an unrelated unwind stays survivable;
 - the trusted-base allow-list guard (§2), armed by a same-count move of an
   approved adoption into an unauthorized helper;
-- the tag-or-block predicate (§2.1), in `handle/tests.rs`
-  (`a_word_is_a_tag_exactly_when_unsigned_below_the_threshold`): zero and a
-  word one below the threshold are tags; the threshold itself, `-1` and
-  `i64::MIN` are blocks; and `Owned::is_nullary_tag` gives the predicate's
-  verdict on the negative word. *Detection proof, reported by `dev` (S128
-  Wave 3):* the predicate planted in its signed form classes the negative word
-  a tag and fails the cell;
-- the `Sexp` decode-coverage, declared-field, `Annotated`, nullary-half,
-  scalar-tag and unknown-tag rows in `drop/tests.rs`, with the balance walk in
+- the case readers of §2.1, owed by row SR-5 and SR-6's change-set in
+  `handle/tests.rs`: `Borrowed::classify` under each case on `0`, the bound
+  less one, the bound, a live block and a negative word, the last read as a
+  block; `to_owned_as` on a tag takes no count and on a block takes one, with
+  the allocation ledger unchanged. They replace the threshold-predicate cell.
+  The cells that pinned a removed skip (`consume_shallow`, `rc_inc` and
+  `dec_shallow_io` over a tag) retire with it, and so does the `Annotated`
+  cell built over two tag halves, a value no program can make. The `SList`
+  skip cell stays, now through `SLIST_REPR`. New `SList` decode rows: an
+  `SNil` built as a block with no fields, alone and as an `SCons` tail, is
+  freed and balances with no field read (the binary's proposed cell); an
+  unknown stored tag frees the cell under the gated report. The same two rows
+  cover `trace`'s two list releases in `trace/tests.rs`;
+- the `Sexp` decode-coverage, declared-field, `Annotated`, scalar-tag and
+  unknown-tag rows in `drop/tests.rs`, with the balance walk in
   `drop/rc_balance.rs`;
 - the §5.1 depth rows in `drop/tests.rs` (S127, uncommitted). Each builds its
   value iteratively and releases it on a thread with a 256 KiB stack, at a
@@ -800,7 +1022,8 @@ Module-tier evidence and its detection limits:
   payload and its shallow release discharges it; unforced and forced nodes
   balance under structural release; a shared node forced twice yields its
   payload each time and balances; the scalar twin makes no RC operation; and
-  glue over a bare nullary tag touches no count. The first two were observed
+  a tag payload, stamped `Scalar` under row SR-6, touches no count on either
+  force or at teardown. The first two were observed
   failing on a force without the mint. They live beside the force seam rather
   than in `drop/rc_balance.rs`, because each pair spans the module-private
   force and the teardown, and reuses the same allocation ledger;
@@ -854,9 +1077,6 @@ Module attribution and public acceptance are distinct, and both belong to
   derivation home is `intrinsics_table()`
   ([`intrinsics-table.md`](intrinsics-table.md)). Trigger: a second hand-mirror
   defect between a shim and its declared facts.
-- **Narrowing `rc_inc` to `pub(crate)`.** Possible once `io.rs` and `trace.rs`
-  stop calling it raw; it is a published item, so it moves through `arch` and the
-  baseline gate.
 
 ## 10. Cross-references
 

@@ -17,7 +17,8 @@ Rows B18 (the trace family), TR-1, TR-2 and TR-3 are in the uncommitted tree
 (read 2026-12-01): the bracket, the wrapper and collect entries, the markers,
 §2, and the six-parameter swap of §7.3 that fills `originals` for a recording
 form only, with the backend's emitted sequence passing it the site's buffers.
-§5 lists the rows.
+§5 lists the rows. §9 is the S129 design for rows SR-5 and SR-6, not in
+source.
 
 **Authority:** spec §4.12.2, §4.12.3, §4.12.5 and §4.12.6, and §12.9.1 for the
 markers; tracing §6 and §7 rules 1–4;
@@ -358,6 +359,62 @@ recording form's swap runs. The reading side is the backend's emitted wrapper.
   The backend bakes it for any `IO` type, so the walk never treats an IO node
   as an ADT.
 - **`DescriptorKind::Fn`** renders `#closure`.
-- The descriptor layout does not change. The kind is listed at `trace::` and
-  `trace_format::`, the two paths the enum already has.
+- Row TR-1 did not change the descriptor layout; row SR-5 does (§9). The kind
+  is listed at `trace::` and `trace_format::`, the two paths the enum already
+  has.
 - The REPL's display shares the format, not the code (tracing §3.4).
+
+## 9. The case in the descriptor and the trace's lists (rows SR-5, SR-6)
+
+The trace runtime reads and builds sum-type words only as their type's case
+says ([ownership and disposal §2.1](ownership-and-disposal.md#21-the-tag-or-block-test)).
+
+**The descriptor carries the case.** An ADT descriptor's constructor table
+gains one `i32` after `single_match`: the type's `SumRepr::code()`, written by
+the backend from `sum_repr` (row SR-4). The table becomes
+`[n_ctors | single_match | case | CtorEntry[n_ctors]]`, and the entries move
+one word on. The layout is stated on `DisplayDescriptor`'s rustdoc, the
+cross-crate ABI the backend writes against; the backend's
+`CACHE_SCHEMA_VERSION` step covers cached descriptors.
+
+**The ADT arm decides from it.**
+
+- The walk decodes the case with `SumRepr::from_code`. A code it does not
+  know renders `<unknown-repr:N>` and reads no heap word: without the case the
+  word's meaning is undecided, so the walk refuses, as it renders
+  `<unknown-tag:N>` for a tag the table lacks.
+- Otherwise it asks `Borrowed::classify`. A tag is the constructor's tag. A
+  block's tag is read at `HeapAdt::TAG_OFFSET`.
+- A constructor with no fields renders its name and reads no field, whether
+  it was a tag or a block. A field-less constructor of a `Blocks` type is a
+  block with no fields, and the trace cell at 1,024
+  (`tests/generic_ctor_tag_threshold.rs::fieldless_generic_constructor_at_1024_trace_result`)
+  is a `Tags` type, whose every value is a tag with no bound.
+
+**The `String` and `Vec` arms test nothing.** The descriptor's kind says the
+value is a block, so the `<invalid-string:N>` and empty-`Vec` renderings of a
+small word are removed with the test.
+
+**The trace's lists ask `SLIST_REPR`.** A `TraceCall`'s `params` and
+`children` are `SList`s:
+
+- the list builder produces `SNil` as the word when
+  `SLIST_REPR.fieldless_is_tag()`, and otherwise as a block with no fields;
+- the two list releases and `take_field` on those two fields classify through
+  `SLIST_REPR`; a tag ends the list. A block is released and, on its last
+  reference, its stored tag decides: `SCons` releases its head and continues
+  with its tail, `SNil` held as a block has no fields and ends the list, and
+  an unknown tag frees the cell with the gated report of
+  [ownership and disposal §4](ownership-and-disposal.md#4-the-structural-discharge-mechanism).
+  This is the walk's `SList` rule (§5.1 there). The `name` and `result`
+  fields are `String`s and mint with `to_owned`;
+- a `TraceCall` has one constructor with fields, so `consume_trace_call` tests
+  no word.
+
+**Evidence.** Module rows with the change, in `trace_format/tests.rs`: one
+ADT descriptor under each case code, including a `Blocks` type's field-less
+constructor built as a block, which renders its name; an unknown code, which
+renders the refusal and reads nothing (a descriptor over a word that is not a
+valid base shows the read); and the existing nullary-enum row. Traffic on
+these sites in a probe and the learning sequence is
+[ownership and disposal §2.1.4](ownership-and-disposal.md#214-measurement-no-small-word-reaches-a-removed-test).

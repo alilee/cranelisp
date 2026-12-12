@@ -23,9 +23,9 @@ use crate::rc;
 // ADT and closure layouts (BC §4b invariant 2: one defining module per layout)
 // ---------------------------------------------------------------------------
 
-/// A data-constructor value: `[header | tag | field_0 | … | field_n-1]`, one
-/// word per field. Nullary constructors are bare tag words and never have this
-/// layout. Readers in every crate take these offsets from here; changing one is
+/// A constructor's block: `[header | tag | field_0 | … | field_n-1]`, one word
+/// per field and none for a field-less constructor of a type held as blocks. A
+/// field-less constructor held as a tag is the bare tag word and has no block. Readers in every crate take these offsets from here; changing one is
 /// an ABI version change, not a local edit.
 #[repr(C)]
 pub struct HeapAdt {
@@ -490,8 +490,9 @@ pub extern "C" fn heap_alloc_payload(payload_size: i64) -> i64 {
 /// (u32 tag + 4 bytes pad), which reads back identically to the backend's i64
 /// tag store for the in-range tag values ADT discrimination uses
 /// (little-endian). `alloc_with_rc` zero-initialises the allocation, so the pad
-/// bytes are zero. The data-constructor (non-nullary) layout only — nullary
-/// constructors are bare i64 tags and are never constructed through this path.
+/// bytes are zero. A `field_count` of zero builds a field-less constructor's
+/// block — a header and a tag — for a type whose case holds it as a block; a
+/// platform asks its schema's case which it builds (row SR-3).
 ///
 /// # Safety
 ///

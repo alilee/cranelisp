@@ -51,16 +51,17 @@ pub fn cranelisp_intrinsics::drop::dec_shallow_io(cranelisp_intrinsics::handle::
 pub mod cranelisp_intrinsics::handle
 #[repr(transparent)] pub struct cranelisp_intrinsics::handle::Borrowed<'a>(_, _)
 impl<'a> cranelisp_intrinsics::handle::Borrowed<'a>
+pub fn cranelisp_intrinsics::handle::Borrowed<'a>::classify(self, cranelisp_types::sum_repr::SumRepr) -> cranelisp_types::sum_repr::SumWord
 pub unsafe fn cranelisp_intrinsics::handle::Borrowed<'a>::field(self, usize) -> cranelisp_intrinsics::handle::Borrowed<'a>
 pub unsafe fn cranelisp_intrinsics::handle::Borrowed<'a>::from_abi(&'a i64) -> cranelisp_intrinsics::handle::Borrowed<'a>
 pub fn cranelisp_intrinsics::handle::Borrowed<'a>::raw_for_read(self) -> i64
 pub fn cranelisp_intrinsics::handle::Borrowed<'a>::to_owned(self) -> cranelisp_intrinsics::handle::Owned
+pub fn cranelisp_intrinsics::handle::Borrowed<'a>::to_owned_as(self, cranelisp_types::sum_repr::SumRepr) -> cranelisp_intrinsics::handle::Owned
 #[repr(transparent)] pub struct cranelisp_intrinsics::handle::Owned(_)
 impl cranelisp_intrinsics::handle::Owned
 pub fn cranelisp_intrinsics::handle::Owned::as_borrowed(&self) -> cranelisp_intrinsics::handle::Borrowed<'_>
 pub unsafe fn cranelisp_intrinsics::handle::Owned::from_abi(i64) -> Self
 pub fn cranelisp_intrinsics::handle::Owned::into_raw(self) -> i64
-pub fn cranelisp_intrinsics::handle::Owned::is_nullary_tag(&self) -> bool
 pub fn cranelisp_intrinsics::handle::Owned::raw_for_read(&self) -> i64
 impl core::ops::drop::Drop for cranelisp_intrinsics::handle::Owned
 pub fn cranelisp_intrinsics::handle::Owned::drop(&mut self)
@@ -142,7 +143,6 @@ pub mod cranelisp_intrinsics::rc
 pub fn cranelisp_intrinsics::rc::consume_shallow(cranelisp_intrinsics::handle::Owned)
 pub fn cranelisp_intrinsics::rc::is_rc_trace_enabled() -> bool
 pub fn cranelisp_intrinsics::rc::rc_emit_counts() -> (u64, u64)
-pub fn cranelisp_intrinsics::rc::rc_inc(i64)
 pub fn cranelisp_intrinsics::rc::rc_trace(&str, i64, i64)
 pub fn cranelisp_intrinsics::rc::tally_rc_emit(bool)
 pub mod cranelisp_intrinsics::runtime_switches

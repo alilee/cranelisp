@@ -47,26 +47,6 @@ fn a1_rc_inc_ok_on_live_pointer() {
     consume_shallow(crate::handle::test_owned(base));
 }
 
-// spec: design/arch/AGENTS.md Decision 24 — consume_shallow skips bare nullary tags
-#[test]
-fn decision24_consume_shallow_skips_nullary_tags() {
-    // Bare nullary tags (< NULLARY_TAG_THRESHOLD) must be skipped —
-    // they are not heap pointers. This is critical for Mixed-category
-    // ADTs where an Option/Result value might be either a bare tag or
-    // a heap pointer.
-    let allocs_before = alloc::alloc_count();
-    let deallocs_before = alloc::dealloc_count();
-    // 0 = None (nullary tag); passing to consume_shallow must be a no-op.
-    consume_shallow(crate::handle::test_owned(0));
-    consume_shallow(crate::handle::test_owned(1));
-    consume_shallow(crate::handle::test_owned(100));
-    consume_shallow(crate::handle::test_owned(
-        cranelisp_types::NULLARY_TAG_THRESHOLD as i64 - 1,
-    ));
-    assert_eq!(alloc::alloc_count() - allocs_before, 0);
-    assert_eq!(alloc::dealloc_count() - deallocs_before, 0);
-}
-
 // spec: design/arch/AGENTS.md Decision 24 — consume_shallow frees last reference
 #[test]
 fn decision24_consume_shallow_frees_last_reference() {
@@ -122,21 +102,6 @@ fn rc_inc_increments_canonical_rc_field() {
     // Second dec: 1 -> 0, frees.
     consume_shallow(crate::handle::test_owned(base));
     assert_eq!(alloc::dealloc_count() - deallocs_before, 1);
-}
-
-// spec: spec/appendix-c-nfr.md §C.4.1 — RC increment atomic, ≥ Release
-#[test]
-fn rc_inc_skips_nullary_tags() {
-    // Bare nullary tags (< NULLARY_TAG_THRESHOLD) must be skipped — they are
-    // not heap pointers, and a non-skipped inc would corrupt the tag value.
-    let allocs_before = alloc::alloc_count();
-    let deallocs_before = alloc::dealloc_count();
-    rc_inc(0);
-    rc_inc(1);
-    rc_inc(100);
-    rc_inc(cranelisp_types::NULLARY_TAG_THRESHOLD as i64 - 1);
-    assert_eq!(alloc::alloc_count() - allocs_before, 0);
-    assert_eq!(alloc::dealloc_count() - deallocs_before, 0);
 }
 
 // spec: 12-runtime §12.3.2 — RC trace logging does not panic
