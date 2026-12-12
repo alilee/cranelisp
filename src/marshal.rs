@@ -11,18 +11,10 @@ use cranelisp_intrinsics::alloc::HeapAdt;
 use cranelisp_intrinsics::handle::{Borrowed, Owned};
 
 use cranelisp_types::{
-    NULLARY_TAG_THRESHOLD, Sexp, Span, TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL,
+    SLIST_REPR, Sexp, Span, SumRepr, SumWord, TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL,
     TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT, TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM,
     TAG_SNIL,
 };
-
-/// Whether a runtime ADT word is a bare nullary tag rather than a block
-/// pointer: below the threshold, compared unsigned, as the intrinsics
-/// predicate compares it, so a word with the sign bit set is a block, never
-/// a tag (`design/intrinsics/ownership-and-disposal.md` §2.1).
-fn is_tag_word(word: i64) -> bool {
-    (word as u64) < NULLARY_TAG_THRESHOLD as u64
-}
 
 // Sexp and SList cells are data-constructor values; their layout is
 // `HeapAdt`'s (BC §4b invariant 2).
@@ -92,8 +84,6 @@ pub(crate) struct Expansion {
 /// Why a clause's result is refused.
 #[derive(Debug)]
 pub(crate) enum InvalidClauseResult {
-    /// A bare tag where a `Sexp` heap value is required.
-    BareTag(i64),
     /// The result nests past `cranelisp_frontend::COMPILATION_NESTING_LIMIT`
     /// (row NL-1), counted from its root at level 1. Refused before it
     /// reaches any other walk.
@@ -106,28 +96,24 @@ pub(crate) fn take_clause_result(
     result_word: i64,
     held: HeldSymbolNames,
 ) -> Result<Expansion, InvalidClauseResult> {
-    // SAFETY: the macro-clause ABI transfers one owned Sexp result word to the
-    // host. Bare nullary tags are valid `Owned` values and consume as a no-op.
+    // SAFETY: the macro-clause ABI transfers one owned `Sexp` result word to
+    // the host. Every `Sexp` constructor has a field, so the word is a block.
     let result = unsafe { Owned::from_abi(result_word) };
-    let outcome = if result.is_nullary_tag() {
-        Err(InvalidClauseResult::BareTag(result_word))
+    let mut reader = Unmarshal {
+        caller_names: held.identities(),
+        caller_text: HashSet::new(),
+        span: cranelisp_frontend::next_synthetic_span,
+        level: 0,
+        too_deep: false,
+    };
+    let sexp = reader.read(result.as_borrowed());
+    let outcome = if reader.too_deep {
+        Err(InvalidClauseResult::TooDeep)
     } else {
-        let mut reader = Unmarshal {
-            caller_names: held.identities(),
-            caller_text: HashSet::new(),
-            span: cranelisp_frontend::next_synthetic_span,
-            level: 0,
-            too_deep: false,
-        };
-        let sexp = reader.read(result.as_borrowed());
-        if reader.too_deep {
-            Err(InvalidClauseResult::TooDeep)
-        } else {
-            Ok(Expansion {
-                sexp,
-                caller_text: reader.caller_text,
-            })
-        }
+        Ok(Expansion {
+            sexp,
+            caller_text: reader.caller_text,
+        })
     };
     // The intrinsics release walks any depth in constant stack, so a result
     // refused as too deep is released like any other (spec Appendix C §C.7,
@@ -223,14 +209,10 @@ impl Unmarshal {
     /// A list, a vector or an annotated form takes a level; an atom takes
     /// none, as the frontend counts (`design/frontend/frontend.md` §4).
     fn read(&mut self, val: Borrowed<'_>) -> Sexp {
-        let raw = val.raw_for_read();
         // SAFETY: as `read_node`'s: `val` is a heap Sexp cell, whose tag
         // word is at `TAG_OFFSET`.
-        let tag = (!is_tag_word(raw)).then(|| unsafe { read_i64(raw, TAG_OFFSET) });
-        let takes_level = matches!(
-            tag,
-            Some(TAG_SEXP_LIST | TAG_SEXP_BRACKET | TAG_SEXP_ANNOTATED)
-        );
+        let tag = unsafe { read_i64(val.raw_for_read(), TAG_OFFSET) };
+        let takes_level = matches!(tag, TAG_SEXP_LIST | TAG_SEXP_BRACKET | TAG_SEXP_ANNOTATED);
         if !takes_level {
             return self.read_node(val);
         }
@@ -247,10 +229,6 @@ impl Unmarshal {
 
     fn read_node(&mut self, val: Borrowed<'_>) -> Sexp {
         let raw = val.raw_for_read();
-        debug_assert!(
-            !is_tag_word(raw),
-            "runtime_to_sexp: expected heap pointer, got bare tag {raw}"
-        );
 
         // SAFETY: val is a heap pointer to a Sexp ADT cell allocated by
         // sexp_to_runtime or by a JIT-compiled macro function. The cell
@@ -301,21 +279,16 @@ impl Unmarshal {
     fn read_slist(&mut self, mut slist: Borrowed<'_>) -> Vec<Sexp> {
         let mut result = Vec::new();
         loop {
-            if is_tag_word(slist.raw_for_read()) {
-                // SNil (bare tag 0) or other nullary — end of list
-                debug_assert_eq!(
-                    slist.raw_for_read(),
-                    TAG_SNIL,
-                    "expected SNil tag, got {}",
-                    slist.raw_for_read()
-                );
+            let tag = match slist.classify(SLIST_REPR) {
+                SumWord::Tag(tag) => tag as i64,
+                // SAFETY: a block of `SList` stores its constructor's tag.
+                SumWord::Block => unsafe { read_i64(slist.raw_for_read(), TAG_OFFSET) },
+            };
+            if tag == TAG_SNIL {
                 break;
             }
-            // SCons: read tag, head, tail
-            // SAFETY: slist is a heap pointer to an SCons cell with layout
-            // [header | tag | head | tail].
-            let tag = unsafe { read_i64(slist.raw_for_read(), TAG_OFFSET) };
             debug_assert_eq!(tag, TAG_SCONS, "expected SCons tag, got {tag}");
+            // SAFETY: an `SCons` block has the layout [header | tag | head | tail].
             let head = unsafe { slist.field(FIELD0_OFFSET) };
             let tail = unsafe { slist.field(FIELD1_OFFSET) };
             result.push(self.read(head));
@@ -329,17 +302,27 @@ impl Unmarshal {
 // SList construction and reading
 // ---------------------------------------------------------------------------
 
-/// Build a runtime `(SList Sexp)` from a slice of already-marshalled i64 values.
-///
-/// SNil = bare tag 0 (not a heap pointer).
-/// SCons = heap cell `[header | tag=1 | head | tail]`.
+/// Build a runtime `(SList Sexp)` from a slice of already-marshalled values.
 pub fn build_runtime_slist(items: Vec<Owned>) -> Owned {
-    // SAFETY: `TAG_SNIL` is the canonical produced nullary list value.
-    let mut result = unsafe { Owned::from_abi(TAG_SNIL) };
+    let mut result = empty_slist(SLIST_REPR);
     for item in items.into_iter().rev() {
         result = alloc_scons(item, result);
     }
     result
+}
+
+/// The empty list of a list type held as `repr`: the tag `TAG_SNIL` when a
+/// field-less constructor is a tag, else a block with no fields storing it.
+fn empty_slist(repr: SumRepr) -> Owned {
+    if repr.fieldless_is_tag() {
+        // SAFETY: under this case `TAG_SNIL` is the empty list's word.
+        return unsafe { Owned::from_abi(TAG_SNIL) };
+    }
+    let base = cranelisp_intrinsics::alloc::heap_alloc(HeapAdt::payload_size(0) as i64);
+    // SAFETY: a fresh block with payload space for its tag.
+    unsafe { write_i64(base, TAG_OFFSET, TAG_SNIL) };
+    // SAFETY: the fresh allocation is fully initialized at RC=1.
+    unsafe { Owned::from_abi(base) }
 }
 
 /// Marshal a slice of compiler Sexps into a runtime SList.
@@ -461,17 +444,6 @@ mod tests {
         .read_slist(slist)
     }
     use cranelisp_types::HeapHeader;
-
-    // spec: design/intrinsics/ownership-and-disposal.md §2.1 — the tag-or-block
-    // test is unsigned, as intrinsics' predicate: the word below the threshold
-    // is a tag; the threshold and a word with the sign bit set are blocks.
-    #[test]
-    fn tag_word_test_is_unsigned() {
-        let threshold = NULLARY_TAG_THRESHOLD as i64;
-        assert!(is_tag_word(threshold - 1), "threshold - 1 is a tag");
-        assert!(!is_tag_word(threshold), "the threshold is a block");
-        assert!(!is_tag_word(-1), "a sign-bit word is a block, not a tag");
-    }
 
     // spec: design/arch/bounded-contexts.md §4b invariant 2 — the marshaller
     // reads and writes Sexp cells at the layout owner's offsets
@@ -703,10 +675,44 @@ mod tests {
     #[test]
     fn roundtrip_empty_slist() {
         let slist = build_runtime_slist(Vec::new());
-        assert_eq!(slist.raw_for_read(), TAG_SNIL);
+        assert_eq!(
+            slist.as_borrowed().classify(SLIST_REPR),
+            SumWord::Tag(TAG_SNIL as u64)
+        );
         let back = read_slist_to_vec(slist.as_borrowed());
         cranelisp_intrinsics::drop::consume_slist(slist);
         assert!(back.is_empty());
+    }
+
+    // spec: design/int/sum-type-words.md §2 — the empty-list producer follows
+    // the case: under `Blocks` it builds a block with no fields storing
+    // `TAG_SNIL`, which the list reader reads as empty and the list release
+    // frees, so allocation balances. Under `SLIST_REPR` it is the tag.
+    #[test]
+    fn empty_slist_follows_the_case() {
+        let (allocs, deallocs) = (
+            cranelisp_intrinsics::alloc::alloc_count(),
+            cranelisp_intrinsics::alloc::dealloc_count(),
+        );
+        let block = empty_slist(SumRepr::Blocks);
+        assert_eq!(
+            block.as_borrowed().classify(SumRepr::Blocks),
+            SumWord::Block
+        );
+        // SAFETY: a live block storing its tag at `TAG_OFFSET`.
+        assert_eq!(
+            unsafe { read_i64(block.raw_for_read(), TAG_OFFSET) },
+            TAG_SNIL
+        );
+        assert!(read_slist_to_vec(block.as_borrowed()).is_empty());
+        cranelisp_intrinsics::drop::consume_slist(block);
+        assert_eq!(cranelisp_intrinsics::alloc::alloc_count() - allocs, 1);
+        assert_eq!(cranelisp_intrinsics::alloc::dealloc_count() - deallocs, 1);
+
+        let tag = empty_slist(SLIST_REPR);
+        assert_eq!(tag.raw_for_read(), TAG_SNIL);
+        cranelisp_intrinsics::drop::consume_slist(tag);
+        assert_eq!(cranelisp_intrinsics::alloc::alloc_count() - allocs, 1);
     }
 
     // -----------------------------------------------------------------------
@@ -728,19 +734,12 @@ mod tests {
     /// (Str/Sym), and every SList spine SCons cell + its element cells
     /// (recursively).
     fn collect_cell_rcs(base: i64, out: &mut Vec<(&'static str, i64)>) {
-        if is_tag_word(base) {
-            return; // bare nullary tag (SNil) — not a heap cell
-        }
         out.push(("cell", cell_rc(base)));
         // SAFETY: `base` is a live Sexp cell with a tag and field 0.
         let tag = unsafe { read_i64(base, TAG_OFFSET) };
         let field0 = unsafe { read_i64(base, FIELD0_OFFSET) };
         match tag {
-            TAG_SEXP_STR | TAG_SEXP_SYM => {
-                if !is_tag_word(field0) {
-                    out.push(("string", cell_rc(field0)));
-                }
-            }
+            TAG_SEXP_STR | TAG_SEXP_SYM => out.push(("string", cell_rc(field0))),
             TAG_SEXP_LIST | TAG_SEXP_BRACKET => collect_slist_rcs(field0, out),
             TAG_SEXP_ANNOTATED => {
                 let field1 = unsafe { read_i64(base, FIELD1_OFFSET) };
@@ -752,7 +751,10 @@ mod tests {
     }
 
     fn collect_slist_rcs(mut slist: i64, out: &mut Vec<(&'static str, i64)>) {
-        while !is_tag_word(slist) {
+        // SAFETY: `slist` is a live list word.
+        while unsafe { Borrowed::from_abi(&slist) }.classify(SLIST_REPR) == SumWord::Block
+            && unsafe { read_i64(slist, TAG_OFFSET) } == TAG_SCONS
+        {
             out.push(("scons", cell_rc(slist)));
             // SAFETY: SCons cell with a head and a tail.
             let head = unsafe { read_i64(slist, FIELD0_OFFSET) };
@@ -964,19 +966,18 @@ mod tests {
         release_probes(probes);
     }
 
-    // spec: design/int/expansion-qualification-scope.md §2.7 E6 — an invalid
+    // spec: design/int/expansion-qualification-scope.md §2.7 E6 — a refused
     // result releases the held names too.
     #[test]
-    fn held_argument_names_are_released_once_on_an_invalid_result() {
+    fn held_argument_names_are_released_once_on_a_refused_result() {
         let (call, names, probes) = held_call();
         cranelisp_intrinsics::drop::consume_slist(call.args);
+        let limit = cranelisp_frontend::COMPILATION_NESTING_LIMIT;
+        let word = sexp_to_runtime(&nested_list(limit + 1)).into_raw();
 
-        let outcome = take_clause_result(TAG_SNIL, call.held);
+        let outcome = take_clause_result(word, call.held);
 
-        assert!(matches!(
-            outcome,
-            Err(InvalidClauseResult::BareTag(TAG_SNIL))
-        ));
+        assert!(matches!(outcome, Err(InvalidClauseResult::TooDeep)));
         assert_eq!(
             names.iter().map(|&n| cell_rc(n)).collect::<Vec<_>>(),
             [1, 1]
@@ -1001,8 +1002,7 @@ mod tests {
     fn a_refused_clause_result_is_released_without_recursing_per_level() {
         let mut word = alloc_sexp_cell(TAG_SEXP_INT, StoredField::Scalar(42));
         for _ in 0..200_000 {
-            // SAFETY: `TAG_SNIL` is the canonical nullary list value.
-            let nil = unsafe { Owned::from_abi(TAG_SNIL) };
+            let nil = empty_slist(SLIST_REPR);
             word = alloc_sexp_cell(TAG_SEXP_LIST, StoredField::Owned(alloc_scons(word, nil)));
         }
         let held = marshal_clause_call(&[]);

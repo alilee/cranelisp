@@ -402,14 +402,30 @@ fn is_operator_name(name: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// Whether `command` runs the program's code, which a locked session refuses
-/// (`design/int/repl-lifecycle.md` §1.3.1, Turn admission). Compiling and
-/// expanding are not running: `/type` and `/expand` stay available. The match
-/// has no wildcard arm, so a new command cannot compile unclassified.
-fn runs_program_code(command: &ReplCommand<'_>) -> bool {
+/// Where a slash command runs the program's code, which a locked session and
+/// a held module refuse (`design/int/repl-lifecycle.md` §1.3.1, Turn
+/// admission).
+enum CodeRun {
+    /// Compiling and expanding are not running: `/type` and `/expand` stay
+    /// available.
+    NoCode,
+    /// The current module and what it reaches, as a code turn's code.
+    CurrentModule,
+    /// Every loaded module.
+    EveryLoadedModule,
+}
+
+/// Classify `command` by the code it runs. The match has no wildcard arm, so a
+/// new command cannot compile unclassified.
+fn code_run(command: &ReplCommand<'_>) -> CodeRun {
     match command {
-        ReplCommand::Time(expr) | ReplCommand::Mem(expr) => !expr.trim().is_empty(),
-        ReplCommand::RunTests(_) | ReplCommand::RunAllTests => true,
+        ReplCommand::Time(expr) | ReplCommand::Mem(expr) if expr.trim().is_empty() => {
+            CodeRun::NoCode
+        }
+        ReplCommand::Time(_) | ReplCommand::Mem(_) | ReplCommand::RunTests(_) => {
+            CodeRun::CurrentModule
+        }
+        ReplCommand::RunAllTests => CodeRun::EveryLoadedModule,
         ReplCommand::Help
         | ReplCommand::Quit
         | ReplCommand::Sig(_)
@@ -435,7 +451,7 @@ fn runs_program_code(command: &ReplCommand<'_>) -> bool {
         | ReplCommand::Syntax(_)
         | ReplCommand::Context(_)
         | ReplCommand::Search(_)
-        | ReplCommand::Unknown(_) => false,
+        | ReplCommand::Unknown(_) => CodeRun::NoCode,
     }
 }
 
@@ -455,15 +471,22 @@ impl CompilerSession {
             return CommandResult::Nothing;
         }
 
-        // Slash commands. While the session is locked, those that run the
-        // program's code are refused like any code turn.
+        // Slash commands. Those that run the program's code are refused like
+        // any code turn, while the session is locked or beside a held module.
         if let Some(cmd) = parse_slash_command(trimmed) {
-            if runs_program_code(&cmd)
-                && let Some(refusal) = self.session_lock_refusal()
-            {
-                return CommandResult::Final(refusal);
-            }
-            return self.dispatch_command(cmd, stdout);
+            let refusal = match code_run(&cmd) {
+                CodeRun::NoCode => None,
+                CodeRun::CurrentModule => self
+                    .session_lock_refusal()
+                    .or_else(|| self.ancestor_held_refusal()),
+                CodeRun::EveryLoadedModule => self
+                    .session_lock_refusal()
+                    .or_else(|| self.ancestor_held_refusal_of_every_module()),
+            };
+            return match refusal {
+                Some(refusal) => CommandResult::Final(refusal),
+                None => self.dispatch_command(cmd, stdout),
+            };
         }
 
         // Special form feedback (bare special form names).
@@ -1342,6 +1365,47 @@ pub(crate) mod test_support {
             .expect("trait-implementation fixture stages")
             .commit();
     }
+
+    /// A session in `root` with no prelude, standing beside a save-route hold
+    /// (`design/int/s127-module-load-drive.md` §2.3): `x` was saved to refer to
+    /// `q.c`, whose ancestor `q` does not compile, so the rebuild of `x` is
+    /// refused, `q` is held and the session stays unlocked. `user`, the current
+    /// module, imports `x`; `z` is loaded and reaches neither.
+    pub(crate) fn ancestor_held_session(root: &std::path::Path) -> CompilerSession {
+        for (name, text) in [
+            ("q.cl", "(mod c)\n(defn bad [] (no-such-q))\n"),
+            ("q/c.cl", "(defn f [] 1)\n"),
+            ("x.cl", "(defn xf [] 1)\n"),
+            ("z.cl", "(defn zf [] 5)\n"),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let settings = SessionSettings {
+            no_color: true,
+            no_cache: true,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 0,
+            run_mode: RunMode::Repl,
+        };
+        let mut s = CompilerSession::new(settings, root.to_path_buf(), "user")
+            .expect("test session bootstrap");
+        s.set_lib_dirs(Vec::new());
+        s.eval("(import [x [xf]])").expect("user imports x");
+        s.eval("(z/zf)").expect("z loads");
+        let x_file = root.join("x.cl");
+        std::fs::write(&x_file, "(defn xf [] (q.c/f))\n").unwrap();
+        let _ = s.run_reload_plan(vec![(ModuleFullPath::from("x"), x_file)]);
+        assert!(!s.is_locked(), "precondition: the hold does not lock");
+        assert!(
+            s.ancestor_held.refused.contains(&ModuleFullPath::from("x")),
+            "precondition: x is refused, {:?}",
+            s.ancestor_held
+        );
+        s
+    }
 }
 
 #[cfg(test)]
@@ -1623,6 +1687,106 @@ mod session_lock_admission_tests {
             s.process_commands("/quit", &mut Vec::new()),
             CommandResult::Quit
         ));
+        s.shutdown();
+    }
+
+    /// Every command the held legs classify, beside whether it runs code.
+    /// `/reset` is last: it clears what the session holds.
+    const HELD_COMMANDS: &[(&str, bool)] = &[
+        ("/time (primitives/add-i64 1 2)", true),
+        ("/mem (primitives/add-i64 1 2)", true),
+        ("/time (defn sneaky [] 7)", true),
+        ("/run-tests", true),
+        ("/run-tests z", true),
+        ("/run-all-tests", true),
+        ("/time", false),
+        ("/mem", false),
+        ("/help", false),
+        ("/sig xf", false),
+        ("/doc xf", false),
+        ("/type 1", false),
+        ("/info xf", false),
+        ("/list", false),
+        ("/expand (xf)", false),
+        ("/imports", false),
+        ("/exports", false),
+        ("/source xf", false),
+        ("/sexp xf", false),
+        ("/ast xf", false),
+        ("/clif xf", false),
+        ("/disasm xf", false),
+        ("/mod", false),
+        ("/sh true", false),
+        ("/ask hello", false),
+        ("/refs xf", false),
+        ("/tests-for xf", false),
+        ("/syntax", false),
+        ("/search xf", false),
+        ("/platform-schema none", false),
+        ("/no-such-command", false),
+        ("/reset", false),
+    ];
+
+    // spec: repl/spec/14-file-watching.md §14.5 (save-route exception);
+    // design/int/repl-lifecycle.md §1.3.1 (Turn admission) — condition 68
+    // (M-68): unlocked beside a held module, a command that runs code is
+    // refused with the code turn's text when the current module is held or
+    // reaches it; every other command is admitted. In an unrelated module the
+    // measuring commands run, and `/run-all-tests`, which reaches every loaded
+    // module, is refused.
+    #[test]
+    fn held_module_refuses_exactly_the_commands_that_run_program_code() {
+        for current in ["x", "user"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut s = crate::repl::test_support::ancestor_held_session(root.path());
+            s.set_current_repl_module(ModuleFullPath::from(current));
+            let refusal =
+                final_text(s.process_commands("(primitives/add-i64 1 1)", &mut Vec::new()))
+                    .expect("precondition: a code turn is refused");
+            assert!(refusal.contains("x.cl"), "{current}: {refusal}");
+            let every = s
+                .ancestor_held_refusal_of_every_module()
+                .expect("precondition: x is held");
+            for (command, refused) in HELD_COMMANDS {
+                let result = s.process_commands(command, &mut Vec::new());
+                let was_refused = matches!(
+                    &result,
+                    CommandResult::Final(text) if *text == refusal || *text == every
+                );
+                assert_eq!(was_refused, *refused, "{current}: `{command}`");
+            }
+            s.shutdown();
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut s = crate::repl::test_support::ancestor_held_session(root.path());
+        s.set_current_repl_module(ModuleFullPath::from("z"));
+        assert!(
+            matches!(
+                s.process_commands("(primitives/add-i64 1 1)", &mut Vec::new()),
+                CommandResult::Compile(_)
+            ),
+            "control: a code turn in z is admitted"
+        );
+        for command in [
+            "/time (primitives/add-i64 1 2)",
+            "/mem (primitives/add-i64 1 2)",
+        ] {
+            let answer =
+                final_text(s.process_commands(command, &mut Vec::new())).unwrap_or_default();
+            assert!(
+                answer.contains(":primitives/Int 3") && !answer.contains("x.cl"),
+                "z: `{command}` runs: {answer}"
+            );
+        }
+        let all =
+            final_text(s.process_commands("/run-all-tests", &mut Vec::new())).unwrap_or_default();
+        assert!(all.contains("x.cl") && all.contains("q.cl"), "z: {all}");
+        assert_eq!(
+            Some(all),
+            s.ancestor_held_refusal_of_every_module(),
+            "z: `/run-all-tests` is refused"
+        );
         s.shutdown();
     }
 

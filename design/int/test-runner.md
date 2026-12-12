@@ -22,14 +22,15 @@ Governing inputs, cited rather than restated:
   test-runner scope settled") govern wherever `spec` has not yet absorbed
   them, notably the library stop and the `--test` refusal (section 2).
 - Boundary: [test discovery, explicit harness](../arch/test-discovery.md#explicit-test-harness--the-compiler-runner).
-- Public entry point: the user-approved delta of 2026-09-28, recorded in
-  `sprints/archive/sprint-122.md`. It adds `CompilerSession::run_tests(&self) ->
-  Result<TestRunReport, CranelispError>`, a `TestRunReport` with private fields
-  and `text`, `warnings` and `exit_code` accessors, and one `session_v4`
-  re-export. As built, this design adds no other public item. The S123 test
-  child (§6.5) adopts S123 packet row P12 (approved by the user; the packet
-  is retired and in Git at `d4e930a7`): `run_tests` is the child's engine
-  and `session_v4::supervise_tests` returns the report.
+- Public entry points: S123 packet row P12 (approved by the user; the packet
+  is retired and in Git at `d4e930a7`), which revised the user-approved
+  delta of 2026-09-28 in `sprints/archive/sprint-122.md`. The design adds
+  three public items. `session_v4::supervise_tests` returns
+  `Result<TestRunReport, CranelispError>`. `TestRunReport` has private
+  fields and `text`, `warnings` and `exit_code` accessors.
+  `CompilerSession::run_tests(records, modules, resume_after)` is the test
+  child's engine. It writes one record per test and returns
+  `Result<(), CranelispError>`. The signatures are §1's *Entry points*.
 
 ## 1. Solution
 
@@ -307,11 +308,12 @@ ending).
      starts no load between tests
      ([io integration §1.3](io-integration.md#13-no-other-host-thread-runs-compiled-code-during-a-call)).
 2. **Build the owner** from the prepared target. That step cannot fail.
-   Observe the word: `None` is **pass**; for `(Some reason)`, copy the reason
-   out, and the outcome is **fail**. Then release the word exactly once, and
-   drop the code owner after the release.
+   Observe the word through `OPTION_REPR`: `None` is **pass**; for
+   `(Some reason)`, copy the reason out, and the outcome is **fail**
+   ([sum-type words §2](sum-type-words.md#2-each-reader-and-producer)). Then
+   release the word exactly once, and drop the code owner after the release.
    `(Option String)` is a `Mixed` result, so a `None` is released too. The
-   canonical glue's nullary guard handles the bare tag.
+   canonical glue tests the word for a tag itself.
 
 The owner code is split so that preparation can run first:
 

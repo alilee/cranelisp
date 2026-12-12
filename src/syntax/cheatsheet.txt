@@ -227,7 +227,7 @@ TOPIC trace  [core]
     (nanos (trace (fact 4)))                ; :primitives/Int  (elapsed nanoseconds)
 
   NOT
-    (trace (trace e))  -> nested/re-entrant trace on one thread is a runtime error
+    (trace (trace e))  -> the inner trace still evaluates e but is unrecorded (`::untraced::`, no params or children)
     trace-nanos        -> the accessor is `nanos` (matches the TraceCall field name)
 
   SPEC  04 §4.12; 02 §2.3.10

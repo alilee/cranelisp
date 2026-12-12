@@ -8,8 +8,8 @@ use std::time::Duration;
 use cranelisp_intrinsics::alloc::HeapAdt;
 use cranelisp_intrinsics::handle::Borrowed;
 use cranelisp_types::{
-    CranelispError, FQSymbol, Life, ModuleFullPath, NULLARY_TAG_THRESHOLD, Realization, Type,
-    Warning,
+    CranelispError, FQSymbol, Life, ModuleFullPath, OPTION_REPR, Realization, SumWord, TAG_NONE,
+    TAG_SOME, Type, Warning,
 };
 
 use super::child::{Record, RecordSink};
@@ -339,22 +339,32 @@ fn run_one(call: PreparedCall, ready: &ExecutionReady) -> TestOutcome {
     outcome
 }
 
-/// Read a test's `(Option String)` result: a bare tag is `None`, a heap
-/// `Some` carries the failure reason in its one field.
+/// Read a test's `(Option String)` result: `None` passes, and `Some`
+/// carries the failure reason in its one field.
 fn observe(result: &OwnedProgramResult) -> TestOutcome {
     let value = result.observed_value();
-    if (value as usize) < NULLARY_TAG_THRESHOLD {
-        return TestOutcome::Pass;
-    }
-    // SAFETY: a word at or above the nullary threshold of an `(Option String)`
-    // is a live heap `Some` box owned by `result`; field 0 is its `String`.
-    let reason = unsafe {
-        let base = value as *const u8;
-        let string = *(base.add(HeapAdt::field_offset(0) as usize) as *const i64);
-        cranelisp_intrinsics::heap_string::read_string_as_str(Borrowed::from_abi(&string))
-            .to_string()
+    // SAFETY: `result` owns `value`, a live `(Option String)`, for this call.
+    let word = unsafe { Borrowed::from_abi(&value) };
+    let tag = match word.classify(OPTION_REPR) {
+        SumWord::Tag(tag) => tag as i64,
+        // SAFETY: a block of `Option` stores its constructor's tag.
+        SumWord::Block => unsafe {
+            *((value as *const u8).add(HeapAdt::TAG_OFFSET as usize) as *const i64)
+        },
     };
-    TestOutcome::Fail { reason }
+    match tag {
+        TAG_NONE => TestOutcome::Pass,
+        TAG_SOME => {
+            // SAFETY: field 0 of a live `Some` block is its `String`.
+            let reason = unsafe { word.field(HeapAdt::field_offset(0) as usize) };
+            // SAFETY: `reason` is a live `HeapString` borrowed from `result`.
+            let reason = unsafe { cranelisp_intrinsics::heap_string::read_string_as_str(reason) };
+            TestOutcome::Fail {
+                reason: reason.to_string(),
+            }
+        }
+        _ => unreachable!("invariant: an `(Option String)` word stores tag {tag}"),
+    }
 }
 
 #[cfg(test)]

@@ -1107,7 +1107,7 @@ impl StartupRecovery {
 
 // ---------------------------------------------------------------------------
 // Sprint 67 W3 — Facade-prescribed introspection record types
-// (FIXME 0176 partial close; `facades/int.md` §"Introspection records")
+// (FIXME 0176 partial close; `design/int/int.md` §4.3)
 // ---------------------------------------------------------------------------
 
 /// Symbol category for facade-level introspection. A coarser classification

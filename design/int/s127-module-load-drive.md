@@ -6,7 +6,10 @@
 > 2026-12-07 (S127 Phase 3), including SM-1's condition at every answer
 > (§2.5) and AC-1's derived ancestors (§5), and with the user's route
 > rulings of 2026-12-07 (S127-Q3, the save route and the retired active
-> module; §2.3, §2.5, §2.6). Not in source.
+> module; §2.3, §2.5, §2.6). Built in S127 (`cc59af49`); checked against
+> source 2026-12-12. One part is not built: step 1 of §2.5 says the
+> declaration phase reads each root's saved file once and the rebuild uses
+> that text. In source, the rebuild reads the file a second time.
 > **Authority:** rows SM-1
 > ([declarations before the child](../arch/interfaces.md#declarations-before-the-child-row-sm-1)),
 > AC-1 ([the access rule](../arch/interfaces.md#the-access-rule-row-ac-1)),
@@ -107,16 +110,16 @@ The asker is one parameter, a closed set of values. It fixes three things:
   Step 8 records the cycle-check edge only, as `block_dep` does today.
 - Step 4's mount route serves every asker. A path means the same module
   whichever form names it
-  ([Principle 24](../arch/principles/24-resolve-once.md)). Today `import`
-  and `export` report a mounted path as not found; the `s127_mount_*` cells
-  of spec §8.4.4 are red on it.
+  ([Principle 24](../arch/principles/24-resolve-once.md)). In source,
+  `drive_load` sends a path that names no file through
+  `drive_through_mount` for every asker, `import` and `export` included.
 - A missing file and the two refusals of step 5 are reported with the
   asker's noun and span, located as a missing file is today. The wording
   table above is the only per-asker text; the refusals' words are `dev`'s.
 
 ### 1.3 What it deletes
 
-Built in S127 wave 3 (uncommitted, read 2026-12-08):
+Deleted in S127 (`cc59af49`; checked 2026-12-12):
 
 - The load sequences in `handle_import`, `handle_export` and the
   declared-child enrolment, which is now `drive_submodules` over the drive
@@ -267,7 +270,7 @@ because then two carriers would answer "what did this module declare".
 Because no wait reaches the ancestor, its failure has to be reached another
 way. Read in source on 2026-12-07:
 
-| Mode | What reaches a failed ancestor | Today |
+| Mode | What reaches a failed ancestor | Without the settle |
 |---|---|---|
 | `--run`, `--test` child, `--link` | The ancestor is a registered module. Startup's whole-world wait (`register_module_with_source` → `wait_inmem_complete_blocking`) reports a `Failed` module that nothing refused, which is the ancestor ([error cascade §3](step9-error-cascade.md#3-batch-propagation)). `main.rs` exits 1 at `startup?` before `trampoline`, `run_tests` or `link_by_name` | Holds |
 | REPL startup | The same wait. The failed load's record makes the ancestor stand failed and locks the session ([REPL lifecycle §1.3.1](repl-lifecycle.md#131-session-lock), *Startup*) | Holds |
@@ -601,7 +604,12 @@ rebuilds any member:
 
 1. It reads and parses each root's saved file once. The root's rebuild
    consumes that text and does not read the file again, so the recorded
-   source state names the text the plan used.
+   source state names the text the plan used. **Not built** (checked
+   2026-12-12): `retire_undeclared_children` reads each root's file for its
+   `mod` list, and the rebuild reads the file again in `read_saved_source`,
+   which also records the source state. A save that lands between the two
+   reads can make the `mod` list and the rebuilt body come from different
+   texts.
 2. For each root, it writes the saved `mod` and `mod-` list onto the root's
    live table, SM-1 item 1's carrier. A `mod` that became `mod-` is visible
    to every later reader at once.
@@ -766,16 +774,16 @@ Spec §9.6 makes a call's output top-level forms, and §9.3.4 with §9.12.1
 makes a generated `defmacro` available to the forms after it. Every mode
 needs the same answer, so one walk produces it for every written form: a
 file's top-level form under `--run`, `--link`, a load or a rebuild; a REPL
-turn's bare form; and a `begin` member. The S127 wave 3 build has two paths:
-the `begin` walk (`src/process_form/begin_split.rs`) and a bare-call splice
-(`splice_call_output` in `src/process_form.rs`, admitted by the split flag in
-`src/process_form/macro_resolution.rs`). The splice takes only an
-all-definition output that holds a `defmacro`. Mixed or nested output
-therefore expands whole on the bare path, with the checkpoint after the
-forms that need it (`qa` §19.15 case (a)). That is the same work done on two
-paths ([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md);
-FIXME 0939). This section replaces both paths; §2.3's `begin` rules are
-this walk's refusal and publication rules for a REPL turn.
+turn's bare form; and a `begin` member. The walk is
+`src/process_form/form_walk.rs`. It replaced the two paths that the S127
+wave 3 build had: the `begin` walk and a bare-call splice
+(`splice_call_output`). The splice took only an all-definition output that
+held a `defmacro`, so mixed or nested output expanded whole on the bare
+path, with the checkpoint after the forms that needed it (`qa` §19.15
+case (a)). That was the same work done on two paths
+([Principle 11](../arch/principles/11-single-pipeline-mode-parameters.md);
+FIXME 0939). §2.3's `begin` rules are this walk's refusal and publication
+rules for a REPL turn.
 
 **The walk state is a work list**, not a call stack. It holds two kinds of
 item, in source order:
@@ -1193,10 +1201,10 @@ applies for its acceptance change, not for this.
 
 - **Where the split falls in source.** `recorded_edges` and `reload_edges`
   stay the asked modules only: the completion graph reads the first, and
-  reload order and the publication cycle check read the second. Today
-  `reload_edge_graph` in `src/session_v4/lifecycle.rs` serves selection and
-  order with one graph. Selection gains the ancestor step on top of it;
-  order keeps the graph as it is. Read 2026-12-07.
+  reload order and the publication cycle check read the second.
+  `reload_edge_graph` in `src/session_v4/lifecycle.rs` builds one graph.
+  Selection adds the ancestor step on top of it (`with_derived_ancestors`),
+  and order uses the graph as it is. Checked 2026-12-12.
 - **Selection over-approximates, which [REPL lifecycle
   §1.2.1](repl-lifecycle.md#121-failure-dependencies) tolerates.** An
   ancestor rebuilt because something it depends on changed still selects
@@ -1355,16 +1363,14 @@ the value's nesting, and the binary interprets no tag and walks no field to
 release a value (`arch`, 2026-12-08;
 [bounded contexts](../arch/bounded-contexts.md#known-architectural-constraints),
 *A refused result is released by intrinsics, at any depth*; Principle 07).
-- **Temporary in `src/marshal.rs`.** Both intrinsics releasers recurse per
-  level today, so wave 3 built `release_without_recursion` in
-  `src/marshal.rs` (uncommitted), which retains and queues each cell's
-  children so a refused result is released with no frame per level. It is
-  a second releaser in the binary, which the constraint forbids, and it is
-  deleted in the change-set that makes the intrinsics releasers iterative.
-  That change belongs to `design`(intrinsics) and `dev`(intrinsics).
+- **The temporary releaser is gone.** Wave 3 had added
+  `release_without_recursion` to `src/marshal.rs` as a stopgap. That made a
+  second releaser in the binary, which the constraint forbids. The
+  intrinsics release is now one iterative walk
+  (`crates/cranelisp-intrinsics/src/drop.rs`), and `src/marshal.rs` passes
+  a refused result to `consume_sexp`. Checked 2026-12-12.
 - **Falsifier:** a macro that builds a deeply nested result and ends the
-  process rather than being refused; and, once intrinsics' releasers are
-  iterative, any release walk left in `src/`.
+  process rather than being refused; or any release walk in `src/`.
 
 ## 7. Returns and handoffs
 
@@ -1397,7 +1403,8 @@ release a value (`arch`, 2026-12-08;
   over dependency edges. So when the entry imports the rebuilt module,
   every code turn in the entry is refused until the ancestor compiles;
   turns in other modules run.
-- **To `dev`(`src/`), wave 3 (2026-12-08).**
+- **To `dev`(`src/`), wave 3 (2026-12-08).** Delivered in S127
+  (`cc59af49`), apart from §2.5 step 1's single read.
   - Re-fixture the restart leg of
     `helper_save_dropping_its_prelude_opt_out_is_refused_as_a_cycle` to
     start on an entry file holding `(import [x [one]])`

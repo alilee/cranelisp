@@ -165,9 +165,8 @@ pub struct SharedState {
     // maps were the S60–S62 heisenbug substrate (state externalized into a
     // shared map and re-read by a different thread after an unblock); removing
     // them removes the substrate. `SharedState` drops 16 → 14 pub fields.
-    /// Object cache — on-disk `.o` + sidecar pair facade per
-    /// `design/arch/facades/int.md` L166 + L519-549. Sprint 67 Cluster B
-    /// sub-fire 3 replaces the three pre-S67 SharedState fields
+    /// Object cache — on-disk `.o` + sidecar pair facade
+    /// (`design/int/int.md` §7). Sprint 67 Cluster B sub-fire 3 replaces the three pre-S67 SharedState fields
     /// (`cache_dir: Option<PathBuf>`, `cache_state: Mutex<Option<CacheState>>`,
     /// `compiled_o_paths: Mutex<Vec<PathBuf>>`) with this single facade
     /// owner. Workers and the initiator dispatch through `ObjectCache`
@@ -268,15 +267,15 @@ pub struct SharedState {
     pub declared_exports: crate::imports::DeclaredExports,
 
     // Sprint 67 Cluster B sub-fire 2d: `current_module: Mutex<ModuleFullPath>`
-    // was here. Relocated (PIF) to `CompilerSession::current_repl_module` per
-    // `design/arch/facades/int.md` L23 + L222. REPL is single-threaded
+    // was here. Relocated (PIF) to `CompilerSession::current_repl_module`.
+    // REPL is single-threaded
     // against this state; the Mutex was vestigial. Workers receive their
     // module per `PriorityWork` / `NiceWork` work item and never need to
     // read the REPL's current namespace.
 
     // Sprint 77 W-SharedState (FIXME 0176/0179): `repl_check_state:
     // Mutex<Option<CheckState>>` was here. PIF-relocated to
-    // `CompilerSession.repl_check_state` per `facades/int.md` §408. The S67
+    // `CompilerSession.repl_check_state`. The S67
     // investigation flagged it `PIF — relocate to CompilerSession`; the S77
     // source walk confirmed every access is on the single-threaded initiator
     // (REPL `&mut self` methods, `take()`/restore around a stack-local
@@ -434,11 +433,6 @@ pub struct SharedState {
 // stack frame, so no worker can observe it mid-wait — there is no race to
 // suppress. The observable parity is guarded by the H5-replay gate.
 
-/// The compiler session — scheduler-driven concurrent compilation.
-///
-/// One session per process. Owns the TypeChecker, codegen state, and
-/// scheduler. Persistent priority + nice worker threads are spawned in
-/// `new()` and joined in `shutdown()` / `Drop` (Sprint 57 Wave 4 G9).
 /// What a save's rebuild left failed without locking the session
 /// (`design/int/s127-module-load-drive.md` §2.3, *The save route*).
 #[derive(Debug, Default)]
@@ -452,6 +446,11 @@ pub(crate) struct AncestorHeld {
     pub(crate) refused: BTreeSet<ModuleFullPath>,
 }
 
+/// The compiler session — scheduler-driven concurrent compilation.
+///
+/// One session per process. Owns the TypeChecker, codegen state, and
+/// scheduler. Persistent priority + nice worker threads are spawned in
+/// `new()` and joined in `shutdown()` / `Drop` (Sprint 57 Wave 4 G9).
 pub struct CompilerSession {
     /// Thread-safe state shared with nice + priority worker threads. Wrapped
     /// in Arc so workers get an independent clone. Sprint 57 Wave 4 G9
@@ -490,8 +489,7 @@ pub struct CompilerSession {
     pub watcher: Option<crate::watch::FileWatcher>,
 
     /// Worker thread pool — priority + nice handles + nice-worker count.
-    /// Sprint 67 Cluster B sub-fire 2a/2b per `design/arch/facades/int.md`
-    /// L25 + L201. Replaces the three pre-S67 fields
+    /// Sprint 67 Cluster B sub-fire 2a/2b. Replaces the three pre-S67 fields
     /// (`priority_worker_handles`, `nice_worker_handles`, `nice_workers`).
     /// Joined in `shutdown()` / `Drop`. The facade method surface
     /// (`WorkerPool::shutdown`, `WorkerPool::nice_worker_count`) is the
@@ -505,8 +503,7 @@ pub struct CompilerSession {
     pub(crate) worker_pool: crate::worker_pool::WorkerPool,
 
     /// REPL active module — per `/mod` (Sprint 67 Cluster B sub-fire 2d).
-    /// PIF-relocated from `SharedState.current_module` per
-    /// `design/arch/facades/int.md` L23 + L222. Plain `ModuleFullPath` (no
+    /// PIF-relocated from `SharedState.current_module`. Plain `ModuleFullPath` (no
     /// Mutex) — initiator-only state; the REPL is single-threaded against
     /// it. Workers don't read it — they receive their module via
     /// `PriorityWork` / `NiceWork`.
@@ -520,7 +517,7 @@ pub struct CompilerSession {
     /// batch mode — CheckState is stack-local per worker there.
     ///
     /// **Sprint 77 W-SharedState (FIXME 0176/0179): PIF-relocated from
-    /// `SharedState.repl_check_state` per `design/arch/facades/int.md` §408.**
+    /// `SharedState.repl_check_state`.**
     /// REPL-only carry-forward; every access is on the single-threaded
     /// initiator (REPL `&mut self` methods use a `take()`/restore pattern
     /// around a stack-local `ModuleCompiler`). Workers never touch it.
@@ -535,8 +532,7 @@ pub struct CompilerSession {
     /// REPL input-active flag — per `repl/spec.md §14` / exec-flow-repl
     /// STEP 1 / STEP 3. Shared with the watcher event handler via `Arc`
     /// clone so the watcher can skip cascade reloads while the user is
-    /// mid-input. Sprint 67 Cluster B sub-fire 2c per
-    /// `design/arch/facades/int.md` L24 + L102.
+    /// mid-input. Sprint 67 Cluster B sub-fire 2c.
     ///
     /// Today the field is the facade-prescribed home but the watcher event
     /// handler does not yet consult it — the flag landing here is the
@@ -548,7 +544,7 @@ pub struct CompilerSession {
     pub(crate) repl_input_active: std::sync::Arc<AtomicBool>,
 
     /// Accumulated warnings — initiator-collected. Sprint 67 Cluster B
-    /// sub-fire 2c per `design/arch/facades/int.md` L26 + L140.
+    /// sub-fire 2c.
     ///
     /// Workers route warnings through the work-completion notification path
     /// where they merge into this Vec; the field landing here gives the

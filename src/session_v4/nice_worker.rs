@@ -1208,7 +1208,14 @@ mod tests {
             outcome.is_err_and(|e| e.to_string().contains("re-registered")),
             "the stale publication was not refused by its registration"
         );
-        assert!(s.shared.symbol_tables.get(&lib).unwrap().get("stale").is_none());
+        assert!(
+            s.shared
+                .symbol_tables
+                .get(&lib)
+                .unwrap()
+                .get("stale")
+                .is_none()
+        );
     }
 
     // spec: design/int/int.md §7.1 rule 4 — negative leg: the same paused
@@ -1222,7 +1229,14 @@ mod tests {
         let (release, publication) = paused_publication(&s, current);
         release.send(()).unwrap();
         publication.join().unwrap().unwrap();
-        assert!(s.shared.symbol_tables.get(&lib).unwrap().get("stale").is_some());
+        assert!(
+            s.shared
+                .symbol_tables
+                .get(&lib)
+                .unwrap()
+                .get("stale")
+                .is_some()
+        );
     }
 
     // defect: class=claim-before-hold locus=src/session_v4/lifecycle.rs::rebuild_from_file found=S127 owner=/dev ACT-1127
@@ -1266,8 +1280,15 @@ mod tests {
             );
         });
         let rebuilt = rebuild_child(&mut s, root.path());
-        assert_eq!(*claimed.lock().unwrap(), Some(true), "the window was reached");
-        assert!(rebuilt, "the claimant's failure replaced the rebuild's outcome");
+        assert_eq!(
+            *claimed.lock().unwrap(),
+            Some(true),
+            "the window was reached"
+        );
+        assert!(
+            rebuilt,
+            "the claimant's failure replaced the rebuild's outcome"
+        );
         assert!(!s.shared.scheduler.is_failed(&ModuleFullPath::from("p.c")));
     }
 

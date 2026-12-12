@@ -1,9 +1,6 @@
 // WorkerPool — facade entry point for the priority + nice worker thread pools
 // owned by `CompilerSession`.
 //
-// Sprint 67 Cluster B sub-fire 2a per `design/arch/facades/int.md` L25
-// + L201 (`#[non_exhaustive] pub struct WorkerPool { /* opaque */ }`).
-//
 // The struct holds the JoinHandle vectors for both priority and nice worker
 // pools spawned by `CompilerSession::new`, plus the `nice_workers` count used
 // by `wait_object_complete` to short-circuit the wait when zero nice workers

@@ -1353,6 +1353,101 @@ mod tests {
         ));
     }
 
+    /// The registered tag of constructor `name` of `table`.
+    fn ctor_tag(table: &SessionSymbolTable, name: &str) -> i64 {
+        match ctor_entry(table, name) {
+            Some(Binding {
+                declaration: Decl::Callable(callable),
+                ..
+            }) => match callable.origin {
+                CallableOrigin::Ctor { tag, .. } => tag as i64,
+                ref other => panic!("{name} is not a constructor: {other:?}"),
+            },
+            other => panic!("{name} is not registered: {other:?}"),
+        }
+    }
+
+    /// The registered case of `fqtn` and its constructors' tags, beside the
+    /// case and tags `cranelisp-types` mirrors for Rust code.
+    fn agreement(
+        fqtn: &FQTypeName,
+        mirror: cranelisp_types::SumRepr,
+        tags: &[(&str, i64)],
+    ) -> Result<(), String> {
+        let (tables, next_id) = fresh_tables();
+        mount_synthetic_modules(&tables, &next_id).expect("bootstrap mount");
+        let table = tables.get(&fqtn.module).expect("module mounted");
+        let registered = cranelisp_types::sum_repr(&table, fqtn);
+        if registered != Some(mirror) {
+            return Err(format!(
+                "{fqtn}: registered {registered:?}, mirrored {mirror:?}"
+            ));
+        }
+        for (name, tag) in tags {
+            let got = ctor_tag(&table, name);
+            if got != *tag {
+                return Err(format!(
+                    "{fqtn}.{name}: registered tag {got}, mirrored {tag}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // spec: design/int/sum-type-words.md §5 — registration numbers each
+    // constructor by position; the constants Rust code reads are written by
+    // hand. `primitives/Option` agrees with `OPTION_REPR`, `TAG_NONE`,
+    // `TAG_SOME`.
+    #[test]
+    fn registered_option_agrees_with_its_mirror() {
+        agreement(
+            &primitives_fqtn("Option"),
+            cranelisp_types::OPTION_REPR,
+            &[
+                ("None", cranelisp_types::TAG_NONE),
+                ("Some", cranelisp_types::TAG_SOME),
+            ],
+        )
+        .unwrap();
+    }
+
+    // spec: design/int/sum-type-words.md §5 — `macros/SList` agrees with
+    // `SLIST_REPR`, `TAG_SNIL`, `TAG_SCONS`.
+    #[test]
+    fn registered_slist_agrees_with_its_mirror() {
+        agreement(
+            &macros_fqtn("SList"),
+            cranelisp_types::SLIST_REPR,
+            &[
+                ("SNil", cranelisp_types::TAG_SNIL),
+                ("SCons", cranelisp_types::TAG_SCONS),
+            ],
+        )
+        .unwrap();
+    }
+
+    // spec: design/int/sum-type-words.md §5 — `macros/Sexp` is `Blocks`, the
+    // premise of reading every `Sexp` word as a block, and each constructor's
+    // tag is its `TAG_SEXP_*` constant.
+    #[test]
+    fn registered_sexp_agrees_with_its_mirror() {
+        agreement(
+            &macros_fqtn("Sexp"),
+            cranelisp_types::SumRepr::Blocks,
+            &[
+                ("SexpInt", cranelisp_types::TAG_SEXP_INT),
+                ("SexpFloat", cranelisp_types::TAG_SEXP_FLOAT),
+                ("SexpBool", cranelisp_types::TAG_SEXP_BOOL),
+                ("SexpStr", cranelisp_types::TAG_SEXP_STR),
+                ("SexpSym", cranelisp_types::TAG_SEXP_SYM),
+                ("SexpList", cranelisp_types::TAG_SEXP_LIST),
+                ("SexpBracket", cranelisp_types::TAG_SEXP_BRACKET),
+                ("SexpAnnotated", cranelisp_types::TAG_SEXP_ANNOTATED),
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn mounts_macros_sexp_and_slist() {
         let (tables, next_id) = fresh_tables();

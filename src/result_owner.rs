@@ -312,12 +312,12 @@ impl ReleasePlan {
         // (2) classify with the SAME predicate backend's `request_if_owning`
         // uses (§1.1). Absence from the artifact projection is ambiguous on its
         // face, so int must ask this question BEFORE it demands a key.
-        let target = match HeapCategory::classify(&concrete, Some(symbol_tables)) {
+        let target = match classify_result(&concrete, module, symbol_tables)? {
             // (3) inert arm — zero map reads.
             HeapCategory::NeverHeap => None,
-            // (4) owning arm — `Mixed` included: glue exists for it and its
-            // body's `guard_nullary` handles the bare-tag case. Int does NOT
-            // replicate that guard.
+            // (4) owning arm — `Mixed` included: glue exists for it and
+            // decides a tag from a block by the type's case. Int does NOT
+            // replicate that decision.
             HeapCategory::AlwaysHeap | HeapCategory::Mixed => {
                 Some(resolver.resolve(module, &concrete)?)
             }
@@ -397,6 +397,28 @@ fn release_key(
     })
 }
 
+/// Classify the release key `key` of a result of code homed in `module`. A
+/// type whose case its own module does not record is a located invariant
+/// error naming the module and the type; it is never given a category.
+fn classify_result<C, L>(
+    key: &ConcreteType,
+    module: &ModuleFullPath,
+    symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+) -> Result<HeapCategory, CranelispError>
+where
+    C: CodeStore,
+    L: LinkerStore,
+{
+    HeapCategory::classify(key, symbol_tables).ok_or_else(|| {
+        OwnedProgramResult::invariant(format!(
+            "program result type `{}` at the typed exit of module `{module}` has no \
+             representation recorded in its defining module's table; the result cannot be \
+             released type-directedly",
+            key.to_type()
+        ))
+    })
+}
+
 /// The type of the word `cranelisp_run_program` returns for a program of
 /// static type `ty`: the driver forces an outer `IO a` and returns its `a`,
 /// which may itself be an unforced `IO` node. This is the one hop; no caller
@@ -457,7 +479,7 @@ where
     L: LinkerStore,
 {
     let key = release_key(codegen_result_ty, inner_ty, module)?;
-    let release_symbol = match HeapCategory::classify(&key, Some(symbol_tables)) {
+    let release_symbol = match classify_result(&key, module, symbol_tables)? {
         HeapCategory::NeverHeap => None,
         HeapCategory::AlwaysHeap | HeapCategory::Mixed => {
             Some(cranelisp_types::drop_glue_symbol_name(module, &key))
@@ -1032,10 +1054,10 @@ mod tests {
         assert_eq!(take_events(), vec!["glue(0)".to_string()]);
     }
 
-    // spec: design/int/result-owner.md §1.1 — `HeapCategory::Mixed` (an ADT
-    // with both nullary and data constructors) is an OWNING result: glue
-    // exists for it and its `guard_nullary` handles the bare-tag case. Int
-    // must not fork that guard by treating Mixed as inert.
+    // spec: design/int/result-owner.md §1.1 — `HeapCategory::Mixed` (a
+    // `TagOrBlock` ADT) is an OWNING result: glue exists for it and decides a
+    // tag from a block. Int must not fork that decision by treating Mixed as
+    // inert.
     #[test]
     fn mixed_category_adt_is_owning_not_inert() {
         let _ = take_events();
@@ -1043,8 +1065,8 @@ mod tests {
         let ty = Type::ADT(FQTypeName::new(user(), TypeName::from("Shape")), Vec::new());
         let concrete = ConcreteType::from_type(&ty).expect("concrete");
         assert_eq!(
-            HeapCategory::classify(&concrete, Some(&tables)),
-            HeapCategory::Mixed,
+            HeapCategory::classify(&concrete, &tables),
+            Some(HeapCategory::Mixed),
             "fixture must actually be Mixed"
         );
         let resolver = RecordingResolver::new();
@@ -1064,6 +1086,33 @@ mod tests {
         let owner = OwnedProgramResult::new(1, ty, None, &user(), &tables, &PoisonResolver)
             .expect("nullary ADT narrows");
         assert!(!owner.is_armed());
+    }
+
+    // spec: design/int/result-owner.md §1.1 — a result type whose case its
+    // own module does not record is refused as a located error naming the
+    // module and the type, by both production callers, and no release target
+    // is resolved (`PoisonResolver` panics on any lookup).
+    #[test]
+    fn refused_classification_is_the_located_error() {
+        let ty = Type::ADT(FQTypeName::new(user(), TypeName::from("Ghost")), Vec::new());
+        let err = OwnedProgramResult::new(
+            3,
+            ty.clone(),
+            None,
+            &user(),
+            &empty_tables(),
+            &PoisonResolver,
+        )
+        .expect_err("an unrecorded case is refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("user/Ghost") && message.contains("`user`"),
+            "{message}"
+        );
+
+        let err = startup_result_exit(&ty, None, &user(), &empty_tables())
+            .expect_err("an unrecorded case is refused at link time too");
+        assert!(err.to_string().contains("user/Ghost"), "{err}");
     }
 
     fn concrete_io_of(inner: ConcreteType) -> ConcreteType {

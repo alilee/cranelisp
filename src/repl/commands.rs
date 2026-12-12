@@ -1333,10 +1333,86 @@ impl CompilerSession {
         crate::expander::expand_sexp_recursive(sexp, &mut resolver, 0, None)
     }
 
+    /// Refuse a definition form given to `/time` or `/mem`
+    /// (`repl/spec/03-slash-commands.md` §3.1), decided on the evaluated
+    /// turn's expansion before anything is evaluated. A module the expansion
+    /// names is loaded first, as the turn would load it. An argument whose
+    /// expansion fails is refused with that error. `None` admits the
+    /// argument; evaluation reports a parse error itself.
+    fn refuse_measured_definition(&mut self, src: &str, command: &str) -> Option<String> {
+        use crate::process_form::MeasuredForm;
+        const MAX_LOADS: usize = 100;
+        let sexps = cranelisp_frontend::parse(src).ok()?;
+        let held = self.shared.scheduler.failed_modules();
+        let module = self.current_module_path();
+        cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
+        for sexp in &sexps {
+            let mut loaded_before = self.loaded_modules();
+            let mut loads = 0;
+            loop {
+                let parts = self.eval_compiler_parts();
+                let form = crate::eval::on_compile_thread(|| {
+                    parts.drive(&module, |ctx| {
+                        crate::process_form::measured_form(ctx, &module, sexp)
+                    })
+                });
+                let dep = match form {
+                    Ok(Ok(MeasuredForm::Expression)) => break,
+                    // An argument that cannot be classified is not evaluated:
+                    // a `begin` would publish the members before the failing
+                    // one.
+                    Ok(Err(error)) | Err(error) => {
+                        return Some(crate::style::error_line(&error.to_string()));
+                    }
+                    Ok(Ok(MeasuredForm::Definition)) => {
+                        let refusal = CranelispError::TypeError {
+                            message: format!(
+                                "a definition form is not measured: `{command}` takes an \
+                                 expression"
+                            ),
+                            location: ErrorLocation::from_span(sexp.span()),
+                        };
+                        return Some(crate::style::error_line(&refusal.to_string()));
+                    }
+                    Ok(Ok(MeasuredForm::Wait(dep))) => dep,
+                };
+                loads += 1;
+                let loaded = if loads > MAX_LOADS {
+                    Err(CranelispError::ModuleError {
+                        message: format!(
+                            "dependency chain too deep (>{MAX_LOADS} loads) while resolving \
+                             '{dep}'"
+                        ),
+                        location: ErrorLocation::from_span(sexp.span()),
+                    })
+                } else {
+                    self.register_dep_for_eval(
+                        &dep,
+                        &held,
+                        crate::eval::DependencyReadiness::Declaration,
+                    )
+                    .and_then(|()| self.settle_loads(&held))
+                    .map_err(|failed| {
+                        self.discard_turn_loads(&loaded_before);
+                        failed.into()
+                    })
+                };
+                if let Err(error) = loaded {
+                    return Some(crate::style::error_line(&error.to_string()));
+                }
+                loaded_before = self.loaded_modules();
+            }
+        }
+        None
+    }
+
     /// /time handler: evaluate with timing.
     pub(crate) fn handle_time(&mut self, expr_src: &str) -> String {
         if expr_src.is_empty() {
             return "usage: /time <expr>".to_string();
+        }
+        if let Some(refusal) = self.refuse_measured_definition(expr_src, "/time") {
+            return refusal;
         }
         let start = std::time::Instant::now();
         match self.eval(expr_src) {
@@ -1371,16 +1447,19 @@ impl CompilerSession {
         let deallocs_before = cranelisp_intrinsics::dealloc_count();
         let bytes_before = cranelisp_intrinsics::bytes_current();
 
-        let mut eval_outcome = self.eval(expr_src);
-
-        let header = match &mut eval_outcome {
-            Ok(Some(result)) => {
-                let rendered = self.format_eval_result(result);
-                result.release_program_result();
-                rendered
-            }
-            Ok(None) => "(no result)".to_string(),
-            Err(e) => crate::style::error_line(&e.to_string()),
+        // A refused argument is not evaluated; its error still closes with
+        // the delta line, as an evaluation error does (§3.7).
+        let header = match self.refuse_measured_definition(expr_src, "/mem") {
+            Some(refusal) => refusal,
+            None => match self.eval(expr_src) {
+                Ok(Some(mut result)) => {
+                    let rendered = self.format_eval_result(&result);
+                    result.release_program_result();
+                    rendered
+                }
+                Ok(None) => "(no result)".to_string(),
+                Err(e) => crate::style::error_line(&e.to_string()),
+            },
         };
 
         // Close the measurement only after the result has been observed and
@@ -2124,7 +2203,7 @@ mod type_command_tests {
     use crate::session_v4::{CompilerSession, RunMode, SessionSettings};
 
     /// A REPL session with no prelude and no workers in a fresh directory.
-    fn isolated_session() -> (CompilerSession, tempfile::TempDir) {
+    pub(super) fn isolated_session() -> (CompilerSession, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let settings = SessionSettings {
             no_color: true,
@@ -2152,7 +2231,7 @@ mod type_command_tests {
     }
 
     /// Every name the live table holds for `module`, sorted.
-    fn live_names(s: &CompilerSession, module: &str) -> Vec<String> {
+    pub(super) fn live_names(s: &CompilerSession, module: &str) -> Vec<String> {
         let table = s
             .shared
             .symbol_tables
@@ -2166,7 +2245,7 @@ mod type_command_tests {
         names
     }
 
-    fn eval_fixture(s: &mut CompilerSession, forms: &[&str]) {
+    pub(super) fn eval_fixture(s: &mut CompilerSession, forms: &[&str]) {
         for form in forms {
             s.eval(form)
                 .unwrap_or_else(|e| panic!("fixture form `{form}` must compile: {e}"));
@@ -2288,5 +2367,102 @@ mod type_command_tests {
         let (mut s, _root) = isolated_session();
         let error = s.typecheck_only("1 2").expect_err("two forms");
         assert_ne!(error.location().span, Span::SYNTHETIC, "{error:?}");
+    }
+}
+
+#[cfg(test)]
+mod measure_definition_tests {
+    use super::type_command_tests::{eval_fixture, isolated_session, live_names};
+
+    /// Every form of language §5.14 that is not a macro, a definition a macro
+    /// emits, and a `begin` holding a definition, user-written and
+    /// macro-emitted.
+    const DEFINITIONS: &[&str] = &[
+        "(defn g [] 1)",
+        "(defn- g [] 1)",
+        "(deftype U C D)",
+        "(deftype- U C D)",
+        "(deftrait Tr (tr [self] primitives/Int))",
+        "(deftrait- Tr (tr [self] primitives/Int))",
+        "(impl Sz T (defn sz [self] 7))",
+        "(defmacro mm [x] x)",
+        "(defmacro- mm [x] x)",
+        "(mod foo)",
+        "(mod- foo)",
+        "(import [primitives [add-i64]])",
+        "(export [primitives [add-i64]])",
+        "(platform stdio)",
+        "(mdef)",
+        "(begin (defn bb [] 2) (bb))",
+        "(mbegin)",
+    ];
+
+    const EXPRESSIONS: &[&str] = &[
+        "1",
+        "(primitives/add-i64 1 2)",
+        "(let [a 1] a)",
+        "(if true 1 2)",
+        "(match On [On 1 Off 2])",
+        "(fn [:primitives/Int x] x)",
+    ];
+
+    fn measure(s: &mut crate::session_v4::CompilerSession, command: &str, form: &str) -> String {
+        match command {
+            "/time" => s.handle_time(form),
+            "/mem" => s.handle_mem(form),
+            _ => unreachable!("invariant: a measuring command"),
+        }
+    }
+
+    // spec: repl/spec/03-slash-commands.md §3.1, §3.7 — condition 70 (M-70):
+    // `/time` and `/mem` refuse a definition form after macro expansion,
+    // including a definition a macro emits and a `begin` holding one, written
+    // or emitted, and the module's table is unchanged; an argument whose
+    // expansion fails is an error and installs nothing; an expression is
+    // measured.
+    #[test]
+    fn measuring_commands_refuse_definitions_and_measure_expressions() {
+        for command in ["/time", "/mem"] {
+            let (mut s, _root) = isolated_session();
+            eval_fixture(
+                &mut s,
+                &[
+                    "(deftrait Sz (sz [self] primitives/Int))",
+                    "(deftype T A B)",
+                    "(deftype Sw On Off)",
+                    "(defmacro mdef [] `(defn k [] 1))",
+                    "(defmacro mbegin [] `(begin (defn kb [] 2) (kb)))",
+                    "(defmacro one [x] x)",
+                ],
+            );
+            let before = live_names(&s, "user");
+            // A `begin` whose expansion fails installs nothing, in either
+            // member order (§19.8, Finding 1).
+            for form in ["(begin (mdef) (one))", "(begin (one) (mdef))"] {
+                let answer = measure(&mut s, command, form);
+                assert!(answer.starts_with("Error:"), "{command} {form}: {answer}");
+                assert_eq!(live_names(&s, "user"), before, "{command} {form}");
+            }
+            for form in DEFINITIONS {
+                let answer = measure(&mut s, command, form);
+                assert!(
+                    answer.starts_with("Error:") && answer.contains("definition"),
+                    "{command} {form}: refused: {answer}"
+                );
+                assert_eq!(live_names(&s, "user"), before, "{command} {form}");
+            }
+            for form in EXPRESSIONS {
+                let answer = measure(&mut s, command, form);
+                let measured = match command {
+                    "/time" => answer.trim_end().ends_with("ms)"),
+                    _ => answer.contains("; delta:"),
+                };
+                assert!(
+                    measured && !answer.starts_with("Error:"),
+                    "{command} {form}: measured: {answer}"
+                );
+            }
+            s.shutdown();
+        }
     }
 }

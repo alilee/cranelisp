@@ -75,7 +75,7 @@ exit.
   `SexpInt`/`SexpFloat`/`SexpBool` (one cell), `SexpStr`/`SexpSym` (cell and its
   `HeapString`), `SexpList`/`SexpBracket` (cell, payload spine and each element,
   recursively), `Sexp::Annotated` (the one two-field cell) and the argument
-  `SList` spine. A bare nullary tag is not a cell (Rule 6).
+  `SList` spine. An empty list held as a tag is not a cell (Rule 6).
 - An early return partway through building a tree trips the debug drop-bomb at
   that frame.
 - **The one retained reference** is §2.7's provenance witness: a second count
@@ -128,8 +128,9 @@ holds no argument reference.
 
 `invoke_clause` wraps the returned word with `Owned::from_abi`, then:
 
-1. **Validate.** A word below `NULLARY_TAG_THRESHOLD` is the existing "macro
-   returned invalid value" error; its discharge is a no-op.
+1. **Adopt.** The result's type is `Sexp`, and every `Sexp` value is a block
+   ([sum-type words §2](sum-type-words.md#2-each-reader-and-producer)). No word
+   test is made.
 2. **Observe.** `runtime_to_sexp` reads through a `Borrowed` and copies the tree
    out.
 3. **Release.** Discharge the `Owned` with `cranelisp_intrinsics::drop::consume_sexp`,
@@ -144,18 +145,21 @@ holds no argument reference.
 ### Rule 5 — `src/marshal.rs` owns no RC primitive
 
 - Int does not open-code RC. Any future increment at this seam routes through
-  `Borrowed::to_owned()` or `cranelisp_intrinsics::rc::rc_inc`.
+  `Borrowed::to_owned()` for a block, or `Borrowed::to_owned_as(repr)` for a
+  word of a sum type (row SR-6). `rc::rc_inc` is not public.
 - The raw `read_i64`/`write_i64` helpers remain: they are the reader half of the
   seam and mirror an intrinsics-private primitive int cannot call. Their layout
   constants are guarded by unit rows against `HeapHeader` drift; a new layout
   constant needs its own guard row.
 
-### Rule 6 — a bare nullary tag is a value, never a handle
+### Rule 6 — a tag is a value, never a handle
 
-Every word below `NULLARY_TAG_THRESHOLD`, `SNil` included, is data.
-`build_runtime_slist` over no items legitimately yields `TAG_SNIL`. A handle may
-hold such a word; discharging it is a no-op, as every intrinsics consume entry
-already guards. Refusing it would force a second path for nullary macros.
+The empty `SList` is a tag or a block, as `SLIST_REPR` says. Under the current
+policy, `build_runtime_slist` over no items yields the tag `TAG_SNIL`. A handle may
+hold such a word, and `consume_slist` releases it as `SNil`, deciding through
+`SLIST_REPR`. Refusing it would force a second path for nullary macros. Readers
+and the producer ask `SLIST_REPR` and never compare a word with a bound
+([sum-type words §2](sum-type-words.md#2-each-reader-and-producer)).
 
 ### Rule 7 — no marshal handle outlives its invocation
 

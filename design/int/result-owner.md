@@ -62,17 +62,21 @@ alone cannot distinguish "needs no release" from "artifact missing". Int
 therefore asks backend's own question before any keyed lookup:
 
 1. obtain the release key (§1.1.1);
-2. classify it with the public `cranelisp_backend::heap::HeapCategory::classify`;
+2. classify it with the public `cranelisp_backend::heap::HeapCategory::classify`,
+   passing the session's tables, through the private `classify_result`. `None`
+   means that the type's case is refused (row SR-4a). `classify_result` turns
+   it into a located invariant error naming the module and the type; it is
+   never read as a category;
 3. `NeverHeap` ⇒ the inert arm; no keyed lookup is attempted;
 4. `AlwaysHeap | Mixed` ⇒ the owning arm; a keyed miss is a hard error (§5).
 
-**Packet row D4 (landed at `441e31ea`).** `HeapCategory` has three variants. A
-one-word single-constructor value classifies `AlwaysHeap` or `Mixed` and owns.
-Both int classification sites in `src/result_owner.rs` match the three
-variants exhaustively, so a variant added later fails to compile there.
+`HeapCategory` has three variants. Both int classification sites in
+`src/result_owner.rs`, `ReleasePlan::new` and `startup_result_exit`, match
+them exhaustively, so a variant added later fails to compile there.
 
-- `Mixed` (a nullary-or-boxed ADT) owns: its glue exists and handles the bare
-  tag internally. Int does not replicate that guard.
+- `Mixed` is exactly a type whose case is `TagOrBlock`. It owns: its glue
+  exists and tests the word for a tag itself. Int does not replicate that
+  test ([sum-type words §4](sum-type-words.md#4-the-result-owners-classifier-row-sr-4a)).
 - An int-side "is this a heap type" list is rejected (**Single source of
   truth**). If the predicate moves to `cranelisp-types`, int follows it.
 
@@ -383,6 +387,7 @@ REPL evaluation and entry `main` obey one rule.
 | clean owning result | observe completely; call the target once; disarm |
 | display or exit conversion fails | release through the same target before propagating, or through the armed backstop on unwind |
 | a fault during the driver call | no owner; no glue call. A fault ends the process inside the runtime, so no driver outcome reaches an owner ([io-integration §1.2](io-integration.md#12-a-fault-ends-the-process-the-host-side)) |
+| a classification refused for the release key (row SR-4a) | the same located invariant error, naming module and type; no target, no release |
 | no release key: no codegen view **and** the observed type does not narrow | hard located invariant error naming the type and the absent view; never shallow release or silent leak. A non-concrete observed type alone is not this row (§1.1.1) |
 | owning type absent from `fresh_jit_drop_glues` | hard integration error; no scan, no late compilation |
 | `jit_address: None` on a fresh-JIT owning result | hard integration error (object-mode polarity in a JIT path) |
@@ -417,7 +422,7 @@ position, row 1 to row 7.
 
 | Submodule | Positive | Edge | Negative |
 |---|---|---|---|
-| owner constructor and classification (`src/result_owner.rs`) | `Int` no-op; `String` release; `IO String` selects `String`; nested ADT/Vec key; the codegen key wins over the observed type and its `IO` head is stripped | non-IO expression; value `0` as a valid owned word; `Mixed` nullary tag | non-concrete type with no codegen view; owning type with no keyed target; never `IO a` glue; inert arm performs zero map reads |
+| owner constructor and classification (`src/result_owner.rs`) | `Int` no-op; `String` release; `IO String` selects `String`; nested ADT/Vec key; the codegen key wins over the observed type and its `IO` head is stripped | non-IO expression; value `0` as a valid owned word; a `Mixed` result's tag | non-concrete type with no codegen view; a refused classification resolves no target; owning type with no keyed target; never `IO a` glue; inert arm performs zero map reads |
 | fresh-JIT resolution | keyed rows pair with `Code::Jit`; owner clone outlives the call | two types in one batch; repeat key; recompilation replaces address and owner together | absent key; `jit_address: None`; zero address; symbol/key mismatch; no address stored without its guard |
 | cache-hit resolution | canonical symbol resolves through the entry's `Code::Linker` | two module-qualified copies of one concrete type | missing or null symbol fails hard; no scan; no `Code::Jit` row consulted for a Linker result |
 | REPL display (`src/eval.rs` → `src/repl/format.rs` → `src/display.rs`) | scalar, `String` and nested payload displayed before one release | formatter error or unwind; warnings; value `0`; bare `None` and `[]` use `DisplayValue` | no release before the last display read; no second release; definition and `DisplayValue` paths release nothing |

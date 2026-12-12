@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use cranelisp_types::{FQTypeName, Symbol, TypeName};
+use cranelisp_types::{FQTypeName, Symbol, TAG_NONE, TypeName};
 
 use super::*;
 use crate::result_owner::test_support::{
@@ -166,6 +166,38 @@ fn passing_none_is_released_once() {
         TestOutcome::Pass
     );
     assert_eq!(take_events(), ["call pass", "glue(0)"]);
+}
+
+/// A `None` held as a block with no fields, as a `Blocks`-held `Option`
+/// would build it.
+extern "C" fn passes_as_block() -> i64 {
+    let none = cranelisp_intrinsics::alloc::alloc_with_rc(HeapAdt::payload_size(0));
+    // SAFETY: a fresh field-less ADT payload: the `None` tag only.
+    unsafe { *(none.add(HeapAdt::TAG_OFFSET as usize) as *mut i64) = TAG_NONE };
+    none as i64
+}
+
+// spec: repl/spec/16-test-discovery.md §16.2 Running Tests — `None` passes
+// whether its word is the tag or a block storing the tag, and `Some` fails
+// with its reason (`design/int/sum-type-words.md` §2).
+#[test]
+fn observe_reads_the_option_by_its_case() {
+    take_events();
+    let got = outcomes(vec![
+        prepared("test-tag", passes),
+        prepared("test-block", passes_as_block),
+        prepared("test-some", fails),
+    ]);
+    assert_eq!(
+        got.into_iter().map(|(_, o)| o).collect::<Vec<_>>(),
+        [
+            TestOutcome::Pass,
+            TestOutcome::Pass,
+            TestOutcome::Fail {
+                reason: "boom".to_string()
+            }
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------

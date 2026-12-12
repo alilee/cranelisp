@@ -1,8 +1,8 @@
-//! Cluster-atomic orchestration types per Decision 44 and facade `int.md`.
+//! Cluster-atomic orchestration types per Decision 44 and `design/int/int.md` §6.2.
 //!
 //! `process_cluster` + `insert_cluster` are the shared cluster-processing
-//! entry per `facades/int.md` §"`process_cluster` — the cluster-atomic
-//! orchestration loop". A **cluster** is the unit of typecheck atomicity:
+//! entry (`design/int/int.md` §6.2 Cluster orchestration). A **cluster** is
+//! the unit of typecheck atomicity:
 //!
 //! - A non-`(begin)` REPL input is a one-form cluster.
 //! - A `(begin form₁ … formN)` REPL input is the explicit multi-form cluster.
@@ -19,7 +19,7 @@
 //!
 //! - **Per-symbol Pass-2 side products** (method resolutions, expr types,
 //!   mono defns, callees) ride into the live `SymbolTable` on each
-//!   committed `ModuleEntry::Def` per `facades/typecheck.md` invariant 3a.
+//!   committed `ModuleEntry::Def`.
 //! - **Pass-1-to-Pass-2 working state** is internal to `check_forms`'s frame.
 //! - **Cluster-level cross-symbol bookkeeping** that `int` collects
 //!   (warnings, resolved-import bindings, introspection records) lives on
@@ -58,7 +58,7 @@ use cranelisp_types::{CranelispError, FQSymbol, ImportNames, ModuleFullPath, Sym
 /// `ProcessedCluster` is the **single** cluster-level carrier; the pre-S66
 /// `ModuleCheckAccumulator` (a separate typecheck-side / int-side struct) is
 /// retired. Per-symbol Pass-2 side products ride into live on each
-/// `ModuleEntry::Def` per `facades/typecheck.md` invariant 3a — the prepared
+/// `ModuleEntry::Def` — the prepared
 /// publication carries those annotations with each entry.
 ///
 /// Opaque to callers; constructed inside `process_cluster`, consumed inside
@@ -72,8 +72,8 @@ pub struct ProcessedCluster {
     pub(crate) warnings: Vec<Warning>,
 
     /// Resolved import bindings to install into the live `SymbolTable` on
-    /// successful cluster commit. Per `facades/typecheck.md` invariant 2 —
-    /// import installation is `int`'s call, not typecheck's.
+    /// successful cluster commit. Import installation is `int`'s call, not
+    /// typecheck's.
     pub(crate) resolved_imports: Vec<(ModuleFullPath, ImportNames)>,
 
     /// Authored-form records staged by form processing, one per built
@@ -274,7 +274,7 @@ pub enum ClusterOutcome {
 /// requeues this module when the dep completes and the cluster re-runs from the
 /// top against now-larger live state — no saved suspend state, no parking map.
 ///
-/// Per `facades/int.md` invariants 5 / 5a / 5b — frontend and typecheck stay
+/// Per `design/int/int.md` §6.3 — frontend and typecheck stay
 /// pure with respect to live state (return `Gap` values, do not call the
 /// scheduler). `process_cluster` is the sole crate-crossing where gap values
 /// become scheduler calls.

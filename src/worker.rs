@@ -1608,9 +1608,8 @@ fn refuse_staged_definitions_beside_exports(
 }
 
 /// Drain `staging.symbols` into the live `SymbolTable` for `module` under a
-/// single `DashMap::get_mut` write guard. Per `facades/int.md` invariant 5b
-/// — entries land per-symbol; the drain is committed before this function
-/// returns. GOT slot indices on `ModuleEntry::Def` entries are re-pointed
+/// single `DashMap::get_mut` write guard. Entries land per-symbol; the drain
+/// is committed before this function returns. GOT slot indices on `ModuleEntry::Def` entries are re-pointed
 /// to live slots (staging's GOT is about to be dropped when `staging` falls
 /// out of scope at the caller).
 ///

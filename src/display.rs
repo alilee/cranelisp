@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use dashmap::DashMap;
 
 use cranelisp_types::{
-    ConcreteType, FQTypeName, ModuleFullPath, NULLARY_TAG_THRESHOLD, PrimitiveNaming, Scheme,
-    Symbol, SymbolTable, Type, TypeDefInfo, TypeId, VarNaming, render_type,
+    ConcreteType, FQTypeName, ModuleFullPath, PrimitiveNaming, Scheme, SumRepr, SumWord, Symbol,
+    SymbolTable, Type, TypeDefInfo, TypeId, VarNaming, render_type, sum_repr,
 };
 
 use cranelisp_intrinsics::alloc::HeapAdt;
@@ -343,29 +343,43 @@ fn push_adt_value_form<C, L>(
         return;
     }
 
-    let Some(type_info) = lookup_type_def_from_tables(fqtn, symbol_tables) else {
-        // No type def available -- fallback to bare value display.
-        doc.plain(value.to_string());
+    let Some((type_info, repr)) = recorded_sum_type(fqtn, symbol_tables) else {
+        // The word's meaning is the type's case; with no case, it is not read.
+        doc.plain(format!("<unrecorded-type:{fqtn}>"));
         return;
     };
 
-    // Determine if this is a nullary tag or a heap pointer.
-    if (value as usize) < NULLARY_TAG_THRESHOLD {
-        // Nullary constructor: value is the tag directly.
-        let tag = value as usize;
-        let ctor_name = find_constructor_by_tag(&type_info, tag);
-        doc.plain(format_ctor_display(type_name_str, &ctor_name, &type_info));
-    } else {
-        // Data constructor: read tag and fields from heap.
-        push_adt_heap_value(
+    // SAFETY: `value` is a live value of `fqtn`, held by the caller for the
+    // whole display.
+    match unsafe { Borrowed::from_abi(&value) }.classify(repr) {
+        SumWord::Tag(tag) => {
+            let ctor_name = find_constructor_by_tag(&type_info, tag as usize);
+            doc.plain(format_ctor_display(type_name_str, &ctor_name, &type_info));
+        }
+        SumWord::Block => push_adt_heap_value(
             value,
             type_name_str,
             &type_info,
             type_args,
             symbol_tables,
             doc,
-        );
+        ),
     }
+}
+
+/// The definition and case of `fqtn`, both read from the table of the
+/// type's own module; `None` when either is not recorded there.
+fn recorded_sum_type<C, L>(
+    fqtn: &FQTypeName,
+    symbol_tables: &DashMap<ModuleFullPath, SymbolTable<C, L>>,
+) -> Option<(TypeDefInfo, SumRepr)>
+where
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+{
+    let type_info = lookup_type_def_from_tables(fqtn, symbol_tables)?;
+    let repr = sum_repr(&*symbol_tables.get(&fqtn.module)?, fqtn)?;
+    Some((type_info, repr))
 }
 
 /// The built-in vector, by its canonical home: a user type named `Vec` is an
@@ -516,7 +530,7 @@ fn push_adt_heap_value<C, L>(
     };
 
     if field_types.is_empty() {
-        // Nullary constructor stored on heap (shouldn't happen, but handle gracefully).
+        // A field-less constructor of a type whose case holds it as a block.
         doc.plain(ctor_display);
         return;
     }
@@ -548,11 +562,6 @@ fn push_vec_elements<C, L>(
     C: cranelisp_types::CodeStore,
     L: cranelisp_types::LinkerStore,
 {
-    if value == 0 || (value as usize) < NULLARY_TAG_THRESHOLD {
-        doc.plain("[]");
-        return;
-    }
-
     let base = value as *const u8;
     // SAFETY: value is a heap pointer to a valid Vec (produced by JIT code).
     let len = unsafe { *(base.add(vec_runtime::LEN_OFFSET) as *const i64) } as usize;
@@ -631,18 +640,12 @@ fn push_field_value<C, L>(
             doc.push(Role::LitNumBool, s);
         }
         Type::String => {
-            if value == 0 || (value as usize) < NULLARY_TAG_THRESHOLD {
-                doc.plain(format!("<invalid-string:{value}>"));
-            } else {
-                // SAFETY: value is a heap pointer to a valid HeapString (produced by JIT code);
-                // the guard above rejects null and small (nullary tag) values.
-                let s = unsafe {
-                    cranelisp_intrinsics::heap_string::read_string_as_str(Borrowed::from_abi(
-                        &value,
-                    ))
-                };
-                doc.push(Role::LitStr, format!("\"{s}\""));
-            }
+            // SAFETY: a `String` is always a block; `value` is a live
+            // `HeapString` produced by compiled code.
+            let s = unsafe {
+                cranelisp_intrinsics::heap_string::read_string_as_str(Borrowed::from_abi(&value))
+            };
+            doc.push(Role::LitStr, format!("\"{s}\""));
         }
         Type::Fn(_, _) => doc.plain("#closure"),
         Type::ADT(fqtn, args) => {
@@ -686,7 +689,6 @@ mod tests {
     fn colour_on_k2_result_value_string_green() {
         let _g = ColorGuard::force(true);
         let empty: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
-        // A real heap string (base pointer > NULLARY_TAG_THRESHOLD).
         let ptr = cranelisp_intrinsics::heap_string::alloc_string(b"hi") as i64;
         let out = format_result_value(ptr, &Type::String, &empty);
         assert_eq!(
@@ -1519,17 +1521,15 @@ mod tests {
     // name is `Vec` displays its own constructors.
     #[test]
     fn user_type_named_vec_displays_its_constructor() {
-        let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
-        let mut table = SymbolTable::new(ModuleFullPath::from("user"));
-        install_type(&mut table, "Vec", &["Empty", "Full"]);
-        tables.insert(ModuleFullPath::from("user"), table);
+        let tables = tables_with_adt(&user(), "Vec", &[("Empty", 0), ("Full", 0)]);
         assert_eq!(
             format_value(1, &Type::ADT(user_fqtn("Vec"), Vec::new()), &tables),
             "Vec.Full"
         );
     }
 
-    // Control: the built-in `primitives/Vec` still renders as a vector.
+    // Control: the built-in `primitives/Vec` still renders as a vector. An
+    // empty vector is a block like any other.
     #[test]
     fn builtin_vec_displays_as_vector() {
         let empty: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
@@ -1540,6 +1540,139 @@ mod tests {
             ),
             vec![Type::Int],
         );
-        assert_eq!(format_value(0, &ty, &empty), "[]");
+        let vec = vec_runtime::vec_new(0).into_raw();
+        assert_eq!(format_value(vec, &ty, &empty), "[]");
+        vec_runtime::vec_drop_scalar(vec);
+    }
+
+    // --- The type's case decides tag or block (design/int/sum-type-words.md §2) ---
+
+    use crate::result_owner::test_support::tables_with_adt;
+
+    fn user() -> ModuleFullPath {
+        ModuleFullPath::from("user")
+    }
+
+    fn user_ty(name: &str) -> Type {
+        Type::ADT(user_fqtn(name), Vec::new())
+    }
+
+    /// `(deftype (name a) …)` in `user` with `ctors` as `(name, Int field
+    /// count)`, registered through the one ADT derivation. Its constructors
+    /// are generic templates, which take no GOT slot, so the type may have
+    /// over 1,024 of them. `a` is unused; display it at `(name Int)`.
+    fn wide_tables(name: &str, ctors: &[(String, usize)]) -> DashMap<ModuleFullPath, SymbolTable> {
+        let specs: Vec<_> = ctors
+            .iter()
+            .map(|(ctor, fields)| {
+                cranelisp_types::AdtCtorSpec::new(
+                    Symbol::from(ctor.as_str()),
+                    (0..*fields)
+                        .map(|i| cranelisp_types::FieldInfo {
+                            name: Symbol::from(format!("f{i}").as_str()),
+                            ty: Type::Int,
+                        })
+                        .collect(),
+                    None,
+                )
+            })
+            .collect();
+        let entries = cranelisp_types::build_adt_entries::<()>(
+            &user_fqtn(name),
+            &[Symbol::from("a")],
+            &[PARAM_A],
+            None,
+            &specs,
+            Visibility::Private,
+        );
+        let mut table = SymbolTable::new(user());
+        for (key, entry) in entries {
+            match entry {
+                cranelisp_types::AdtEntrySpec::Binding(binding) => {
+                    table.install_binding(key, binding).expect("type installs");
+                }
+                cranelisp_types::AdtEntrySpec::Callable(spec) => table
+                    .install_template(
+                        key,
+                        spec.scheme,
+                        spec.param_names,
+                        spec.docstring,
+                        0,
+                        spec.origin,
+                        cranelisp_types::TemplateBody::Synth(spec.synth),
+                        cranelisp_types::TemplateKind::Parametric,
+                        Vec::new(),
+                        spec.visibility,
+                    )
+                    .expect("constructor installs"),
+            }
+        }
+        let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+        tables.insert(user(), table);
+        tables
+    }
+
+    // spec: spec/12-runtime.md §12.9.1 — a type of field-less constructors
+    // only holds every value as its tag, with no bound: tag 1,024 names its
+    // constructor. Control: tag 1,023.
+    #[test]
+    fn tags_value_at_1024_displays_its_constructor() {
+        let ctors: Vec<_> = (0..=1024).map(|i| (format!("C{i}"), 0)).collect();
+        let tables = wide_tables("Wide", &ctors);
+        let ty = Type::ADT(user_fqtn("Wide"), vec![Type::Int]);
+        assert_eq!(format_value(1024, &ty, &tables), "Wide.C1024");
+        assert_eq!(format_value(1023, &ty, &tables), "Wide.C1023");
+    }
+
+    // spec: spec/12-runtime.md §12.9.1 — under `Blocks` a field-less
+    // constructor is a block with no fields, read through its stored tag.
+    #[test]
+    fn blocks_fieldless_block_displays_type_dot_ctor() {
+        let mut ctors: Vec<_> = (0..1024).map(|i| (format!("F{i}"), 1)).collect();
+        ctors.push(("Bare".to_string(), 0));
+        let tables = wide_tables("Big", &ctors);
+        let mut object = heap_object(&[]);
+        object[HeapAdt::TAG_OFFSET as usize / std::mem::size_of::<i64>()] = 1024;
+        assert_eq!(
+            format_value(
+                object.as_ptr() as i64,
+                &Type::ADT(user_fqtn("Big"), vec![Type::Int]),
+                &tables
+            ),
+            "Big.Bare"
+        );
+    }
+
+    // spec: spec/12-runtime.md §12.9.1 — a `TagOrBlock` type: a tag names its
+    // field-less constructor; a block is read through its stored tag.
+    #[test]
+    fn tag_or_block_tag_and_block_display_as_before() {
+        let tables = tables_with_adt(&user(), "Shape", &[("Nil", 0), ("Box", 1)]);
+        assert_eq!(format_value(0, &user_ty("Shape"), &tables), "Shape.Nil");
+        let mut object = heap_object(&[7]);
+        object[HeapAdt::TAG_OFFSET as usize / std::mem::size_of::<i64>()] = 1;
+        assert_eq!(
+            format_value(object.as_ptr() as i64, &user_ty("Shape"), &tables),
+            "(Shape.Box 7)"
+        );
+    }
+
+    // spec: spec/12-runtime.md §12.9.1 — a type with no case recorded in its
+    // own module renders a marker naming it; the word is not read (an
+    // unmapped address would fault if it were).
+    #[test]
+    fn refused_case_renders_the_marker_and_reads_no_word() {
+        let mut table = SymbolTable::new(user());
+        install_type(&mut table, "Ghost", &["Boo"]);
+        let tables: DashMap<ModuleFullPath, SymbolTable> = DashMap::new();
+        tables.insert(user(), table);
+        assert_eq!(
+            format_value(0x10, &user_ty("Ghost"), &tables),
+            "<unrecorded-type:user/Ghost>"
+        );
+        assert_eq!(
+            format_value(0x10, &user_ty("Ghost"), &DashMap::<_, SymbolTable>::new()),
+            "<unrecorded-type:user/Ghost>"
+        );
     }
 }

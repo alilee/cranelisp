@@ -515,10 +515,6 @@ pub(crate) fn invoke_clause(
         func(call.args.into_raw())
     };
     marshal::take_clause_result(result_i64, call.held).map_err(|invalid| match invalid {
-        marshal::InvalidClauseResult::BareTag(word) => CranelispError::MacroError {
-            message: format!("macro returned invalid value {word} (expected heap pointer)"),
-            location: ErrorLocation::from_span(span),
-        },
         marshal::InvalidClauseResult::TooDeep => nesting_refusal("macro result", span),
     })
 }

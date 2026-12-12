@@ -92,7 +92,7 @@ pub(crate) use self::dependency::{splice_inline_mod_to_bare, write_inline_mod_to
 // parent path (test-only, gated to avoid a lib-build unused-import warning).
 #[cfg(test)]
 pub(crate) use self::platform::{LayoutHashGate, admit_platform, layout_hash_gate};
-pub(crate) use self::type_query::type_of_expression;
+pub(crate) use self::type_query::{MeasuredForm, measured_form, type_of_expression};
 // Private re-export of the resolver struct the sibling `tests` module constructs
 // via `use super::*` (visible to descendants of the parent, not beyond — S87 §1.3).
 #[cfg(test)]

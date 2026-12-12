@@ -1,7 +1,6 @@
 //! Integration-layer aliases for `cranelisp_backend::Code`.
 //!
-//! Per Decision 41 + `design/arch/facades/backend.md` (S67 close-out): the
-//! `Code` enum lives in `cranelisp-backend` — the variants reference
+//! Per Decision 41: the `Code` enum lives in `cranelisp-backend` — the variants reference
 //! backend-owned `Arc<Jit>` / `Arc<Linker>` so the type belongs in the
 //! same crate as those primitives. This module re-exports `Code` for
 //! existing `crate::code::Code` consumers in `src/` and provides the

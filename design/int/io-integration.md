@@ -12,7 +12,7 @@ only together with the retained library, so a refusal leaves nothing in the
 session (§2.4). Releases are owed when a platform loads and are registered
 before compiled code that can call the platform runs (§2.7). The linked start
 does both before `main` (§2.8). The lines are `arch`'s
-([S128 architecture review §11.1](../../sprints/s128-architecture-review.md#111-the-lines));
+([S128 architecture review §11.1](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#111-the-lines));
 the backend's release entry, row HR-1c, was approved by the user at the S128
 Phase 3 → 4 checkpoint.
 
@@ -688,6 +688,13 @@ the two modes act differently (`layout_hash_gate`):
 
 An empty host hash is accepted.
 
+**The gate is the one judge of a stale artifact.** Under row SR-3c, an
+embedded schema that does not parse installs nothing, and the entry returns.
+A load therefore always reaches the hash read, which follows the entry
+(§2.3). An unparseable text has a stale hash, so the REPL warns and loads, and
+`--run` and `--link` refuse it. The binary has no source change for this
+([sum-type words §6](sum-type-words.md#6-platform-load-with-an-unparseable-schema)).
+
 **The gate runs on cold and warm runs alike.** It runs in `handle_platform`,
 on the staged table (§2.4). The entry module is registered from source at
 session start, so its `platform` form reaches `handle_platform`, and the gate,
@@ -734,7 +741,7 @@ replaced.
 
 **The contract is order.** A platform's releases are registered before any
 compiled code that can call the platform runs
-([S128 architecture review §11.4.1](../../sprints/s128-architecture-review.md#1141-ints-timing-one-settle-before-execution-approved)).
+([S128 architecture review §11.4.1](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#1141-ints-timing-one-settle-before-execution-approved)).
 The session meets it with one settle before execution; the linked start meets
 it before `main` (§2.8).
 
@@ -866,7 +873,7 @@ ABI 12 the same program leaked silently. No in-tree program does this.
 *Grade:* asserted. *Falsifier:* an unknown-key report for a key the
 platform's schema contains. `arch` puts it to the user as an untested
 residual and to `qa` for a cell that pins the ending
-([S128 architecture review §11.4.1](../../sprints/s128-architecture-review.md#1141-ints-timing-one-settle-before-execution-approved)).
+([S128 architecture review §11.4.1](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#1141-ints-timing-one-settle-before-execution-approved)).
 *Trigger:* a program that needs that expansion. The remedy is a settle at
 clause invocation after the clause's reach has loaded. It returns here.
 
@@ -884,7 +891,7 @@ has no loader and no session. Its startup stub
 §2.7 do, before `main`. It calls two `extern "C"` doors: the bundle's
 `cranelisp_init_platform`, and intrinsics' `cranelisp_register_platform_release`,
 which the bundle only force-links
-([S128 architecture review §11.2](../../sprints/s128-architecture-review.md#112-row-hr-1b-intrinsics-registration-approved)).
+([S128 architecture review §11.2](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/s128-architecture-review.md#112-row-hr-1b-intrinsics-registration-approved)).
 
 **What `link_by_name` prepares.** `linked_platform_inputs`
 (`src/session_v4/lifecycle.rs`) derives the per-platform link inputs from the

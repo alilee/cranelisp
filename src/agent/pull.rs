@@ -326,10 +326,14 @@ impl CompilerSession {
         stdout: &mut impl Write,
         consent: &mut dyn ConsentReader,
     ) -> ToolCallResult {
-        // While the session is locked the confirmed form would be refused at
-        // turn admission; refuse before validation and consent instead
+        // While the session is locked, or the current module is held or
+        // reaches a held module, the confirmed form would be refused at turn
+        // admission; refuse before validation and consent instead
         // (`design/int/repl-lifecycle.md` §1.3.1, Turn admission).
-        if let Some(refusal) = self.session_lock_refusal() {
+        if let Some(refusal) = self
+            .session_lock_refusal()
+            .or_else(|| self.ancestor_held_refusal())
+        {
             let _ = writeln!(stdout, "{refusal}");
             return ToolCallResult {
                 id: call.id.clone(),
@@ -587,9 +591,13 @@ impl CompilerSession {
                 output: msg,
             };
         }
-        // A document edit regenerates a file, which the session lock keeps as
-        // saved, and bypasses turn admission; refuse before asking consent.
-        if let Some(refusal) = self.session_lock_refusal() {
+        // A document edit regenerates a file, which the session lock and an
+        // ancestor hold keep as saved, and bypasses turn admission; refuse
+        // before asking consent.
+        if let Some(refusal) = self
+            .session_lock_refusal()
+            .or_else(|| self.ancestor_held_refusal())
+        {
             let _ = writeln!(stdout, "{refusal}");
             return ToolCallResult {
                 id: call.id.clone(),
@@ -1930,6 +1938,43 @@ mod tests {
                 table.get("f").is_none(),
                 "{lock:?}: submit must not define f"
             );
+        }
+    }
+
+    // spec: design/int/repl-lifecycle.md §1.3.1 (Turn admission, The agent's
+    // write routes) — condition 71 (M-71): unlocked beside a held module, a
+    // submit whose current module is held or reaches it is refused before
+    // validation and consent and defines nothing. Control: in an unrelated
+    // module under the same hold, consent is read and the name is defined.
+    #[test]
+    fn agent_submit_refused_before_consent_beside_held_module() {
+        for (current, held) in [("x", true), ("user", true), ("z", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let mut s = crate::repl::test_support::ancestor_held_session(root.path());
+            let module = cranelisp_types::ModuleFullPath::from(current);
+            s.set_current_repl_module(module.clone());
+            session_with_agent(&mut s, vec![], false);
+            let mut sink: Vec<u8> = Vec::new();
+            let mut consent = ScriptedConsent::new(&["y"]);
+            let result = s.run_pull(&submit_call("(defn sub [] 1)"), &mut sink, &mut consent);
+            let defined = s
+                .shared
+                .symbol_tables
+                .get(&module)
+                .is_some_and(|table| table.get("sub").is_some());
+            if held {
+                assert!(
+                    result.output.contains("x.cl"),
+                    "{current}: the held refusal: {}",
+                    result.output
+                );
+                assert_eq!(consent.0.len(), 1, "{current}: consent must not be asked");
+                assert!(!defined, "{current}: submit must not define sub");
+            } else {
+                assert_eq!(consent.0.len(), 0, "control: consent is read");
+                assert!(defined, "control: sub is defined: {}", result.output);
+            }
+            s.shutdown();
         }
     }
 

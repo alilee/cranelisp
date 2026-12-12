@@ -1,9 +1,8 @@
 // ObjectCache — thin wrapper around the on-disk `.o` + sidecar pair owned
 // by `CompilerSession`.
 //
-// Sprint 67 Cluster B sub-fire 3 per `design/arch/facades/int.md` L519-549:
-// the int-side facade entry point that the rest of the crate goes through
-// for cache reads + writes. The interior holds the three pre-S67 SharedState
+// Per `design/int/int.md` §7: the int-side facade entry point that the rest
+// of the crate goes through for cache reads + writes. The interior holds the three pre-S67 SharedState
 // fields (`cache_dir`, `cache_state`, `compiled_o_paths`) as
 // `Mutex<>`-wrapped private state; callers depend on the method surface
 // (`source_hash`, `record_cache_hit`, `record_compiled`, `validate`,

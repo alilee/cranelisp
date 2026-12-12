@@ -95,6 +95,50 @@ pub(crate) fn type_of_expression(
     }
 }
 
+/// What the evaluated turn's expansion makes of an argument to `/time` or
+/// `/mem` (`repl/spec/03-slash-commands.md` §3.1), decided before anything is
+/// evaluated, installed or loaded for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MeasuredForm {
+    /// No top-level definition, written or expanded: it is measured.
+    Expression,
+    /// A definition or structural form at the top level, or inside a `begin`
+    /// cluster, written or emitted by a macro: it is refused.
+    Definition,
+    /// The expansion met a qualified head in a module the session has not
+    /// loaded, and the drive started its load: wait for this module, then
+    /// classify the form again.
+    Wait(ModuleFullPath),
+}
+
+/// Classify `sexp` as `/time` and `/mem` admit it: by its written forms, then
+/// by the forms the turn's own expansion of it yields.
+pub(crate) fn measured_form(
+    ctx: &mut ModuleCompiler,
+    module: &ModuleFullPath,
+    sexp: &Sexp,
+) -> Result<MeasuredForm, CranelispError> {
+    let has_definition = |form: &Sexp| {
+        cranelisp_frontend::flatten_begin(form.clone())
+            .iter()
+            .any(|member| refuse_definition_head(member).is_err())
+    };
+    if has_definition(sexp) {
+        return Ok(MeasuredForm::Definition);
+    }
+    match try_expand_sexp(ctx, module, sexp)? {
+        ExpandOutcome::Expanded {
+            sexp: Some(expanded),
+            ..
+        } if has_definition(&expanded) => Ok(MeasuredForm::Definition),
+        ExpandOutcome::Expanded { .. } => Ok(MeasuredForm::Expression),
+        ExpandOutcome::BlockedOnFqModule { dep, .. } => {
+            super::dependency::drive_module_dep(ctx, module, &dep, sexp.span())
+                .map(MeasuredForm::Wait)
+        }
+    }
+}
+
 /// Refuse a form whose head makes it a definition or a structural form.
 fn refuse_definition_head(sexp: &Sexp) -> Result<(), CranelispError> {
     let Sexp::List(items, span) = sexp else {

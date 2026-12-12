@@ -9,11 +9,13 @@ mechanics, one continuous Phase-5 reservation and the explicit stop on an
 ungrounded public codegen-failure trigger.
 
 **Int holds no private copy of a neighbour's fact.** The symbol lifecycle,
-alias-key mint, result-root rule, RC release and instantiation trigger are
-owned upstream (`design/arch/symbol-table-lifecycle.md`,
+alias-key mint, result-root rule, RC release, instantiation trigger and
+sum-type case are owned upstream (`design/arch/symbol-table-lifecycle.md`,
 `design/arch/module-alias-scoped-lookup.md`, `ConcreteType::result_root`, the
-intrinsics consume funnels, `instantiate_demands`); int consumes them and
-decides nothing they own. `design/int/int.md` §12.1 states the standing review rejects that keep it
+intrinsics consume funnels, `instantiate_demands`, `sum_repr`); int consumes them and
+decides nothing they own. Every binary reader and producer of a sum-type word
+asks the type's case, or reads the word as a block because its type is never a
+tag; [sum-type words](sum-type-words.md) lists each site. `design/int/int.md` §12.1 states the standing review rejects that keep it
 so, and `design/int/int.md` §16.0 the obligations still open against it.
 
 **S121 correction, approved 2026-09-04.** Its publication-receipt rule retires
@@ -127,7 +129,7 @@ Three structural notes about the surface worth naming:
    re-export is retained only when it remains present in the current checked
    public surface; the root library has a small consumer audience.
 3. **`Code` is re-exported, not defined, here.** `Code` lives in `cranelisp-backend`; `src/code.rs` re-exports it and instantiates the session table (§5.1). Backend fills GOT slots inside `compile_to_module`; int attaches the `Code` owner afterwards (§7.2). `cranelisp-types` never depends on backend (Principle 3).
-4. **The test harness has one public entry.** `CompilerSession::run_tests` returns a `TestRunReport` whose accessors are its text, its warnings and its exit code; the user approved this delta on 2026-09-28. It is the only public item the `--test` harness adds. S123 target, packet row P12: `run_tests` becomes the test child's engine and `session_v4::supervise_tests` returns the report ([test runner §6.5](test-runner.md#65-the-test-child)). Selection, the eligibility scan and the run-and-report core that it shares with `/run-tests` and `/run-all-tests` stay crate-private ([test runner](test-runner.md)).
+4. **The test harness has two public entries** (S123 packet row P12, approved by the user; [test runner §6.5](test-runner.md#65-the-test-child)). `session_v4::supervise_tests(child_args, modules)` is the supervisor and returns `Result<TestRunReport, CranelispError>`; `TestRunReport`'s accessors are its text, its warnings and its exit code. `CompilerSession::run_tests(records, modules, resume_after)` is the test child's engine: it writes one record per test to `records`, returns `Result<(), CranelispError>`, and does not build the report. The supervisor builds the report from the child's records. Selection, the eligibility scan and the run-and-report core that it shares with `/run-tests` and `/run-all-tests` stay crate-private ([test runner](test-runner.md)).
 
 ---
 
@@ -1182,7 +1184,9 @@ Every row and the existing variable-search rows are GREEN; FT-4 is GREEN on ever
 
 Status: **designed 2026-12-02** (S126 intake,
 [QA §17.2](../../tests/plan/s126-evidence-delta.md#172-intake-module-pb-has-no-member-bf-once));
-not in source.
+built in S126 (`fe06faba`). `ReadinessObservation` is constructed only by
+`CompileScheduler::readiness_observation`, and `gap_verdict` decides all three
+gap sites (checked 2026-12-12).
 
 - **Rule.** A gap is refused because its module lacks the member only when
   that module was ready for declaration (§6.11) before the attempt that raised
@@ -4676,9 +4680,9 @@ producer, consumers and lifecycle within them.
     callee modules plus its lookup dependencies, filtered by the same edge
     rule as every other edge (own module and compiler-owned modules
     excluded). `ModuleEdges::of_table` takes this one union (Principle 7).
-    S127 adds the derived proper ancestors of the lookup dependencies to
-    `of_table` alone, for row AC-1; the stored set and every other reader
-    are unchanged (designed, not in source;
+    For row AC-1, `of_table` also adds the derived proper ancestors of the
+    lookup dependencies. No other reader of the stored set takes them, and
+    the stored set does not change (built S127;
     [load drive §5](s127-module-load-drive.md#5-lookup-dependencies-and-failure-records-row-ac-1)). Recording is unfiltered
     apart from the types recorder's own-module rule, so a clause body records
     the compiler-owned `macros`; the filter belongs to the consumer.
@@ -4690,12 +4694,20 @@ producer, consumers and lifecycle within them.
   - **Not a redefinition blocker.** Blocking-dependent detection still reads
     `callees` only.
 - **Table lifecycle.** Census of 2026-09-26 (production `src/`):
-  - The session never removes or swaps a live module table. S127 adds one
-    remover, designed and not in source: the unload operation
-    ([load drive §2.6](s127-module-load-drive.md#26-unloading-a-module)).
-    Its callers are the retirement of a child whose declaration its
-    parent's save removes, a refused code turn's discard of what it loaded,
-    and the save route's unloading of a failed ancestor's subtree.
+  - The session never swaps a live module table. Since S127 it removes
+    one only through `drop_table`. That has two callers. The first is the
+    unload operation
+    ([load drive §2.6](s127-module-load-drive.md#26-unloading-a-module)),
+    which removes the whole module. It is used for:
+    - the retirement of a child whose declaration its parent's save removes;
+    - a refused code turn's discard of what it loaded;
+    - a failed `/mod` load's unloading of a failed module's subtree;
+    - the save route's unloading of a failed ancestor's subtree, and of an
+      ancestor failure that nothing reaches any longer.
+
+    The second is the refusal of an undeclared rebuild
+    ([load drive §2.1](s127-module-load-drive.md#21-the-readiness-condition)).
+    It drops only the table and keeps the module held and watched.
   - A table starts in one of three ways:
     - empty, at first fresh registration, followed by a full compile;
     - decoded by a cache restore, carrying the persisted set of the compile
@@ -6635,7 +6647,7 @@ to the entry module.
    error, the chained §8.5.4 edge-5 diagnostic, and do not switch. A
    failing ancestor is found by the settle after the wait
    ([load drive §2.3](s127-module-load-drive.md#23-a-failed-ancestor-fails-the-attempt);
-   S127, not in source). That is a failed load although the target
+   built S127). That is a failed load although the target
    compiled: `/mod` does not switch (REPL §3.9). The failed load's record
    ([REPL lifecycle §1.3.1](repl-lifecycle.md#131-session-lock)) then
    resets only the modules this load left `Failed`, records each one that
@@ -6649,7 +6661,7 @@ current module always has a table without a create-if-absent. The one
 other caller is the switch after a save retires a dotted entry, which
 first loads `user` or registers it empty and then switches
 ([load drive §2.5](s127-module-load-drive.md#25-a-child-whose-declaration-a-save-removes);
-REPL §14.2; S127, not in source). `/mod user` never creates it. The
+REPL §14.2; built S127). `/mod user` never creates it. The
 `install_module_session_env` call in `handle_mod` existed for the blank table;
 a loaded module already carries its session environment from its load or
 restore, so the call is removed once the rows below show that environment
@@ -7020,7 +7032,11 @@ The S121 C6 visit delivered most of its bundles; these obligations remain open
 in source. Each owning filing stays the tracker; this list is the design intent.
 
 - **S127: the module-load drive and the REPL's load-failure routes
-  (designed 2026-12-05 to 2026-12-07; not in source).** One drive serves
+  (designed 2026-12-05 to 2026-12-07; built in S127, `cc59af49`; checked
+  against source 2026-12-12).** One part is open: the rebuild reads its
+  file a second time instead of using the text that the declaration phase
+  read ([load drive §2.5](s127-module-load-drive.md#25-a-child-whose-declaration-a-save-removes),
+  step 1). One drive serves
   every route to a module, refusing an undeclared or parentless child
   (row SM-1). A settle finds a failed ancestor: a code turn is refused as
   that input only and unloads what it loaded, `/mod` locks, and a save's
@@ -7089,8 +7105,8 @@ in source. Each owning filing stays the tracker; this list is the design intent.
   those rows and closes with the pair stress. The pair stress's one
   `has no member` refusal is a separate fault: the gap verdict reads
   readiness after the tables. It was designed 2026-12-02 in
-  [§6.3.2](#632-the-gap-verdict-reads-readiness-before-the-tables), is not in
-  source, and `dev`(`src/`) builds it red first against rows G1 to G4.
+  [§6.3.2](#632-the-gap-verdict-reads-readiness-before-the-tables) and built
+  in S126.
 
 - **S125 (designed 2026-11-26, Phase 3; not in source at `4c844f62`).**
   [The binary clean and green](s125-binary-clean.md) designs the focus band:
@@ -7428,9 +7444,11 @@ in source. Each owning filing stays the tracker; this list is the design intent.
        slot read, the runner's per-test bracket, `compose_dispatch_error`, and
        the stub's error block and drain call.
     4. Packet row P12, root crate (no baseline): `CompilerSession::run_tests`
-       becomes the child's engine, and `session_v4::supervise_tests` returns
-       the unchanged `TestRunReport`. The signatures are the packet's;
-       [test runner §6.5](test-runner.md#65-the-test-child) adopts them.
+       is the child's engine. It writes one record per test and returns
+       `Result<(), CranelispError>`. `session_v4::supervise_tests` returns
+       the unchanged `TestRunReport`. Built; the signatures are the packet's,
+       and [test runner §6.5](test-runner.md#65-the-test-child) adopts them
+       ([§2](#2-public-surface), item 4).
     5. Packet row P13, after the residue deletion: remove
        `cranelisp_backend::compile_trap_stub`, `cranelisp_types::Life::Broken`
        with `SymbolTable::mark_broken`, `BrokenProvenance` and

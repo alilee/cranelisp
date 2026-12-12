@@ -234,8 +234,7 @@ fn install_typed_body_fixture(
     // first, lenient fallback) so ctor/macro-clause-style synthetic
     // bodies still build. (`name`/`params`/`span` on the view are not
     // read by codegen — only `body`/`mode_summary`.)
-    // S114 carrier flip (`typed-resolution-carrier.md` §4): `from_expr`
-    // now takes the TOTAL typed `var_refs`/`apply_refs` sidecars. This
+    // `from_expr` takes the TOTAL typed `var_refs`/`apply_refs` sidecars. This
     // fixture's bodies are synthetic (all-local carve-out on
     // `Span::SYNTHETIC`), so empty maps suffice — the carve-out classifies
     // every synthetic node as `VarRef::Local`/`ApplyRef::ViaCallee`.

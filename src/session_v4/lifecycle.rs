@@ -655,7 +655,7 @@ impl CompilerSession {
 
     // -----------------------------------------------------------------------
     // Sprint 67 W3 — Facade-prescribed introspection accessors
-    // (FIXME 0176 partial close; `facades/int.md` §"Introspection accessors")
+    // (FIXME 0176 partial close; `design/int/int.md` §4.3)
     //
     // Pure read-side projections over `shared.symbol_tables` + `shared.introspection`.
     // No `&mut self` required for reads; the two mutating REPL-state methods
@@ -1333,33 +1333,75 @@ impl CompilerSession {
     }
 
     /// Turn admission beside a held refusal (`design/int/s127-module-load-drive.md`
-    /// §2.3, *No lock*): a code turn in a module that reaches, or is, a module
-    /// an ancestor failure refused is refused naming the refused modules'
-    /// files. Every other turn is admitted. `None` when nothing refuses it.
+    /// §2.3, *No lock*; `design/int/repl-lifecycle.md` §1.3.1, Turn admission):
+    /// code run in the current module, when it reaches or is a module an
+    /// ancestor failure refused, is refused naming the refused modules' files
+    /// and the files of the failing ancestors they reach, with the remedy.
+    /// `None` when nothing refuses it.
     pub(crate) fn ancestor_held_refusal(&self) -> Option<String> {
+        self.held_refusal(HeldReach::CurrentModule)
+    }
+
+    /// The same refusal for code run in every loaded module (`/run-all-tests`),
+    /// which reaches every module an ancestor failure refused.
+    pub(crate) fn ancestor_held_refusal_of_every_module(&self) -> Option<String> {
+        self.held_refusal(HeldReach::EveryLoadedModule)
+    }
+
+    fn held_refusal(&self, reach: HeldReach) -> Option<String> {
         if self.ancestor_held.refused.is_empty() {
             return None;
         }
-        let current = self.current_module_path();
-        let mut reached = reachable_from(&self.reload_edge_graph(), &current);
-        reached.push(current.clone());
-        let files: Vec<String> = self
-            .ancestor_held
-            .refused
-            .iter()
-            .filter(|refused| reached.contains(*refused))
-            .map(|refused| {
-                let file = self.source_file_of(refused);
-                file_display_name(&file, refused).to_string()
-            })
-            .collect();
-        (!files.is_empty()).then(|| {
-            format!(
-                "Cannot evaluate in '{current}': it reaches {}, refused until a module it is \
-                 declared under compiles; fix and save that module",
-                files.join(", ")
-            )
-        })
+        let graph = self.reload_edge_graph();
+        let (subject, refused): (String, Vec<&ModuleFullPath>) = match reach {
+            HeldReach::CurrentModule => {
+                let current = self.current_module_path();
+                let mut reached = reachable_from(&graph, &current);
+                reached.push(current.clone());
+                let refused = self
+                    .ancestor_held
+                    .refused
+                    .iter()
+                    .filter(|refused| reached.contains(*refused))
+                    .collect();
+                let verb = if self.ancestor_held.refused.contains(&current) {
+                    "it is or reaches"
+                } else {
+                    "it reaches"
+                };
+                (format!("in '{current}': {verb}"), refused)
+            }
+            HeldReach::EveryLoadedModule => (
+                "in every loaded module: the session holds".to_string(),
+                self.ancestor_held.refused.iter().collect(),
+            ),
+        };
+        if refused.is_empty() {
+            return None;
+        }
+        let modules = if refused.len() == 1 {
+            "a module whose rebuild a failing ancestor refused"
+        } else {
+            "modules whose rebuilds a failing ancestor refused"
+        };
+        let mut refusal = format!("Cannot evaluate {subject} {modules}:");
+        let selection = with_derived_ancestors(&graph);
+        for module in refused {
+            let file = file_display_name(&self.source_file_of(module), module).to_string();
+            let reached = reachable_from(&selection, module);
+            let ancestors: Vec<String> = self
+                .ancestor_held
+                .failures
+                .iter()
+                .filter(|(failure, _)| reached.contains(failure))
+                .map(|(failure, path)| file_display_name(path, failure).to_string())
+                .collect();
+            refusal.push_str(&format!("\n  {file}"));
+            if !ancestors.is_empty() {
+                refusal.push_str(&held_remedy(&file, &ancestors));
+            }
+        }
+        Some(refusal)
     }
 
     /// Whether the session is locked: some module stands failed
@@ -1591,6 +1633,33 @@ fn reachable_from(
         }
     }
     order
+}
+
+/// The remedy for `file`, refused while `ancestors` (at least one) do not
+/// compile.
+fn held_remedy(file: &str, ancestors: &[String]) -> String {
+    let named = match ancestors {
+        [] | [_] => ancestors.concat(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    };
+    let (does, versions, compile, them) = if ancestors.len() == 1 {
+        ("does", "a version", "compiles", "the reference to it")
+    } else {
+        ("do", "versions", "compile", "the references to them")
+    };
+    format!(
+        " — {named} {does} not compile; save {versions} of {named} that {compile}, or drop \
+         {them} from {file}"
+    )
+}
+
+/// Which modules a refused turn's code runs in.
+#[derive(Debug, Clone, Copy)]
+enum HeldReach {
+    /// The current module and every module it reaches.
+    CurrentModule,
+    /// Every loaded module.
+    EveryLoadedModule,
 }
 
 /// Where a refused module's refusal chain ends (`design/int/repl-lifecycle.md`
@@ -2084,11 +2153,11 @@ impl CompilerSession {
     }
 
     pub fn regenerate_backing_file(&mut self) {
-        // While the session is locked a saved file may hold source the session
-        // has not accepted; whatever the caller and the current module, the
-        // REPL writes no file (`design/int/repl-lifecycle.md` §1.3.1, Write
-        // chokepoint).
-        if self.is_locked() {
+        // While the session is locked, or the current module is one that
+        // admission's save-route test refuses, a saved file may hold source the
+        // session has not accepted; whatever the caller, the REPL writes no
+        // file (`design/int/repl-lifecycle.md` §1.3.1, Write chokepoint).
+        if self.is_locked() || self.ancestor_held_refusal().is_some() {
             return;
         }
         let module = self.current_module_path();

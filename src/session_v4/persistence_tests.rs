@@ -4546,6 +4546,116 @@ fn a_save_holds_an_ancestor_failure_apart_from_the_modules_own_failure() {
     }
 }
 
+// spec: repl/spec/14-file-watching.md §14.5; design/int/repl-lifecycle.md
+// §1.3.1 (Turn admission) — condition 69 (M-69): the held refusal names the
+// refused module's file and the failing ancestor's, `q.cl`, not the file of
+// the module referred to, `q/c.cl`; and it does not say the refused module is
+// declared under the failing one, which is true of `q.c`, not of `x`.
+#[test]
+fn held_refusal_names_the_refused_file_and_the_failing_ancestors() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut s, file) = ancestor_failure_session(root.path());
+    std::fs::write(&file, "(defn y [] (q.c/f))\n").unwrap();
+    let _ = s.run_reload_plan(vec![(ModuleFullPath::from("x"), file)]);
+    s.set_current_repl_module(ModuleFullPath::from("x"));
+    let refusal = s.ancestor_held_refusal().expect("x is refused");
+    assert!(
+        refusal.contains("x.cl") && refusal.contains("q.cl"),
+        "names the refused and the ancestor's files: {refusal}"
+    );
+    assert!(!refusal.contains("c.cl"), "{refusal}");
+    assert!(!refusal.contains("declared under"), "{refusal}");
+    s.shutdown();
+}
+
+// spec: repl/spec/14-file-watching.md §14.5; design/int/repl-lifecycle.md
+// §1.3.1 (Turn admission) — condition 69 (M-69), two holds: `x` is held by
+// `q` and `w` by `p`. A module that reaches one hold names that hold's file
+// and its ancestor's, and neither file of the other.
+#[test]
+fn held_refusal_pairs_each_hold_with_its_own_ancestor() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut s, x_file) = ancestor_failure_session(root.path());
+    write_files(
+        root.path(),
+        &[
+            ("p.cl", "(mod d)\n(defn bad [] (no-such-p))\n"),
+            ("p/d.cl", "(defn g [] 2)\n"),
+            ("w.cl", "(defn v [] 2)\n"),
+        ],
+    );
+    s.eval("(import [w [v]])").unwrap();
+    let w_file = root.path().join("w.cl");
+    std::fs::write(&x_file, "(defn y [] (q.c/f))\n").unwrap();
+    let _ = s.run_reload_plan(vec![(ModuleFullPath::from("x"), x_file)]);
+    std::fs::write(&w_file, "(defn v [] (p.d/g))\n").unwrap();
+    let _ = s.run_reload_plan(vec![(ModuleFullPath::from("w"), w_file)]);
+    assert!(!s.is_locked(), "precondition: unlocked");
+    for (current, named, other) in [
+        ("x", ["x.cl", "q.cl"], ["w.cl", "p.cl"]),
+        ("w", ["w.cl", "p.cl"], ["x.cl", "q.cl"]),
+    ] {
+        s.set_current_repl_module(ModuleFullPath::from(current));
+        let refusal = s.ancestor_held_refusal().expect("refused");
+        assert!(
+            named.iter().all(|file| refusal.contains(file)),
+            "{current}: names its hold: {refusal}"
+        );
+        assert!(
+            !other.iter().any(|file| refusal.contains(file)),
+            "{current}: does not name the other hold: {refusal}"
+        );
+    }
+    s.shutdown();
+}
+
+// spec: repl/spec/14-file-watching.md §14.5; repl/spec/15-session-persistence.md
+// §15.1; design/int/repl-lifecycle.md §1.3.1 (Write chokepoint), condition 66
+// C-HELD-FILE-KEPT — unlocked, regeneration writes nothing for a current module
+// an ancestor failure holds, so the saved file keeps the definitions only it
+// has. A preamble on the table makes the held module's fresh table render
+// non-empty, as the agent's document edit does. Control: when `q` compiles the
+// same save rebuilds `x`, and the preamble is written above the saved source.
+#[test]
+fn regeneration_keeps_the_saved_file_of_an_ancestor_held_module() {
+    let x = ModuleFullPath::from("x");
+    let saved = "(defn y [] (q.c/f))\n(defn precious [] 7)\n";
+    for q_compiles in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut s, file) = ancestor_failure_session(root.path());
+        if q_compiles {
+            write_files(root.path(), &[("q.cl", "(mod c)\n(defn ok [] 1)\n")]);
+        }
+        std::fs::write(&file, saved).unwrap();
+        let _ = s.run_reload_plan(vec![(x.clone(), file.clone())]);
+        s.set_current_repl_module(x.clone());
+        assert!(!s.is_locked(), "q_compiles={q_compiles}: precondition");
+        assert_eq!(
+            s.ancestor_held_refusal().is_some(),
+            !q_compiles,
+            "q_compiles={q_compiles}: precondition"
+        );
+        s.shared
+            .symbol_tables
+            .get_mut(&x)
+            .expect("x has a table")
+            .module_preamble = Some("Notes for x.".to_string());
+
+        s.regenerate_backing_file();
+
+        let after = std::fs::read_to_string(&file).unwrap();
+        if q_compiles {
+            assert!(
+                after.starts_with(";; Notes for x.") && after.contains("(defn precious"),
+                "control: the preamble is written above the saved source: {after:?}"
+            );
+        } else {
+            assert_eq!(after, saved, "the held module's saved file is kept");
+        }
+        s.shutdown();
+    }
+}
+
 // design/int/s127-module-load-drive.md §2.3 (*What stays*), spec §5.13.2 — a
 // literal `begin` runs in three steps: its definitions publish as one
 // cluster, then each expression runs as its own unit. An expression refused
