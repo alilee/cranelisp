@@ -1,6 +1,25 @@
 use super::*;
 use cranelisp_intrinsics::alloc::HeapAdt;
-// alloc_count/dealloc_count used via crate::alloc:: in delta assertions
+use cranelisp_types::{OPTION_REPR, SumWord, TAG_NONE, TAG_SOME};
+
+/// Release an `Option Int` as its case says: a tag holds no reference and is
+/// discarded; a block is a `Some` of a scalar, which `consume_shallow`
+/// releases completely. Every `Option Int` unit releases through this helper
+/// (design §5), so a block returned where a tag was expected still reaches the
+/// leak report.
+pub(crate) fn release_option_int(result: Owned) {
+    match result.as_borrowed().classify(OPTION_REPR) {
+        SumWord::Tag(_) => {
+            let _ = result.into_raw();
+        }
+        SumWord::Block => rc::consume_shallow(result),
+    }
+}
+
+/// Whether an `Option Int` is `None`, read as `OPTION_REPR` reads it.
+fn is_none(result: &Owned) -> bool {
+    result.as_borrowed().classify(OPTION_REPR) == SumWord::Tag(TAG_NONE as u64)
+}
 
 /// Read word `offset` of a live heap node.
 ///
@@ -65,11 +84,10 @@ fn test_parse_int_valid() {
     let s = heap_string::alloc_string(b"42") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
     let raw = result.raw_for_read();
-    // Should be Some(42): heap pointer
-    assert!(raw > 1024, "expected heap pointer, got {raw}");
+    assert!(!is_none(&result), "expected Some, got {raw}");
     // SAFETY: `result` owns this live Some node until the release below.
-    assert_eq!(unsafe { some_tag_and_value(raw) }, (SOME_TAG, 42));
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert_eq!(unsafe { some_tag_and_value(raw) }, (TAG_SOME, 42));
+    release_option_int(result);
     // Delta-based: at least 2 allocs (string + Some), 2 deallocs (extern consumed s; test freed result).
     assert!(cranelisp_intrinsics::alloc::alloc_count() - allocs_before >= 2);
     assert!(cranelisp_intrinsics::alloc::dealloc_count() - deallocs_before >= 2);
@@ -82,10 +100,10 @@ fn test_parse_int_negative() {
     let s = heap_string::alloc_string(b"-123") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
     let raw = result.raw_for_read();
-    assert!(raw > 1024);
+    assert!(!is_none(&result));
     // SAFETY: `result` owns this live Some node until the release below.
-    assert_eq!(unsafe { some_tag_and_value(raw) }, (SOME_TAG, -123));
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert_eq!(unsafe { some_tag_and_value(raw) }, (TAG_SOME, -123));
+    release_option_int(result);
 }
 
 // spec: appendix-a-builtins §A.3 — parse-int returns None for non-numeric string
@@ -94,8 +112,8 @@ fn test_parse_int_negative() {
 fn test_parse_int_invalid() {
     let s = heap_string::alloc_string(b"not a number") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
-    assert_eq!(result.raw_for_read(), 0); // None
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert!(is_none(&result));
+    release_option_int(result);
     // Decision 24: extern consumed s.
 }
 
@@ -106,10 +124,10 @@ fn test_parse_int_whitespace() {
     let s = heap_string::alloc_string(b"  99  ") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
     let raw = result.raw_for_read();
-    assert!(raw > 1024);
+    assert!(!is_none(&result));
     // SAFETY: `result` owns this live Some node until the release below.
-    assert_eq!(unsafe { some_tag_and_value(raw) }, (SOME_TAG, 99));
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert_eq!(unsafe { some_tag_and_value(raw) }, (TAG_SOME, 99));
+    release_option_int(result);
 }
 
 // spec: appendix-a-builtins §A.3 — parse-int returns None for empty string
@@ -118,8 +136,8 @@ fn test_parse_int_whitespace() {
 fn test_parse_int_empty() {
     let s = heap_string::alloc_string(b"") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
-    assert_eq!(result.raw_for_read(), 0); // None
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert!(is_none(&result));
+    release_option_int(result);
     // Decision 24: extern consumed s.
 }
 
@@ -130,8 +148,8 @@ fn decision24_parse_int_consumes_heap_arg() {
     let deallocs_before = cranelisp_intrinsics::alloc::dealloc_count();
     let s = heap_string::alloc_string(b"7") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
-    assert!(result.raw_for_read() > 1024);
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert!(!is_none(&result));
+    release_option_int(result);
     // 2 allocs (string + Some); 2 deallocs (extern freed string; test freed Some).
     assert_eq!(
         cranelisp_intrinsics::alloc::alloc_count() - allocs_before,
@@ -150,8 +168,8 @@ fn decision24_parse_int_none_path_still_consumes_heap_arg() {
     let deallocs_before = cranelisp_intrinsics::alloc::dealloc_count();
     let s = heap_string::alloc_string(b"not a number") as i64;
     let result = parse_int(crate::abi_facts::test_owned(s));
-    assert_eq!(result.raw_for_read(), 0); // None
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    assert!(is_none(&result));
+    release_option_int(result);
     // 1 alloc (string); 1 dealloc (extern freed string).
     assert_eq!(
         cranelisp_intrinsics::alloc::alloc_count() - allocs_before,
@@ -165,17 +183,16 @@ fn decision24_parse_int_none_path_still_consumes_heap_arg() {
 
 /// Reads an `Option Int` produced by this module and releases it.
 fn take_option_int(result: Owned) -> Option<i64> {
-    let raw = result.raw_for_read();
-    let value = if raw == 0 {
+    let value = if is_none(&result) {
         None
     } else {
-        // SAFETY: a non-zero `Option Int` from `option_int` is a live Some
-        // node owned by `result` until the release below.
-        let (tag, value) = unsafe { some_tag_and_value(raw) };
-        assert_eq!(tag, SOME_TAG, "Some tag");
+        // SAFETY: an `Option Int` that is not `None` is a live Some node owned
+        // by `result` until the release below.
+        let (tag, value) = unsafe { some_tag_and_value(result.raw_for_read()) };
+        assert_eq!(tag, TAG_SOME, "Some tag");
         Some(value)
     };
-    cranelisp_intrinsics::rc::consume_shallow(result);
+    release_option_int(result);
     value
 }
 
@@ -235,10 +252,12 @@ fn div_i64_allocation_balance() {
 
 // spec: design/primitives/primitives.md §2.5 — the shared `Option Int`
 // builder's Some is a one-field node at intrinsics' `HeapAdt` layout, sized
-// for one field, with the tag the binary seeds for `primitives/Option`.
+// for one field, with `TAG_SOME`; its None is `TAG_NONE` as `OPTION_REPR`
+// reads it.
 #[test]
 fn option_int_some_is_a_one_field_heap_adt_node() {
     let some = option_int(Some(-42));
+    assert_eq!(some.as_borrowed().classify(OPTION_REPR), SumWord::Block);
     let raw = some.raw_for_read();
     // SAFETY: `some` owns this live node until the release below.
     let (tag, value, size) = unsafe {
@@ -249,14 +268,14 @@ fn option_int_some_is_a_one_field_heap_adt_node() {
             word_at(raw, cranelisp_types::HeapHeader::ALLOC_SIZE_OFFSET),
         )
     };
-    assert_eq!((tag, value), (1, -42), "Some is constructor index 1");
+    assert_eq!((tag, value), (TAG_SOME, -42));
     assert_eq!(
         size as usize,
         cranelisp_types::HeapHeader::SIZE + HeapAdt::payload_size(1)
     );
-    cranelisp_intrinsics::rc::consume_shallow(some);
+    release_option_int(some);
 
     let none = option_int(None);
-    assert_eq!(none.raw_for_read(), 0, "None is the nullary tag 0");
-    cranelisp_intrinsics::rc::consume_shallow(none);
+    assert!(is_none(&none), "None is read as OPTION_REPR's TAG_NONE");
+    release_option_int(none);
 }

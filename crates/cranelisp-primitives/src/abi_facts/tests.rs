@@ -105,12 +105,12 @@ fn typed_consume_trusted_base_matches_exact_production_callers() {
 
     let unexpected_abi_handle_files = sources
         .iter()
-        .filter_map(|(path, source)| {
-            (source.contains("AbiHandle")
-                && path != Path::new("abi_facts.rs")
-                && path != Path::new("declaration_macro.rs"))
-            .then(|| path.clone())
+        .filter(|(path, source)| {
+            source.contains("AbiHandle")
+                && *path != Path::new("abi_facts.rs")
+                && *path != Path::new("declaration_macro.rs")
         })
+        .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
     assert_eq!(unexpected_abi_handle_files, Vec::<PathBuf>::new());
     // A shim boundary kind exists only through this implementing set, so a
@@ -150,13 +150,12 @@ fn typed_consume_trusted_base_matches_exact_production_callers() {
     assert_eq!(
         token_sites(&sources, "adopt_produced_value("),
         expected(&[
-            ("adt.rs::adt_node", 1),
+            ("adt.rs::build_node", 1),
+            ("adt.rs::fieldless_value", 1),
             ("bool.rs::bool_to_string", 1),
             ("float.rs::float_to_string", 1),
             ("int.rs::int_to_string", 1),
-            ("int.rs::option_int", 1),
             ("marshal.rs::alloc_runtime_string", 1),
-            ("marshal.rs::build_runtime_list", 1),
             ("string.rs::str_char_at", 1),
             ("string.rs::str_concat", 1),
             ("string.rs::str_join", 1),
@@ -168,18 +167,33 @@ fn typed_consume_trusted_base_matches_exact_production_callers() {
             ("string.rs::str_trim", 1),
         ])
     );
+    // The field-less producer adopts the tag its callers supply, so its
+    // calling functions are part of the trusted base (design §2.4).
+    assert_eq!(
+        token_sites(&sources, "fieldless_value("),
+        expected(&[
+            ("int.rs::option_int", 1),
+            ("marshal.rs::build_runtime_list", 1),
+        ])
+    );
     // The owner-to-raw exit into an ADT field happens only inside the one
     // ADT node constructor.
     assert_eq!(
         token_sites(&sources, ".into_raw()"),
-        expected(&[("abi_facts.rs::into_abi", 1), ("adt.rs::adt_node", 1)])
+        expected(&[("abi_facts.rs::into_abi", 1), ("adt.rs::build_node", 1)])
     );
+    // `to_owned` mints a block, `to_owned_as` a word that may be a tag; each
+    // site's type decides which (design §2.7).
     assert_eq!(
         token_sites(&sources, ".to_owned()"),
         expected(&[
             ("marshal.rs::quote_sexp_build", 2),
-            ("marshal.rs::shallow_rc_inc", 1),
+            ("marshal.rs::sconcat", 1),
         ])
+    );
+    assert_eq!(
+        token_sites(&sources, ".to_owned_as("),
+        expected(&[("marshal.rs::sconcat", 1)])
     );
 
     let wrappers = &sources[Path::new("declaration_macro.rs")];
@@ -245,7 +259,7 @@ fn adt_layout_is_taken_only_from_heap_adt() {
     let sources = production_sources();
     assert_eq!(
         token_sites(&sources, "alloc_with_rc("),
-        expected(&[("adt.rs::adt_node", 1)])
+        expected(&[("adt.rs::build_node", 1)])
     );
     for operation in MEMORY_ADDRESSING_OPERATIONS {
         let outside_adt: BTreeMap<_, _> = token_sites(&sources, operation)
@@ -278,24 +292,4 @@ fn no_body_names_an_intrinsics_panic_item() {
             "production source names the panic item `{panic_token}`"
         );
     }
-}
-
-// spec: design/primitives/primitives.md §2.4 and invariant 17 — primitives
-// holds no tag-or-block test: a walk ends at its type's field-less constructor
-// tag, and every general skip of a field-less tag is intrinsics'. Imports and
-// comments count, so an aliased import cannot hide the name.
-#[test]
-fn no_production_source_names_the_tag_threshold() {
-    let sites: BTreeMap<String, usize> = production_sources()
-        .into_iter()
-        .filter_map(|(path, source)| {
-            let count = source.matches("NULLARY_TAG_THRESHOLD").count();
-            (count != 0).then(|| (path.display().to_string(), count))
-        })
-        .collect();
-    assert_eq!(
-        sites,
-        expected(&[]),
-        "production source names `NULLARY_TAG_THRESHOLD`"
-    );
 }

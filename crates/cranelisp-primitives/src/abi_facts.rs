@@ -55,12 +55,13 @@ impl AbiHandle for Owned {
 }
 
 /// The one private adapter for a freshly produced, fully initialized runtime
-/// result or canonical produced nullary value.
+/// result or a field-less constructor's tag.
 ///
 /// # Safety
 ///
 /// `raw` must be a fresh RC=1 runtime value whose initial reference transfers
-/// to the caller, or canonical produced `None`/`SNil`.
+/// to the caller, or the tag of a field-less constructor of a type whose case
+/// holds it as a tag.
 pub(crate) unsafe fn adopt_produced_value(raw: i64) -> Owned {
     // SAFETY: the caller establishes one of the produced-value cases above.
     unsafe { Owned::from_abi(raw) }
@@ -69,7 +70,8 @@ pub(crate) unsafe fn adopt_produced_value(raw: i64) -> Owned {
 #[cfg(test)]
 pub(crate) fn test_owned(raw: i64) -> Owned {
     // SAFETY: module fixtures call this only when transferring one live test
-    // reference or a canonical nullary tag into a typed body/consumer.
+    // reference, or a tag of a type whose case holds it as one, into a typed
+    // body or consumer.
     unsafe { <Owned as AbiHandle>::from_abi(raw) }
 }
 

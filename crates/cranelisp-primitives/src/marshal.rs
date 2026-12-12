@@ -10,12 +10,12 @@ use cranelisp_intrinsics::drop::{consume_sexp, consume_slist};
 use cranelisp_intrinsics::handle::{Borrowed, Owned};
 use cranelisp_intrinsics::heap_string::alloc_string;
 use cranelisp_types::{
-    TAG_SCONS, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT, TAG_SEXP_LIST,
-    TAG_SEXP_STR, TAG_SEXP_SYM, TAG_SNIL,
+    SLIST_REPR, SumWord, TAG_SCONS, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT,
+    TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM, TAG_SNIL,
 };
 
 use crate::abi_facts::adopt_produced_value;
-use crate::adt::{AdtField, adt_node, child_field, scalar_field, tag_of};
+use crate::adt::{AdtField, adt_node, child_field, fieldless_value, scalar_field, tag_of};
 
 /// A one-field node holding an owned reference.
 fn wrap(tag: i64, field: Owned) -> Owned {
@@ -30,8 +30,9 @@ fn scons(head: Owned, tail: Owned) -> Owned {
 /// Build a runtime SList from a fixed array of owned values.
 /// Right-folds into SCons chain: SCons(items[0], SCons(items[1], ... SNil)).
 fn build_runtime_list<const N: usize>(items: [Owned; N]) -> Owned {
-    // SAFETY: `TAG_SNIL` is the canonical produced nullary list value.
-    let mut list = unsafe { adopt_produced_value(TAG_SNIL) };
+    // SAFETY: `TAG_SNIL` is `SList`'s field-less constructor and `SLIST_REPR`
+    // is that type's case.
+    let mut list = unsafe { fieldless_value(SLIST_REPR, TAG_SNIL) };
     for item in items.into_iter().rev() {
         list = scons(item, list);
     }
@@ -40,17 +41,24 @@ fn build_runtime_list<const N: usize>(items: [Owned; N]) -> Owned {
 
 /// Read items from a runtime SList (SCons chain) into a Vec.
 ///
-/// The walk ends at `SNil`, the list type's one field-less constructor, so it
-/// asks the list's own question rather than whether a word is a tag or a block.
+/// Each word is read as `SLIST_REPR` says (design §2.7). A tag is `SNil`, the
+/// list type's one field-less constructor. A block's stored tag decides the
+/// rest: `TAG_SNIL` ends the walk, and any other tag is an `SCons`. That
+/// premise is falsified by a second constructor of `SList`.
 ///
 /// # Safety
-/// `list` must be a valid SList value (SNil tag or a live SCons node).
+/// `list` must be a valid SList value.
 unsafe fn read_slist<'a>(mut list: Borrowed<'a>) -> Vec<Borrowed<'a>> {
     let mut result = Vec::new();
-    while list.raw_for_read() != TAG_SNIL {
-        // SAFETY: SNil is SList's only field-less constructor, so any other
-        // valid SList word is a live SCons node; its closed layout carries
-        // reference-bearing head and tail fields.
+    loop {
+        match list.classify(SLIST_REPR) {
+            SumWord::Tag(_) => break,
+            // SAFETY: a block of a valid SList is a live node.
+            SumWord::Block if unsafe { tag_of(list) } == TAG_SNIL => break,
+            SumWord::Block => {}
+        }
+        // SAFETY: a block not tagged `TAG_SNIL` is a live SCons node, whose
+        // head and tail fields are retained references or tags.
         let (head, tail) = unsafe { (child_field(list, 0), child_field(list, 1)) };
         result.push(head);
         list = tail;
@@ -73,22 +81,6 @@ fn make_sexp_sym(name: &str) -> Owned {
 // sconcat: concatenate two runtime SList values
 // ---------------------------------------------------------------------------
 
-/// Acquire one new reference to a borrowed value (shallow).
-///
-/// This is the ONLY inc these bodies perform, in both of the two roles the
-/// producers have (`design/runtime/s118-structural-embedding-ownership.md`
-/// §2, RE-3): one inc per **copied** reference (`sconcat`'s `xs` items, each
-/// stored into a fresh `SCons`; `quote_sexp_build`'s re-used `String`
-/// pointers), and exactly one inc on the node **shared** by a structural
-/// embed (`sconcat`'s `ys` tail, RE-1).
-///
-/// Intrinsics' `Borrowed::to_owned` owns the increment and its skip of a
-/// field-less tag, which is what makes it safe to call on a `ys` that is
-/// `SNil`; primitives makes no tag-or-block test of its own.
-fn shallow_rc_inc(val: Borrowed<'_>) -> Owned {
-    val.to_owned()
-}
-
 /// Concatenate two runtime SList values (xs ++ ys).
 ///
 /// Reads all items from xs, then builds a new list prepending them onto ys.
@@ -100,9 +92,12 @@ fn shallow_rc_inc(val: Borrowed<'_>) -> Owned {
 /// primitives invariant table, `design/primitives/primitives.md` §4 #13):
 ///
 /// - Items from `xs` are **copied**: each is stored into a fresh `SCons`
-///   node, so each takes one inc — one new owner, one reference (RE-3).
+///   node, so each takes one inc — one new owner, one reference (RE-3). An
+///   item is a `Sexp`, so a block, and mints through `to_owned`.
 /// - The `ys` chain is **shared**: it is embedded by pointer as the tail of
 ///   the result, so it takes exactly **ONE** inc, on the node stored (RE-1).
+///   `ys` may be `SNil`, so it mints through `to_owned_as(SLIST_REPR)`; with
+///   an empty `xs` the result is that reference.
 ///   Its interior nodes are owned by their parent node and its elements by
 ///   the node holding them; embedding does not change those owners, so
 ///   re-counting them would mint references no owner holds — and tree-
@@ -123,24 +118,14 @@ fn shallow_rc_inc(val: Borrowed<'_>) -> Owned {
 /// Registered in the JIT as "sconcat" and in the `macros` module typechecker
 /// so that `macros/sconcat` resolves correctly.
 pub(crate) fn sconcat(xs: Owned, ys: Owned) -> Owned {
+    // SAFETY: `xs` owns a valid SList.
     let items = unsafe { read_slist(xs.as_borrowed()) };
-    let ys_borrowed = ys.as_borrowed();
-    let result = if items.is_empty() {
-        // No items from xs: the result IS ys. One inc on the node returned;
-        // an SNil `ys` is skipped inside intrinsics.
-        shallow_rc_inc(ys_borrowed)
-    } else {
-        // RE-1: one inc on the node embedded as the tail. Not a walk — the
-        // interior nodes and elements already have owners, unchanged by the
-        // embed.
-        let mut acc = shallow_rc_inc(ys_borrowed);
-        for item in items.into_iter().rev() {
-            // Inc each item so it survives when the original xs chain is freed.
-            let item = shallow_rc_inc(item);
-            acc = scons(item, acc);
-        }
-        acc
-    };
+    // RE-1: one reference on the node embedded as the tail. Not a walk — the
+    // interior nodes and elements already have owners, unchanged by the embed.
+    let mut result = ys.as_borrowed().to_owned_as(SLIST_REPR);
+    for item in items.into_iter().rev() {
+        result = scons(item.to_owned(), result);
+    }
     // Decision 24: consume the heap arguments we did not return.
     consume_slist(xs);
     consume_slist(ys);

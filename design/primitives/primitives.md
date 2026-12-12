@@ -1,8 +1,10 @@
 # `cranelisp-primitives` — design
 
 **Status.** The current interior design of the primitives surface, in source
-as of Sprint 126, except the SList walk of §2.4 and invariant 17, which are
-Sprint 128 design not yet in source. The cross-surface contract is [BC §4a](../arch/bounded-contexts.md#4a-primitives--cratescranelisp-primitives).
+as of Sprint 128, except §2.7 and what it changes in §2.4, §2.5, invariant 17
+and §5: Sprint 129 design, not yet in source, which consumes rows SR-5 to SR-7
+([interfaces](../arch/interfaces.md#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8)).
+The cross-surface contract is [BC §4a](../arch/bounded-contexts.md#4a-primitives--cratescranelisp-primitives).
 The Rust surface is the crate-root and item rustdoc plus
 `crates/cranelisp-primitives/public-api.txt`. The shared typed-handle contract
 is `design/runtime/s119-typed-consume-funnel.md`; this document states how
@@ -32,9 +34,14 @@ Unicode scalar values and never produces part of one (§2.6). The stored form
 stays UTF-8, so a length or an index costs a walk over the text rather than a
 load; §2.6 states each body's cost.
 
+Two sum types that primitives builds or reads have a field-less constructor:
+`macros/SList` and `primitives/Option`. Whether such a word is a tag or a
+block is decided by the type's case from `cranelisp-types`, which primitives
+asks and never re-derives (§2.7).
+
 Map: purpose §1; data and the trusted base §2; robust results §2.5; String
-text and its costs §2.6; ownership facts §3.2; invariants §4; evidence §5;
-risks §6; rejected shapes §7.
+text and its costs §2.6; sum-type words §2.7; ownership facts §3.2;
+invariants §4; evidence §5; risks §6; rejected shapes §7.
 
 ## 1. Purpose and boundaries
 
@@ -234,11 +241,14 @@ type alone:
   field is either a scalar word or an owned reference moved into the node. It
   adopts the completed node once. Fields are ownership-bearing by type, not by
   tag threshold. No ADT offset, stride or payload size is defined in
-  primitives.
+  primitives. A field-less constructor's value is built only by `adt.rs`'s
+  field-less producer, which asks the type's case (§2.7); the node
+  constructor refuses zero fields from any other caller.
 - `crates/cranelisp-primitives/src/adt.rs` is the only production file that
   allocates a node or addresses memory. The census
   `crates/cranelisp-primitives/src/abi_facts/tests.rs::adt_layout_is_taken_only_from_heap_adt`
-  pins this. It confines `alloc_with_rc(` to the ADT node constructor, and
+  pins this. It confines `alloc_with_rc(` to `build_node`, the allocation
+  path the ADT node constructor and the field-less producer share, and
   confines each of 18 memory-addressing operations to `adt.rs`. Those
   operations include pointer arithmetic, `.field(`, raw reads and writes,
   pointer casts and `transmute`. Every local offset, however it is named or
@@ -255,25 +265,9 @@ type alone:
 - SList and Sexp reads take child views through intrinsics'
   `Borrowed::field`, tied to the parent borrow (B18). Quoting never consumes
   its source views.
-- **An SList walk ends at `SNil`, not at the tag threshold.** Reading an
-  SList's items follows `SCons` nodes until the word equals `TAG_SNIL`, the
-  list type's one field-less constructor. The walk asks the list's own
-  question rather than whether the word is a tag or a block. So primitives'
-  production source holds no comparison against `NULLARY_TAG_THRESHOLD` and
-  no local copy of it. Every other skip of a field-less tag happens inside
-  intrinsics, behind `Borrowed::to_owned` and the consume funnel, on its one
-  unsigned predicate
-  ([ownership and disposal §2.1](../intrinsics/ownership-and-disposal.md#21-the-tag-or-block-test)).
-  At `7f59af95` the walk compares signed against a local copy of the
-  threshold, the one primitives site whose form differs from emitted code,
-  the platform view and intrinsics.
-  - *What changes.* Nothing a program holds: on a well-typed SList both
-    guards stop at `SNil`. A corrupt word other than `TAG_SNIL`, negative or
-    small, is taken as a node, and the first field read faults. The process
-    stops, as the unsigned form does on a negative word, and where the
-    unsigned form would silently end the walk on a small one.
-  - *No public line.* The guard reads a types constant primitives already
-    imports and an intrinsics method it already calls.
+- **An SList walk asks the list's case.** Reading an SList's items follows
+  `SCons` nodes to `SNil`, deciding each word through
+  `Borrowed::classify(SLIST_REPR)` (§2.7).
 - Raw field accessors and pre-initialisation allocator outputs stay raw
   representation seams. Typing adds no general panic-cleanup regime.
 
@@ -283,10 +277,14 @@ Beyond those, primitives has two private operations that touch raw handles,
 each at an exact approved site set:
 
 - a produced-value adapter, whose precondition is a fully initialised fresh
-  RC=1 value or a canonical produced nullary value (`None`, `SNil`). No error
-  path returns a sentinel through it, because no body has an error path. The
-  ADT node constructor is one of its sites. `parse-int` and `div-i64` reach it
-  for `None` through their shared `Option Int` builder;
+  RC=1 value, or a field-less constructor's tag of a type whose case holds it
+  as a tag. No error path returns a sentinel through it, because no body has
+  an error path. The ADT node constructor is one of its sites, and the
+  field-less producer of §2.7 is the one site that adopts a tag. That
+  producer adopts a word its callers supply, so the guard also pins its
+  calling functions, `option_int` and `build_runtime_list`; a third caller
+  is a trusted-base change (`arch`, 2026-12-12,
+  [interfaces, primitives' trusted base under rows SR-5 to SR-7](../arch/interfaces.md#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8));
 - the owner-to-raw exit into an ADT field, inside the ADT node constructor
   only.
 
@@ -328,15 +326,13 @@ are scalars, and the result is a node the body allocates or the canonical
 spelling serves it (S126-Q2; RP-1 condition 3).
 
 **`Option Int` is built in one place.** `int.rs` keeps one builder for
-`parse-int` and `div-i64`. `None` is the canonical nullary tag. `Some` is a
-one-field node from the ADT node constructor (§2.4). The `Some` tag is the
-constructor index the binary seeds for `primitives/Option`: `None` 0, `Some`
-1. Primitives holds that index as one local constant. It is a second statement
-of a fact the bootstrap authors, graded *measured*: a wrong tag makes every
-matched `Some` from `parse-int` or `div-i64` read as the wrong constructor, so
-the conformance cells that match a `Some` in each mode detect it (§5). The
-structural alternative is a types-owned constant beside the marshal tags, a
-public-API addition; §7 records the trigger.
+`parse-int` and `div-i64`. `None` is the field-less producer's value for
+`OPTION_REPR` and `TAG_NONE` (§2.7). `Some` is a one-field node from the ADT
+node constructor with `TAG_SOME` (§2.4). The case and both tags are
+`cranelisp-types` constants (row SR-7); primitives holds no copy. That they
+agree with the binary's seeding of `primitives/Option` is measured by the
+binary's bootstrap test, which `qa` allocates, and observed in every mode by
+the matched-`Some` cells (§5).
 
 **The Vec forms stay inline**, because a polymorphic operation has no slot
 (BC §4a invariant 5). Their bodies are backend's lowering. This crate fixes
@@ -442,6 +438,100 @@ table.
 
 `substring`'s parameter names are `s`, `from` and `n`. Each row's docstring
 follows its A.3 description.
+
+### 2.7 Sum-type words
+
+A word of a sum type is a tag or a block's base because of its type, and only
+the type's case says which
+([S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation)).
+Primitives meets two such types with a field-less constructor, and asks the
+case `cranelisp-types` derives for each:
+
+| Type | Case constant | Tags |
+|---|---|---|
+| `macros/SList` | `SLIST_REPR` | `TAG_SNIL`, `TAG_SCONS` |
+| `primitives/Option` | `OPTION_REPR` (row SR-7) | `TAG_NONE`, `TAG_SOME` (row SR-7) |
+
+Every other heap value primitives touches is a block by its type: `String`,
+the Vec of `split` and `join`, `Sexp` (whose constructors all have fields,
+so it is `Blocks` under every policy) and every node the ADT node constructor
+builds. Primitives holds no bound and no tag number of its own, and no site
+decides from a word alone.
+
+**The producer.** `adt.rs` has the one producer of a field-less
+constructor's value. Given the case and the constructor's tag, it returns the
+tag when `fieldless_is_tag()` answers yes, and otherwise a block with no
+fields on the node constructor's allocation path. It holds one
+produced-value adapter call, in its tag arm; the block arm adopts at the node
+constructor's existing site. Its two callers are `option_int`'s `None` and
+`build_runtime_list`'s empty list, and the trusted-base guard pins both. A
+policy revision therefore changes no primitives code
+([review §2.3](../../sprints/s129-architecture-review.md#23-the-policy)).
+Both in-repo cases are `TagOrBlock`, so no program reaches the block arm; a
+unit calls the producer with `SumRepr::Blocks` and reads the stored tag, in
+the change-set that adds it.
+
+**The reader.** `read_slist` decides each word through
+`Borrowed::classify(SLIST_REPR)`. A tag is `SNil`, SList's one field-less
+constructor, and ends the walk. A block's stored tag decides the rest:
+`TAG_SNIL` ends the walk, and any other tag is an `SCons` whose head and tail
+are read. Reading the stored tag makes the walk correct for every case
+without asking which case applies; it costs one load per node. The premise
+that a block not tagged `TAG_SNIL` is an `SCons` is *asserted, with a named
+falsifier*: a second constructor of SList in `cranelisp_types::marshal`. A
+corrupt word is read as its case says and is not detected: a large one
+faults at the first field read.
+
+**The mints.** `sconcat` takes one reference to `ys` before it builds, through
+`Borrowed::to_owned_as(SLIST_REPR)`: `ys` may be `SNil`. With an empty `xs`
+the build adds nothing and the result is that reference, so the two branches
+are one path. Each copied `xs` item and each re-used `String` mints through
+`Borrowed::to_owned`, which requires a block. The private `shallow_rc_inc`
+goes: its two callers need different mints, and a helper that hides which
+one is used is the ambiguity row SR-6's condition 1 guards against. RE-1 and
+RE-3 are unchanged: one reference for the embed, one for each copied item
+([structural embedding §2](../runtime/s118-structural-embedding-ownership.md#2-the-invariant-stated-declaratively)).
+
+**The `to_owned` sites, for `review`** (row SR-6, condition 1). Production
+source has these and no others:
+
+| Site | The word | Its type | Mint |
+|---|---|---|---|
+| `crates/cranelisp-primitives/src/marshal.rs::sconcat`, the embed of `ys` | an SList value, `SNil` included | `(SList Sexp)` | `to_owned_as(SLIST_REPR)` |
+| `crates/cranelisp-primitives/src/marshal.rs::sconcat`, each copied `xs` item | a list element | `Sexp`: `sconcat`'s scheme is `(Fn [(SList Sexp) (SList Sexp)] (SList Sexp))`, seeded by `src/bootstrap.rs` | `to_owned` |
+| `crates/cranelisp-primitives/src/marshal.rs::quote_sexp_build`, the `SexpStr` arm | field 0 | `String` | `to_owned` |
+| `crates/cranelisp-primitives/src/marshal.rs::quote_sexp_build`, the `SexpSym` arm | field 0 | `String` | `to_owned` |
+
+- *Measured in the design window.* `gdb` on the working tree's debug build
+  of 2026-12-12 (aarch64) broke on every `Borrowed::to_owned` call without stopping
+  and tallied the word by calling line, below 1,024 read unsigned or not.
+  The corpus, cold, in scratch copies: example 28, and the exemplar's
+  `smoke.cl` and `tests.cl` with the standard library (`smoke.cl` stopped at
+  its platform load, after the library's macros had expanded). The `xs` item
+  mint ran 252 times and never met a small word. The `ys` embed met `SNil`
+  12 or 13 times in each program, the traffic `to_owned_as` keeps. The
+  `SexpSym` arm ran on a block; the corpus never reached the `SexpStr` arm,
+  whose field type decides it. The probe script is scratch, not repository
+  evidence.
+- *Grade.* That each `to_owned` site holds a block is decided by its type.
+  It is *asserted, with a named falsifier*: a change to `sconcat`'s seeded
+  scheme that lets its items be other than `Sexp`, or a fault in `to_owned`
+  reached from `marshal.rs` at an address below 1,040.
+
+**The releases** are unchanged and decide nothing here. `sconcat` releases
+`xs` and `ys` through `consume_slist`, which asks `SLIST_REPR` inside
+intrinsics. `quote-sexp` releases through `consume_sexp`; every
+`consume_shallow` call releases a `String`.
+
+**No public line beyond the approved rows.** Primitives' surface is
+unchanged. Its new consumer edges are approved: `SLIST_REPR`, `SumRepr` and
+`SumWord` (row SR-1), `OPTION_REPR`, `TAG_NONE` and `TAG_SOME` (row SR-7),
+and `Borrowed::classify` and `Borrowed::to_owned_as` (rows SR-5 and SR-6).
+The produced-value adapter's calling functions go from 16 to 15:
+`option_int` and `build_runtime_list` stop calling it, and the field-less
+producer does (§2.4). `arch` approved that move on 2026-12-12 with the three
+conditions stated above and in §2.4
+([interfaces, primitives' trusted base under rows SR-5 to SR-7](../arch/interfaces.md#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8)).
 
 ## 3. Data flows
 
@@ -628,18 +718,23 @@ arithmetic.
     and the empty-separator cases of `split` and `replace` add no empty piece
     or insertion at either end (S126-Q9 to Q11); `qa`'s conditions and the
     units below measure both.
-17. **Primitives holds no tag-or-block test.** A walk over a closed type
-    ends at that type's field-less constructor tag, taken from
-    `cranelisp-types`; any general skip of a field-less tag is intrinsics'
-    (§2.4). The absence is *measured*: a token census in
-    `crates/cranelisp-primitives/src/abi_facts/tests.rs`, beside
-    `no_body_names_an_intrinsics_panic_item`, refuses `NULLARY_TAG_THRESHOLD`
-    in production source. Its detection proof is in the change-set: red on a
-    planted reference in `marshal.rs`, green once it is removed. It is a
-    token census, so a literal threshold or another spelling would pass it.
-    The walk's premise, that every SList word is `TAG_SNIL` or an `SCons`
-    base, is *asserted with a named falsifier*: a second field-less
-    constructor of SList in `cranelisp_types::marshal`.
+17. **Primitives decides tag or block only by asking the type's case.**
+    Every `SList` or `Option` word it builds or reads is decided through
+    `SLIST_REPR` or `OPTION_REPR`, with constructor tags from
+    `cranelisp-types` (§2.7). It holds no bound and no tag number.
+    - *Structural* for the bound: since row SR-2 the threshold is private to
+      `cranelisp-types`, so naming it does not compile. No token census
+      backs it; the one that did was deleted in the primitives change-set,
+      since it detected nothing the build does not.
+    - *Structural* for the field-less values: the node constructor refuses
+      zero fields, so such a value is built only by the field-less producer,
+      which asks the case.
+    - *Asserted, with a named falsifier,* for the remaining sites: that the
+      walk and the mints ask rather than assume a case. No second policy is
+      built (decision D2), so the falsifier is a revision of the inline
+      policy under which a primitives unit or a quasiquote cell fails. The
+      module units of §5 run both answers of the producer and a list ending
+      in a block `SNil`.
 
 ## 5. Test strategy
 
@@ -671,15 +766,38 @@ Tests mirror the module composition (Principles 5 and 23):
   returning its argument's reference so that one release frees it;
 - `int.rs` units cover division's truncation, its two `None` cases and their
   neighbours, and the shared `Option Int` builder's `Some` layout read back
-  through `HeapAdt`;
+  through `HeapAdt`, with `TAG_SOME`. A `None` is checked as `OPTION_REPR`
+  reads it, not by comparing with 0;
+- `adt.rs` units run the field-less producer with a case that holds the
+  constructor as a tag and with `SumRepr::Blocks`: the first returns the tag
+  and allocates nothing, the second a block with no fields whose stored tag
+  is read back (`arch`'s condition 3);
+- the trusted-base guard pins the field-less producer's one adapter call and
+  its two calling functions, `option_int` and `build_runtime_list`;
 - marshal units assert the structural-embedding rule across sizes: one mint
   per embed, one per copied item. They also assert that every node built
   through the ADT node constructor reads back at `HeapAdt`'s offsets. The
   SList walk is measured by the existing `sconcat` units over an empty and a
-  non-empty `xs`, each ending at `SNil`;
-- the tag-threshold token census of invariant 17. Test helpers are outside
-  it: a helper that asks whether a raw word is a tag compares unsigned, as
-  emitted code does, and a helper that walks a chain stops at `SNil`;
+  non-empty `xs`, each ending at `SNil`, and by one walk over a list whose
+  end is a block with no fields tagged `TAG_SNIL`;
+- no test censuses the tag threshold: its name does not compile outside
+  `cranelisp-types` (invariant 17);
+- the test side follows the same rule as production:
+  - a helper that asks whether a word is a tag asks `SLIST_REPR` or
+    `OPTION_REPR`; none compares with a number;
+  - an SList fixture passed to `sconcat` or `consume_slist` holds `Sexp`
+    elements. Fixtures whose elements are scalar words (`1`, `2`, `3`, `42`
+    in the four oldest `sconcat` units) are not values of `(SList Sexp)`.
+    Once row SR-6 removes the skips they retain and release at a small
+    address;
+  - `Option Int` units release a result through one shared test helper
+    that asks `classify(OPTION_REPR)`: a tag is discarded with `into_raw()`,
+    since it holds no reference, and a block goes to `consume_shallow`,
+    which is complete for a `Some` of a scalar. An SList is released through
+    `consume_slist`, never discarded. A bare `into_raw()` on a result the
+    test expects to be a tag is refused: it would silence the leak report
+    for a block returned in error. No release is added to intrinsics
+    (`arch`, 2026-12-12);
 - `string.rs` units cover the shared index step and the String bodies on
   one-, two-, three- and four-byte scalars and the empty string:
   - `str-len` counts scalars;
@@ -704,7 +822,8 @@ Language-level evidence belongs to `qa`. This design needs three kinds of
 cell from it:
 
 - a matched `Some` from `div-i64` and from `parse-int` in Run, Link and REPL,
-  which measures the local `Some` tag (§2.5);
+  which observes `TAG_SOME` against the binary's seeding of `Option` in
+  every mode (§2.5);
 - RC balance for `vec-get` on a counted element type, which detects a `Some`
   node holding an uncounted element, the falsifier of its `Fresh`;
 - RC balance for `vec-set`'s `None` arm with a counted value, which detects a
@@ -743,8 +862,9 @@ carrier or diagnostic hook made only to turn a test red remains excluded.
 | Two realisations of one operation disagreeing | `div-i64` has one body and no inline lowering; `checked-quot` removed |
 | A primitive's type stated in three places (row, typecheck seed, backend lowering) disagreeing | one cascade per primitive, closed on its end-to-end cells (architecture review risk 2); the seed copies the row's scheme and docstring |
 | Host-built ADT layout drifting from the backend's | one ADT node constructor on intrinsics' `HeapAdt`; no local offsets; the addressing census confines memory addressing to `adt.rs` (§2.4) |
-| Primitives' tag test differing in form from emitted code and intrinsics | no tag-or-block test in production; the SList walk ends at `TAG_SNIL`; the token census (invariant 17) |
-| The local `Some` tag drifting from the bootstrap's seeding | matched-`Some` conformance cells in every mode (§5) |
+| A primitives site deciding tag or block from the word alone | every decision asks `SLIST_REPR` or `OPTION_REPR`; no bound is nameable once row SR-2 lands; field-less values only from the field-less producer (invariant 17) |
+| A tag reaching a block-only mint | the four `to_owned` sites hold a block by type; the `ys` embed uses `to_owned_as` (§2.7) |
+| `Option`'s tags drifting from the bootstrap's seeding | one statement in `cranelisp-types` (row SR-7); the binary's bootstrap test; matched-`Some` cells in every mode (§5) |
 | Vec or String layout drift in String code | purpose-specific intrinsics boundary and one intrinsics String reader; no primitive-side offsets |
 | Partial Vec construction leak or double release | the intrinsics constructor guards owners from entry |
 | Scoped Vec read escapes or races mutation | callback lifetime plus caller safety contract |
@@ -800,9 +920,6 @@ until complete.
   consumer edge on an allocation entry that row B18 leaves raw for ACT-0959.
   The approved edge is the `HeapAdt` layout read with the allocator primitives
   already uses.
-- **A types-owned `Option` tag constant, now** — a public-API addition for one
-  fact two bodies use. Trigger to reconsider: a third primitive producing an
-  `Option`, or any change to how the binary seeds `Option`.
 - **A cached scalar count or an all-ASCII flag in the String header, now** —
   would make `str-len` constant and ASCII indexing constant, but it is an
   intrinsics layout change every String producer must keep true, for a cost
@@ -815,15 +932,19 @@ until complete.
 - **Grapheme clusters in primitives** — the user ruled scalar values; cluster
   boundaries change between Unicode versions, and cluster functions are
   library material.
-- **Consuming intrinsics' predicate through a new `Borrowed::is_nullary_tag`**
-  — a public line, and a widening of intrinsics' closed handle vocabulary,
-  for one walk whose type already answers the question. Trigger to
-  reconsider: a primitives body that must classify a word of a type with
-  more than one field-less constructor, or of a type it does not know. That
-  line returns to `arch`.
-- **A local unsigned tag-or-block test** — a fourth statement of one fact
-  ([Principle 07](../arch/principles/07-single-source-of-truth.md)), kept in
-  agreement only by reading it.
+- **A local tag-or-block test, or a walk that ends on `== TAG_SNIL`** — a
+  second statement of the case
+  ([Principle 07](../arch/principles/07-single-source-of-truth.md)); the
+  second is also wrong for a list held as blocks.
+- **A compile-time assertion that `SList` and `Option` hold their field-less
+  constructors as tags**, in place of the producer's block arm — a policy
+  revision would then need a primitives edit, which the representation
+  contract exists to avoid.
+- **Keeping `shallow_rc_inc` with a case parameter** — one helper for two
+  mints that need different answers; `to_owned_as` and `to_owned` say which
+  is meant at the site.
+- **A producer per type (`None`, `SNil`) in `adt.rs`** — two adapter sites
+  where one producer, given the case and the tag, serves both.
 - **Recovering from an unknown Sexp tag** — no well-typed value reaches it;
   making it a typed failure would put a fictitious state into `quote-sexp`'s
   type.
@@ -842,8 +963,12 @@ until complete.
 - `design/runtime/s118-structural-embedding-ownership.md` — invariant 13
 - `design/runtime/s119-typed-consume-funnel.md` — handle vocabulary and trusted
   base (invariants 7 and 14)
-- `design/intrinsics/ownership-and-disposal.md` §2.1 — the one unsigned
-  tag-or-block predicate (invariant 17)
+- `design/intrinsics/ownership-and-disposal.md` §2.1 — the reader, the two
+  mints and what this crate needs from them, consumed in this document's
+  sum-type words section
+- `crates/cranelisp-types/src/sum_repr.rs` — `SumRepr`, `SLIST_REPR` and,
+  with row SR-7, `OPTION_REPR`
+- [Rows SR-5 to SR-7](../arch/interfaces.md#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8)
 - `design/backend/non-concrete-release-contract.md` §7.6 — value-position
   wrapper discharge
 - `crates/cranelisp-primitives/src/lib.rs` crate and item rustdoc

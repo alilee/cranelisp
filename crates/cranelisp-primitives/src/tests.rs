@@ -63,7 +63,7 @@ fn every_entry_is_def_kind_primitive() {
             callable.arm.life,
             Life::Inline { .. }
                 | Life::Concrete {
-                    realization: Realization::ExternShim { .. },
+                    realization: Realization::ExternShim,
                     ..
                 }
         ));
@@ -267,30 +267,41 @@ fn behavioural_ring0_int_arithmetic() {
 }
 
 // spec: spec/12-runtime.md §12.7.3 — div-i64's GOT slot reaches the generated
-// wrapper, whose raw result is an `Option Int`: the nullary `None` for a zero
-// divisor and for `Int.MIN / -1`, otherwise a `Some` node holding the quotient.
+// wrapper, whose raw result is an `Option Int`: `None` for a zero divisor and
+// for `Int.MIN / -1`, otherwise a `Some` node holding the quotient, each read
+// as `OPTION_REPR` says.
 #[test]
 fn behavioural_div_i64_through_got_slot() {
     use cranelisp_intrinsics::alloc::HeapAdt;
-    assert_eq!(call_i64_i64("div-i64", 1, 0), 0, "zero divisor is None");
-    assert_eq!(call_i64_i64("div-i64", i64::MIN, -1), 0, "MIN / -1 is None");
-    for (a, b, quotient) in [(7, -2, -3), (6, 2, 3), (i64::MIN, 1, i64::MIN)] {
-        let some = call_i64_i64("div-i64", a, b);
-        assert!(
-            some as u64 >= cranelisp_types::NULLARY_TAG_THRESHOLD as u64,
-            "{a} / {b} is a Some node, got {some}"
+    use cranelisp_types::{OPTION_REPR, SumWord, TAG_NONE, TAG_SOME};
+    let div = |a, b| crate::abi_facts::test_owned(call_i64_i64("div-i64", a, b));
+    for (a, b) in [(1, 0), (i64::MIN, -1)] {
+        let none = div(a, b);
+        assert_eq!(
+            none.as_borrowed().classify(OPTION_REPR),
+            SumWord::Tag(TAG_NONE as u64),
+            "{a} / {b} is None"
         );
-        // SAFETY: a result at or above the threshold is a fresh RC=1 Some
-        // node owned here until the release below.
+        crate::int::tests::release_option_int(none);
+    }
+    for (a, b, quotient) in [(7, -2, -3), (6, 2, 3), (i64::MIN, 1, i64::MIN)] {
+        let some = div(a, b);
+        assert_eq!(
+            some.as_borrowed().classify(OPTION_REPR),
+            SumWord::Block,
+            "{a} / {b} is a Some node"
+        );
+        // SAFETY: a block of `Option Int` is a live one-field Some node owned
+        // here until the release below.
         let (tag, field) = unsafe {
-            let base = some as *const u8;
+            let base = some.raw_for_read() as *const u8;
             (
                 *(base.add(HeapAdt::TAG_OFFSET as usize) as *const i64),
                 *(base.add(HeapAdt::field_offset(0) as usize) as *const i64),
             )
         };
-        assert_eq!((tag, field), (1, quotient), "{a} / {b}");
-        cranelisp_intrinsics::rc::consume_shallow(crate::abi_facts::test_owned(some));
+        assert_eq!((tag, field), (TAG_SOME, quotient), "{a} / {b}");
+        crate::int::tests::release_option_int(some);
     }
 }
 

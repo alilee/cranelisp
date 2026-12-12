@@ -46,8 +46,10 @@ fn make_sexp_sym(name: &str) -> i64 {
     super::make_sexp_sym(name).into_raw()
 }
 
-fn shallow_rc_inc(raw: i64) {
-    let _ = super::shallow_rc_inc(crate::abi_facts::test_borrowed(&raw)).into_raw();
+/// Take one more reference to the live block `raw`, as a caller holding a
+/// second binding does.
+fn mint(raw: i64) {
+    let _ = crate::abi_facts::test_borrowed(&raw).to_owned().into_raw();
 }
 
 fn sconcat(xs: i64, ys: i64) -> i64 {
@@ -119,68 +121,98 @@ fn marshal_nodes_read_back_at_heap_adt_offsets() {
     cranelisp_intrinsics::drop::consume_slist(list);
 }
 
-// spec: design/arch/AGENTS.md Decision 24 — shallow_rc_inc increments the
-// RC field the marshal bodies share. Behaviour-preserving guard for the
-// HIGH-1 single-source change: an inc at the derived RC offset is observed
-// by consume_shallow (which reads the same canonical offset).
-#[test]
-fn shallow_rc_inc_targets_canonical_rc_field() {
-    let allocs_before = cranelisp_intrinsics::alloc::alloc_count();
-    let deallocs_before = cranelisp_intrinsics::alloc::dealloc_count();
-    // Fresh heap cell, rc=1.
-    let base = alloc_adt_2(TAG_SEXP_INT, 7);
-    // Inc via the marshal helper (rc 1 -> 2).
-    shallow_rc_inc(base);
-    // First consume: rc 2 -> 1, NOT freed (the inc landed at the RC field).
-    consume_sexp(base);
-    assert_eq!(
-        cranelisp_intrinsics::alloc::dealloc_count() - deallocs_before,
-        0,
-        "inc must land on the RC field so the first dec does not free"
-    );
-    // Second consume: rc 1 -> 0, freed.
-    consume_sexp(base);
-    assert_eq!(
-        cranelisp_intrinsics::alloc::alloc_count() - allocs_before,
-        1
-    );
-    assert_eq!(
-        cranelisp_intrinsics::alloc::dealloc_count() - deallocs_before,
-        1,
-        "value freed only after the inc'd reference is also released"
-    );
+/// An SList of `SexpInt` elements, one per value: a value of `(SList Sexp)`.
+fn int_slist(values: &[i64]) -> i64 {
+    let items: Vec<i64> = values
+        .iter()
+        .map(|&value| alloc_adt_2(TAG_SEXP_INT, value))
+        .collect();
+    build_runtime_list(&items)
 }
 
+/// The values of an SList of `SexpInt` elements.
+///
+/// # Safety
+///
+/// `list` must be a live SList whose elements are `SexpInt` nodes.
+unsafe fn int_values(list: i64) -> Vec<i64> {
+    unsafe { read_slist(list) }
+        .into_iter()
+        .map(|item| {
+            let item = crate::abi_facts::test_borrowed(&item);
+            // SAFETY: each element is a live `SexpInt` node with a scalar field.
+            unsafe {
+                assert_eq!(tag_of(item), TAG_SEXP_INT);
+                scalar_field(item, 0)
+            }
+        })
+        .collect()
+}
+
+// spec: design/primitives/primitives.md §2.7 — `SNil ++ SNil` is `SNil`.
 #[test]
 fn test_sconcat_empty_empty() {
     let result = sconcat(TAG_SNIL, TAG_SNIL);
     assert_eq!(result, TAG_SNIL);
 }
 
+// spec: design/primitives/primitives.md §2.7 — with an empty `xs` the result
+// is `ys`, whose `Sexp` elements read back unchanged.
 #[test]
 fn test_sconcat_empty_nonempty() {
-    let ys = alloc_adt_3(TAG_SCONS, 42, TAG_SNIL);
-    let result = sconcat(TAG_SNIL, ys);
-    // Result should be ys (since xs is empty).
-    let items = unsafe { read_slist(result) };
-    assert_eq!(items, vec![42]);
+    let result = sconcat(TAG_SNIL, int_slist(&[42]));
+    // SAFETY: `result` is the live SList `sconcat` returned.
+    assert_eq!(unsafe { int_values(result) }, vec![42]);
+    consume_slist(result);
 }
 
+// spec: design/primitives/primitives.md §2.7 — `xs ++ SNil` copies `xs`'s
+// `Sexp` elements onto the `SNil` tail.
 #[test]
 fn test_sconcat_nonempty_empty() {
-    let xs = alloc_adt_3(TAG_SCONS, 1, alloc_adt_3(TAG_SCONS, 2, TAG_SNIL));
-    let result = sconcat(xs, TAG_SNIL);
-    let items = unsafe { read_slist(result) };
-    assert_eq!(items, vec![1, 2]);
+    let result = sconcat(int_slist(&[1, 2]), TAG_SNIL);
+    // SAFETY: `result` is the live SList `sconcat` returned.
+    assert_eq!(unsafe { int_values(result) }, vec![1, 2]);
+    consume_slist(result);
 }
 
+// spec: design/primitives/primitives.md §2.7 — `xs ++ ys` keeps the order of
+// both lists' `Sexp` elements.
 #[test]
 fn test_sconcat_both_nonempty() {
-    let xs = alloc_adt_3(TAG_SCONS, 1, alloc_adt_3(TAG_SCONS, 2, TAG_SNIL));
-    let ys = alloc_adt_3(TAG_SCONS, 3, TAG_SNIL);
-    let result = sconcat(xs, ys);
-    let items = unsafe { read_slist(result) };
-    assert_eq!(items, vec![1, 2, 3]);
+    let result = sconcat(int_slist(&[1, 2]), int_slist(&[3]));
+    // SAFETY: `result` is the live SList `sconcat` returned.
+    assert_eq!(unsafe { int_values(result) }, vec![1, 2, 3]);
+    consume_slist(result);
+}
+
+/// A block of no fields stored with `TAG_SNIL`, as a `Blocks` case holds
+/// `SNil`. Built here, not by the crate's producer, so the walk's cell does
+/// not depend on the producer being right.
+fn block_snil() -> i64 {
+    let base = cranelisp_intrinsics::alloc::alloc_with_rc(HeapAdt::payload_size(0));
+    // SAFETY: `base` is a fresh allocation whose payload holds the tag word.
+    unsafe { *(base.add(HeapAdt::TAG_OFFSET as usize) as *mut i64) = TAG_SNIL };
+    base as i64
+}
+
+// spec: design/primitives/primitives.md §2.7 — the SList walk asks the case,
+// then a block's stored tag: a list whose end is a block tagged `TAG_SNIL`
+// reads as its one element and no more, and releases balanced.
+#[test]
+fn read_slist_ends_at_a_block_tagged_snil() {
+    let a0 = alloc_count();
+    let d0 = dealloc_count();
+    let list = alloc_adt_3(TAG_SCONS, alloc_adt_2(TAG_SEXP_INT, 5), block_snil());
+    // SAFETY: `list` is a live SList owned here until the release below.
+    assert_eq!(unsafe { int_values(list) }, vec![5]);
+    consume_slist(list);
+    assert_eq!(alloc_count() - a0, 3);
+    assert_eq!(
+        dealloc_count() - d0,
+        3,
+        "every cell, the block SNil included"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -191,10 +223,10 @@ fn test_sconcat_both_nonempty() {
 // and ys via `consume_slist`. The test verifies RC balance: after the caller
 // drops the result (also via consume_slist), no leaks or double-frees.
 //
-// NOTE (S118 W2b, §2.2): this row's `ys` is a ONE-cell list of BARE NULLARY
-// TAGS, so it sits exactly on the point where the pre-fix deep walk's surplus
-// `(n − 1) + h` was zero. It is retained as the arithmetic-invariance pin;
-// the `re1_*` rows below are the ones that see the embed rule.
+// NOTE (S118 W2b, §2.2): this row's `ys` is a ONE-cell list, so it sits
+// exactly on the point where the pre-fix deep walk's interior surplus
+// `n − 1` was zero. It is retained as the arithmetic-invariance pin; the
+// `re1_*` rows below are the ones that see the embed rule.
 // ---------------------------------------------------------------------
 
 // spec: design/arch/AGENTS.md Decision 24 — consuming convention, extern sconcat
@@ -203,35 +235,37 @@ fn decision24_sconcat_rc_balanced() {
     let allocs_before = cranelisp_intrinsics::alloc::alloc_count();
     let deallocs_before = cranelisp_intrinsics::alloc::dealloc_count();
 
-    // xs = SCons(1, SCons(2, SNil))  — 2 SCons allocs, items are bare tags.
-    // ys = SCons(3, SNil)            — 1 SCons alloc.
-    let xs = alloc_adt_3(TAG_SCONS, 1, alloc_adt_3(TAG_SCONS, 2, TAG_SNIL));
-    let ys = alloc_adt_3(TAG_SCONS, 3, TAG_SNIL);
+    // xs = SCons(SexpInt 1, SCons(SexpInt 2, SNil)) — 2 SCons + 2 SexpInt.
+    // ys = SCons(SexpInt 3, SNil)                    — 1 SCons + 1 SexpInt.
+    let xs = int_slist(&[1, 2]);
+    let ys = int_slist(&[3]);
 
     // sconcat:
-    //   - shallow_rc_inc(ys): the single embed inc — ys SCons rc 1→2.
-    //   - builds 2 new SCons nodes holding items 1, 2 (bare tags —
-    //     shallow_rc_inc no-op), tail chained to ys.
-    //   - consume_slist(xs): last ref → frees both xs SCons nodes.
+    //   - the single embed mint on ys — ys SCons rc 1→2.
+    //   - builds 2 new SCons nodes, each minting its copied SexpInt (rc 1→2),
+    //     tail chained to ys.
+    //   - consume_slist(xs): last ref → frees both xs SCons nodes; each
+    //     SexpInt rc 2→1.
     //   - consume_slist(ys): rc 2→1, not freed.
     let result = sconcat(xs, ys);
-    let items = unsafe { read_slist(result) };
-    assert_eq!(items, vec![1, 2, 3]);
+    // SAFETY: `result` is the live SList `sconcat` returned.
+    assert_eq!(unsafe { int_values(result) }, vec![1, 2, 3]);
 
     // Caller releases the result (Decision 24 semantics — receiver owns).
-    // consume_slist walks: frees the 2 new SCons, then ys SCons (rc 1→0).
+    // consume_slist walks: frees the 2 new SCons and their SexpInts, then
+    // ys SCons (rc 1→0) and its SexpInt.
     consume_slist(result);
 
-    // allocs: 3 original (xs:2 + ys:1) + 2 new result SCons = 5
-    // deallocs: same 5 — no leaks, no double-frees.
+    // allocs: 6 original (xs: 2 + 2, ys: 1 + 1) + 2 new result SCons = 8
+    // deallocs: same 8 — no leaks, no double-frees.
     assert_eq!(
         cranelisp_intrinsics::alloc::alloc_count() - allocs_before,
-        5,
+        8,
         "alloc count mismatch"
     );
     assert_eq!(
         cranelisp_intrinsics::alloc::dealloc_count() - deallocs_before,
-        5,
+        8,
         "dealloc count mismatch (leak or double-free)"
     );
 }
@@ -251,19 +285,13 @@ fn decision24_sconcat_rc_balanced() {
 // > performs for one embed is 1, INDEPENDENT of the size and depth of the
 // > embedded structure.
 //
-// Why `decision24_sconcat_rc_balanced` above is green and yet blind (§2.2):
-// its `ys` is a ONE-cell list of BARE NULLARY TAGS, and the surplus is
+// Why `decision24_sconcat_rc_balanced` above was green and yet blind (§2.2):
+// its `ys` was a ONE-cell list of scalar words, and the surplus is
 // `over-incs = (n − 1) interior nodes + h heap-typed elements` = `0 + 0`.
 // The seam's only pre-S118 row sat exactly on the one point where the
 // defect is invisible. The rows below restore both missing axes — `|ys| ≥ 2`
 // and heap-typed elements — plus the rate and inc-count fences.
 // =====================================================================
-
-/// Whether a raw word is a field-less constructor's tag rather than a heap
-/// block's base, compared unsigned as emitted code compares.
-fn is_tag_word(word: i64) -> bool {
-    (word as u64) < cranelisp_types::NULLARY_TAG_THRESHOLD as u64
-}
 
 /// Read the RC word of a heap value through the canonical header offset.
 ///
@@ -273,16 +301,10 @@ fn is_tag_word(word: i64) -> bool {
 /// module's allocators (`alloc_adt_2` / `alloc_adt_3` / `alloc_string`, i.e.
 /// `alloc_with_rc`) and still owned by the caller across the read.
 ///
-/// That is a **caller** property and the reason this is an `unsafe fn`: the
-/// tag assert below establishes neither provenance, liveness, nor shape —
-/// *any* word at or above the threshold clears it. The assert is a tripwire
-/// for the one misuse a live value can legitimately be (a bare nullary tag,
-/// which carries no header at all), not a proof of validity.
+/// That is a **caller** property and the reason this is an `unsafe fn`: a
+/// word gives no evidence of provenance, liveness or shape. The callers pass
+/// `SCons` nodes and `Sexp` elements, which are blocks by their types.
 unsafe fn rc_of(ptr: i64) -> i64 {
-    assert!(
-        !is_tag_word(ptr),
-        "rc_of called on the bare nullary tag {ptr} — it has no header"
-    );
     // SAFETY: the caller guarantees `ptr` is a live `alloc_with_rc` base, so
     // `RC_OFFSET` (8) is inside the header every such allocation carries.
     unsafe { read_i64(ptr, HeapHeader::RC_OFFSET as usize) }
@@ -302,26 +324,24 @@ fn heap_slist(n: usize) -> i64 {
 ///
 /// # Safety
 ///
-/// `ptr` MUST be a **live, well-formed SList**: either `TAG_SNIL` or a
-/// not-yet-released three-slot `TAG_SCONS` base from `alloc_adt_3`, whose tail
-/// cell recursively satisfies the same contract and whose whole chain the
-/// caller still owns across the walk.
+/// `ptr` MUST be a **live, well-formed SList** of `Sexp` elements, ending in
+/// the `SNil` tag, whose `SCons` nodes come from `alloc_adt_3` and whose whole
+/// chain the caller still owns across the walk.
 ///
-/// The loop condition (`ptr != TAG_SNIL`) is a *termination* test, not a
-/// validity test: it cannot distinguish an SCons base from any other word, so
-/// provenance, liveness and three-slot shape are the caller's to guarantee —
-/// hence `unsafe fn`. The returned element pointers inherit that guarantee and
-/// are only as valid as the chain they were read from.
+/// The loop condition (`SLIST_REPR` reads a block) is a *termination* test,
+/// not a validity test: it cannot distinguish an SCons base from any other
+/// block word, so provenance, liveness and three-slot shape are the caller's
+/// to guarantee — hence `unsafe fn`. The returned element pointers inherit
+/// that guarantee and are only as valid as the chain they were read from.
 unsafe fn nodes_and_elements(mut ptr: i64) -> (Vec<i64>, Vec<i64>) {
+    use cranelisp_types::{SLIST_REPR, SumWord};
     let (mut nodes, mut elements) = (Vec::new(), Vec::new());
-    while ptr != TAG_SNIL {
+    while SLIST_REPR.classify(ptr as u64) == SumWord::Block {
         nodes.push(ptr);
         // SAFETY: the caller guarantees `ptr` is a live three-slot SCons base,
-        // so both field offsets are inside its payload.
-        let head = unsafe { read_i64(ptr, HeapAdt::field_offset(0) as usize) };
-        if !is_tag_word(head) {
-            elements.push(head);
-        }
+        // so both field offsets are inside its payload. A `Sexp` element is
+        // a block by its type.
+        elements.push(unsafe { read_i64(ptr, HeapAdt::field_offset(0) as usize) });
         // SAFETY: as above — field 1 is the same node's tail cell, and the
         // caller's contract extends to the chain it points at.
         ptr = unsafe { read_i64(ptr, HeapAdt::field_offset(1) as usize) };
@@ -494,7 +514,7 @@ fn re1_embed_takes_exactly_one_reference_whatever_the_tail_size() {
 //
 // WHY A SECOND FENCE. The net-delta row above proves the RC words of `ys` come
 // back where they started. It is blind to the §3-REJECTED "move instead of
-// inc-then-consume" variant (delete BOTH `shallow_rc_inc(ys)` and
+// inc-then-consume" variant (delete BOTH the embed mint of `ys` and
 // `consume_slist(ys)`), because deleting a +1 and a −1 leaves every net delta
 // exactly as it was — and that variant also passes every balance row and the
 // shared-tail row. So the ruling that the pair stays UNCONDITIONAL and EXPLICIT
@@ -541,14 +561,14 @@ const TALLY_TAIL_SIZES: [usize; 4] = [1, 2, 4, 8];
 /// contract, not from the implementation — it is what this row asserts.
 const EMBED_INCS_PER_CALL: i64 = 1;
 
-/// One real `rc_inc`, paired with its release. Every tally child runs this
+/// One real retain, paired with its release. Every tally child runs this
 /// first: `rc_stats_enabled()` (and with it the at-exit `[RC_STATS]` printer)
-/// is only forced by the first above-threshold `rc_inc`, so without it the
+/// is only forced by the first `rc_inc`, so without it the
 /// control child — which performs no incs of its own — would print no line at
 /// all. It contributes exactly 1 to every child and cancels in the differences.
 fn arm_rc_stats_printer() {
     let cell = alloc_adt_2(TAG_SEXP_INT, 0);
-    shallow_rc_inc(cell);
+    mint(cell);
     consume_sexp(cell);
     consume_sexp(cell);
 }
@@ -708,7 +728,7 @@ fn re1_shared_tail_survives_the_results_release() {
 
     let ys = heap_slist(2);
     // The caller's own reference, plus the one the call consumes.
-    shallow_rc_inc(ys);
+    mint(ys);
     let xs = build_runtime_list(&[make_sexp_sym("x")]);
     let result = sconcat(xs, ys);
 
@@ -719,7 +739,7 @@ fn re1_shared_tail_survives_the_results_release() {
     // detector hit, and in this profile the double-free assert in
     // `alloc::dealloc` catches the release below.)
     // SAFETY: `ys` is the caller's own still-owned reference — the test took an
-    // extra one with `shallow_rc_inc` before the call, and only the call's
+    // extra one with `mint` before the call, and only the call's
     // reference has been released.
     assert_eq!(
         unsafe { rc_of(ys) },
@@ -755,7 +775,7 @@ fn re1_tail_aliasing_a_suffix_of_xs_balances_and_reads() {
     let (nodes, _) = unsafe { nodes_and_elements(xs) };
     let ys = nodes[2]; // the last SCons of xs
     // Passing the suffix as a second owned argument takes its own reference.
-    shallow_rc_inc(ys);
+    mint(ys);
 
     let result = sconcat(xs, ys);
     // SAFETY: `result` is the SList `sconcat` just returned.
@@ -771,12 +791,12 @@ fn re1_tail_aliasing_a_suffix_of_xs_balances_and_reads() {
 }
 
 // spec: design/runtime/s118-structural-embedding-ownership.md §5 (empty /
-// nullary) — the `items.is_empty()` branch (result IS `ys`) and the three
-// `SNil` shapes. `shallow_rc_inc` carries the nullary-tag skip, so a `ys` of
-// `SNil` must never reach the RC field of a non-existent header.
+// nullary) — the empty-`xs` path (result IS `ys`) and the three `SNil`
+// shapes. The embed mint asks `SLIST_REPR`, so a `ys` of `SNil` must never
+// reach the RC field of a non-existent header.
 #[test]
 fn re1_empty_and_nullary_shapes_balance() {
-    // xs = SNil, ys = heap: the `items.is_empty()` arm.
+    // xs = SNil, ys = heap: the empty-xs path.
     let a0 = alloc_count();
     let d0 = dealloc_count();
     let ys = heap_slist(2);

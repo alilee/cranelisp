@@ -5,9 +5,10 @@
 use cranelisp_intrinsics::handle::Owned;
 use cranelisp_intrinsics::heap_string;
 use cranelisp_intrinsics::rc;
+use cranelisp_types::{OPTION_REPR, TAG_NONE, TAG_SOME};
 
 use crate::abi_facts::adopt_produced_value;
-use crate::adt::{AdtField, adt_node};
+use crate::adt::{AdtField, adt_node, fieldless_value};
 
 /// Convert an integer to its decimal string representation.
 /// Returns a new String (rc=1).
@@ -17,19 +18,14 @@ pub(crate) fn int_to_string(n: i64) -> Owned {
     unsafe { adopt_produced_value(heap_string::alloc_string(s.as_bytes()) as i64) }
 }
 
-/// The constructor index of `Some` in `primitives/Option` as the binary seeds
-/// it (`None` 0, `Some` 1). A wrong value makes every matched `Some` from
-/// `parse-int` or `div-i64` read as the wrong constructor; the matched-`Some`
-/// conformance cells in each mode detect that (design §2.5).
-const SOME_TAG: i64 = 1;
-
-/// Build an `Option Int`: `None` is the bare nullary tag 0; `Some(n)` is a
-/// fresh one-field node.
+/// Build an `Option Int`: `Some(n)` is a fresh one-field node, and `None` is
+/// built as `OPTION_REPR` holds a field-less constructor (design §2.7).
 fn option_int(value: Option<i64>) -> Owned {
     match value {
-        Some(n) => adt_node(SOME_TAG, [AdtField::Scalar(n)]),
-        // SAFETY: zero is the canonical produced `None` nullary tag.
-        None => unsafe { adopt_produced_value(0) },
+        Some(n) => adt_node(TAG_SOME, [AdtField::Scalar(n)]),
+        // SAFETY: `TAG_NONE` is `primitives/Option`'s field-less constructor
+        // and `OPTION_REPR` is that type's case.
+        None => unsafe { fieldless_value(OPTION_REPR, TAG_NONE) },
     }
 }
 
@@ -51,4 +47,4 @@ pub(crate) fn div_i64(a: i64, b: i64) -> Owned {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

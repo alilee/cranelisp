@@ -3,7 +3,11 @@
 **Status:** W2b design of record — RULING. Implementation landed W2b
 (`959833ea`); **§5's shared-tail negative cell amended post-landing** to the
 unit-tier detector the profile can actually arm, with the general rule stated at
-§5.1 (FIXME 0886, `/review`-filed, ruled by `/design`).
+§5.1 (FIXME 0886, `/review`-filed, ruled by `/design`). §2 is the standing contract;
+§3 onwards records the S118 change and its evidence, and names the mechanisms
+of that time. Since Sprint 129 (rows SR-5 and SR-6), the embed mints through
+`Borrowed::to_owned_as(SLIST_REPR)`, which the type's case decides, and no
+retain skips a tag: [primitives §2.7](../primitives/primitives.md#27-sum-type-words).
 **Scope:** the runtime pair — producer `cranelisp-primitives::marshal`,
 consumer/authority `cranelisp-intrinsics::drop`.
 **Authority:** elaborates `design/arch/bounded-contexts.md` §4a (primitives) /
@@ -61,8 +65,9 @@ invariant table; both are auditable by reading a single function.
 
 > **RE-1 — Structural embedding takes exactly one reference.** When a runtime
 > helper embeds an existing heap structure into a new structure **by pointer**
-> (structural sharing, not copying), it takes exactly **one** `rc_inc` — on the
-> node it stores — and no others. Interior nodes are owned by their parent
+> (structural sharing, not copying), it takes exactly **one** reference — on
+> the node it stores — and no others. An embedded value held as a tag, such
+> as `SNil`, takes none, because it holds no reference. Interior nodes are owned by their parent
 > node; elements are owned by the node that holds them. Those owners are
 > unchanged by the embedding and MUST NOT be re-counted.
 >
@@ -118,7 +123,9 @@ asserts exact alloc/dealloc balance over `sconcat` and passes at HEAD. It is
 not wrong; it is *blind*, and the reason is arithmetic:
 
 - its `ys` is a **one-cell** list (`n = 1` ⇒ zero interior nodes), and
-- its elements are **bare nullary tags** (`h = 0` ⇒ `rc_inc` no-ops).
+- its elements were words below the tag threshold (`h = 0` ⇒ the S118
+  `rc_inc` skipped them). Such elements are not values of `(SList Sexp)`;
+  since Sprint 129 no retain skips them.
 
 `over-incs = (1−1) + 0 = 0`. The single row in the suite that exercises this
 seam sits exactly on the one point where the defect is invisible. The two
@@ -135,7 +142,7 @@ Both seams are in **`crates/cranelisp-primitives/src/marshal.rs`**. Nothing in
 
 | # | Seam | Change |
 |---|---|---|
-| S1 | `sconcat`, `items.is_empty()` branch (`marshal.rs`, the `deep_rc_inc_slist(ys); ys` arm) | replace the deep walk with **one** nullary-safe inc on `ys` (`shallow_rc_inc`, which already routes to the blessed `cranelisp_intrinsics::rc::rc_inc` and carries the nullary-tag skip) |
+| S1 | `sconcat`, `items.is_empty()` branch (`marshal.rs`, the `deep_rc_inc_slist(ys); ys` arm) | replace the deep walk with **one** inc on `ys` that is safe for `SNil` (at S118, `shallow_rc_inc` over `rc::rc_inc`'s tag skip; since S129, `to_owned_as(SLIST_REPR)`) |
 | S2 | `sconcat`, non-empty branch (`deep_rc_inc_slist(ys)` before the build loop) | same — one inc on `ys` |
 | S3 | `fn deep_rc_inc_slist` | **DELETE.** Its only two call sites are S1/S2 |
 | S4 | `sconcat`'s rustdoc "**RC ownership**" paragraph | it currently documents the defect as intent ("It gets a deep RC inc (every SCons node and every element)"). Rewrite to state RE-1 for the `ys` case and RE-3 for the `xs` case. Principle 26 — the record follows the settled state, in the same change-set |
@@ -392,7 +399,7 @@ exercises through `sfold`.
 | **Simplicity** (P6) | The fix deletes a function and replaces two calls with two one-line calls. No new API, no new mode, no new carrier. Atomic traffic per call drops from `2\|ys\| + 2` to `2` |
 | **Maintainability** | RE-1's corollary — "the inc count for an embed is 1, whatever the structure" — is checkable by reading one function and is asserted by a counter-based unit row, so the class cannot silently return |
 | **Observability** | Unchanged by design (`marshal.rs` carries no diagnostics — primitives invariant 12). The observation surface for this defect is the intrinsics detector kit, pointed at it by §4.1 rather than instrumented into the producer |
-| **Concurrency-safety** | Improved incidentally: `shallow_rc_inc` already routes to the blessed atomic `rc::rc_inc` (audit MED-1 / [ownership/disposal 3](../intrinsics/ownership-and-disposal.md#3-rcinc-the-blessed-inc-entry-point)), and the fix removes `2(\|ys\|−1)` atomic RMWs from a path a spark can reach |
+| **Concurrency-safety** | Improved incidentally: the embed's one retain is intrinsics' atomic inc (audit MED-1 / [ownership/disposal 3](../intrinsics/ownership-and-disposal.md#3-rcinc-the-blessed-inc-entry-point)), and the fix removes `2(\|ys\|−1)` atomic RMWs from a path a spark can reach |
 | **Performance** | Macro expansion is the hot consumer (the ambient face is `+2` per invocation, `1143` across a full stdlib prelude load). The fix is a strict reduction in both allocations retained and atomics executed |
 | **Testability** (P5) | The seam is unit-testable in-crate against the alloc/RC counters with no session, no JIT and no subprocess; §5's inc-count fence tests the *rule*, not a symptom |
 
@@ -412,8 +419,10 @@ exercises through `sfold`.
   invariant table.
 - `design/backend/transitive-drop-glue.md` §7.2 — the falsification recipe that
   routed this defect out of backend; slice S2 is removed from the backend wave.
-- [ownership/disposal 3](../intrinsics/ownership-and-disposal.md#3-rcinc-the-blessed-inc-entry-point) — `rc::rc_inc` is the blessed inc
-  entry point and carries the nullary-tag skip the fix relies on.
+- [ownership/disposal 3](../intrinsics/ownership-and-disposal.md#3-rcinc-the-blessed-inc-entry-point) — the crate-private retain behind
+  both mints; it tests no word.
+- [primitives §2.7](../primitives/primitives.md#27-sum-type-words) — how the
+  embed and the copies mint since Sprint 129.
 - `crates/cranelisp-primitives/src/marshal.rs` (S1–S4);
   `crates/cranelisp-intrinsics/src/drop.rs::consume_slist` (**unchanged**;
   RE-2's subject).

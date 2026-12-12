@@ -14,7 +14,7 @@ Do not restate either here.
 | Sole declaration inventory and its projections | `declarations.rs`, `declaration_macro.rs` | `declarations/tests.rs`, `declarations/ui/` compile-fail cases |
 | Raw-word ↔ typed-handle conversion, ABI kinds, trusted base | `abi_facts.rs` | `abi_facts/tests.rs` |
 | Ownership-summary constructors for rows | `ownership_facts.rs` | `ownership_facts/tests.rs` |
-| The one ADT node constructor and its tag/field reads | `adt.rs` | `adt/tests.rs` |
+| The one ADT node constructor, the one field-less producer, tag/field reads | `adt.rs` | `adt/tests.rs` |
 | Implementation bodies | `ring0.rs`, `int.rs`, `float.rs`, `bool.rs`, `string.rs`, `marshal.rs` | sibling `*/tests.rs`; `bool.rs` keeps an inline `mod tests` |
 
 `vec.rs` is an item-free public module: the Vec query family has no body here
@@ -70,6 +70,12 @@ question.
   `adt.rs` on intrinsics' `HeapAdt`; no other file allocates a node or names an
   ADT offset, and `abi_facts/tests.rs` guards both. Vec layout never appears
   here.
+- **A sum-type word is decided by its type's case.** `SList` and `Option`
+  words are built through `crates/cranelisp-primitives/src/adt.rs::fieldless_value` and read through
+  `Borrowed::classify` with `SLIST_REPR` or `OPTION_REPR`; a word that may be a
+  tag mints through `to_owned_as`, never `to_owned` (design §2.7). The
+  producer's calling functions are trusted base: a third caller goes to
+  `arch`.
 - **String bodies work in Unicode scalar values.** Count or index only through
   `string.rs::advance_scalars` and slice only at the boundaries it returns;
   never slice at a computed byte index.
@@ -78,20 +84,22 @@ question.
 
 - **Raw-heap test helpers are `unsafe fn`.** `marshal/tests.rs`'s `rc_of` and
   `nodes_and_elements` document their real precondition (a live, unreleased
-  base pointer owned across the read) and are justified at call sites. Their
-  `SNil` and tag checks are termination tests, not validity proofs; do not
-  convert these back to safe functions.
-- **No threshold in production source.** A test helper that asks whether a
-  raw word is a tag compares unsigned, as emitted code does, and a chain walk
-  stops at `SNil`. Production source must not name `NULLARY_TAG_THRESHOLD`;
-  `abi_facts/tests.rs` guards it (design invariant 17).
+  base pointer owned across the read) and are justified at call sites. The
+  walk's `SLIST_REPR` check is a termination test, not a validity proof; do
+  not convert these back to safe functions.
+- **Test helpers ask the case too.** A helper that asks whether a word is a
+  tag asks `SLIST_REPR` or `OPTION_REPR`, never a number. `SList` fixtures hold
+  `Sexp` elements and are released through `consume_slist`. `Option Int`
+  results are released through `crates/cranelisp-primitives/src/int/tests.rs::release_option_int`; a bare
+  `into_raw()` on an expected tag would hide a leaked block.
 - **Count RC operations in a child process, never with `set_var`.** The
   `rc_inc` tally is armed by `CRANELISP_RC_STATS` in an already-forced
   `LazyLock`, so `set_var` is a silent no-op.
   `re1_embed_inc_tally_is_one_per_call_plus_one_per_copied_item` re-executes the
   test binary for control and sized children, subtracts the arming floor, and
   reads `rc_inc=` from each child's stderr. The children are ordinary tests that
-  also run unarmed. The tally counts only above-threshold increments.
+  also run unarmed. The tally counts retains of blocks; `to_owned_as` on a tag
+  takes none.
 
 ## Deliberate asymmetries
 
@@ -103,5 +111,6 @@ question.
   `str-eq`.
 - **`div-i64` is extern-only and returns `Option Int`.** Its body in `int.rs`
   is the operation's one realisation (design §2.5); backend calls it through
-  its slot and emits no inline division. The `Some` tag is a local constant
-  that must match the binary's seeding of `primitives/Option`.
+  its slot and emits no inline division. Its tags and case are
+  `cranelisp-types`' `TAG_NONE`, `TAG_SOME` and `OPTION_REPR`, which the
+  binary's registration of `primitives/Option` must match.

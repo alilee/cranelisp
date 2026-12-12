@@ -131,7 +131,7 @@ fn every_callable_declaration_has_ownership_and_primitive_kind() {
             Life::Inline {
                 mode_summary: Some(_)
             } | Life::Concrete {
-                realization: Realization::ExternShim { .. },
+                realization: Realization::ExternShim,
                 mode_summary: Some(_),
                 ..
             }

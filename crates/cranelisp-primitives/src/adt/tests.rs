@@ -87,3 +87,51 @@ fn borrowed_view_reads_the_same_tag() {
     assert_eq!(tag, 1);
     rc::consume_shallow(node);
 }
+
+// spec: design/primitives/primitives.md §2.7 — under a case that holds a
+// field-less constructor as a tag, the producer returns the tag and
+// allocates nothing.
+#[test]
+fn fieldless_value_under_a_tag_case_is_the_tag() {
+    use cranelisp_types::{OPTION_REPR, SLIST_REPR, SumWord, TAG_NONE, TAG_SNIL};
+    let a0 = alloc_count();
+    for (repr, tag) in [(SLIST_REPR, TAG_SNIL), (OPTION_REPR, TAG_NONE)] {
+        // SAFETY: `tag` is the field-less constructor of the type `repr` is
+        // derived for.
+        let value = unsafe { fieldless_value(repr, tag) };
+        assert_eq!(value.as_borrowed().classify(repr), SumWord::Tag(tag as u64));
+        // The tag arm of a release that asked the case: a tag holds no
+        // reference.
+        let _ = value.into_raw();
+    }
+    assert_eq!(alloc_count() - a0, 0, "a tag allocates nothing");
+}
+
+// spec: design/primitives/primitives.md §2.7 and `arch`'s condition 3 — under
+// `SumRepr::Blocks` the producer builds a fresh RC=1 block with no fields,
+// whose stored tag is the constructor's.
+#[test]
+fn fieldless_value_under_blocks_is_a_block_storing_the_tag() {
+    use cranelisp_types::{SumRepr, SumWord, TAG_SNIL};
+    let a0 = alloc_count();
+    let d0 = dealloc_count();
+    // SAFETY: `TAG_SNIL` is a field-less constructor's tag; `Blocks` holds it
+    // as a block.
+    let value = unsafe { fieldless_value(SumRepr::Blocks, TAG_SNIL) };
+    assert_eq!(
+        value.as_borrowed().classify(SumRepr::Blocks),
+        SumWord::Block
+    );
+    let raw = value.raw_for_read();
+    // SAFETY: `value` owns this live block until the release below.
+    unsafe {
+        assert_eq!(
+            word_at(raw, HeapHeader::ALLOC_SIZE_OFFSET) as usize,
+            HeapHeader::SIZE + HeapAdt::payload_size(0)
+        );
+        assert_eq!(word_at(raw, HeapHeader::RC_OFFSET), 1);
+        assert_eq!(tag_of(value.as_borrowed()), TAG_SNIL);
+    }
+    rc::consume_shallow(value);
+    assert_eq!((alloc_count() - a0, dealloc_count() - d0), (1, 1));
+}
