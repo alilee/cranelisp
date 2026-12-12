@@ -1,9 +1,9 @@
 # Using a platform — bringing `print`, `read-line`, and friends into scope
 
-The core language has no built-in I/O. To `print`, read a line, open a socket, or
-touch anything outside your program, you use a **platform** — a small native library
-that supplies those effectful functions. The built-in `stdio` platform provides the
-console operations most programs start with.
+To `print`, read a line or open a socket, you use a **platform** — a small native
+library that supplies those effectful functions. The in-tree `stdio` platform
+provides console operations. Compiler primitives such as `pure` and `sleep` need
+no platform DLL; see [concurrency](concurrency.md) for those operations.
 
 Using a platform is **two steps**, and missing the second is the usual first stumble:
 
@@ -125,7 +125,7 @@ distinct from the `undefined variable`/`module not found` scope problems above
 
 ## Platform compatibility
 
-Use a platform built for the compiler's current ABI, **13**. A prebuilt `cdylib`
+Use a platform built for the compiler's current ABI, **14**. A prebuilt `cdylib`
 can come from a separate build for your host target; loading it in the REPL or
 with `--run` needs no Rust toolchain. `--link` currently accepts only platforms
 built in the compiler's own Cargo build, with its executable bundle. A separately
@@ -139,8 +139,8 @@ platform and running `main`. Typical refusals are:
 | Diagnostic | Recovery |
 |---|---|
 | `exports no ABI stamp` | Rebuild the platform against the current `cranelisp-platform` crate. ABI 12 and earlier do not export this stamp. |
-| `ABI version … does not match expected 13` | The DLL and compiler differ. Rebuild the platform for the compiler you are running. |
-| `ABI version … does not match the executable's 13 — rebuild the platform and relink` | The linked archive differs. Rebuild it with the compiler and relink; startup aborts before `main`. |
+| `ABI version … does not match expected 14` | The DLL and compiler differ. Rebuild the platform for the compiler you are running. |
+| `ABI version … does not match the executable's 14 — rebuild the platform and relink` | The linked archive differs. Rebuild it with the compiler and relink; startup aborts before `main`. |
 | Undefined `__cranelisp_abi_version_<name>` when linking | The archive lacks a stamp. Rebuild the platform and relink. |
 
 A **layout-hash mismatch** is separate: the platform's embedded ADT schema no
@@ -148,6 +148,10 @@ longer matches the `.cl` types. Ask its author to
 [regenerate the schema and rebuild](writing-platforms.md#regenerate-the-schema-after-changing-types).
 `--run` and `--link` refuse this mismatch. The REPL warns and loads so an author
 can regenerate the schema; this exception does not apply to an ABI mismatch.
+A compiler/schema-format upgrade can also make the embedded schema unreadable.
+If you see the hash warning, ask the platform author for a regenerated, rebuilt
+artifact before invoking ADT effects: without an installed schema, an ADT
+operation can abort even on a field-less value.
 
 The precise checks are defined in the
 [platform contract](../../design/arch/platform-interface.md#58-version-alignment-before-any-exchange)

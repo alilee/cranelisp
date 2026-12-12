@@ -263,10 +263,10 @@ using it is not refused. See
 `cranelisp --link [-o <path> | --output <path>] [target]`
 
 Compiles the module graph and produces a **standalone executable** from the object
-output. It does not execute any code and writes nothing to stdout (beyond a
-`; Linking: …` progress line). Standalone executables can be produced on aarch64
-Linux and aarch64 macOS hosts; on any other host `--link` reports that
-executable generation is unsupported.
+output. It does not run the resulting program. Compilation can execute
+[macros](guide/macros.md); linking reports progress with `; Linking: …` on stdout.
+Standalone executables can be produced on aarch64 Linux and aarch64 macOS hosts;
+on any other host `--link` reports that executable generation is unsupported.
 
 For a program using platforms, `--link` needs the platform's dynamic library
 for compilation and its static archive for linking. The platform and executable
@@ -291,10 +291,9 @@ the project-directory name. One rule covers both target shapes:
   `myproject/user`, beside `myproject/user.cl` — not `myproject/myproject`, and <!-- doc-check: literal reason="Example symbol or generated runtime path, not a source citation" -->
   not a `user` file in the current directory.
 
-Because the artifact lands next to its source rather than in the current directory,
-the common `entry.cl` + `entry/`-submodule layout links cleanly: `cranelisp --link
-app` writes `app` beside `app.cl`, never colliding with the `app/` submodule
-directory in the current directory.
+With `app.cl` beside an `app/` submodule directory, the default output path
+`app` collides with that directory. Use `cranelisp --link -o app-bin app` to
+choose a non-directory path; see [output-path recovery](#output-path-collision-with-a-directory).
 
 #### Choosing the output path — `-o <path>` / `--output <path>`
 

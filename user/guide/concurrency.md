@@ -45,8 +45,14 @@ This is the shape the showcase web server uses (from
 There is no `spawn`, `go`, or `async` anywhere. The compiler infers the fan-out
 because the handler's result is unused and its effects act only on the
 freshly-accepted connection — so launching it and moving on changes nothing about
-what the program computes. `K` concurrent slow requests overlap (finishing in
-roughly the time of *one*) instead of serializing.
+what the program computes. `K` concurrent requests that spend their time waiting
+overlap, finishing in roughly the time of *one*.
+
+**Waits overlap; computation does not.** A strand's computation between effects
+runs on the single reactor thread. Until it reaches its next effect, every other
+strand and the continuation wait. A handler doing a long calculation therefore
+delays other requests, even when their connections are independent. See
+[spec §10.12.7](../../spec/10-io.md#10127-launch-and-continue-detached-effects).
 
 ### The discipline that makes it fire
 

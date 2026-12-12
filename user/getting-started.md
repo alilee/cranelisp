@@ -119,8 +119,8 @@ confirm your build works on any host.
 
 ### A program that does IO
 
-To actually print, a program performs IO. The smallest complete IO program is the
-platform two-step plus a `main` that prints:
+To actually print, a program performs IO. A complete program that prints uses the
+platform two-step plus a `main`:
 
 <!-- sample: {"kind":"definition"} -->
 ```clojure
@@ -142,8 +142,8 @@ teaches sequencing actions with `pure` and `bind`, including a recursive
 countdown. It is part of the learning sequence and runs with the platform setup
 above.
 
-IO requires a **platform** — a small native library that provides the host's
-side-effecting operations (here, `print`). The binary looks for platforms in a
+External operations such as `print` require a **platform** — a small native
+library that supplies those host operations. The binary looks for platforms in a
 `platforms/` directory under the project root and under each lib directory. The
 learning sequence puts its own `lib/` on the lib search path, and
 `examples/lib/platforms/` holds checked-in symlinks to the libraries Cargo builds
@@ -180,10 +180,13 @@ See [the IO type](../spec/10-io.md#101-io-type),
 A program's `main` returns an `IO` action, and the runtime *forces* that action
 to run the effects and extract the result.
 
-A **platform** is a native library that supplies the host operations an `IO` action
-ultimately calls — `print`, `read-line`, and so on. Different platforms provide
+A **platform** is a native library that supplies host operations an `IO` action
+can call — `print`, `read-line`, and so on. Different platforms provide
 different capabilities (a CLI `stdio` platform, a web platform, and so on), which is
-why an IO program names the platform it needs and the runtime loads the matching DLL.
+why a program using those operations names the platform it needs and the runtime
+loads the matching DLL. Compiler primitives such as `pure` and `sleep` need no
+platform DLL; an `IO` result alone does not require one. See
+[concurrency](guide/concurrency.md) for `sleep`, `race` and `select`.
 
 Using a platform is **two steps** — and missing the second is the usual first
 stumble:

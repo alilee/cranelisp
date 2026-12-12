@@ -1,9 +1,31 @@
 # Constructors
 
-When you define a sum type, each variant introduces a **constructor** — the
-function (or, for a variant with no fields, the value) you use to build that
-variant. Just like field accessors, a constructor has two names, and knowing
-which is which saves you a confusing error later.
+Use `deftype` to define data and its **constructors**: the functions or field-less
+values that build it. Product types group fields; sum types offer a choice of
+constructors. This page introduces the declarations, then explains how to name
+constructors when several types use the same spelling.
+
+## Define a product, a sum or a parameterized type
+
+A product type has one constructor, named after the type. Declare its fields in
+a vector, then supply values in that order:
+
+<!-- sample: {"kind":"definition","group":"data-declarations"} -->
+```clojure
+(deftype Position [:Int x :Int y])
+```
+
+<!-- sample: {"kind":"repl","group":"data-declarations"} -->
+```
+user> (Position 3 4)
+:user/Position (Position 3 4)
+user> (Position.x (Position 3 4))
+:primitives/Int 3
+```
+
+Products generate [field accessors](field-accessors.md). A sum lists its
+constructors after the type name. Here `Dot` takes no fields and `Circle` takes
+one radius:
 
 <!-- sample: {"kind":"definition","group":"ctors"} -->
 ```clojure
@@ -12,8 +34,36 @@ which is which saves you a confusing error later.
   (Circle [:Int r]))
 ```
 
-This gives you the constructors `Circle` and `Dot`. There are two ways to name
-each one.
+Use `match` to select a sum's constructor and bind its fields; sum payloads do
+not get product accessors:
+
+<!-- sample: {"kind":"repl","group":"ctors"} -->
+```
+user> (match (Shape.Circle 5) [Shape.Dot 0 (Shape.Circle radius) radius])
+:primitives/Int 5
+```
+
+A parameterized type names its type variables beside the type name. Field
+annotations can use those variables, and construction infers their concrete
+types:
+
+<!-- sample: {"kind":"definition","group":"data-declarations"} -->
+```clojure
+(deftype (Envelope a) [:a value])
+```
+
+<!-- sample: {"kind":"repl","group":"data-declarations"} -->
+```
+user> (Envelope 7)
+:(user/Envelope primitives/Int) (Envelope 7)
+user> (Envelope.value (Envelope 7))
+:primitives/Int 7
+```
+
+See [type definitions](../../spec/05-definitions.md#52-type-definition-deftype--deftype-)
+for declaration rules and [matching expressions](expressions.md#inspect-an-option-with-match)
+for branching on data. The following sections use `Shape` to explain the two
+names each sum constructor receives.
 
 > **About the transcripts.** They were checked against the real binary with the
 > standard prelude loaded, as in [getting started](../getting-started.md#start-the-repl).

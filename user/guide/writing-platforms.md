@@ -1,9 +1,9 @@
 # Writing a platform — poll-shape effect leaves
 
 A **platform** is how cranelisp reaches the outside world: files, sockets, stdin,
-a database, a clock. The core language has no built-in I/O — every effect a program
-performs is provided by a platform it declares with `(platform <name>)`. `stdio` and
-`web` ship in-tree; this guide is for authoring your own.
+a database, a clock. External operations come from a platform declared with
+`(platform <name>)`; compiler primitives such as `pure` and `sleep` need no
+platform DLL. `stdio` and `web` ship in-tree; this guide is for authoring your own.
 
 This is the *platform author's* view. If you only want to **use** concurrency and I/O
 from cranelisp, you are on the wrong page — read
@@ -78,7 +78,7 @@ is what keeps every platform a thin, stateless C-ABI leaf:
 
 Returning `Pending` lets the host stop polling and drop suspended state on
 cancellation. Keep resources for a suspended operation in its owned captures so
-they are released when the host drops those captures. ABI 13 has no `drop_state:` macro
+they are released when the host drops those captures. The API has no `drop_state:` macro
 key or `PlatformFn::drop_state` hook; cancellation never calls a separate
 platform teardown function. A pending operation must not leave a blocking
 syscall occupying the caller. See the
@@ -297,50 +297,69 @@ own effects must live in a **different** module
 
 ---
 
-## Build against ABI 13
+## Build against ABI 14
 
-The current platform ABI is **13**. Rebuild platform libraries against the matching
+The current platform ABI is **14**. Rebuild platform libraries against the matching
 `cranelisp-platform` crate when upgrading. Matching effect signatures alone do
 not make an older binary compatible.
 
 `declare_platform!` exports the stamp `__cranelisp_abi_version_<name>` automatically.
 The host checks it before passing callbacks or entering the manifest. A library
 built at ABI 12 or earlier has no stamp and is refused with rebuild guidance.
-A stamped library at another version is also refused. The same check runs at
-linked startup before `main`; an unstamped archive fails to link. For diagnostic
+A stamped ABI-13 library is also refused by an ABI-14 compiler. The same check
+runs at linked startup before `main`; an unstamped archive fails to link. For diagnostic
 wording and recovery, see [platform compatibility](using-platforms.md#platform-compatibility).
 The exact order is in the
-[version-alignment contract](../../design/arch/platform-interface.md#58-version-alignment-before-any-exchange).
+[version-alignment contract](../../design/arch/platform-interface.md#58-version-alignment-before-any-exchange)
+and [platform version gate](../../design/platform/platform-dlls.md#1-the-version-gate).
 
 ### Read an ADT as a tag or a block
 
-Call `value.view()` before reading fields. It returns one of two cases:
+Use `read_tag()` to select a constructor, then `view()` to reach its fields.
+The concrete type's case in the generated schema determines its storage:
 
-- `CLAdtView::Tag(tag)` represents a variant with no fields. No allocation or
-  reference count is involved.
-- `CLAdtView::Block(block)` gives you the receiver for `read_field` and `own_field`.
+| Schema case | What `view()` returns |
+|---|---|
+| `Tags` | `CLAdtView::Tag(tag)` for every value; no allocation or reference count. |
+| `Blocks` | `CLAdtView::Block(block)` for every value, including field-less constructors. |
+| `TagOrBlock` | A tag for a field-less constructor, a block for a constructor with fields. |
 
-`CLAdt` itself has no field-reading methods, so a field read on a tag does not
-compile. Handle both cases where you know the concrete ADT's constructors;
-keep the owner alive while using a block view or a borrowed field.
+All-field-less sums remain `Tags` even beyond the inline tag range. A mixed type
+whose field-less tags do not fit that range uses `Blocks` for every constructor.
+A block can therefore have zero fields: storage alone does not select the
+constructor. See the [representation rules](../../spec/12-runtime.md#1214-algebraic-data-types),
+[allocation rule](../../spec/appendix-c-nfr.md#c62-allocation-pressure), and
+[platform wrapper design](../../design/platform/platform-dlls.md#reading-and-building-an-adt).
 
-For example, for `probe/Shade` defined as
-`(deftype Shade Red (Tint [:primitives/Int v]))`, with a `Shade` marker for that
-schema key, an effect can return zero for `Red` and the field for `Tint`:
+`CLAdt` itself has no field-reading methods; `CLAdtView::Block` gives you the
+receiver for `read_field` and `own_field`. A field read on a tag does not compile.
+Keep the owner alive while using a block view or a borrowed field.
+
+For example, `probe/Shade`, defined as
+`(deftype Shade Red (Tint [:primitives/Int v]))`, uses `TagOrBlock`.
+With a `Shade` marker for that schema key, select `Red` (tag 0) or `Tint` (tag 1)
+before reading `Tint.v`:
 
 <!-- sample: {"kind":"illustrative","reason":"Rust platform fragment; requires imports, generated Shade marker and embedded probe schema"} -->
 ```rust
 pub extern "C" fn shade_value(s: CLAdt<Shade>) -> CLIO<CLInt> {
     let owned = s.into_owned_consuming();
-    CLIO::effect(move || match owned.view() {
-        CLAdtView::Tag(_) => CLInt::from(0),
-        CLAdtView::Block(tint) => tint.read_field::<CLInt>("Tint.v"),
+    CLIO::effect(move || match owned.read_tag() {
+        0 => CLInt::from(0),
+        1 => match owned.view() {
+            CLAdtView::Block(tint) => tint.read_field::<CLInt>("Tint.v"),
+            CLAdtView::Tag(_) => unreachable!("Tint has a field"),
+        },
+        _ => unreachable!("unknown Shade constructor"),
     })
 }
 ```
 
-`read_tag()` works on either case. `CLAdt::<Shade>::construct(0, &[])` builds the
-field-less `Red` without allocating; `construct(1, &[word])` builds a `Tint` block.
+`read_tag()` works in every storage case. For this `TagOrBlock` type,
+`CLAdt::<Shade>::construct(0, &[])` builds `Red` without allocating;
+`construct(1, &[word])` builds a `Tint` block. `construct` validates the
+constructor tag and exact field count before allocation. It does not check the
+types of the raw field words you supply.
 Use the generated schema's constructor order and field names, rather than pointer
 arithmetic. Field reads check the constructor and requested field type;
 an ADT field's marker must match its whole concrete schema key, including type
@@ -350,6 +369,13 @@ need a handwritten `CLAdtType` marker. See the
 and the [ADT API](../../crates/cranelisp-platform/src/adt.rs).
 
 ### Own values and let the host release them
+
+Every `CLAdt` operation except `from_raw` needs an installed schema entry,
+including reading or counting a tag. A missing schema or a marker key absent
+from it aborts the process. [Regenerate and rebuild](#regenerate-the-schema-after-changing-types)
+if the schema is missing; if the marker key is wrong, copy the exact concrete
+key from the generated artifact. `from_raw` only wraps a word; it does not make
+later operations independent of the schema.
 
 Use the `CL*` wrappers rather than Rust's allocator to manage Cranelisp values:
 
@@ -363,13 +389,13 @@ Use the `CL*` wrappers rather than Rust's allocator to manage Cranelisp values:
   through `HostCallbacks.free`; an ADT block goes through `HostCallbacks.release`
   with its concrete schema key. The host releases its heap-valued children and
   frees the block through the same allocator and diagnostics as program code.
-  Tags need no release.
+  This includes a field-less block. Tags need no release.
 - Return a constructed owned value with `CLOwned::into_raw()` to transfer its
   reference to the program. Do not free its block or release its fields by hand.
 
 Initialize callbacks through the normal platform loading path before allocating
-or releasing values. A missing release key ends the process with a report naming
-that key; it does not fall back to freeing only the outer block. Check the marker,
+or releasing values. A separate host release-key miss ends the process with a
+report naming that key; it does not fall back to freeing only the outer block. Check the marker,
 embedded schema and live type definitions if that happens. See the
 [ownership contract](../../design/arch/platform-interface.md#57-ownership-and-release-who-does-what),
 [host callback contract](../../design/arch/platform-interface.md#66-host-callbacks-and-retired-surface)
@@ -377,18 +403,30 @@ and [wrapper ownership API](../../crates/cranelisp-platform/src/lib.rs).
 
 ### Regenerate the schema after changing types
 
-When a signature or a reachable ADT changes shape:
+Regenerate when a signature or reachable ADT changes shape, or when a compiler
+upgrade changes the schema format. Each generated type entry includes a case
+atom: `0` = `Tags`, `1` = `Blocks`, `2` = `TagOrBlock`. The compiler chooses it;
+do not derive it in the platform or edit the artifact by hand. See the
+[generated artifact grammar](../../crates/cranelisp-platform/src/schema.rs).
 
-1. Build the platform with its current embedded schema.
+1. Build the platform against ABI 14 with its current embedded schema.
 2. Load it in the REPL and run `/platform-schema <name>`.
 3. Save the printed artifact as the file named by `schema: include_str!(...)`.
 4. Rebuild the platform, then run or link the program again.
 
 The REPL warns and loads on a layout-hash mismatch to permit this regeneration.
-`--run` and `--link` refuse the mismatch; linked startup also checks the archive's
-hash. An ABI stamp mismatch is refused in every mode, including the REPL, so
-rebuild against ABI 13 before trying to regenerate. See the
-[layout-hash contract](../../design/arch/platform-interface.md#554-the-layout-hash-bind-the-artifact-to-the-live-tables).
+An artifact using an old grammar can leave no schema installed, while
+`/platform-schema` still works from the loaded platform's type table. Until you
+regenerate and rebuild, avoid invoking ADT effects: the first schema-dependent
+`CLAdt` operation can abort, even on a tag.
+
+`--run` and `--link` refuse a stale layout hash; linked startup also checks the
+archive's hash. This is a hash check, not a guarantee that every malformed
+embedded schema is refused at load. An ABI stamp mismatch is refused in every
+mode, including the REPL, so rebuild against ABI 14 before trying to regenerate.
+See the [layout-hash contract](../../design/arch/platform-interface.md#554-the-layout-hash-bind-the-artifact-to-the-live-tables),
+[unparseable-schema behavior](../../design/int/sum-type-words.md#6-platform-load-with-an-unparseable-schema),
+and the [in-repo regeneration procedure](../../design/int/sum-type-words.md#7-regenerating-an-in-repo-schema-at-the-repl).
 
 ## See also
 
