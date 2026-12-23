@@ -7,7 +7,7 @@
 to SR-8 and SR-4a in
 [the public-API batch record](../arch/interfaces.md#approved-changes-not-yet-in-source-s124).
 The representation contract is
-[S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation),
+[S129 review §2](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#2-the-representation),
 approved by the user on 2026-12-12; the defect is
 [ACT-1141](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/actions/ACT-1141-the-type-decides-tag-or-block.md).
 

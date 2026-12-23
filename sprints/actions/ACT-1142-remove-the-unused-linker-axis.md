@@ -9,7 +9,7 @@ sprint: 129
 filed_at: 2026-12-12
 refers_to:
   - crates/cranelisp-types/src/module.rs
-  - sprints/s129-architecture-review.md §6
+  - https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md §6
 ---
 
 ## Request

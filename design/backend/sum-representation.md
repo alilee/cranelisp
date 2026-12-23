@@ -8,7 +8,7 @@ S129 Phase 5, with `dev`'s review corrections. It is the backend side of
 rows SR-2, SR-4, SR-4a and SR-6 in
 [the public-API batch record](../arch/interfaces.md#approved-changes-not-yet-in-source-s124).
 The representation contract is
-[S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation),
+[S129 review §2](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#2-the-representation),
 approved by the user on 2026-12-12; the defect is
 [ACT-1141](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/actions/ACT-1141-the-type-decides-tag-or-block.md), and
 its failing cells are `tests/generic_ctor_tag_threshold.rs`.
@@ -457,5 +457,5 @@ data, outside the lane. Any other frame's diff is unattributed and blocks.
 | Extension | Trigger |
 |---|---|
 | Reading each type's case once per compilation rather than at each decision | a profile in which `sum_repr` is a material share of compile time, likely only for types with very many constructors |
-| A shared, never-counted block for each field-less constructor of a `Blocks` type, so it does not allocate | a workload where those allocations are material; the runtime has no uncounted block today ([S129 review §9 D1](../../sprints/s129-architecture-review.md#d1-a-type-with-both-kinds-whose-field-less-tags-do-not-fit)) |
+| A shared, never-counted block for each field-less constructor of a `Blocks` type, so it does not allocate | a workload where those allocations are material; the runtime has no uncounted block today ([S129 review §9 D1](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#d1-a-type-with-both-kinds-whose-field-less-tags-do-not-fit)) |
 | A switch-based match on a `Tags` type | a profile of a match on a type with many constructors |

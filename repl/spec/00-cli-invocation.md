@@ -237,7 +237,7 @@ The `--run` and `--link` flags are boolean modifiers — they do not take parame
 | `cranelisp --link dir/mymod` | `dir/` | `mymod` | Link mode with path |
 
 #### 0.5.5 Error Handling
-<!-- coverage: [Uncovered S130 — missing-entry placeholder; was R4 S52] -->
+<!-- coverage: [S131 — partial: no cell reads the placeholder position `1:1` and span `0..0`; otherwise Tested+Neg tests/cli_missing_entry::run_missing_entry_file_is_named_on_stderr, tests/cli_missing_entry::link_missing_entry_file_is_named_on_stderr, tests/cli_missing_entry::test_mode_missing_entry_file_is_named_on_stderr, tests/cli_missing_entry::run_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry::repl_unreadable_entry_file_locks_session_and_keeps_its_bytes — exit 1 with the file named in each batch mode, and rule 4] -->
 
 1. If the target contains a directory component and the directory does not exist, the binary MUST print an error to stderr naming the missing directory and exit with status code 1.
 2. If the resolved entry module source file (using the module-to-file mapping of language §8.1 beneath `{project_root}`) does not exist:
@@ -248,7 +248,7 @@ The `--run` and `--link` flags are boolean modifiers — they do not take parame
 
    The missing-entry diagnostics in these three batch modes use the placeholder
    positions defined in [§5.5](05-error-presentation.md#55-compiler-stage-diagnostics-name-user-facing-subjects),
-   including both diagnostic lines under `--test`. [Uncovered S130 — Q-0064 placeholder position; no former covering set]
+   including both diagnostic lines under `--test`. [Uncovered S131 — no cell reads the placeholder position `1:1` and span `0..0`, nor the second line under `--test`]
 
 3. If the target is ambiguous (e.g. both a file `mymod.cl` and a directory `mymod/` exist in cwd), **the file wins**: the target resolves to the entry module `mymod` (file `mymod.cl`) with project root cwd, and `mymod/` is treated as the directory holding `mymod`'s submodules (per `spec/08-modules.md §8.11`). This is the normal shape of a project whose entry file declares submodules with `(mod child)`. Rule 3 in §0.5.1 (directory-as-project-root) only fires when there is *no* same-named `.cl` file beside the directory.
 4. If the resolved entry module source file exists but cannot be read, for example because it is not valid UTF-8 or permission is denied, the binary MUST report a located error naming the file, in every mode. In `--run`, `--link` and `--test` mode it then exits with status code 1. In REPL mode the entry module stands failed and the session locks (§14.5), so the file is never overwritten. [Tested tests/cli_missing_entry.rs::run_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::link_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::test_mode_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::repl_unreadable_entry_file_locks_session_and_keeps_its_bytes, tests/cli_missing_entry.rs::repl_unreadable_entry_first_readable_save_releases_lock — an entry that is not valid UTF-8: `--run`, `--link` and `--test` exit 1 with a located error naming the file; the REPL locks, keeps the bytes, and is released by the first readable compiling save. The read failure is unit-pinned at src/session_v4/lifecycle.rs::an_unreadable_entry_is_a_located_error_with_no_registration. Permission denied has no cell: it takes the same read-error arm, and a suite run as root can read a mode-000 file]

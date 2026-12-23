@@ -339,7 +339,7 @@ A conforming implementation MUST support at least 1,024 callables per module,
 counted as callable slots rather than source names or definitions. Each concrete
 arity, macro clause, constructor, accessor, impl method and monomorphised
 instance counts separately. A generic template takes no slot until instantiated;
-each instance counts in the module using it. [S130 — cell allocated, probed green: condition 82 (S130 evidence delta §6.11)]
+each instance counts in the module using it. [Tested tests/spec_05_definitions::module_of_1024_callable_slots_compiles_and_runs]
 
 Each implementation MUST publish a statement of its limits, declaring its
 per-module callable-slot capacity against this minimum. [S130 — no cell: the statement of §C.8.1 is read, not run; residual with a falsifier (S130 evidence delta §6.11)]

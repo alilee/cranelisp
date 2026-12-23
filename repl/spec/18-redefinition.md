@@ -61,7 +61,7 @@ after an import of top-level `q` or `q.r` does not retarget that import and
 MUST NOT be refused on that account. The child is addressed by its full path
 or an explicitly declared alias, in both the session and its saved source.
 Language [§8.11.2.1](../../spec/08-modules.md#81121-module-path-ambiguity)
-governs module paths. [S130 — cell allocated, red: condition 96, cell C8 (S130 evidence delta §6.19)]
+governs module paths. [Tested+Neg tests/repl_persist::s130_child_declared_at_the_prompt_changes_no_path]
 
 The future-only macro and trait-default template rules (§18.4, §18.6)
 deliberately leave already-generated definitions at their materialized bodies
@@ -256,7 +256,7 @@ watcher reload does not establish it (§14.8). The implementation MUST NOT
 reinterpret existing values under an unversioned changed layout.
 
 ### 18.6 Trait Declaration Re-establishment
-<!-- coverage: [S130 — cells allocated, red: condition 93 (S130 evidence delta §6.15), four cells for a renamed binder, a moved binder, a changed parameter or result type and a docstring; the impl-fixed binder's legs join them when its head parses] -->
+<!-- coverage: [Tested+Neg tests/repl_redefinition::retrait_renamed_binder_is_accepted, tests/repl_redefinition::retrait_moved_binder_neg, tests/repl_redefinition::retrait_changed_parameter_or_result_type_neg, tests/repl_redefinition::retrait_docstring_updates_live_documentation, tests/repl_redefinition::retrait_default_body_is_the_template_for_later_impls] -->
 
 A committed trait's **interface is immutable**. Re-establishment under the same
 canonical name requires equivalent visibility, declaration-head role
@@ -290,7 +290,7 @@ name; the implementation MUST NOT reinterpret existing impls or checked trait
 constraints under an unversioned changed interface.
 
 ### 18.7 Impl Redefinition — Re-entering an `impl`
-<!-- coverage: [S127 — partial: annotated per paragraph below; before S127 the heading read S115. The impl-fixed binding is unevidenced (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: annotated per paragraph below; before S127 the heading read S115. The impl-fixed binding: Tested tests/s127_impl_fixed::impl_fixed_reimpl_preserves_binding] -->
 
 A trait implementation is replaced at whole `(trait, target-type)` pair grain,
 subject to the declaring-module and coherence rule in
@@ -314,15 +314,13 @@ their contract. A candidate changing either is rejected as non-conforming; it
 does not enter the ordinary-callable no-dependent path. A changed binding
 requires a new interface/re-establishment under §18.6, not ordinary method-body
 replacement; this does not widen dependent recompilation or watcher reload.
-[S127 — partial: Tested
+[Tested+Neg
 `tests/repl_redefinition.rs::s124_d7_impl_moves_on`,
 `tests/repl_redefinition.rs::s124_d7_impl_moves_off`
 — a same-type re-`impl` whose inferred ownership modes change publishes and
 balances; the rejection of a candidate that changes a method's type is cited on
-the next paragraph. That a re-`impl` with another impl-fixed binding is rejected
-is unevidenced: `tests/s127_impl_fixed::impl_fixed_reimpl_preserves_binding`
-fails at the trait declaration, before the clause (S127 evidence delta §12,
-condition 55)]
+the next paragraph. A re-`impl` with another impl-fixed binding is rejected:
+`tests/s127_impl_fixed::impl_fixed_reimpl_preserves_binding`]
 
 Replacement uses the turn/publication atomicity defined above. The complete
 impl candidate is validated and compiled before publication. If any method

@@ -138,7 +138,7 @@ regression) and re-attributed the carries ([S127 evidence delta](../../tests/pla
 - **Filings:**
   - [ACT-1098](../actions/ACT-1098-typecheck-maintenance-economy-findings-from-the-s124-audit.md): S124 audit maintenance findings;
   - [ACT-1122](../actions/ACT-1122-typecheck-import-seed-helpers-model-exports.md): import seed helpers install exports;
-  - [ACT-0985](../actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md): evidence for four ruled requirements;
+  - [ACT-0985](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md): evidence for four ruled requirements;
   - [ACT-1123](../actions/ACT-1123-dotted-member-through-a-re-exporting-module.md): intake to `qa` for attribution.
 - **Private names and submodules (condition 49):**
   - D1 (typecheck) and D3 (`src/`) are fixed by converging the import and

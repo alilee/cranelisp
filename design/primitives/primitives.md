@@ -443,7 +443,7 @@ follows its A.3 description.
 
 A word of a sum type is a tag or a block's base because of its type, and only
 the type's case says which
-([S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation)).
+([S129 review §2](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#2-the-representation)).
 Primitives meets two such types with a field-less constructor, and asks the
 case `cranelisp-types` derives for each:
 
@@ -466,7 +466,7 @@ produced-value adapter call, in its tag arm; the block arm adopts at the node
 constructor's existing site. Its two callers are `option_int`'s `None` and
 `build_runtime_list`'s empty list, and the trusted-base guard pins both. A
 policy revision therefore changes no primitives code
-([review §2.3](../../sprints/s129-architecture-review.md#23-the-policy)).
+([review §2.3](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#23-the-policy)).
 Both in-repo cases are `TagOrBlock`, so no program reaches the block arm; a
 unit calls the producer with `SumRepr::Blocks` and reads the stored tag, in
 the change-set that adds it.

@@ -140,6 +140,33 @@ and rewrites the declaration to `(mod child)`; use it when you want the REPL to
 extract a new module for you, rather than as a permanent in-file namespace.
 See [spec §8.2](../../spec/08-modules.md#82-module-declaration).
 
+At the prompt, typing the other form changes a child's privacy, with or without
+a body. The REPL changes that word in the parent's file. Modules that may no
+longer use the child fail at once, and the
+[session locks](live-development.md#when-a-saved-file-does-not-compile) until you
+mend them or change the child back. Here `geo.cl` holds `(mod jj)`, `geo/jj.cl`
+defines `d`, and `other.cl` calls `(geo.jj/d)`:
+
+<!-- sample: {"kind":"repl","files":{"geo.cl":"(mod jj)\n","geo/jj.cl":"(defn d [] 4)\n","other.cl":"(defn call [] (geo.jj/d))\n"}} -->
+```
+user> (import [other [call]])
+user> /mod geo
+geo> (mod- jj)
+[updated: jj.cl]
+[errors: other.cl]
+  module error in {{ROOT}}/other.cl: at 15..23: module 'other' failed: type error: module `geo.jj` is a private submodule of `geo` (declared with `mod-`); not accessible from `other`
+geo> (mod jj)
+[updated: jj.cl]
+[updated: other.cl]
+[updated: user.cl]
+geo> /mod
+user> (call)
+:primitives/Int 4
+```
+
+The REPL refuses the change while the parent's file does not parse; mend and save
+that file first. See [REPL §14.2](../../repl/spec/14-file-watching.md#142-eager-recompilation).
+
 A child can import its parent's definitions through `super`, including private
 ones. It can also call `super/f` directly; `super.child/f` reaches a declared
 child of the parent. It does not inherit the parent's imports: import

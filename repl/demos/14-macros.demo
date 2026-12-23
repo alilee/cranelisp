@@ -1,0 +1,37 @@
+; Macros — code that writes code, with names that do not collide
+; A macro receives forms, not values, and returns the form to compile.
+
+; square must use its argument twice but evaluate it once, so the template
+; binds it to a local. `v#` asks for a generated name:
+
+(defmacro square [e] `(let [v# ~e] (* v# v#)))
+(square 7)
+
+; /expand shows what the compiler receives. Every `v#` in one call became the
+; same generated name:
+
+/expand (square 7)
+
+; That name is not `v`, so your own `v` is safe inside the argument:
+
+(let [v 100] (square (+ v 1)))
+
+; Two calls in one form get two different names. Compare them:
+
+(+ (square 3) (square 4))
+/expand (+ (square 3) (square 4))
+
+; Calls nest for the same reason. Each `larger` keeps its own x# and y#:
+
+(defmacro larger [a b] `(let [x# ~a y# ~b] (if (> x# y#) x# y#)))
+(larger (larger 3 9) (larger 12 5))
+
+; A generated name belongs to a macro's template. Elsewhere the REPL says so:
+
+(let [x# 1] x#)
+
+; The prelude has macros too. /expand shows how `->` threads a value, and your
+; own macro can be a step in it:
+
+/expand (-> 3 (+ 1) (* 2))
+(-> 3 (+ 1) square)

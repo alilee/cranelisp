@@ -11,7 +11,7 @@
 > [§12.1.4](../../spec/12-runtime.md#1214-algebraic-data-types) and
 > [appendix C §C.6.2](../../spec/appendix-c-nfr.md#c62-allocation-pressure) as
 > reworded under D1; the
-> [architecture review](../../sprints/s129-architecture-review.md) §2 to §5
+> [architecture review](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md) §2 to §5
 > and §7; rows SR-1 to SR-8, SR-3a to SR-3c, SR-4a and UI-1 of the
 > [row record](../../design/arch/interfaces.md#approved-changes-not-yet-in-source-s124);
 > register row R25 of the

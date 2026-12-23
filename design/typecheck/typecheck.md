@@ -1090,7 +1090,7 @@ it fails each row.
      `crates/cranelisp-typecheck/src/program/register/tests.rs::written_types_name_types_and_traits_declared_later_in_the_cluster`
      and its negative leg. A trait-method signature that names a trait (a
      bound on a variable other than `Self`) has no legal spelling yet
-     ([ACT-0985](../../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md),
+     ([ACT-0985](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md),
      condition 55); when one lands, tier 2 resolves it against every trait of
      the cluster, not only the traits before it in form order.
    - **Every implementation's shell is staged in Pass 1**, and its method bodies

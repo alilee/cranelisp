@@ -1,5 +1,5 @@
 # 8. Modules
-<!-- coverage: [Uncovered S130 — Q-0065 source-module name refusal; was Tested] -->
+<!-- coverage: [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, tests/s130_platform_refusals::pn1_reserved_platform_prompt_routes_keep_user_and_recover — §8.1.2; the other sections as annotated] -->
 
 This section defines the module system of Cranelisp -- how source files map to modules, how names are imported and exported across module boundaries, and how name resolution operates in the presence of multiple modules.
 
@@ -35,7 +35,7 @@ Referencing the child MUST compile its parent; a failure in the parent MUST be
 reported even when the referencing program uses no parent member. [Tested+Neg tests/s127_module_rules::undeclared_child_not_accessible_neg, tests/s127_module_rules::undeclared_child_not_accessible_neg_qualified_run, tests/s127_module_rules::undeclared_child_not_accessible_neg_export_run, tests/s127_module_rules::child_without_parent_source_neg, tests/s127_module_rules::child_without_parent_source_neg_undeclared_middle, tests/s127_module_rules::parent_failure_reported_through_child, tests/s127_module_rules::parent_failure_reported_through_child_qualified_run, tests/s127_module_rules::undeclared_child_declared_control, tests/s127_module_rules::parent_failure_repaired_control — a child whose parent has no source, or does not declare it, is not accessible by import, qualified reference or export, at any level of the path; a parent's failure is reported through a reference to its child; declared and repaired, both compile (green from S127 wave 3; S127 evidence delta §12, condition 52)]
 
 ### 8.1.2 No Inline Module Declaration
-<!-- coverage: [Uncovered S130 — Q-0065 source-module name refusal] -->
+<!-- coverage: [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, tests/s130_platform_refusals::pn1_reserved_platform_prompt_routes_keep_user_and_recover] -->
 
 A file's module identity is determined entirely by its filesystem path. There is no in-file declaration of module identity -- a file does not name itself.
 
@@ -44,7 +44,7 @@ A file's module identity is determined entirely by its filesystem path. There is
 This includes top-level `platform.cl`, an entry file named `platform.cl`,
 and a child named `platform` such as `app/platform.cl` or `(mod platform)`.
 The restriction is on the exact module-name component `platform`, not on a
-prefix: `platform_x` and `platform-x` remain legal names. [Uncovered S130]
+prefix: `platform_x` and `platform-x` remain legal names. [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, tests/s130_platform_refusals::pn1_reserved_platform_prompt_routes_keep_user_and_recover]
 
 The implementation MUST refuse the illegal name when the source module is
 requested or selected as the entry, identifying the offending source-module
@@ -53,7 +53,7 @@ and reachability remain governed by §8.1.1 and §8.11.2. Since a dotted source
 module requires its source parents (§8.1.1), a source module under `platform.`
 cannot be loaded either. The synthetic modules `platform.<name>` registered by
 `(platform name)` are governed by §8.9.3, not this source-module prohibition.
-[Uncovered S130]
+[Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, tests/s130_platform_refusals::pn1_reserved_platform_prompt_routes_keep_user_and_recover, src/session_v4/reserved_module_tests.rs::a_file_under_a_directory_named_platform_is_refused_by_the_rule]
 
 Authority: user ruling of 2026-12-16, verbatim: "platform is an illegal name for a module"
 ([Appendix D, Q-0065](appendix-d-open-questions.md#q-0065-platform-is-an-illegal-source-module-name)).
@@ -78,7 +78,7 @@ mod_decl = '(' 'mod' symbol ')'
 (mod handler)
 ```
 
-Declares `handler` as a public submodule of the current module. If the current module is `app`, this makes `app.handler` available. It creates no implicit alias `handler` (§8.11.2.1). [S130 — cell allocated, red: condition 96, cell C1 (S130 evidence delta §6.19)]
+Declares `handler` as a public submodule of the current module. If the current module is `app`, this makes `app.handler` available. It creates no implicit alias `handler` (§8.11.2.1). [Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name]
 
 ### 8.2.2 Inline Submodule Declaration
 
@@ -106,6 +106,9 @@ In the REPL, an inline `(mod name ...)` writes the backing file and loads the su
 ```
 
 Declares `internal` as a private submodule. The private submodule, and names reached through it, MAY be imported, exported, or accessed by qualified reference only from within the declaring module's subtree ([§8.7.3](#873-private-name-semantics)); an import, export, or qualified reference through it from outside that subtree is a compile-time error. Surfacing a private submodule's symbol as an importable result outside the declaring module's subtree — e.g. advertising it in a REPL `/search` row with an `(import …)` hint (`repl/spec/17a-agent-language-awareness.md §17.19.2`) — counts as such a reference and MUST NOT occur.
+
+At the REPL, typing `(mod- name)` for a submodule declared with `(mod name)`,
+or the reverse, changes its visibility ([REPL §14.2](../repl/spec/14-file-watching.md#142-eager-recompilation)). [Tested+Neg tests/repl_persist::s130_inline_alias::s130_vc4_only_the_caller_is_reported, tests/repl_persist::s130_inline_alias::s130_vc7_both_parents_of_one_file_change, tests/repl_persist::s130_inline_alias::s130_vc1_vc2_parent_text_that_cannot_take_the_form, tests/repl_persist::s130_part_p::s130_part_p3_private_head_survives_failure_and_repair — both directions]
 
 ### 8.2.5 File Resolution
 <!-- coverage: [Tested+Neg tests/spec_08_modules::s124_declared_child_run_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_link_not_replaced_by_project_file, tests/spec_08_modules::s124_declared_child_cached_not_replaced_by_new_project_file, tests/spec_08_modules::s124_declared_child_not_replaced_by_earlier_library_file, tests/spec_08_modules::bare_mod_decl_resolves_nested_child_for_entry_main, tests/spec_08_modules::s124_declared_child_project_module_override_control — a declared child resolves only beside its declaring file; a project-root `(mod helper)` whose child exists only in a library is refused (S125: tests/spec_08_modules::stdlib_module_compiles_and_runs asserts the superseded acceptance and is re-baselined)] -->
@@ -155,7 +158,7 @@ project/
 ```
 
 ## 8.3 Import
-<!-- coverage: [S130 — partial: the `(super alias)` pair is a control of cell C21, allocated (S130 evidence delta §6.19); otherwise Tested tests/spec_08_modules::import_specific_name_compiles_and_runs] -->
+<!-- coverage: [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs; Tested+Neg tests/spec_08_modules::s130_super_qualifier_names_the_parent — the `(super alias)` pair] -->
 
 The `import` special form brings names from other modules into the current module's scope as bare (unqualified) symbols.
 
@@ -274,7 +277,7 @@ Registers `opt` as an alias for `core.option` without importing any bare names. 
 Imports nothing and does not trigger module loading or resolution. Useful to suppress the implicit prelude import (§8.8.1) — an explicit `(import [prelude []])` replaces the implicit glob without loading the prelude module.
 
 ### 8.3.8 Super Import
-<!-- coverage: [S130 — partial: the parent reached when a child shares a segment of the expanded path is uncovered and its cell is allocated, red (condition 96, cell C3; S130 evidence delta §6.19); a saved import is fenced by cell C22; otherwise Tested+Neg tests/spec_08_modules::super_import_resolves_parent_fn] -->
+<!-- coverage: [Tested+Neg tests/spec_08_modules::super_import_resolves_parent_fn; Tested+Neg tests/spec_08_modules::s130_child_named_as_an_ancestor_captures_no_path, tests/repl_persist::s130_saved_super_import_still_names_the_parent — a child that shares a segment of the path, and a saved import] -->
 
 ```clojure
 (import [super [*]])
@@ -290,7 +293,7 @@ declaration installs no implicit alias (§8.11.2.1).
 For a `super` reference written in a macro template, the current module is
 the macro's defining module; for one supplied in a caller argument it is the
 caller, as specified in §9.8. Thus a template's `super/f` keeps the macro's
-parent when invoked from another module. [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J2)]
+parent when invoked from another module. [Tested+Neg tests/spec_09_macros::s130_template_path_reads_the_defining_modules_aliases_and_parent]
 
 `super` MAY be used with any name list form (specific names, glob, member glob):
 
@@ -824,13 +827,13 @@ Candidate filtering is not a runtime overload and creates no union value. It MUS
 Diagnostics for ambiguity MUST list the surviving canonical alternatives. Explicit qualification bypasses only the contested unqualified spelling; it does not change either declaration's type, visibility, or identity.
 
 ### 8.6.6 Qualified Name Resolution Order
-<!-- coverage: [S130 — partial: step 3 and the macro-template paragraph have cells allocated, red (conditions 96 and 99; S130 evidence delta §6.19, §6.22); the other steps are tested on their rows] -->
+<!-- coverage: [Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name, tests/spec_08_modules::s130_child_short_name_with_no_top_level_module_is_refused_neg, tests/spec_08_modules::s130_super_qualifier_names_the_parent, tests/spec_09_macros::s130_template_path_reads_the_defining_modules_aliases_and_parent — step 3 and the macro-template paragraph; the other steps are tested on their rows] -->
 
 The referring module for a macro-template reference is determined by
 [§9.8](09-macros.md#98-hygiene). Its explicit aliases and parent supply the
 context for the resolution below; caller-supplied arguments keep the caller's
 context. Resolving identity does not change visibility from the caller
-(§9.3.4). [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J2; access from the caller is held by the `s125_q4` cells of language §9.3.4)]
+(§9.3.4). [Tested+Neg tests/spec_09_macros::s130_template_path_reads_the_defining_modules_aliases_and_parent — access from the caller is held by the `s125_q4` cells of language §9.3.4]
 
 For a qualified name `module_path/local_name` (per §1.4.3, where `module_path` is one or more dot-separated segments and `local_name` is a single symbol, dotted symbol, or operator symbol), resolution proceeds:
 
@@ -838,7 +841,7 @@ For a qualified name `module_path/local_name` (per §1.4.3, where `module_path` 
 2. If `module_path` (or one of its dot-separated prefixes) matches a module that declares a public mount alias (from an aliased export, §8.4.4) for the next unmatched segment, follow the alias chain through the mounted source module.
 3. Resolve the written module path from the top level under §8.11.2.1,
    subject to the explicit aliases above and the `super` expansion (§8.3.8).
-   A child declaration supplies no implicit short alias. [S130 — cells allocated, red: condition 96, cells C1 and C6 for a child's short name and cell C21 for `super` (S130 evidence delta §6.19)]
+   A child declaration supplies no implicit short alias. [Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name, tests/spec_08_modules::s130_child_short_name_with_no_top_level_module_is_refused_neg, tests/spec_08_modules::s130_super_qualifier_names_the_parent]
 4. Otherwise, it is a compile-time error: unknown module. [Tested tests/spec_08_modules::undeclared_alias_qualifier_is_not_resolved_neg, tests/spec_08_modules::qualified_ref_to_missing_module_errors_neg, tests/spec_08_modules::fq_stacked_bound_trait_to_missing_module_rejected_neg]
 
 **Alias substitution operates on dot-separated segments of `module_path` (per §1.4.3), NOT across `/`.** The resolver walks `module_path` segment-by-segment, looking for the longest dot-separated prefix that resolves to a known module. At that hit, it checks the resolved module's alias table for the next segment; on hit, the alias's target replaces the matched segment, and resolution restarts on the rewritten `module_path`. This continues until either a full `module_path` match resolves, the chain-follow depth limit is reached, or no further substitution is possible (unknown module). The single `/` in the qualified name is reached only AFTER `module_path` resolves to a known module; the `/` is never crossed during alias substitution.
@@ -952,7 +955,7 @@ The implicit import is a dependency on `prelude` in the module dependency graph 
 
 A `(mod prelude)` declaration does not suppress the implicit fallback. It
 declares a child without installing a short alias; the written path `prelude`
-follows §8.11.2.1, just like any other module path. [S130 — no cell: a declared child installs no short name by condition 96, cell C1 (S130 evidence delta §6.19); the fallback beside a declared `prelude` child is unprobed]
+follows §8.11.2.1, just like any other module path. [S131 — no cell: a declared child installs no short name by tests/spec_08_modules::s130_declared_child_installs_no_short_name; the fallback beside a declared `prelude` child is unprobed]
 
 ### 8.8.2 Regular Module Semantics
 
@@ -1006,9 +1009,9 @@ The `macros` module contains the `Sexp` and `SList` algebraic data types used by
 The `macros` module is NOT implicitly imported. The macro expander and `quote-sexp` primitive emit qualified references (`macros/SexpSym`, `macros/SCons`, etc.), so quasiquote-based macros work without importing the module. Modules that directly reference Sexp constructors (e.g., for pattern matching on macro arguments) MUST import or use qualified references eg. `(import [macros [*]])`.
 
 ### 8.9.3 Platform Modules
-<!-- coverage: [Uncovered S130 — Q-0065 accepted-name boundary; was Tested+Neg src/platform/tests.rs::platform_fn_io_return_accepted, src/platform/tests.rs::platform_fn_non_io_return_is_rejected] -->
+<!-- coverage: [Tested+Neg src/platform/tests.rs::platform_fn_io_return_accepted, src/platform/tests.rs::platform_fn_non_io_return_is_rejected; Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, tests/s130_platform_refusals::pn1_reserved_platform_prompt_routes_keep_user_and_recover] -->
 
-**User ruling, 2026-11-15.** Accepted platform and ordinary-module source names MUST remain accepted when their internal symbol encodings would otherwise collide. The implementation MUST distinguish their internal identities rather than impose a new source-name restriction. This governs encoding collisions between names accepted by the language; it does not authorize a source-module name prohibited by §8.1.2. The 2026-12-16 ruling excludes the source name `platform` regardless of how it is derived, so a source `platform.x` cannot compete with a synthetic `platform.x`. Distinct accepted names, including names beginning with `platform` such as `platform-x`, retain the November guarantee. [Uncovered S130]
+**User ruling, 2026-11-15.** Accepted platform and ordinary-module source names MUST remain accepted when their internal symbol encodings would otherwise collide. The implementation MUST distinguish their internal identities rather than impose a new source-name restriction. This governs encoding collisions between names accepted by the language; it does not authorize a source-module name prohibited by §8.1.2. The 2026-12-16 ruling excludes the source name `platform` regardless of how it is derived, so a source `platform.x` cannot compete with a synthetic `platform.x`. Distinct accepted names, including names beginning with `platform` such as `platform-x`, retain the November guarantee. [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, src/session_v4/reserved_module_tests.rs::a_loaded_platform_is_read_beside_source_files_of_its_path]
 
 Platform modules are loaded from dynamic libraries (DLLs) via the `platform` special form:
 
@@ -1078,13 +1081,13 @@ main.cl                 ; depends on prelude (implicit)
 ```
 
 ## 8.11 Search Paths
-<!-- coverage: [Uncovered S130 — Q-0065 lookup restriction] -->
+<!-- coverage: [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_trees_are_refused_cold_and_again, src/pipeline.rs::no_source_module_resolves_at_a_path_holding_platform] -->
 
 All source-module lookup, including selection of the entry file, is subject to
 [§8.1.2](#812-no-inline-module-declaration)'s name restriction. Search-path
 precedence cannot make a source module named `platform` legal. An unused
 `platform.cl` does not by its mere presence prevent loading a native platform.
-[Uncovered S130]
+[Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, src/pipeline.rs::no_source_module_resolves_at_a_path_holding_platform]
 
 ### 8.11.1 Project Root
 <!-- coverage: [Tested tests/spec_08_modules::project_root_shadows_stdlib] -->
@@ -1092,7 +1095,7 @@ precedence cannot make a source module named `platform` legal. An unused
 The **project root** is the directory containing the entry file (the `.cl` file passed to the compiler or the REPL's working directory). It anchors all relative path resolution for both modules and platform DLLs.
 
 ### 8.11.2 Module Resolution Search Order
-<!-- coverage: [S130 — partial: the opening paragraph is uncovered and its cells are allocated, red (condition 96; S130 evidence delta §6.19). The top-level search order: Tested+Neg tests/spec_08_modules::project_root_shadows_stdlib, tests/spec_08_modules::s124_declared_child_project_module_override_control, tests/search::s124_child_index_not_offering_project_file, tests/search::s124_child_index_offering_library_child, tests/search::s124_child_index_qualified_project_member_not_callable — a project file at a library child's path is neither loaded nor offered. tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module and tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module hold that an undeclared file-backed child is not a child; their declared-child legs, and tests/spec_08_modules::project_root_shadows_stdlib, are respelled to the child's full path in the S130 dispatch (S130 evidence delta §6.17)] -->
+<!-- coverage: [Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name, tests/spec_08_modules::s130_child_named_as_an_ancestor_captures_no_path, tests/spec_08_modules::s130_child_short_name_with_no_top_level_module_is_refused_neg, tests/spec_08_modules::s130_alias_led_import_path_reads_through_the_alias — the opening paragraph. The top-level search order: Tested+Neg tests/spec_08_modules::project_root_shadows_stdlib, tests/spec_08_modules::s124_declared_child_project_module_override_control, tests/search::s124_child_index_not_offering_project_file, tests/search::s124_child_index_offering_library_child, tests/search::s124_child_index_qualified_project_member_not_callable — a project file at a library child's path is neither loaded nor offered. tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module and tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module hold that an undeclared file-backed child is not a child] -->
 
 Written module paths start at the top level under §8.11.2.1, subject to
 explicit aliases and `super`. A declared child's file is fixed by §8.2.5;
@@ -1112,20 +1115,20 @@ loaded, because it cannot be addressed from a fully-qualified name. Its
 presence alone MUST NOT be an error.
 
 #### 8.11.2.1 Module-Path Ambiguity
-<!-- coverage: [Uncovered S130 — route-target order; was S130 — nonconforming: a declared child's short name reaches the child; beside a top-level module of that name the position of a path decides which module it takes (S130 evidence delta §3.19). Cells allocated, red: condition 96, cells C1, C3, C6, C8, C9, C17 and C20 (S130 evidence delta §6.19). Existing cells that write a child's short name are respelled or deleted in that dispatch (§6.17)] -->
+<!-- coverage: [S131 — partial: an accepted alias changes what an older path means, red: tests/repl_persist::s130_inline_alias::s130_al1_al2_alias_preserves_meaning_or_is_refused; otherwise Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name, tests/spec_08_modules::s130_child_named_as_an_ancestor_captures_no_path, tests/spec_08_modules::s130_child_short_name_with_no_top_level_module_is_refused_neg, tests/repl_persist::s130_child_declared_at_the_prompt_changes_no_path, tests/cache::s130_restored_module_reads_paths_from_the_top_level, tests/repl_persist::s130_top_level_module_arriving_in_a_session_captures_no_child_path, tests/spec_08_modules::s130_alias_led_import_path_reads_through_the_alias] -->
 
 A declaration `(mod q)` or `(mod- q)` in module `M` establishes the child
 `M.q` and its visibility. It MUST NOT install an implicit short alias `q`.
 A distinct top-level module `q` does not make that declaration illegal.
 This applies to file-backed and inline children, including a child named like
-its top-level ancestor, and to top-level modules with or without source files. [S130 — cells allocated, red: condition 96, cell C1 for each declaration form and cell C3 for a child named as its ancestor (S130 evidence delta §6.19); a top-level module with no source file has no cell]
+its top-level ancestor, and to top-level modules with or without source files. [Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name, tests/spec_08_modules::s130_child_named_as_an_ancestor_captures_no_path — a top-level module with no source file has no cell]
 
 Every written module path in an import, export, qualified reference or
 module-name REPL command MUST start at the top level, subject to an explicitly
 declared alias (§8.3.4 / §8.4.4) or the explicit parent reference `super`
 (§8.3.8). A child is reached by its full path or an alias the writer declares
 explicitly. No new syntax is introduced. Declaration and visibility requirements
-still apply to every dotted path (§8.1.1 / §8.7). [S130 — cells allocated, red: cells C1 and C6 for a short name, C20 for a path an alias leads and C21 for `super`; the commands at REPL §3.5 and §3.9 (S130 evidence delta §6.19)]
+still apply to every dotted path (§8.1.1 / §8.7). [Tested+Neg tests/spec_08_modules::s130_declared_child_installs_no_short_name, tests/spec_08_modules::s130_child_short_name_with_no_top_level_module_is_refused_neg, tests/spec_08_modules::s130_alias_led_import_path_reads_through_the_alias, tests/spec_08_modules::s130_super_qualifier_names_the_parent, tests/repl_introspection::s130_module_commands_read_a_name_from_the_top_level, tests/repl_lifecycle::s130_import_alias_is_a_module_name_to_the_commands, tests/repl_lifecycle::s130_super_names_the_parent_to_the_commands — in source and in the commands]
 
 **Route-target order: imports, then mounts.** A module MUST resolve its
 import-alias targets in their written order, then its export-mount targets in
@@ -1133,7 +1136,7 @@ their written order, regardless of how imports and exports are interleaved in
 source. Each target MUST read through only the routes preceding it in that
 sequence, never itself or a later route. Thus an import-alias target cannot
 read through an export mount; an export-mount target can read through an
-import alias or an earlier mount. [Uncovered S130]
+import alias or an earlier mount. [Tested+Neg src/imports/tests.rs::alias_row_reads_a_routes_target_through_earlier_routes_only, src/imports/tests.rs::alias_row_orders_import_aliases_before_mounts, tests/spec_08_modules::s130_drive_alias_identity_run_and_repl, tests/spec_08_modules::s130_self_extending_mount_is_a_located_refusal_run_and_repl — the order of imports before mounts by unit]
 
 For example, with `(export [(x m) []])` written before
 `(import [(m.k a) []])`, alias `a` targets top-level `m.k`, not `x.k`.
@@ -1144,7 +1147,7 @@ For a path written in a macro template, the explicit aliases and `super`
 above belong to the macro's defining context under
 [§9.8](09-macros.md#98-hygiene); for a path supplied by a caller argument,
 they belong to the caller. The top-level-path rule applies in either context.
-[S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J2)]
+[Tested+Neg tests/spec_09_macros::s130_template_path_reads_the_defining_modules_aliases_and_parent]
 
 **Example.** Inside `user`, `(mod q)` declares `user.q`. A subsequent
 `q.r/h` addresses top-level `q.r`; `user.q.r/h` addresses the child's
@@ -1152,12 +1155,12 @@ subtree. `(import [(user.q local-q) []])` explicitly permits `local-q.r/h`.
 The declaration does not change the meaning of an earlier `(import [q [g]])`
 or `(import [q.r [h]])`, and neither import is a reason to refuse it.
 The same paths have the same meanings in saved source and at the prompt,
-regardless of which modules have already been loaded. [S130 — cells allocated, red: cell C8 at the prompt and in saved source, cell C9 for a restored module (S130 evidence delta §6.19)]
+regardless of which modules have already been loaded. [Tested+Neg tests/repl_persist::s130_child_declared_at_the_prompt_changes_no_path, tests/cache::s130_restored_module_reads_paths_from_the_top_level]
 
 A top-level `q` appearing later does not invalidate the declaration of `M.q`
 or capture a path to that child. Project/library file precedence remains
 §8.11.2's rule. This rule does not change value-candidate ambiguity under
-§8.6.5. [Uncovered S130 — Q-0065 removes the illegal `platform` child example; was S130 — cell allocated, red: cell C17 for a top-level module that arrives in a running session (S130 evidence delta §6.19); a child named `platform` had no cell]
+§8.6.5. [Tested tests/repl_persist::s130_top_level_module_arriving_in_a_session_captures_no_child_path]
 
 The standard library is not a special language feature beyond this search mechanism. Modules named `core`, `prelude`, `std`, or anything else are ordinary Cranelisp source files found through the module search order — there is no distinction at the language level between "standard library" modules and user modules.
 
@@ -1229,7 +1232,7 @@ These directories are searched after project root and lib directories (§8.11.3,
 There is no language-level requirement for the standard library structure.
 
 ## 8.12 Macro Interaction
-<!-- coverage: [S130 — partial: §8.12.1's refusal of a macro-emitted declaration is uncovered and its cell is allocated, red (condition 100, cell ME1; S130 evidence delta §6.23), and §8.12.3 is condition 99 (§6.22); otherwise Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_passthrough, tests/spec_09_macros.rs::cross_module_macro_calls_helper_in_other_module] -->
+<!-- coverage: [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_passthrough, tests/spec_09_macros.rs::cross_module_macro_calls_helper_in_other_module; Tested+Neg tests/spec_09_macros::s130_macro_emitted_module_phase_declaration_is_refused_neg, tests/spec_09_macros::s130_template_bare_name_binds_in_the_defining_module — a declaration that a macro makes is refused; §8.12.3 as annotated] -->
 
 ### 8.12.1 Pre-Expansion Processing
 
@@ -1240,7 +1243,7 @@ The `mod`, `import`, and `export` forms MUST be extracted from raw S-expressions
 Macros from imported modules are available for expansion in the importing module. Since modules compile in topological order, a macro's compiled expansion function is available by the time any importer needs it.
 
 ### 8.12.3 Macro Hygiene
-<!-- coverage: [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cells J1 to J9)] -->
+<!-- coverage: [Tested+Neg tests/spec_09_macros::s130_template_bare_name_binds_in_the_defining_module, tests/spec_09_macros::s130_template_path_reads_the_defining_modules_aliases_and_parent, tests/template_scope_heap::s130_template_call_under_a_same_spelled_caller_local_balances, tests/template_scope_heap::s130_template_value_under_a_same_spelled_caller_local_balances, tests/template_scope_heap::s130_template_name_captured_by_a_closure_under_a_caller_local_balances, tests/spec_09_macros::s130_template_type_names_read_the_defining_module, tests/spec_09_macros::s130_template_name_with_two_candidates_is_selected_by_type, tests/spec_09_macros::s130_template_name_absent_from_its_module_is_refused_neg, tests/spec_09_macros::s130_argument_and_introduced_binding_keep_the_callers_context] -->
 
 Macro-template references follow [§9.8](09-macros.md#98-hygiene): free bare
 and qualified names bind in the macro's defining context, so an importing

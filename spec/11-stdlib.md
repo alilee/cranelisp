@@ -112,7 +112,7 @@ The reservation is purely about *which bare names a library promotes to the prel
 - prescribe how operator symbols are bound — using them as trait methods is one library choice (§7.5).
 
 ## 11.5 Trace Support
-<!-- coverage: [Uncovered S130 — library module renamed; was S20] -->
+<!-- coverage: [Uncovered S131 — no cell reads the module `core.tracing`; the SHOULD is the library's, and the trace form's own rules are tested in §4.12] -->
 
 The `trace` form is a **root special form** — always available with no import and no module path (see [Section 2.3.10](02-grammar.md#2310-trace----execution-trace) and [Section 3.2.4](03-types.md#324-trace-type)); it is NOT a `primitives` entry and cannot be re-exported. The `Trace` ADT, `TraceCall` constructor, and field accessor functions (`name`, `params`, `result`, `children`, `nanos`) ARE compiler-seeded in the `primitives` module and are NOT auto-imported (the deliberate form/ADT asymmetry, see [Section 3.2.4](03-types.md#324-trace-type)). A standard library SHOULD re-export the ADT names and provide additional display functions through a `core.tracing` module:
 

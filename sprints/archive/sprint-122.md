@@ -5156,7 +5156,7 @@ the final integrated evidence are pending.
 - Both use Claude Opus5.5/high. Final test and QA follow source release.
 
 The user explicitly deferred the later-REPL-turn child declaration question
-to the next increment: [ACT-0995](actions/ACT-0995-repl-later-submodule-declaration-resolution.md).
+to the next increment: [ACT-0995](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0995-repl-later-submodule-declaration-resolution.md).
 No behavior was selected for that case. Same-cluster IR-1 continues.
 
 Review(typecheck) found no blocking implementation issue and confirmed BN-s

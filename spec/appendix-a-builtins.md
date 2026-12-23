@@ -26,7 +26,7 @@ Registered in the `primitives` and `macros` synthetic modules.
 | `Trace` | `primitives` | Compiler-seeded ADT | Execution trace tree; single constructor `TraceCall` with fields `name` (String), `params` (SList String), `result` (String), `children` (SList Trace), `nanos` (Int). Not auto-imported; requires explicit import. | [Tested tests/spec_04_expressions::trace_returns_trace_type]
 | `(Pair a b)` | `primitives` | Compiler-seeded ADT | Two-field product; single data constructor `Pair` with fields `first` (a), `second` (b). Not auto-imported; requires explicit import or qualified reference. | [S77 — tested-by /qa]
 | `(Option a)` | `primitives` | Compiler-seeded ADT | Optional value; constructors `None` and `Some`; import or qualified reference (§3.2.2). |
-| `(Result a b)` | `primitives` | Compiler-seeded ADT | Success/failure sum; constructors `Ok` (one field, a) and `Err` (one field, b). Not auto-imported; requires explicit import or qualified reference. | [S77 — tested-by /qa]
+| `(Result a b)` | `primitives` | Compiler-seeded ADT | Success/failure sum; constructors `Ok` (one field, a) and `Err` (one field, b). Not auto-imported; requires explicit import or qualified reference. | [S131 — not in the build: tests/spec_08_modules::empty_prelude_has_no_result_type (ACT-1117)]
 | `Sexp` | `macros` | Compiler-seeded ADT | S-expression value for macro system | [Tested tests/spec_09_macros::defmacro_identity_expands]
 | `(SList a)` | `macros` | Compiler-seeded ADT | Cons-list for S-expression manipulation | [Tested tests/spec_09_macros::defmacro_identity_expands]
 

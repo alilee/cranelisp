@@ -406,7 +406,7 @@ An ADT value crosses as one word, and the word is a tag or the base of a tagged
 heap block ([spec §12.1.4](../../spec/12-runtime.md#1214-algebraic-data-types)).
 Which one is not written in the word. It is decided by the type's *case*, one
 value of `cranelisp-types`' `SumRepr` derived from the type's constructors and
-one private policy ([S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation)):
+one private policy ([S129 review §2](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#2-the-representation)):
 
 | Case | Every word of the type is | `view()` answers |
 |---|---|---|

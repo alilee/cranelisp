@@ -195,7 +195,7 @@ Constructors in a sum type MAY also have docstrings:
 ```
 
 ### 2.2.3 `deftrait` -- Trait Declaration
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_qualified_bare_head_rejected_binder_neg, tests/spec_07_traits::deftrait_qualified_parenthesized_head_rejected_binder_neg — a bare head and a head with one constructor parameter, the binder refusals, and the refusal of a second parameter: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg; the bracketed impl-fixed head is uncovered; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_qualified_bare_head_rejected_binder_neg, tests/spec_07_traits::deftrait_qualified_parenthesized_head_rejected_binder_neg — a bare head and a head with one constructor parameter, the binder refusals, and the refusal of a second parameter: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 ```ebnf
 deftrait_form   = '(' deftrait_kw trait_head docstring? method_sig* ')'
@@ -738,7 +738,7 @@ The `trace` form evaluates `expr` with function call instrumentation active and 
 See [Section 4.12](04-expressions.md#412-trace-expression) for the full evaluation semantics.
 
 ## 2.4 Type Expressions
-<!-- coverage: [S130 — partial: the `bounded_var` production is uncovered and its cells are allocated (S130 evidence delta §6.8, condition 84); otherwise Tested tests/spec_03_types::annotation_expression_standalone] -->
+<!-- coverage: [Tested tests/spec_03_types::annotation_expression_standalone; Tested+Neg tests/spec_03_types::bound_type_variable_in_a_type_annotation, tests/repl_introspection::constraint_inside_an_applied_type_is_displayed — the `bounded_var` production] -->
 
 Type expressions appear in annotations, parameter lists, field definitions, and trait method signatures.
 
@@ -771,7 +771,7 @@ subject MUST be a type variable other than `self`; a concrete type is not an
 admissible subject. Trait references MAY be module-qualified. This production
 is available wherever a type expression is written, including inside `Fn`
 types; admission and meaning of its bounds follow the surrounding position's
-rules in [§3.9.4](03-types.md#394-bounds-inside-type-expressions). [S130 — cells allocated, red: condition 84 (S130 evidence delta §6.8)]
+rules in [§3.9.4](03-types.md#394-bounds-inside-type-expressions). [Tested+Neg tests/spec_03_types::bound_type_variable_in_a_type_annotation, tests/repl_introspection::constraint_inside_an_applied_type_is_displayed]
 
 **Symbol well-formedness.** A `SYMBOL` or `TYPE_NAME` appearing in a type expression MUST be a well-formed name. A **dangling-qualifier** spelling — a symbol run pairing `/` with an empty half: an empty local half (`Foo/`, `foo/`; a non-empty module path with no local name), or the symmetric empty module half (`/Foo`; a non-empty local name with no module path), §8.5.1 — is a **located compile-time error** at the offending token, exactly as in every other position. It is not a valid named type, type variable, or qualified type reference. A qualified type reference (`core.option/Option`, §8.5.3) MUST have a non-empty module path on the left of the `/` AND name a local symbol on its right. [S114]
 
@@ -1023,7 +1023,7 @@ Where `COLON_PREFIX` is a colon-prefixed symbol from the lexical grammar (e.g., 
 The colon serves as the annotation introducer — a `^`-style reader macro binding the following type form (§2.3.8), so **whitespace between the colon and that form is permitted** (`: Int` ≡ `:Int`). A colon followed (with or without intervening whitespace) by an uppercase-led name is a named type annotation; by a lowercase-led name, a type variable or trait constraint; by a parenthesized form, a compound type annotation. The bound form MUST be a type expression (§2.4). [S114] The introducer and its two halves are read as **one** form (`annotated_form`, §1.8) — the fold is a reader rule, so the `annotation` non-terminal above never stands alone in a read tree. [S115]
 
 ## 2.9 Reserved Words
-<!-- coverage: [Uncovered S130 — reserved-word refusal for module names and aliases; Q-0065 file-derived `platform` refusal; was S122 — partial: crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defn_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_let_binder, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_fn_param, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_match_pattern_var, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_constructor_pattern_binding, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_param and crates/cranelisp-frontend/src/ast_builder/tests.rs::test_constructor_name_unaffected evidence the `trace` binding rejection with its control; that `vec` is outside the reserved set (bindable) and that the other reserved words cannot be shadowed are unevidenced] -->
+<!-- coverage: [S131 — partial: that `vec` is outside the reserved set and bindable is held only by the exact set; otherwise Tested+Neg crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defn_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_let_binder, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_fn_param, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_match_pattern_var, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_constructor_pattern_binding, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_name, crates/cranelisp-frontend/src/ast_builder/tests.rs::test_reject_trace_defmacro_param and crates/cranelisp-frontend/src/ast_builder/tests.rs::test_constructor_name_unaffected for `trace` with its control; Tested+Neg tests/spec_02_grammar::reserved_words_neg_definition_and_binding_names, crates/cranelisp-frontend/src/ast_builder/tests.rs::every_reserved_word_refused_at_every_binder_position, crates/cranelisp-frontend/src/module_extract/tests.rs::reserved_word_refused_at_every_module_phase_binder, crates/cranelisp-frontend/src/ast_builder/tests.rs::reserved_set_is_exactly_spec_2_9, tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable — every reserved word at every binder position, module names and aliases included; `platform` derived from a file] -->
 
 The following names are **reserved words** — they are recognised directly by the parser and AST builder (and, for the special forms below, the typechecker) and have dedicated syntax. They are not ordinary identifiers, are always available with no import and no module path, and **cannot be shadowed**:
 
@@ -1053,4 +1053,4 @@ rule above (§5 binder positions). In addition, the exact source-module name
 entry file, under [§8.1.2](08-modules.md#812-no-inline-module-declaration).
 Names such as `platform_x` are not the reserved word `platform`. Q-0065 does
 not extend this file-derived-name prohibition to other reserved words or
-change their existing binder restrictions. [Uncovered S130]
+change their existing binder restrictions. [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, crates/cranelisp-frontend/src/module_extract/tests.rs::reserved_word_refused_at_every_module_phase_binder]

@@ -286,7 +286,7 @@ A lambda captures the values of all free variables referenced in its body -- var
 Top-level function names and builtins are NOT captured -- they are accessed via direct calls or the global function table.
 
 ### 4.5.2 Parameter Type Annotations
-<!-- coverage: [S130 — partial: Tested+Neg tests/spec_03_types::annotated_params_int, tests/qualified_binder_expansion_0670::fn_param_qualified_binder_rejected_neg — a concrete annotation and the binder rule; a trait annotation on a lambda parameter is refused today and its cell is allocated (S130 evidence delta §3.13, cell L1)] -->
+<!-- coverage: [Tested+Neg tests/spec_03_types::annotated_params_int, tests/qualified_binder_expansion_0670::fn_param_qualified_binder_rejected_neg, tests/spec_04_expressions::fn_parameter_trait_annotation_adds_a_constraint, tests/spec_04_expressions::fn_parameter_trait_bound_is_enforced_neg — a concrete and a trait annotation, and the binder rule] -->
 
 Lambda parameters support optional type annotations using the `:Type name` syntax:
 
@@ -826,7 +826,7 @@ The fields are:
 
 | Field | Type | Description |
 |---|---|---|
-| `name` | `String` | For the root, the synthetic name specified in §4.12.2 or §4.12.6. For a recorded function call, the fully qualified name of the traced function. For an instance of a generic function, MUST be the template's name alone (for example, `m/helper`), without the instance's type arguments or result type. [Tested tests/trace::s124_template_frame_name_run, tests/trace::s124_template_frame_name_link, tests/trace::s124_template_frame_name_repl, crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs::discovery_names_an_instance_frame_by_its_template — one instance in every mode, cold and warm; two instances of one template at the module tier] |
+| `name` | `String` | For the root, the synthetic name specified in §4.12.2 or §4.12.6. For a recorded function call, the fully qualified name of the traced function. For an instance of a generic function, MUST be the template's name alone (for example, `m/helper`), without the instance's type arguments or result type. [S131 — partial: a trait method's frame carries an internal suffix, red: tests/trace::s130_trait_method_frame_name_run, tests/trace::s130_trait_method_frame_name_link, tests/trace::s130_trait_method_frame_name_repl; otherwise Tested tests/trace::s124_template_frame_name_run, tests/trace::s124_template_frame_name_link, tests/trace::s124_template_frame_name_repl, crates/cranelisp-backend/src/compiler/trace_codegen/tests.rs::discovery_names_an_instance_frame_by_its_template — one instance in every mode, cold and warm; two instances of one template at the module tier] |
 | `params` | `(SList String)` | Arguments formatted using the canonical value display format ([§12.9](12-runtime.md#129-value-display-format)), one String per argument; the synthetic root has no parameters |
 | `result` | `String` | Return value formatted using the canonical value display format ([§12.9](12-runtime.md#129-value-display-format)) |
 | `children` | `(SList Trace)` | Child `Trace` values representing calls made within this function, in call order; the synthetic root contains every recorded call beneath it. Uses the `SList` type from the `macros` module (`SCons`/`SNil`). |

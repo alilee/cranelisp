@@ -179,7 +179,7 @@ sites and the capacity test sources. In
 [`nice_worker.rs`](../src/session_v4/nice_worker.rs) wins a real claim in the
 window, then substitutes a direct `fail_generation` for the claimant's failed
 prologue. It is narrower than an executing claimant and does not reproduce
-the possible non-returning object wait. [ACT-1127](../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
+the possible non-returning object wait. [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
 already states both limits and the evidence owed.
 
 The same distinction matters for

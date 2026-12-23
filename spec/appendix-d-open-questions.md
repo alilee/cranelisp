@@ -463,7 +463,7 @@ The selected option refuses two `impl` forms for the same
 [§5.4.5](05-definitions.md#545-implementation-semantics) records that
 refusal and retains whole-pair replacement on re-entry in a later turn.
 `sprint` routes the ruling to `qa` and `design` on typecheck for the
-[ACT-0985 item 1](../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md#request)
+[ACT-0985 item 1](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md#request)
 handoff.
 
 ## S125-Q3: May an HKT method carry its constructor variable only in its result?
@@ -481,7 +481,7 @@ is a non-normative future direction in
 [§7.12.2](07-traits.md#7122-future-extensions), not a current requirement.
 This concerns trait methods, not `primitives/pure`. `sprint` routes the ruling
 to `qa` and `design` on typecheck for
-[ACT-0985 item 3](../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md#request).
+[ACT-0985 item 3](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md#request).
 
 ## S125-Q4: Which module's visibility governs a macro-introduced private macro call?
 
@@ -1586,8 +1586,8 @@ contract alignment to `arch` through `sprint`.
 ## S129-D1: Nullary constructors outside the inline range
 
 **Closed — user ruling, 2026-12-12:** “D1 - agreed update the spec”, approving
-[D1](../sprints/s129-architecture-review.md#d1-a-type-with-both-kinds-whose-field-less-tags-do-not-fit)
-and the review's [§2 representation contract](../sprints/s129-architecture-review.md#2-the-representation)
+[D1](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#d1-a-type-with-both-kinds-whose-field-less-tags-do-not-fit)
+and the review's [§2 representation contract](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#2-the-representation)
 at the [Phase 2 → 3 checkpoint](../sprints/archive/sprint-129.md#phase-approvals).
 The normative allocation rule is [§C.6.2](appendix-c-nfr.md#c62-allocation-pressure).
 [§4.2.1](04-expressions.md#421-constructor-references),
@@ -1650,7 +1650,7 @@ re-export rules are unchanged. The ruling requires no separate choice of
 syntax, field-reader visibility or outside constructor-pattern access.
 
 **Source verification and handoffs.** Opened the original request
-[ACT-1119](../sprints/actions/ACT-1119-export-a-type-without-its-constructor.md),
+[ACT-1119](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1119-export-a-type-without-its-constructor.md),
 its `refers_to` sources (§5.2, §5.11 and `exemplar/grid.cl`), and
 [architecture review §2.3](../sprints/s130-architecture-review.md#23-act-1119-a-type-exported-without-its-constructor).
 The public generic `Grid` declaration and validation-at-use workaround explain
@@ -1748,7 +1748,7 @@ contract to `arch` and `qa`, and the `Ord String` consequence to `dev` on
 **Open — ACT-0972, 2026-12-13.**
 
 **Problem and source verification.** Before framing
-[ACT-0972](../sprints/actions/ACT-0972-structural-rest-marker-reader-form.md),
+[ACT-0972](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0972-structural-rest-marker-reader-form.md),
 opened all five `refers_to` sources: lexical §1.4.8, macros §9.1.2 and §9.2.2,
 `crates/cranelisp-types/src/sexp.rs`, frontend `reader.rs::read_ampersand` and
 `defmacro.rs::parse_param_sequence`. Both spellings (`&rest`, `& rest`) produce
@@ -2452,3 +2452,13 @@ and legal-prefix controls, and REPL save/startup evidence; `test` supplies
 that evidence. Other reserved words' file-derived status remains undecided
 by this ruling and is returned to the coordinator if it needs a decision.
 No implementation or evidence acceptance is asserted here.
+
+## Q-0091 and Q-0096: Generated names
+
+**Closed — user ruling, 2026-12-22,
+verbatim:** "D", one answer to both questions. `x#` is legal only in a template
+directly in a macro's body, and gives one name for each `x#` of each written
+template in each macro call. No form of symbol text is reserved for generated
+names.
+
+[Tested+Neg tests/spec_09_macros::s130_hy1_generated_name_outside_a_macro_body_is_refused, tests/spec_09_macros::s130_hy1_recursive_macro_keeps_each_accumulator, tests/spec_09_macros::s130_hy2_built_symbols_keep_their_text — each of the three statements; the cells of every rule are at [§9.8.1](09-macros.md#981-auto-gensym)]

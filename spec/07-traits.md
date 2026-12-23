@@ -4,7 +4,7 @@
 This section defines the trait system of Cranelisp -- the mechanism for ad-hoc polymorphism. Traits declare method signatures parameterized over a type (or type constructor). Implementations provide concrete method bodies for specific types. All trait method calls are resolved at compile time via static dispatch.
 
 ## 7.1 Trait Declaration
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::deftrait_declaration_succeeds, tests/nondispatchable_trait_method_0709::nondispatchable_method_rejected_at_declaration_with_occurrence_reason; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::deftrait_declaration_succeeds, tests/nondispatchable_trait_method_0709::nondispatchable_method_rejected_at_declaration_with_occurrence_reason; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 A trait declares one or more method signatures parameterized over an implementing type.
 
@@ -19,7 +19,7 @@ param          = ':' type_expr symbol | symbol
 method_name    = symbol
 ```
 
-The `deftrait` form introduces a named trait with one or more method signatures. All methods use named parameters in square brackets. Each method's result MUST be determined at the trait declaration under §7.1.5. [Uncovered S130]
+The `deftrait` form introduces a named trait with one or more method signatures. All methods use named parameters in square brackets. Each method's result MUST be determined at the trait declaration under §7.1.5. [Tested+Neg tests/repl_redefinition::s130_dt1_undetermined_default_is_refused_before_publication, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused]
 
 **One production, one trailing element. [S115]** A method signature has **exactly one** element after the parameter bracket, and that element decides what kind of method it is:
 
@@ -63,7 +63,7 @@ constraints use ordinary application syntax (§3.9.2).
 
 **Parameters:** Bare parameter names default to the implementing type (`self`). Annotated parameters (`:Type name`) have explicit types. `self` (lowercase) in return type position refers to the implementing type (see §7.1.1).
 
-**How the trailing element is discriminated. [S127 — partial: Tested tests/spec_03_types::s124_trait_scalar_qualified_control, tests/spec_03_types::s124_trait_scalar_imported_control — a trailing name that resolves as a type is a return type (green from S127 wave 4; S127 evidence delta §19.22). That one which does not is a default body is observed through S127-Q6's refusal of the undefined name at the declaration: tests/spec_03_types::s124_trait_scalar_unimported_return_refused_at_declaration_neg (green from S127 wave 6; S127 evidence delta §19.40, §19.43). Nonconforming: a declared impl-fixed variable cannot be in scope, because the bracketed head is refused; tests/s127_impl_fixed::impl_fixed_declaration_accepted fails on it (S127 evidence delta §12, condition 55)]** The trailing element is a **return type if and only if it resolves as a type expression** — every name occurring in it is a type, `self`, a type variable in scope (including a declared impl-fixed variable), or the trait's declared constructor variable. Otherwise it is a **body expression** and the method is a default method. The rule is stated in terms of **resolution**, not spelling: there is **no case convention**, no marker token, and no positional count involved. `Bool` resolves as a type, so `(< [a b] Bool)` is required; `not` does not resolve as a type, so `(<= [a b] (not (> a b)))` is a default method.
+**How the trailing element is discriminated. [Tested tests/spec_03_types::s124_trait_scalar_qualified_control, tests/spec_03_types::s124_trait_scalar_imported_control — a trailing name that resolves as a type is a return type (green from S127 wave 4; S127 evidence delta §19.22). That one which does not is a default body is observed through S127-Q6's refusal of the undefined name at the declaration: tests/spec_03_types::s124_trait_scalar_unimported_return_refused_at_declaration_neg (green from S127 wave 6; S127 evidence delta §19.40, §19.43). A declared impl-fixed variable is in scope: tests/s127_impl_fixed::impl_fixed_declaration_accepted]** The trailing element is a **return type if and only if it resolves as a type expression** — every name occurring in it is a type, `self`, a type variable in scope (including a declared impl-fixed variable), or the trait's declared constructor variable. Otherwise it is a **body expression** and the method is a default method. The rule is stated in terms of **resolution**, not spelling: there is **no case convention**, no marker token, and no positional count involved. `Bool` resolves as a type, so `(< [a b] Bool)` is required; `not` does not resolve as a type, so `(<= [a b] (not (> a b)))` is a default method.
 
 > **Note — a name that resolves both as a type and as a value takes the type reading. [S115]** The rule above is an **iff on resolution as a type**, so a name that resolves *both* ways is **decided, not ambiguous**: the type reading wins and the method is **required**. The live case is the **product type**, whose type name doubles as its sole constructor ([§5.2.1](05-definitions.md#521-product-type-single-constructor)) — given `(deftype Point [:Int x :Int y])`, `Point` names a type *and* a value of type `(Fn [Int Int] Point)`. In `(mk [x] Point)` the trailing `Point` is therefore a **return type** and `mk` is required; the alternative reading — a default method whose body is that constructor function — is **unreachable in that spelling**. (An enum does not raise this: given `(deftype Color Red Green Blue)`, `Red` is a value and not a type, so a trailing `Red` is unambiguously a body expression.) The **unit type** `(deftype Unit [])` has the same doubling — it is the zero-field case of the very same product form ([§5.2.1](05-definitions.md#521-product-type-single-constructor)) — so a trailing `Unit` is likewise a return type; it differs only in that its constructor is nullary and so the value is `Unit :: Unit` rather than a function, and the annotated body spelling is correspondingly `(mk [x] :Unit Unit)`. (A nullary constructor can no longer produce this collision *without* the product form: a nullary constructor may not repeat its type's name, [§5.2.2](05-definitions.md#522-sum-type-multiple-constructors) [S115].) The collision is **invisible in the source** — nothing in `(mk [x] Point)` signals that a value named `Point` also exists — so a reader who intended a default body gets a required method with no diagnostic; that is the whole reason this note exists. **The remedy is to annotate.** A default body that genuinely needs to *be* the constructor value is written with a leading `:` — `(mk [x] :(Fn [Int Int] Point) Point)` — and this follows from rules already stated, with no new machinery: §7.1.1 requires a return position to be a **bare** `type_expr` with **no leading `:`**, so a trailing element carrying a `:` cannot be a return type; [§3.3.3](03-types.md#333-a-value-position-annotation-is-a-check-or-a-resolution-not-an-abstraction) governs `:Type expr` as an ordinary **value-position** annotation. The `:` therefore does double duty — it pins the type *and* selects the body reading — consistent with *types are inferred; annotations add constraints*. "Type wins" stands for the bare spelling; the annotated spelling is how you say you meant the value. This depends on the read-time annotation fold (§[1.4.5](01-lexical.md#145-colon-prefixed-symbols)), under which `:(Fn [Int Int] Point)` binds the following form so the two written elements fold into the **one** trailing element the `method_sig` production allows; before the fold lands the same source reads as *two* trailing elements and is rejected. (User ruling 2026-07-21: "type wins" stands; the precedence is unchanged.)
 
@@ -93,7 +93,7 @@ A return type is a type expression: `self` (the implementing type), a named type
 ```
 
 ### 7.1.1 The `self` Type
-<!-- coverage: [S127 — partial: Tested+Neg tests/trait_method_tail_s116.rs::nonnullary_no_self_occurrence_rejected_at_declaration_neg, tests/trait_method_tail_s116.rs::required_method_bare_type_tail_control_green, tests/nondispatchable_trait_method_0709.rs::nondispatchable_method_rejected_at_declaration_with_occurrence_reason, tests/nondispatchable_trait_method_0709.rs::return_dispatch_self_method_control_stays_accepted_green; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/trait_method_tail_s116.rs::nonnullary_no_self_occurrence_rejected_at_declaration_neg, tests/trait_method_tail_s116.rs::required_method_bare_type_tail_control_green, tests/nondispatchable_trait_method_0709.rs::nondispatchable_method_rejected_at_declaration_with_occurrence_reason, tests/nondispatchable_trait_method_0709.rs::return_dispatch_self_method_control_stays_accepted_green; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 Bare (unannotated) parameter names in a method signature have the implementing type. In return type position (or any type-expression position), `self` (lowercase) explicitly refers to the implementing type. When a type implements a trait, the implementing type is substituted for `self` and for all bare parameter types.
 
@@ -158,7 +158,7 @@ A trait MAY declare multiple methods. An implementation of the trait MUST provid
 ```
 
 ### 7.1.5 Default Method Implementations
-<!-- coverage: [Uncovered S130 — was S127 — partial: Tested+Neg tests/trait_method_tail_s116.rs::inferred_default_body_is_the_single_tail_and_dispatches, tests/trait_method_tail_s116.rs::annotated_default_body_is_one_structural_tail, tests/trait_method_tail_s116.rs::deleted_return_type_plus_body_spelling_rejected_neg, tests/trait_method_tail_s116.rs::reimpl_default_body_calls_replaced_sibling , tests/spec_07_traits::s124_default_undefined_inherited_reports_name, tests/spec_07_traits::default_body_calls_home_module_function, tests/spec_07_traits::default_body_calls_home_module_overloaded_function, tests/spec_07_traits::default_body_home_overload_does_not_capture_impl_module_name, tests/spec_07_traits::impl_with_no_methods_inherits_every_default, tests/spec_07_traits::impl_with_one_override_inherits_the_rest — S127-Q6, an undefined name in a default body is an error at the declaration: tests/spec_07_traits::s124_default_undefined_refused_at_declaration_repl_neg, tests/spec_07_traits::s124_default_undefined_override_still_refused_neg, tests/spec_07_traits::default_body_helper_defined_later_in_file, tests/spec_07_traits::default_body_helper_defined_in_a_later_turn_refused_repl_neg, tests/spec_07_traits::default_body_name_defined_only_in_the_implementing_module_refused_neg, tests/spec_07_traits::default_body_undefined_name_reported_once_with_many_impls_neg, tests/spec_07_traits::default_body_defined_names_are_not_reported, tests/spec_07_traits::default_body_two_undefined_names_reported_one_at_a_time_neg, tests/spec_07_traits::default_body_calls_an_imported_overloaded_function_qualified_accepted, tests/spec_07_traits::default_body_names_a_missing_member_beside_an_imported_family_refused_neg, tests/spec_07_traits::default_body_pattern_names_an_undefined_constructor_refused_neg, tests/spec_07_traits::default_body_pattern_names_a_defined_constructor_accepted, tests/spec_07_traits::default_body_pattern_names_a_qualified_undefined_constructor_refused_neg, tests/spec_07_traits::impl_after_a_refused_deftrait_turn_reports_the_trait_unknown_repl — reported once, located on the name, with later definitions of the same file counted, imported families and pattern constructors included, and a refused `deftrait` leaving the trait undeclared (green from S127 wave 6; S127 evidence delta §19.40, §19.43, §19.44); the former per-impl template claim requires reassessment under the declaration-time result rule (the accepted `[]` defaults in tests/spec_07_traits::deferred_default_generic_independent_same_cluster and tests/spec_07_traits::deferred_default_generic_independent_later_cluster are no longer conforming acceptance cells), tests/spec_07_traits::deferred_default_generic_decided_later_cluster, tests/spec_07_traits::deferred_default_generic_independent_same_cluster, tests/spec_07_traits::deferred_default_concrete_decided_same_cluster, tests/spec_07_traits::default_result_from_an_overloaded_call_is_typed_by_the_impl_repl with their siblings (green from S127 wave 6; S127 evidence delta §19.49, §19.55, §19.58); a default body's names resolve in the trait's module, for a plain and an overloaded callee, and do not capture the implementing module's own; an `impl` with no method inherits every default (green from S127 wave 4; S127 evidence delta §19.22 to §19.25); the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55); each impl's inherited copy of a default calls its own sibling method and keeps its own value representation when two impls in one file inherit it: tests/default_method_impl_order::bool_default_calls_its_sibling_after_parametric_impl, tests/default_method_impl_order::earlier_concrete_default_calls_its_own_sibling_not_the_later_impls, tests/default_method_impl_order::later_concrete_default_calls_its_own_sibling, tests/default_method_impl_order::default_local_type_differs_by_impl, tests/default_method_impl_order::earlier_copy_keeps_scalar_locals_with_constant_siblings, tests/default_method_impl_order::earlier_copy_releases_heap_locals_with_constant_siblings, with the single-copy, other-module and single-impl controls (red first, green from S127 Phase 6b; S127 evidence delta §19.68 to §19.70)] -->
+<!-- coverage: [S131 — partial: a default that fixes the associated type is refused, red: tests/spec_07_traits::s130_ad1_default_fixing_the_associated_type_is_judged_at_each_impl; an override of a default whose result is the bound's binding, red: tests/spec_07_traits::s130_lo1_override_keeps_the_binding_its_default_returns; otherwise Tested+Neg tests/trait_method_tail_s116.rs::inferred_default_body_is_the_single_tail_and_dispatches, tests/trait_method_tail_s116.rs::annotated_default_body_is_one_structural_tail, tests/trait_method_tail_s116.rs::deleted_return_type_plus_body_spelling_rejected_neg, tests/trait_method_tail_s116.rs::reimpl_default_body_calls_replaced_sibling , tests/spec_07_traits::s124_default_undefined_inherited_reports_name, tests/spec_07_traits::default_body_calls_home_module_function, tests/spec_07_traits::default_body_calls_home_module_overloaded_function, tests/spec_07_traits::default_body_home_overload_does_not_capture_impl_module_name, tests/spec_07_traits::impl_with_no_methods_inherits_every_default, tests/spec_07_traits::impl_with_one_override_inherits_the_rest — S127-Q6, an undefined name in a default body is an error at the declaration: tests/spec_07_traits::s124_default_undefined_refused_at_declaration_repl_neg, tests/spec_07_traits::s124_default_undefined_override_still_refused_neg, tests/spec_07_traits::default_body_helper_defined_later_in_file, tests/spec_07_traits::default_body_helper_defined_in_a_later_turn_refused_repl_neg, tests/spec_07_traits::default_body_name_defined_only_in_the_implementing_module_refused_neg, tests/spec_07_traits::default_body_undefined_name_reported_once_with_many_impls_neg, tests/spec_07_traits::default_body_defined_names_are_not_reported, tests/spec_07_traits::default_body_two_undefined_names_reported_one_at_a_time_neg, tests/spec_07_traits::default_body_calls_an_imported_overloaded_function_qualified_accepted, tests/spec_07_traits::default_body_names_a_missing_member_beside_an_imported_family_refused_neg, tests/spec_07_traits::default_body_pattern_names_an_undefined_constructor_refused_neg, tests/spec_07_traits::default_body_pattern_names_a_defined_constructor_accepted, tests/spec_07_traits::default_body_pattern_names_a_qualified_undefined_constructor_refused_neg, tests/spec_07_traits::impl_after_a_refused_deftrait_turn_reports_the_trait_unknown_repl — reported once, located on the name, with later definitions of the same file counted, imported families and pattern constructors included, and a refused `deftrait` leaving the trait undeclared (green from S127 wave 6; S127 evidence delta §19.40, §19.43, §19.44); the former per-impl template claim requires reassessment under the declaration-time result rule (the accepted `[]` defaults in tests/spec_07_traits::deferred_default_generic_independent_same_cluster and tests/spec_07_traits::deferred_default_generic_independent_later_cluster are no longer conforming acceptance cells), tests/spec_07_traits::deferred_default_generic_decided_later_cluster, tests/spec_07_traits::deferred_default_generic_independent_same_cluster, tests/spec_07_traits::deferred_default_concrete_decided_same_cluster, tests/spec_07_traits::default_result_from_an_overloaded_call_is_typed_by_the_impl_repl with their siblings (green from S127 wave 6; S127 evidence delta §19.49, §19.55, §19.58); a default body's names resolve in the trait's module, for a plain and an overloaded callee, and do not capture the implementing module's own; an `impl` with no method inherits every default (green from S127 wave 4; S127 evidence delta §19.22 to §19.25); each impl's inherited copy of a default calls its own sibling method and keeps its own value representation when two impls in one file inherit it: tests/default_method_impl_order::bool_default_calls_its_sibling_after_parametric_impl, tests/default_method_impl_order::earlier_concrete_default_calls_its_own_sibling_not_the_later_impls, tests/default_method_impl_order::later_concrete_default_calls_its_own_sibling, tests/default_method_impl_order::default_local_type_differs_by_impl, tests/default_method_impl_order::earlier_copy_keeps_scalar_locals_with_constant_siblings, tests/default_method_impl_order::earlier_copy_releases_heap_locals_with_constant_siblings, with the single-copy, other-module and single-impl controls (red first, green from S127 Phase 6b; S127 evidence delta §19.68 to §19.70); Tested+Neg tests/repl_redefinition::s130_dt1_undetermined_default_is_refused_before_publication, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused, tests/spec_07_traits::s130_ci1_first_impl_matches_the_default_result, tests/spec_07_traits::s130_bd1_bounded_caller_uses_determined_default_result] -->
 
 A method signature whose trailing element is an **ordinary expression** (rather than a type expression, §7.1) is a **default method**, and that expression is its body. [S115]
 
@@ -212,7 +212,7 @@ An impl MAY override a default method by providing an explicit definition:
   (defn >= [x y] (ge-i64 x y)))
 ```
 
-**A default method is a per-impl template. [Uncovered S130 — was S115]** The default body is **instantiated per impl**, against that impl's target type. An impl that supplies its own definition for the method **never instantiates the template** and owes none of the default body's argument requirements. The declaration-time result check and the undefined-name check below still apply.
+**A default method is a per-impl template. [Tested+Neg crates/cranelisp-typecheck/src/traits/default_type/tests.rs::df8_no_implementation_is_consulted, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, tests/spec_07_traits::s130_bd1_narrowing_default_fixes_bounded_callers_result, tests/spec_07_traits::s130_ci1_first_impl_matches_the_default_result — a default is checked for each implementation, and an override owes none of its argument requirements]** The default body is **instantiated per impl**, against that impl's target type. An impl that supplies its own definition for the method **never instantiates the template** and owes none of the default body's argument requirements. The declaration-time result check and the undefined-name check below still apply.
 
 **An independently fixed result remains part of the method's promise.** An
 override MUST preserve a result type the default fixes independently of
@@ -230,7 +230,7 @@ its argument to satisfy the default body's requirements. For example:
 The default requires an `Int` argument, but the override does not. Likewise,
 if a default calls a method requiring `Display` and declaring a `String`
 result, an override for a type without `Display` MUST still return `String`.
-[Uncovered S130]
+[Tested+Neg tests/spec_07_traits::s130_ci1_first_impl_matches_the_default_result, tests/spec_07_traits::s130_bd1_narrowing_default_fixes_bounded_callers_result, crates/cranelisp-typecheck/src/traits/default_type/tests.rs::df1_a_written_method_has_the_type_its_default_fixes]
 
 **Declaration-time result.** A trait declaration MUST determine each method's
 result by its declared signature or, for a default without a result annotation,
@@ -240,7 +240,7 @@ remains dependent on which implementation of another trait is selected MUST
 be refused at the `deftrait`, whether or not that implementation is already
 present. Every part of the inferred result MUST be determined by those types;
 a fresh free type variable in the result does not satisfy this rule.
-[Uncovered S130]
+[Tested+Neg tests/repl_redefinition::s130_dt1_undetermined_default_is_refused_before_publication, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused, tests/repl_redefinition::s130_df8_called_default_result_survives_implementation_entry_and_restart, crates/cranelisp-typecheck/src/traits/default_type/determined_tests.rs::rd1_each_default_of_the_verdict_table, crates/cranelisp-typecheck/src/traits/default_type/determined_tests.rs::rd3_a_known_receiver_is_not_read_from_its_implementation]
 
 For an overloaded call in such a default, the result is determined when every
 clause that can fit the arguments returns the same type; otherwise the
@@ -252,13 +252,13 @@ retains a free type of its own, as with `[]` or `None`, MUST be refused;
 `:(Vec a) []` repairs the result when `a` is fixed by the trait. A default
 that returns a part of the implementing type whose type the trait does not
 fix, as `(match self [(Bx v) v])` for `(deftype (Box a) (Bx [:a v]))`,
-MUST likewise be refused. [Uncovered S130]
+MUST likewise be refused. [Tested+Neg tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, crates/cranelisp-typecheck/src/traits/default_type/determined_tests.rs::rd2_each_refused_row_with_its_repair, crates/cranelisp-typecheck/src/traits/default_type/determined_tests.rs::rd5_a_cycle_of_defaults]
 
 The declaration-time refusal MUST identify the trait and default method,
 locate the undetermined result at the default body, explain what leaves its
 type undetermined, and indicate that a body type annotation, using a concrete
 type or a declared parameter of the trait, can determine the result. Its
-wording is not fixed. [Uncovered S130]
+wording is not fixed. [Tested+Neg tests/repl_redefinition::s130_dt1_undetermined_default_is_refused_before_publication, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused, crates/cranelisp-typecheck/src/traits/default_type/determined_tests.rs::rd8_the_first_default_is_named — located, naming the trait and the default]
 
 For example, these defaults are refused; the result parameter of `E` alone
 does not determine a result for `R` or `R1`:
@@ -284,7 +284,7 @@ parameter repairs the undetermined result:
 **Returning the implementing type.** If a default returns `self`, an override
 MUST return the implementing type, even when the default body's argument
 requirements allow that body to run for only one type. A generic caller MAY
-rely on that relationship. [Uncovered S130]
+rely on that relationship. [Tested+Neg tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/spec_07_traits::s130_ci1_first_impl_matches_the_default_result, crates/cranelisp-typecheck/src/traits/default_type/caller_tests.rs::bc2_a_result_that_is_the_receivers_type — the repairs; an override of a default that returns `self`; the caller by unit]
 
 ```clojure
 (deftrait Z
@@ -355,7 +355,7 @@ A trait keeps one default body per method.
 **Restriction:** Default method implementations are NOT supported on higher-kinded traits. A `deftrait` with type constructor parameters (e.g. `(deftrait (Functor f) ...)`) MUST NOT contain methods with default bodies. Because required-vs-default is discriminated at **resolution** (§7.1), this is checked when the trait's method signatures are resolved, not by the parser. [S115]
 
 ### 7.1.4 Type Expressions in Signatures
-<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed. Nonconforming: an impl-fixed variable is never in scope from the trait head, because the bracketed head is refused; tests/s127_impl_fixed::impl_fixed_declaration_accepted fails on it (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: the section carried no annotation before S127 and its other text is not assessed; an impl-fixed variable is in scope from the trait head: Tested tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 Return types and parameter annotations MAY use any valid type expression:
 
@@ -381,7 +381,7 @@ An annotated parameter's type is unconstrained — it may be any type expression
 In `map-val` the implementing type occurs twice (the bare parameter `x` and the `self` return) and the method also introduces its own type variables `a` and `b` — method-level type variables are permitted wherever the implementing type also occurs. In `convert` the sole parameter is annotated `String`, and the **return** type carries the occurrence; `(convert [:String s] Int)` — annotated parameter *and* concrete return, no `self` anywhere — would be malformed.
 
 ### 7.1.6 Trait Declaration Redefinition
-<!-- coverage: [S130 — cells allocated, red: condition 93 (S130 evidence delta §6.15), four cells for a renamed binder, a moved binder, a changed parameter or result type and a docstring; the impl-fixed binder's legs join them when its head parses] -->
+<!-- coverage: [Tested+Neg tests/repl_redefinition::retrait_renamed_binder_is_accepted, tests/repl_redefinition::retrait_moved_binder_neg, tests/repl_redefinition::retrait_changed_parameter_or_result_type_neg, tests/repl_redefinition::retrait_docstring_updates_live_documentation, tests/repl_redefinition::retrait_default_body_is_the_template_for_later_impls] -->
 
 A committed trait interface is immutable. A same-name `deftrait` must preserve
 the interface defined in REPL §18.6, including the impl-fixed binder
@@ -393,7 +393,7 @@ methods. See
 [`repl/spec/18-redefinition.md` §18.6](../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment).
 
 ## 7.2 Higher-Kinded Traits
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::bare_convar_full_0628_repro_no_leak_and_no_unresolved_var_display_neg; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::bare_convar_full_0628_repro_no_leak_and_no_unresolved_var_display_neg; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 A higher-kinded trait abstracts over type constructors (kind `* -> *`) rather than concrete types (kind `*`).
 
@@ -413,7 +413,7 @@ The trait head is wrapped in parentheses with a lowercase type constructor varia
 ```
 
 ### 7.2.1 Constructor Variables
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::deftrait_bare_arg_convar_never_applied_rejected_neg, tests/spec_07_traits::never_applied_head_declaration_reject_is_mode_uniform_neg, tests/spec_07_traits::trait_head_uppercase_convar_rejected_both_forms_neg; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] [S113 — slash-qualified con_var reject row directed (`(Functor prim/x)` passes the after-slash case check today): plan/s112-0628-ic-wave.md §3.3a TB-26] -->
+<!-- coverage: [S131 — partial: Tested+Neg tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::deftrait_bare_arg_convar_never_applied_rejected_neg, tests/spec_07_traits::never_applied_head_declaration_reject_is_mode_uniform_neg, tests/spec_07_traits::trait_head_uppercase_convar_rejected_both_forms_neg; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted] [S113 — slash-qualified con_var reject row directed (`(Functor prim/x)` passes the after-slash case check today): plan/s112-0628-ic-wave.md §3.3a TB-26] -->
 
 The lowercase identifier `f` in `(Functor f)` is a **constructor variable** -- it ranges over type constructors that take one or more type arguments. In method signatures, constructor application is written as `(f a)`, meaning "the constructor `f` applied to type `a`".
 
@@ -457,7 +457,7 @@ An implementation MUST validate that the impl target's type parameter count matc
 Primitive types (`Int`, `Bool`, `String`, `Float`) MUST be rejected as HKT impl targets.
 
 ## 7.3 Trait Implementation
-<!-- coverage: [Uncovered S130 — constructor-variable renaming permitted; was S127 — partial: Tested+Neg tests/spec_07_traits::trait_impl_concrete_type, tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::trait_multiple_impls, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::impl_for_same_named_type_in_another_module_does_not_satisfy_trait_neg; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::trait_impl_concrete_type, tests/spec_07_traits::user_trait_simple, tests/spec_07_traits::trait_multiple_impls, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::impl_for_same_named_type_in_another_module_does_not_satisfy_trait_neg; Tested+Neg tests/spec_07_traits::hkt_impl_echo_renamed_convar_accepted, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb1_another_spelling_is_the_same_implementation, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb2_shape_trait_and_arity_are_still_required] -->
 
 The `impl` form provides method bodies for a trait applied to a specific type (conventional trait) or type constructor (higher-kinded trait).
 
@@ -583,7 +583,7 @@ The simplest form targets a specific concrete type.
   (defn >= [x y] (ge-i64 x y)))
 ```
 
-Each `defn` in the impl block MUST correspond to a method declared in the trait. The parameter count MUST match the number of parameters in the trait's method signature. An impl block MUST provide definitions for all methods in the trait that do not have default implementations (see 7.1.5). Methods with defaults are automatically synthesized if not explicitly provided. An override MUST preserve the result determined by the trait declaration under §7.1.5, including the relationship to the implementing type when the default returns `self`. [Uncovered S130]
+Each `defn` in the impl block MUST correspond to a method declared in the trait. The parameter count MUST match the number of parameters in the trait's method signature. An impl block MUST provide definitions for all methods in the trait that do not have default implementations (see 7.1.5). Methods with defaults are automatically synthesized if not explicitly provided. An override MUST preserve the result determined by the trait declaration under §7.1.5, including the relationship to the implementing type when the default returns `self`. [Tested+Neg tests/spec_07_traits::s130_ci1_first_impl_matches_the_default_result, crates/cranelisp-typecheck/src/traits/default_type/tests.rs::df1_a_written_method_has_the_type_its_default_fixes, tests/repl_redefinition::s130_df8_inherited_default_missing_implementation_is_refused]
 
 **Method-name vs field-accessor overlap. [Tested+Neg tests/spec_05_definitions::impl_method_named_like_field_accessor_registers_beside_accessor, tests/spec_05_definitions::impl_method_named_like_field_accessor_bare_call_is_ambiguous_neg, tests/spec_05_definitions::impl_method_with_distinct_name_registers_beside_accessor — a field accessor and a trait method whose schemes unify are refused under one spelling, with or without a bare call; a method of a distinct name registers beside the accessor (green from S127 wave 3; S127 evidence delta §11.1, §12 condition 51). crates/cranelisp-typecheck/src/adt/tests.rs::contested_accessor_and_trait_method_selects_trait_and_records_dispatch is a module test at its own seam and is `dev`'s to keep in step]**
 `Box.v` and `HasV.v` retain distinct canonical identities. Their exposure under
@@ -630,7 +630,7 @@ The implementation MUST search for matching impls in the following order:
 2. Polymorphic impls (with constraint satisfaction)
 
 ### 7.3.4 Higher-Kinded Implementation
-<!-- coverage: [Uncovered S130 — constructor-variable renaming permitted; was Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_functor_impl_on_option_dispatches_via_match, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_functor_impl_on_option_dispatches_via_match, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg; Tested+Neg tests/spec_07_traits::hkt_impl_echo_renamed_convar_accepted, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb1_another_spelling_is_the_same_implementation, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb2_shape_trait_and_arity_are_still_required] -->
 
 A higher-kinded impl matches the declared head's shape up to bound-variable
 renaming in slot 1 (§7.3), using either a bare or module-qualified reference
@@ -660,7 +660,7 @@ the trait applied to the constructor it is being implemented *about*:
 The constructor named in the slot-2 pairing (`Option`, `List`, `Seq`) is a bare type constructor, never an applied type. The implementation MUST validate that this constructor's arity matches the trait's constructor variable (§7.2.3). The pairing's **head** (`Functor` in `(Functor Option)`) is a **trait-name reference**, resolved under the normal reference rules (§8.5); it MUST resolve to the **same trait** slot 1 echoes — matched by **resolved identity, not written spelling** (see §7.3.5, Case 3, *Pairing-head identity*).
 
 ### 7.3.5 Kind-Checking of Impl Targets
-<!-- coverage: [Uncovered S130 — was S127 — partial: Tested+Neg — matrix as-built: plan/s112-0628-ic-wave.md §3 + §3.3a; per-row cites on the worked examples below; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg — matrix as-built: plan/s112-0628-ic-wave.md §3 + §3.3a; per-row cites on the worked examples below; Tested+Neg crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h1_a_method_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h5_two_target_variables_are_not_merged, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h6_a_body_that_uses_a_target_variable_abstractly_is_accepted] -->
 
 The `impl` **syntax** of §7.3 is settled: a conventional (kind-`*`) trait takes a **type** target, a higher-kinded trait takes a **trait-constructor pairing** `(Trait Constructor)`. This section settles the **impl-target kind-matching table** — exactly which targets are well-kinded for a given trait head, and which are rejected and with what diagnostic.
 
@@ -672,10 +672,10 @@ For a conventional trait, the slot-2 target MUST be **kind `*`** (a type). Worke
 
 - `(impl Display Int)` ✓ — a primitive is a type. [Tested tests/spec_07_traits::user_trait_simple]
 - `(impl Display (Option Int))` ✓ — a concrete applied type. [Tested tests/spec_07_traits::polymorphic_impl_on_concrete_adt_instantiation, tests/spec_07_traits::conventional_impl_exactly_arity_target_accepts_arity_gate_fence]
-- `(impl Display (Option a))` ✓ — polymorphic impl; `a` ranges over every type, subject to any written trait constraints, and is instantiated at a call (§7.3.3). Its method bodies must satisfy the target-variable rule below. [Uncovered S130 — was tests/spec_07_traits::conventional_impl_poly_applied_target_accepts_and_dispatches]
+- `(impl Display (Option a))` ✓ — polymorphic impl; `a` ranges over every type, subject to any written trait constraints, and is instantiated at a call (§7.3.3). Its method bodies must satisfy the target-variable rule below. [Tested tests/spec_07_traits::conventional_impl_poly_applied_target_accepts_and_dispatches]
 - `(impl Display Option)` ✗ — **kind-mismatch.** `Option` is a constructor (`* -> *`), not a type. The diagnostic MUST name the fix: apply the constructor, `(Option a)` or `(Option Int)`. [Tested tests/spec_07_traits::conventional_impl_bare_constructor_target_rejected_neg]
 
-A bare / under-applied constructor is the **sole kind-checking** rejection for a conventional target. [Uncovered S130 — was Tested+Neg — over-APPLIED (`(Option Int Int)`, not a well-formed type: arity `!=`) also rejects, at the type-application arity gate rather than this kind rule: tests/spec_07_traits::conventional_impl_over_applied_target_rejected_no_dispatch_neg]
+A bare / under-applied constructor is the **sole kind-checking** rejection for a conventional target. [Tested+Neg — over-APPLIED (`(Option Int Int)`, not a well-formed type: arity `!=`) also rejects, at the type-application arity gate rather than this kind rule: tests/spec_07_traits::conventional_impl_over_applied_target_rejected_no_dispatch_neg]
 
 **Target variables in method bodies.** Every variable introduced by an impl
 target MUST be held abstract while checking the impl's method bodies, whether
@@ -683,7 +683,7 @@ written bare (`(Option a)`) or constrained (`(Option :Display a)`). A method
 body that forces such a variable to a particular type MUST cause the impl to
 be refused. A call may instantiate the variable with a concrete type; the body
 must work for every type admitted by the target and its constraints.
-[Uncovered S130]
+[Tested+Neg crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h1_a_method_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h5_two_target_variables_are_not_merged, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h6_a_body_that_uses_a_target_variable_abstractly_is_accepted, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h4_a_target_variable_a_discharged_obligation_forces_is_refused_at_the_use, crates/cranelisp-typecheck/src/traits/impl_check/applicability_tests.rs::a_target_variable_the_drain_pins_is_refused_at_the_call — unit; no end-to-end cell]
 
 For example, these local definitions illustrate a refused bare target; adding
 `:Show` before `a` in the target does not make the body valid:
@@ -706,7 +706,7 @@ Anchor on `(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))` — `f`
 - `(impl (Functor f) (Functor Pair) …)`, where `Pair : * -> * -> *` ✗ — **arity-mismatch** (two args vs. one). [Tested tests/spec_07_traits::hkt_impl_wrong_arity_pair_rejected_neg, tests/spec_07_traits::impl_hkt_arity_neg_prelude_provided_target_wrong_arity_rejected]
 
 #### Case 3 — The cross-check
-<!-- coverage: [Uncovered S130 — constructor-variable renaming permitted; was Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_resolves_to_slot1_trait_accepts_and_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_nonexistent_trait_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_different_real_trait_rejected_not_registered_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg] [Settled 2026-07-18 (user ruling, TB-25): pairing-head QUALIFICATION resolves by identity — a qualified slot-1 + bare pairing head naming the SAME resolved trait (`(impl (fmt/Functor f) (Functor Option) …)`) ACCEPTS; a head resolving to a different trait or failing to resolve is the bad-pairing rejection; the previously-unpinned cell is now pinnable (plan/s112-0628-ic-wave.md §3.3a TB-25)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_resolves_to_slot1_trait_accepts_and_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_nonexistent_trait_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_different_real_trait_rejected_not_registered_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg; Tested+Neg tests/spec_07_traits::hkt_impl_echo_renamed_convar_accepted, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb1_another_spelling_is_the_same_implementation, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb2_shape_trait_and_arity_are_still_required] [Settled 2026-07-18 (user ruling, TB-25): pairing-head QUALIFICATION resolves by identity — a qualified slot-1 + bare pairing head naming the SAME resolved trait (`(impl (fmt/Functor f) (Functor Option) …)`) ACCEPTS; a head resolving to a different trait or failing to resolve is the bad-pairing rejection; the previously-unpinned cell is now pinnable (plan/s112-0628-ic-wave.md §3.3a TB-25)] -->
 
 `(impl (Functor f) (Functor Option))` and `(impl Display (Option a))` are disambiguated by ONE deterministic path — no ambiguity, and no redundant independent check:
 
@@ -715,7 +715,7 @@ Anchor on `(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))` — `f`
    `text.display/Display`, or the reference head of a parenthesized HKT form
    such as `(Functor f)` or `(fmt/Functor f)`).
 2. The trait's **declaration** is authoritative on its kind: bare and bracketed impl-fixed heads are conventional, kind `*`; an unbracketed applied-constructor head is higher-kinded. [S127]
-3. Slot 1 MUST use the conventional trait reference or higher-kinded constructor-variable head required by §7.3; a conventional impl never echoes the bracketed binder. A mismatch is rejected here. [Uncovered S130 — was S127]
+3. Slot 1 MUST use the conventional trait reference or higher-kinded constructor-variable head required by §7.3; a conventional impl never echoes the bracketed binder. A mismatch is rejected here. [Tested+Neg tests/spec_07_traits::hkt_impl_pairing_head_different_real_trait_rejected_not_registered_neg, tests/spec_07_traits::hkt_echo_shape_mismatch_reject_is_mode_uniform_neg, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb2_shape_trait_and_arity_are_still_required, crates/cranelisp-frontend/src/ast_builder/tests.rs::impl_slot_one_refuses_the_bracketed_head_at_the_bracket]
 4. Slot 2 is interpreted **strictly per the trait's known kind** — a type target (Case 1) for a conventional trait, a trait-constructor pairing (Case 2) for a higher-kinded trait.
 
 **Consequence.** The two forms **never collide for the same trait**. `Functor` is higher-kinded, so only `(impl (Functor f) (Functor C) …)` is legal for it; `Display` is conventional, so only `(impl Display <type> …)` is legal for it. Every malformed slot 2 is caught by interpreting it in the single mode the trait's kind dictates: a higher-kinded pairing whose head does **not resolve to the trait** (*Pairing-head identity*, below) fails as a bad pairing; a conventional target that isn't a well-formed type fails as "not a type." **No separate "is the slot-2 head a trait vs. a type-constructor" classifier is needed or wanted** — it would be pure redundancy, only ever agreeing with the kind-driven interpretation. The surface parallelism between `(Functor Option)` (a trait-constructor pairing) and `(Option a)` (a type application) is resolved **before** slot 2 is inspected, by the trait's declared kind.
@@ -723,7 +723,7 @@ Anchor on `(deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))` — `f`
 **Pairing-head identity (settled 2026-07-18, user ruling — TB-25).** The slot-2 pairing `(Trait Constructor)` names the trait it is *about*; its **head** is an ordinary **trait-name reference**, resolved under the normal reference rules (§8.5). It is well-formed **iff it resolves to the same trait that slot 1 resolves to** — the match is by **resolved identity, not written spelling**. A **qualified** head (`(impl (Functor f) (fmt/Functor Option) …)`), an **imported bare** name, and **two different import paths** that all name the one `Functor` trait are equally valid: valid references to the same thing are the same thing, whatever reference syntax they use. A pairing head that resolves to a **different** trait, or that **fails to resolve** at all, is the "bad pairing" rejection. Slot 1's `con_var` (`f` in `(Functor f)`) is a bound constructor variable and may be renamed under §7.3; both trait references still match by resolved identity.
 
 ### 7.3.6 Inline Constraints on Type Arguments
-<!-- coverage: [Uncovered S130 — required bounds may determine the implementation binding; was Uncovered S130 — applied impl-target bounds and bare-bound refusal; was S127 — partial: the section carried no annotation before S127 and its other text is not assessed; impl-fixed binding, conformance and the caller-chosen distinction is unevidenced: tests/s127_impl_fixed::impl_fixed_undetermined_or_conflicting_binding_neg and tests/s127_impl_fixed::impl_fixed_overlap_bindings_agree and tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg fail at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: a receiver that an overloaded call determines does not fix the binding, red: tests/spec_07_traits::s130_gs20_overloaded_receiver; otherwise Tested+Neg tests/spec_07_traits::applied_bound_on_an_impl_target_is_an_applicability_condition, tests/spec_07_traits::bare_bound_on_a_parameterised_trait_is_refused_run_and_repl_neg, tests/spec_07_traits::impl_applicability_bound_unused_by_the_body_is_enforced_neg, tests/spec_07_traits::s130_gs14_direct_bound, tests/spec_07_traits::s130_gs14_helper_bound, tests/spec_07_traits::s130_gs14_group_method, tests/spec_07_traits::s130_gs14_unrelated_caller_control, tests/spec_07_traits::s130_gs14_group_unrelated_method_control, tests/spec_07_traits::impl_fixed_binding_cannot_be_determined_by_a_later_caller_neg, tests/spec_07_traits::method_variable_bound_dispatches_at_two_types_run, tests/spec_07_traits::method_variable_bound_narrowed_by_impl_body_neg, tests/spec_07_traits::method_variable_bound_narrowed_by_inherited_default_neg, tests/spec_07_traits::method_variable_bound_unsatisfied_at_call_neg] -->
 
 An inline trait constraint **attaches to the type variable it immediately precedes, at the position where that variable is introduced**. The bound forms and refusals of [§3.9.2](03-types.md#392-trait-constraint-annotations) apply here, including applied bounds on an `impl` target's type arguments:
 
@@ -737,11 +737,11 @@ With `Lookup` declared in §7.1, this implementation requires the wrapped type
 `t` to implement `Lookup` with its impl-fixed binding equal to `Int`.
 `(Wrap :(Lookup a) t)` instead relates that binding to the type variable `a`.
 The bound does not give `t` type `Int`; `t` remains the wrapped type.
-[Uncovered S130]
+[Tested+Neg tests/spec_07_traits::applied_bound_on_an_impl_target_is_an_applicability_condition, tests/spec_07_traits::s130_bn1_target_applicability_bound]
 
 For a trait without a declared parameter, as in `(Option :Display a)`, the constraint reads "**`Option` of `a`, where `a` is `Display`**": `a` is the constructor argument, and `:Display` requires that whatever `a` resolves to at a call site implements `Display`. The constraint is discharged by monomorphisation (§7.3.3): `(show (Some 42))` resolves `a` to `Int`, checks `Int : Display`, and specializes `show$Option$Int`.
 
-**Impl-fixed binding and conformance. [Uncovered S130 — was S127]** For a declaration
+**Impl-fixed binding and conformance. [Tested+Neg tests/spec_07_traits::impl_applicability_bound_unused_by_the_body_is_enforced_neg, tests/spec_07_traits::s130_bn1_target_applicability_bound, tests/spec_07_traits::s130_bn1_direct_call_checks_nested_target_bound]** For a declaration
 `(deftrait (Lookup [a]) …)`, an impl MUST determine one binding for `a` while
 checking its signatures and bodies against the trait. Every explicit method
 and every inherited default template shares that binding. An undetermined
@@ -754,7 +754,7 @@ bound required directly or through a helper, including a helper in the same
 recursive group, even when the helper calls no trait method. Moving the
 requirement into such a helper MUST preserve its determining effect. An
 unrelated caller MUST NOT supply an otherwise undetermined implementation
-binding. [Uncovered S130]
+binding. [S131 — partial: a receiver that an overloaded call determines, red: tests/spec_07_traits::s130_gs20_overloaded_receiver; otherwise Tested+Neg tests/spec_07_traits::s130_gs14_direct_bound, tests/spec_07_traits::s130_gs14_helper_bound, tests/spec_07_traits::s130_gs14_group_method, tests/spec_07_traits::s130_gs14_unrelated_caller_control, tests/spec_07_traits::s130_gs14_group_unrelated_method_control, tests/spec_07_traits::impl_fixed_binding_cannot_be_determined_by_a_later_caller_neg, tests/s130_step12_regressions::uh1_only_selected_closed_helper_determines, tests/s130_step12_regressions::uh1_selected_helper_later_turns]
 
 For example, these forms determine `a` as `String` for `P` on `Int`:
 
@@ -797,12 +797,12 @@ method variables; it MUST NOT narrow them using the impl-fixed mechanism.
 Every conventional method still satisfies §7.1.1's occurrence rule.
 
 ## 7.4 Method Resolution (Static Dispatch)
-<!-- coverage: [S127 — partial: Tested tests/spec_05_definitions::deftrait_impl_and_dispatch; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested tests/spec_05_definitions::deftrait_impl_and_dispatch; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_overlap_bindings_agree, tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg] -->
 
 ALL trait method calls MUST be resolved at compile time. There is no runtime dispatch mechanism. Every call to a trait method resolves to a specific implementation based on the concrete type at the call site.
 
 ### 7.4.1 Resolution Process
-<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; associated-binding satisfaction at a call is unevidenced: tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches and tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg fail at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: the section carried no annotation before S127 and its other text is not assessed; associated-binding satisfaction at a call: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg] -->
 
 After ordinary name and type constraints select a trait method declaration under §8.6.5, the typechecker resolves its implementation as follows:
 
@@ -1114,7 +1114,7 @@ Maps a function over a type constructor. This is a higher-kinded trait (see 7.2)
 2. **Composition**: `(fmap (comp g f) x)` is equivalent to `(fmap g (fmap f x))`
 
 ## 7.8 Constrained Polymorphism Interaction
-<!-- coverage: [Uncovered S130 — bare-bound examples replaced by inferred requirements; generic HKT wrappers supported by inferred constructor requirements; was S127 — partial: Tested tests/spec_07_traits::constrained_polymorphism_int_then_float; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: a bound that arrives through an overloaded call, red: tests/spec_07_traits::s130_lv2_a_late_bound_beside_a_written_one, tests/spec_07_traits::s130_lv3_two_parameters_share_a_late_binding, tests/spec_07_traits::s130_lv4_a_method_and_a_call_on_a_written_parameter, tests/spec_07_traits::s130_lv5_a_written_bound_on_a_parameter_a_form_fixes, tests/spec_07_traits::s130_ob1_a_chosen_forms_requirement_reaches_the_caller; otherwise Tested tests/spec_07_traits::constrained_polymorphism_int_then_float; Tested+Neg tests/spec_07_traits::generic_function_over_every_functor_run_link_repl, tests/spec_07_traits::s130_lv1_a_late_bound_gives_each_use_its_own_binding] -->
 
 When a trait method is called on a type that is still an unresolved type variable during inference, and multiple implementations exist for that trait, the enclosing function becomes a **constrained polymorphic function**. Rather than producing a type error, the type variable acquires a trait constraint.
 
@@ -1171,7 +1171,7 @@ call; direct substring membership accepts a `String` needle for `String` and
 rejects an `Int` needle. Monomorphisation generates specialised code after
 these checks; it MUST NOT be the first point at which such a mismatch is found.
 
-**Inferred constructor requirements. [Uncovered S130]** A named generic
+**Inferred constructor requirements. [Tested+Neg tests/spec_07_traits::generic_function_over_every_functor_run_link_repl — the inferred requirement]** A named generic
 function MAY call an HKT trait method and remain polymorphic over the
 implementing type constructors. With the `Functor` declaration in §3.7.1:
 
@@ -1211,7 +1211,7 @@ Constraints MAY be annotated explicitly on parameters using the `:TraitName para
 Explicit annotations and inferred constraints produce identical results. Explicit annotations serve as documentation and MAY help produce clearer error messages.
 
 ### 7.8.3 Limitations
-<!-- coverage: [Uncovered S130 — generic HKT wrapper prohibition replaced by the written-bound limitation] -->
+<!-- coverage: [S131 — partial: the first-class use of a constrained function is not read here; otherwise Tested+Neg tests/spec_07_traits::bare_bound_on_a_parameterised_trait_is_refused_run_and_repl_neg — no written bound for a constructor requirement] -->
 
 - Constrained polymorphic functions MUST NOT be used as first-class values. `(let [f add] ...)` where `add` is constrained polymorphic produces a compile-time error -- the concrete type must be known at the call site.
 - An inferred constructor requirement has no written bound form. For a
@@ -1264,7 +1264,7 @@ User traits MAY have polymorphic implementations for algebraic data types, using
 ```
 
 ## 7.10 REPL Introspection
-<!-- coverage: [S127 — partial: Tested tests/spec_07_traits::deftrait_display_shows_classification; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested tests/spec_07_traits::deftrait_display_shows_classification; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_display_pasteable] -->
 
 Implementations that provide a REPL SHOULD support introspection of traits,
 methods and operators. The display envelope and canonical-name rules are
@@ -1349,10 +1349,10 @@ the trait reference; dispatch reaches the method reference.
 **(e) The nullary return-type-dispatched method-only-import cell must accept and compile.** A **return-type-dispatched** method (empty parameter list, `self` in return position, §7.1.1) imported **without** its trait and used at a resolving site (`:Int (zed)`, §3.3.3) MUST typecheck **and** compile to a working call — this closes S112 defect D2 on the **accept** side (the earlier codegen leak on this cell was a compiler bug, not a language rejection; cf. the §7.1.1 note on defect 0628). By the same ruling the **unary** method-only-import case **inverts to accept**: a unary method imported without its trait — previously reported as "no impl in scope" because the trait was absent — dispatches on its argument's concrete type exactly as it would had the trait itself been imported.
 
 ## 7.12 Restrictions and Future Extensions
-<!-- coverage: [S127 — partial: S124 — rollup; was Tested (evidence delta §14.14, row 33); the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: S124 — rollup; was Tested (evidence delta §14.14, row 33); the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted, tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches] -->
 
 ### 7.12.1 Current Restrictions
-<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; the impl-fixed binder as a present capability is unevidenced: tests/s127_impl_fixed::impl_fixed_declaration_accepted fails on the bracketed head (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: the section carried no annotation before S127 and its other text is not assessed; the impl-fixed binder as a present capability: Tested tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 - **No default methods on HKT traits.** Higher-kinded traits (those with type constructor parameters) do not support default method implementations.
 - **Deriving is library code.** The illustrative `derive` macro is described non-normatively in §7.13; it does not restrict which traits user macros can derive.

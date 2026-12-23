@@ -3848,7 +3848,7 @@ S130 ([reactor §8](../../design/intrinsics/reactor.md#8-liveness--no-progress-d
 
 | Action | Closure condition | Position |
 |---|---|---|
-| ACT-1134 | the ten cells pass, and `qa` has re-marked the band rows | **Not closed.** All ten cells of `tests/s127_impl_fixed.rs` pass in the run of record. The rows in the types, definitions and traits chapters of the language specification still say "condition 55 … uncovered". This plan's §12.4 re-marks them at the close pass, on the closing run, and the action is deleted then |
+| ACT-1134 | the ten cells pass, and `qa` has re-marked the band rows | All ten cells of `tests/s127_impl_fixed.rs` pass in the run of record. **Closes, 2026-12-23:** the ten pass in the last full run, and the 25 annotations that said "condition 55" are re-marked |
 | ACT-1135 | clippy reports no `result_large_err` on `cranelisp-typecheck`, or each is accepted | **Not shown.** The size is held at its owner by an executing test (`a_location_and_the_errors_that_hold_one_stay_under_the_large_error_limit`, under 128 bytes), and no typecheck source allows the lint. No clippy reading of typecheck on the built tree is recorded, and row EL-2 has since added a fact to the location. One `cargo clippy -p cranelisp-typecheck --all-targets` on the closing tree, with its count recorded, closes it |
 
 ### 13.7 Row EL-2 and the types baseline
@@ -4590,6 +4590,9 @@ twin of separate functions; what the Sprint 131 repair must show.
 **Added (§13.219):** the exit bar of the sprint as one list. Rows 6i to 6s
 and LV1 are accepted (§13.217, items 11 and 12; §13.218). Closed against
 the last full run: 17 reds, each a known row; TC1 (C, made by S130) is new; PP2 (B) closes.
+Every open A and B is carried by the user by name. Items 8 and 9: the place of
+a misplaced `x#` (MX1, D), and what Sprint 131 owes for rules with no cell. Item 10:
+a traced trait method shows an internal key (TN1, D, made by S130).
 
 **For `dev`.** One mutation for module row 4 of band §17.
 
@@ -19214,33 +19217,45 @@ was cut off by its wrapper and run again as two halves; it is not counted.
 | G1 | C | older | the name of a `deftype-` type cannot be written outside its module; carried by the user, "carry" (§3.23) |
 | HK1 | D | — | §13.216 |
 
-One row has no red cell in the run:
+*Beside the seventeen,* five cells that `test` wrote after the run, so it does not count
+them. `test` confirmed each red on the tree at the close, 2026-12-23.
 
-- *The lock's "make it"* for a missing file in an unwatched folder: C, older, §13.217, item 4.
+| Row | Grade | Age | Cells |
+|---|---|---|---|
+| MX1 | D | the refusal **S130**; the place older | item 8: `s130_mx1_misplaced_generated_name_in_a_macro_argument_is_located` |
+| TN1 | D | **S130** | item 10: `s130_trait_method_frame_name_run`, `_link` and `_repl` |
+| The lock's "make it" for a missing file in an unwatched folder | C | older | §13.217, item 4: `s130_lock_advice_for_a_missing_file_is_enough_in_an_unwatched_folder`, with three green controls |
 
-**3. The bar.** *It is not met until the user accepts these by name.* No
-other A or B is open.
+So every listed row has a failing test.
 
-| Open A or B | Grade | Age |
-|---|---|---|
-| AL1 | **A**, a wrong value | older |
-| AL2 | B | older |
-| IB1 | B | older |
-| LV2, LV4, LV5 | B | **made by S130** |
-| LV3 | B | older |
-| OB1 | B | the loss older; the lock **made by S130** |
+**3. The bar.** *Met for A and B:* the only open ones are the rows below and
+XM1, and the user carried each by name; the cells of all others are green in the
+run above, on the tree committed as `0c1e874f`.
+*C and D:* each has a failing test. On 2026-12-23 the user was told of the list, with the
+correction that one row had no test yet and with the two late rows of D, and approved
+the close: "yes to all, close the sprint and push both". That is not a ruling on each row by name.
 
-- *Carried already, by the user:* XM1 (A) and G1 (C). Nothing more is asked.
-- *For acceptance by name, C and D:* AD1 and TC1 (made by S130); LO1, MB1,
-  CX2, VC8, GS20 and the lock's "make it"; HK1. For GS20 the record holds `sprint`'s "carried on
-  its failing test", and no word of the user's.
-- *Not of the bar, and still open before the close:*
-  - the user's approval of the wording for `x#` (Q-0105) and for typed
-    `mod` (Q-0107), and `spec`'s text after it. `qa` then sets the annotations;
-  - schema 50 is committed once, with rows 6p and 6q and the `x#` change
-    together, and caches of uncommitted builds are deleted.
-- *Done:* the public-API baselines, with nothing outside the approved
-  batches; the no-op syncs.
+| Open A or B | Grade | Age | Carried to Sprint 131 |
+|---|---|---|---|
+| AL1 | **A**, a wrong value | older | user, 2026-12-23, "yes to all" |
+| AL2 | B | older | the same |
+| IB1 | B | older | the same |
+| LV2, LV4, LV5 | B | **made by S130** | the same |
+| LV3 | B | older | the same |
+| OB1 | B | the loss older; the lock **made by S130** | the same |
+| XM1 | A | older | user, earlier; ACT-1148 |
+
+The record of the answer is the approval row Phase 6a to 6b of the
+[sprint plan](../../sprints/SPRINT.md).
+
+- *C and D with a failing test:* AD1 and TC1 (made by S130); LO1, MB1, CX2,
+  VC8 and GS20; HK1, MX1 and TN1. The test is each row's record. G1 (C) was carried by the user.
+  The lock's "make it" (C) has its cell since 2026-12-23.
+- *Accepted by the user earlier, with no failing test:* ACT-1132, "Residuals accepted", 2026-12-14.
+  Five writes of a pass about its own module still take no registration.
+- *Done since:* Q-0105 and Q-0107 are ruled (A, A), `spec` has written both texts and
+  `qa` has set their annotations; schema 50 is committed once, in `0c1e874f`; the
+  public-API baselines hold nothing outside the approved batches; the no-op syncs.
 
 **4. DU1, C, made by S130: two inline bodies of one module in a file.**
 `(mod jj (defn c [] 3))` and `(mod jj (defn c [] 4))` in the entry file.
@@ -19320,3 +19335,72 @@ with syncs made no-ops:
   a B. It is counted once more at Sprint 131's close, and may then
   join the ordinary run.
 
+**8. MX1, D: the place of a misplaced `x#` that reaches a macro call.** Language §9.8.1 has
+the error located at the `x#`. `idm` is `(defmacro idm [x] x)`. Current binary:
+
+| Program | Place given |
+|---|---|
+| ``(defn w4 [] `x#)`` | the `x#`, right |
+| `x#` in a `fn` in a macro's body, also inside `(idm …)` | the `x#`, right |
+| ``(defn w4 [] (idm `x#))`` | the start of the whole `defn`, with "in expansion of …" |
+| `(two (undefd 3))`, `two` a macro: an ordinary error | the whole `defn` too |
+
+- *Why D:* the refusal, its text and the form named are right; only the place is
+  coarse. The last row shows that it is how any error in expanded code is placed, older
+  than S130; the refusal of `x#` is what S130 added.
+- *Cell, written 2026-12-23:* `s130_mx1_misplaced_generated_name_in_a_macro_argument_is_located`:
+  the third row by `--run`, `--link` and at the prompt, with the first as its control.
+- *First question for `design`:* can the place of a macro call's argument survive the
+  expansion? If so the last row is repaired with it, and §9.3.5's place, the call, is owed for the rest.
+
+**9. For Sprint 131: rules with no cell.** Found while setting the annotations; each
+is tagged there. None is a known defect. By preference a leg in the cell named.
+
+| Rule | What is missing |
+|---|---|
+| Language §9.8.1, `in-order` | the result 7 and the two different names; the guide's sample shows only that it runs |
+| REPL §14.2, visibility | VC4's cell: the child's own file keeps its bytes; and the lock that stays while another module stands failed |
+| REPL §14.2, refusals | VC1's cell: a *new* child beside a parent that does not parse; the words that say to mend and save. "Declared more than once" is held by unit only |
+| REPL §14.5, the mixed turn | `(mod- jj)` beside another form while locked. `qa` probed it: refused whole, no file changed |
+| REPL §0.5.5 and §5.5, no entry file | the place `1:1` and span `0..0`, in the three batch modes, with both lines of `--test` |
+| REPL §1.3, §1.4, §3.8 | the head of a trait with parameters, end to end, and `/sig`'s line compared with the bare name's; unit only today |
+| REPL §14.9 | a library file edited through `/mod` and then deleted |
+| Language §3.7.6, §7.8.3 | a higher-kinded method with no parameter that carries the constructor; the first-class use of a constrained function |
+| Language §3.1, String ordering | condition 85, when Q-0003 names the primitive |
+| Language §8.8.1 | the fallback to the `prelude` beside a declared child of that name |
+| Language §11.5, `core.tracing` | nothing reads the module |
+
+The generator of the overload family is in `tests/scripts/s130-twins`.
+
+**10. TN1, D, made by S130: a traced trait method shows an internal key.** From
+the replay of the demos. In `user`, `(impl Z primitives/Int …)` with `Z` from
+module `a`, and the `name` of the traced call, after its module `user` and a slash:
+
+| Build | `name` |
+|---|---|
+| `before`, `step1` to `step5`, `src-in1` | `Z.zz$primitives/Int` |
+| `step234`, `bn1`, `td7`, current | `Z.zz$primitives/Int$a` |
+
+A default that the implementation inherits shows the same. A constructor's name is right.
+
+- *Attribution: TK-1,* the key that names its trait's module. The text is that key, it
+  appears between `src-in1` and `step234`, and that is where TK-1 was built. A plant was
+  not made. The key is right and stays: it lets `a/Z` and `b/Z` be implemented for one type
+  in one module, which `before` refuses. `arch`'s approval lists `/clif`, the dump and messages
+  as the places that show a key, and not the trace.
+- *The locus is the display,* `crates/cranelisp-backend/src/compiler/trace_codegen.rs`: for what is
+  not an instance of a generic function, the frame's name is the table's key as it stands.
+- *Why D:* the frame, its arguments, its result and its place in the tree are right,
+  and only the text is longer. A program that compares `name` with the old text no
+  longer matches; none in `stdlib/`, `user/` or `examples/` does.
+- *Falsifier, and then a B:* a call that is missing or under another function's
+  name.
+- *The repair must not cut the suffix and stop.* In one module with both traits the frames read
+  `Z.zz$primitives/Int$a` and `…$b`; cut, two functions read the same.
+- *A question for `spec` first, in Sprint 131.* Language §4.12.4 asks for "the fully qualified
+  name of the traced function" and does not say how that reads for a
+  trait's method. §7.4.2 writes `Trait.method$Type`, which `arch` sent to `spec` when TK-1
+  was approved. The compiler's own errors write `a/Z.zz`, and an instance of a generic function is
+  already named without its types. That is the user's to rule.
+- *The cells* expect the text of `before`. That is enough to record the change; if the
+  ruling is another name, they change with it.

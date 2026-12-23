@@ -1,12 +1,12 @@
 ---
 id: Q-0105
 title: Approve spec's wording for your x# ruling, and what two identical calls give?
-status: open
+status: ruled
 owner: sprint
 sprint: 130
 raised: 2026-12-22
 checkpoint: cacc2f7a plus Sprint 130 working tree; nothing written; drafted by `spec`; every "today" result run by `sprint` 2026-12-22 on the newest saved build
-record: "[Q-0091](../ruled/Q-0091-one-generated-name-per-macro-call.md)"
+record: "[Q-0091](Q-0091-one-generated-name-per-macro-call.md)"
 blocks: "`spec` writing language §9.8.1 and three smaller places; the build goes on under your ruling"
 ---
 
@@ -197,4 +197,9 @@ never let it run, so this program is legal today and stays legal:
 
 ## Verdict
 
-Open.
+Ruled 2026-12-23. `sprint` asked "Do you approve the wording in Q-0105 and
+Q-0107?", with option A as the meaning of a yes. Verbatim:
+
+> yes to all
+
+That is A, with the edits as written in this file.

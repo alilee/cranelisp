@@ -15,7 +15,7 @@ owns technical contracts, and the [test plan](../tests/plan/PLAN.md) owns assura
 | E | Ring 2 — Abstraction: traits, modules, constrained polymorphism | COMPLETE |
 | F | Ring 3 — Meta: macros, derive, standard library | COMPLETE |
 | G | Ring 4 — Effects: IO, platforms, parallelism, REPL, caching | COMPLETE (S80 closeout; pre-H mainline cleared through S83; **full IO auto-parallelism wired + witnessed S85** — FIXME 0367 resolved, the deferral closed) |
-| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S129 closed 2026-12-12, S130 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
+| H | Release compiler: reliability, ownership/memory-model and release-performance work. | Active; S130 closed 2026-12-23, S131 next. Dev-tier optimisation follows Principle 27; future performance work follows its measured re-entry conditions below. |
 
 ## Sprints
 
@@ -32,62 +32,66 @@ roadmap.
 
 ## Forward Plan
 
-### Next sprint — S130
+### Next sprint — S131
 
-S129 closed on 2026-12-12 ([record](archive/sprint-129.md)). Its focus module,
-`cranelisp-types`, now owns the sum-type representation: the type decides tag
-or block behind one encapsulated `SumRepr`, and platforms read the case at ABI
-14. The run of record had 19 failing tests, and an accepted cell after it makes
-20, each carried with an owner
-([S129 evidence delta §21](../tests/plan/s129-evidence-delta.md)). Phase 1 of
-S130 chooses the focus module and the scope. Candidates:
+S130 closed on 2026-12-23 ([record](archive/sprint-130.md)): most language
+questions are ruled, and nine known defects of grade A or B are carried by the
+user's acceptance. Phase 1 of S131 chooses the scope, and should choose less
+than S130 did: one module or one cause. The audit rotation resumes with
+`cranelisp-backend`. Candidates, in the order `sprint` recommends:
 
-1. **Typecheck's carries** (the S129 exclusions named typecheck the candidate
-   focus):
-   - [ACT-1134](actions/ACT-1134-build-the-impl-fixed-trait-variable.md), the
-     impl-fixed trait variable (ten cells);
-   - the function result from an overloaded call (two cells, older than S127);
-   - ACT-1135 (closed in S130),
-     `result_large_err`, scheduled by the user for a sprint with typecheck as
-     its focus;
-   - [ACT-1138](actions/ACT-1138-typecheck-builtin-docstring-copy.md);
-   - [ACT-1098](actions/ACT-1098-typecheck-maintenance-economy-findings-from-the-s124-audit.md) R5.
-2. **`src/` carries, with the S129 `src/` audit** ([assessment](../audits/src-s129.md)):
-   - the S129 cells: L1, a late save pairs one `mod` list with another body
-     (condition 65, grade B); L-7, a mixed `begin`'s definitions are not
-     written (condition 72, grade C);
-   - [ACT-1127](actions/ACT-1127-partial-module-after-refused-turn-retry.md);
-   - [ACT-1132](actions/ACT-1132-scheduler-reports-not-gated-by-registration.md);
-   - [ACT-1133](actions/ACT-1133-repl-only-refusal-does-not-name-the-importing-module.md);
-   - [ACT-1128](actions/ACT-1128-generated-definition-chain-compile-cost.md);
-   - [ACT-1126](actions/ACT-1126-chunked-quote-lowering.md);
-   - [ACT-1144](actions/ACT-1144-retire-the-no-op-cluster-commit.md), at the
-     next publication-seam change;
-   - [ACT-1145](actions/ACT-1145-consolidate-the-int-master-open-obligations.md),
-     about a sprint of `design` work.
-3. **Platform carries:**
-   - L3, a schema preamble that quotes the hash marker (condition 67, grade
-     C), through `arch`'s public-API gate;
-   - [ACT-1140](actions/ACT-1140-link-a-platform-built-outside-the-workspace.md),
-     due by Phase H release scoping.
-4. **Release provenance:**
-   [ACT-1143](actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md),
-   `ops`, at Phase H release scoping.
-5. **Deferred to a related change:**
-   [ACT-1142](actions/ACT-1142-remove-the-unused-linker-axis.md), the unused
-   linker axis.
+1. **One compiled copy of each instance** (XM1, grade A):
+   [ACT-1148](actions/ACT-1148-one-compiled-copy-of-each-instance.md). The user's
+   ruling on Q-0069 opens S131 with it; a measured prototype comes before the
+   build.
+2. **Calls to functions of several forms, with trait defaults** (typecheck; LV2
+   to LV5, OB1, AD1, GS20). One cause: every such call waits, even when one form
+   already fits. Q-0106 rules what a default may infer, and the two are designed
+   together.
+   - First, `spec` answers whether the forms of one function are always one
+     recursive group, and puts Q-0106's edge cases to the user as one question.
+   - `design` sizes the change at 150 to 300 lines, at high risk. Nothing more is
+     patched into `drain.rs` before it.
+3. **Aliases and imports that change meaning** (AL1, grade A; AL2, IB1), once the
+   user rules [Q-0089](questions/first/Q-0089-an-alias-that-changes-existing-paths.md)
+   and [Q-0093](questions/first/Q-0093-which-modules-implementations-a-call-may-use.md).
+4. **A redefinition that keeps old callers:**
+   [ACT-1155](actions/ACT-1155-redefinition-that-keeps-old-callers.md), the interim
+   the user ruled in Q-0099. The undo stack and the recursive recompile come later.
+5. **Small defects with a failing test:** TC1, VC8, CX2, MB1, LO1, HK1, MX1, TN1,
+   G1 and the lock's advice on a missing file; and the 12 rules without a cell
+   ([S130 evidence delta §13.219](../tests/plan/s130-evidence-delta.md)).
+   - TN1 needs a ruling first: how the name of a trait's method reads in a trace.
+   - The undocumented `lambda` form needs one too: it stays or goes.
+6. **Filed in S130:** ACT-1146, 1147, 1149, 1150, 1152, 1153 and 1154.
+7. **Older carries:** [ACT-1138](actions/ACT-1138-typecheck-builtin-docstring-copy.md)
+   and [ACT-1098](actions/ACT-1098-typecheck-maintenance-economy-findings-from-the-s124-audit.md)
+   R5 (typecheck); ACT-1126, 1133, 1144 and 1145 (`src/`);
+   [ACT-1140](actions/ACT-1140-link-a-platform-built-outside-the-workspace.md) and
+   [ACT-1143](actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md)
+   by Phase H release scoping;
+   [ACT-1142](actions/ACT-1142-remove-the-unused-linker-axis.md) with a related change.
 
-The S129 working packet `sprints/s129-architecture-review.md` is past its
-sprint; `sprint` retires it at the S130 close, after its owners pin the nine
-inbound links (`arch` confirmed every standing policy already has a home).
+The questions in `questions/next/` and `questions/last/` are taken up with the
+work that needs them, or withdrawn at the framing; five at most are put to the
+user at once. At its close, S131 counts PP2's row once more (evidence delta
+§13.219), and retires `sprints/s130-architecture-review.md` after its inbound
+links are pinned.
 
 Carried without a date:
-- [ACT-0995](actions/ACT-0995-repl-later-submodule-declaration-resolution.md)
-  (S125-Q10);
-- [ACT-1009](actions/ACT-1009-repl-restore-last-known-good.md) (S125-Q11);
+- [ACT-1009](actions/ACT-1009-repl-restore-last-known-good.md), deferred by the
+  user in S130;
 - [ACT-1115](actions/ACT-1115-reanchoring-fallback-when-nothing-expanded.md);
-- [ACT-1112](actions/ACT-1112-move-race-from-built-in-to-library.md);
-- ACT-1117 to ACT-1121, filed at the S126 close.
+- [ACT-1117](actions/ACT-1117-move-result-from-primitives-to-the-library.md): built;
+  the language text still places `Result` in `primitives`, and `spec` brings the
+  user the wording;
+- [ACT-1120](actions/ACT-1120-scalar-ordering-primitive-for-ord-string.md), waiting
+  on [Q-0003](questions/last/Q-0003-string-ordering-contract.md);
+- [ACT-1128](actions/ACT-1128-generated-definition-chain-compile-cost.md): the
+  profile of a slow generated chain;
+- [ACT-1132](actions/ACT-1132-scheduler-reports-not-gated-by-registration.md),
+  accepted by the user as a residual;
+- ACT-1118 and ACT-1121.
 
 LLVM stays excluded by user direction.
 

@@ -455,7 +455,7 @@ sprint". Route: `design`(intrinsics), `arch` if an interface changes, `dev`,
 
 **Carries:**
 - [ACT-1054](../actions/ACT-1054-primitive-arithmetic-checked-unchecked-pairs-and-ub.md): the robust-primitives ruling (appendix D S125-Q12), scheduled for S126;
-- [ACT-0995](../actions/ACT-0995-repl-later-submodule-declaration-resolution.md): S125-Q10;
+- [ACT-0995](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0995-repl-later-submodule-declaration-resolution.md): S125-Q10;
 - [ACT-1009](../actions/ACT-1009-repl-restore-last-known-good.md): S125-Q11;
 - [ACT-1113](../actions/ACT-1113-intrinsics-trampoline-duplication-and-dormant-recording.md): F4;
 - [ACT-1114](../actions/ACT-1114-primitives-marshal-derives-adt-layout-locally.md): primitives ADT layout;

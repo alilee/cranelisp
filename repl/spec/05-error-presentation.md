@@ -1,17 +1,17 @@
 > [REPL specification index](index.md)
 
 ## 5. Error Presentation
-<!-- coverage: [Uncovered S130 — numeric span convention in §5.1 and missing-entry placeholder in §5.5; was S122 — partial; see the subsections] -->
+<!-- coverage: [S131 — partial: the missing-entry placeholder of §5.5; otherwise Tested+Neg tests/repl_negative::s130_presented_spans_count_unicode_scalars, tests/repl_negative::s130_sp1_failed_import_counts_scalars, tests/repl_negative::s130_sp3_entry_reader_counts_scalars — see the subsections] -->
 
 ### 5.1 Error Format
-<!-- coverage: [Uncovered S130 — numeric span convention and missing-entry placeholder; was Tested] -->
+<!-- coverage: [S131 — partial: the missing-entry placeholder; otherwise Tested+Neg tests/repl_negative::s130_presented_spans_count_unicode_scalars, tests/repl_negative::s130_sp1_failed_import_counts_scalars, tests/repl_negative::s130_sp3_entry_reader_counts_scalars — spans in scalars, at the prompt and in batch] -->
 
 The continuation requirements in §5.1–§5.2 apply to compiler and command errors. Primitive operation failures are ordinary typed values under [language §12.7](../../spec/12-runtime.md#127-error-model); resource exhaustion and defects follow its separate provisions.
 
 Compiler and command errors MUST display:
 
 1. The error category (parse error, type error, etc.) [Tested tests/repl_negative::type_error_arg_mismatch]
-2. The source location (file/line/column or a numeric span counting Unicode scalar values, zero-based with an exclusive end), except for the file-level missing-`main` refusal in §5.5; a missing entry file uses the placeholder defined there [Uncovered S130 — was tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/spec_10_io::s124_main_location_arity_run, tests/spec_10_io::s124_main_location_macro_produced_run — each reads the line of the subject form and rejects `0..0`; tests/spec_10_io::s124_main_missing_definitions_run, tests/spec_10_io::s124_main_missing_empty_run — the missing-`main` refusal names the file and its category and carries no position]
+2. The source location (file/line/column or a numeric span counting Unicode scalar values, zero-based with an exclusive end), except for the file-level missing-`main` refusal in §5.5; a missing entry file uses the placeholder defined there [S131 — partial: the missing-entry placeholder; otherwise Tested tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/spec_10_io::s124_main_location_arity_run, tests/spec_10_io::s124_main_location_macro_produced_run — each reads the line of the subject form and rejects `0..0`; tests/spec_10_io::s124_main_missing_definitions_run, tests/spec_10_io::s124_main_missing_empty_run — the missing-`main` refusal names the file and its category and carries no position; Tested+Neg tests/repl_negative::s130_presented_spans_count_unicode_scalars, tests/repl_negative::s130_sp1_failed_import_counts_scalars, tests/repl_negative::s130_sp3_entry_reader_counts_scalars]
 3. A human-readable message [Tested tests/repl_negative::type_error_arg_mismatch]
 
 Compiler and command errors MUST be written to stdout (as part of the REPL conversation flow, visible in piped output and the showcase). Stderr is reserved for traces and diagnostic output. Compiler and command errors MUST NOT crash the REPL session — the user MUST be able to continue entering expressions after those errors. [Tested+Neg tests/repl_negative::type_error_arg_mismatch, tests/repl_negative::type_error_neg_stderr_empty_and_session_survives, tests/spec_07_traits::repl_concrete_impl_call_survives_later_parametric_impl, tests/spec_07_traits::repl_concrete_impl_call_survives_parametric_impl_only_begin]
@@ -105,7 +105,7 @@ self-documenting + no-silent-degradation** contract, which holds for every case,
 not on any single message's exact prose. [S115]
 
 ### 5.5 Compiler-Stage Diagnostics Name User-Facing Subjects
-<!-- coverage: [Uncovered S130 — missing-entry placeholder; was S126 — partial. Tested tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/test_runner::s124_discover_batch_location_run, tests/test_runner::s124_discover_batch_location_link, tests/spec_09_macros::s125_1036_cold_written_location, tests/spec_09_macros::s125_1036_cached_written_location, tests/spec_09_macros::s126_meta_span_after_repl_backing_file_rewrite — the batch refusals carry the written form's location, a macro-produced function restored from the cache is located at its macro call, not at a synthetic offset, and a module whose file a REPL definition turn rewrote is located in the rewritten text, on the run after the rewrite and on a later cache hit. FIXME 0915's subject face is open: `__expr` or an instance key is the rendered noun] -->
+<!-- coverage: [S131 — partial: the missing-entry placeholder; the position of an error in a macro call's argument (`spec/09-macros.md` §9.8.1); otherwise Tested+Neg tests/repl_negative::s130_sp4_macro_refusal_counts_scalars_once, tests/repl_negative::s130_sp6_failed_ancestor_has_one_located_prefix, src/session_v4/error_position_tests.rs::the_batch_gates_locate_their_refusals_in_the_module_they_name] -->
 
 §5.4 carried the self-documenting contract *down* to the reader. This section
 carries it *up* to the stages a user never names: monomorphisation, code
@@ -134,7 +134,7 @@ particular failure's cause:
   `--test`, both the missing-file diagnostic and the second “the test run
   stopped…” line MUST carry these placeholders. They identify the expected
   file's start, not an existing source form. This is an exception to the
-  form-span requirement above. [Uncovered S130 — Q-0064 placeholder position, including both `--test` lines; no former covering set]
+  form-span requirement above. [Uncovered S131 — no cell reads the placeholder position `1:1` and span `0..0`, nor the second line under `--test`]
 
 - **The subject is named as the user would write it.** The compilation subject
   in the message MUST be a name the user can type back at the prompt. Internal

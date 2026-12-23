@@ -106,7 +106,7 @@ separate decisions. Choosing B does not authorize its implementation.
 ## Further detail
 
 - Evidence opened: [language question and verified source list](../../../spec/appendix-d-open-questions.md#s130-q4-what-language-visible-value-represents-a-rest-marker),
-  [original request and prior-ruling summary](../../actions/ACT-0972-structural-rest-marker-reader-form.md),
+  [original request and prior-ruling summary](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0972-structural-rest-marker-reader-form.md),
   and [architecture assessment](../../s130-architecture-review.md#26-act-0972-the-rest-markers-representation).
 - The architecture assessment identifies nine stdlib rest parameters whose
   source spelling is unaffected, and an annotation-node precedent spanning

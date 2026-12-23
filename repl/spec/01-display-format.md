@@ -3,7 +3,7 @@
 ## 1. Display Format
 
 ### 1.1 Universal Output Format
-<!-- coverage: [Uncovered S130 — was tests/repl_introspection::bare_primitive_type_int_displays_type_info, tests/repl_introspection::display_defn_with_docstring_uses_dash_separator] -->
+<!-- coverage: [Tested tests/repl_introspection::bare_primitive_type_int_displays_type_info, tests/repl_introspection::display_defn_with_docstring_uses_dash_separator; Tested src/repl/format_type.rs::trait_line_writes_the_head_as_declared — the declared head, unit] -->
 
 All REPL output uses a unified format that mirrors Cranelisp type annotation syntax. **Colour styling of this format is governed by §10.3, the single token/element styling authority** (the `:Type` annotation is R4 cyan, a literal value R2/R3, a `module/` name prefix R7 dim, the `; classification` comment R6 dim). The primary line is always:
 
@@ -137,14 +137,14 @@ user> (+ 1 2)
 ```
 
 ### 1.3 Definition Results
-<!-- coverage: [Uncovered S130 — Q-0018 trait-head confirmation; the mixed-input confirmation remains uncovered with its cell allocated (S130 evidence delta §6.9, condition 80); otherwise as S124 — partial; was Tested (evidence delta §14.14, row 5)] -->
+<!-- coverage: [S131 — partial: the trait head in a `deftrait` confirmation is read by unit only; otherwise Tested tests/display_exact::mixed_input_confirms_each_definition_then_the_result, tests/repl_introspection::deftrait_display_defn_section_lists_methods — every other child as annotated] -->
 
 When the user enters a definition form, the REPL confirms the definition using the universal format (§1.1). The response follows the same per-class rules as bare symbol lookup (§4.1) — a definition is immediately followed by its lookup display.
 
 For a successful input that mixes definitions and expressions, including a
 `begin`, the REPL MUST confirm each installed definition in source order, then
 display the input's expression result using §1.2. Each confirmation uses this
-section's per-class format. [S130 — cell allocated, red: condition 80 (S130 evidence delta §6.9)]
+section's per-class format. [Tested tests/display_exact::mixed_input_confirms_each_definition_then_the_result]
 
 For example, `(begin (defn a [] 1) 5)` produces, in this order:
 
@@ -183,7 +183,7 @@ A function definition MUST NOT display `#closure` — the user defined a *named*
 | defn shows type + qualified name | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
 | polymorphic defn shows type vars | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
 | deftype shows qualified type name | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
-| deftrait confirmation uses the trait primary line of [§4.1.4](04-self-documentation.md#414-traits-deftrait), including its declared head when parameterised | [Uncovered S130 — was tests/repl_introspection::defn_display_zero_arg_thunk] |
+| deftrait confirmation uses the trait primary line of [§4.1.4](04-self-documentation.md#414-traits-deftrait), including its declared head when parameterised | [Tested tests/repl_introspection::deftrait_display_defn_section_lists_methods, src/repl/format_type.rs::trait_line_writes_the_head_as_declared — e2e for the primary line and method section; unit for the declared head] |
 | impl shows `impl Trait for Type` | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
 | impl qualifies trait + type by canonical home, not the writing module | [S113] |
 | constrained fn shows inline constraints | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
@@ -194,7 +194,7 @@ A function definition MUST NOT display `#closure` — the user defined a *named*
 **Ring 3**: macros.
 
 ### 1.4 Type Display
-<!-- coverage: [Uncovered S130 — lone binding-variable display (Q-0005 A); Q-0018 declared-head display; was S127 — partial: unchanged children keep their annotations; the impl-fixed trait variable of S127-Q2 remains uncovered with its cells allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/s127_impl_fixed::impl_fixed_display_pasteable, tests/spec_07_traits::lone_binding_variable_displays_and_pastes_back, tests/repl_introspection::constraint_inside_an_applied_type_is_displayed, tests/repl_introspection::constraint_trait_name_displays_canonical_home_neg_no_bare_trait — children as annotated] -->
 
 Types MUST be displayed using Cranelisp type notation with fully-qualified names:
 
@@ -206,7 +206,7 @@ Types MUST be displayed using Cranelisp type notation with fully-qualified names
 | ADT (with args) | `(user/Option primitives/Int)` | [Tested tests/repl_negative::display_neg_type_always_qualified] |
 | Type variable | lowercase letter: `a`, `b`, `c`, ... | [Tested tests/repl_negative::display_neg_type_always_qualified] |
 | Constrained variable | `:num.num/Num a` | [Tested+Neg tests/repl_introspection::constraint_trait_name_displays_canonical_home_neg_no_bare_trait, tests/repl_introspection::constraint_display_is_identical_across_definition_sig_and_bare_lookup] |
-| Constraint with impl-fixed argument | `:(user/Lookup primitives/Int) a`, or `:(user/Lookup a) b`, including a binding variable that occurs nowhere else | [Uncovered S130 — was S127, no covering test named] |
+| Constraint with impl-fixed argument | `:(user/Lookup primitives/Int) a`, or `:(user/Lookup a) b`, including a binding variable that occurs nowhere else | [Tested tests/s127_impl_fixed::impl_fixed_display_pasteable, tests/spec_07_traits::lone_binding_variable_displays_and_pastes_back] |
 
 Type names MUST always be fully qualified with their module path. Type variables are bare lowercase — they are not module-scoped.
 
@@ -215,7 +215,7 @@ Polymorphic type schemes MUST display quantified variables as consecutive lowerc
 Displayed bounds on type variables use the writable type-expression notation
 of [language §3.9.4](../../spec/03-types.md#394-bounds-inside-type-expressions).
 Reusing that type in an annotation follows the surrounding position's bound
-rules; its display does not introduce an inner quantification boundary. [S130 — cell allocated, red: condition 84, cell B1 (S130 evidence delta §6.8)]
+rules; its display does not introduce an inner quantification boundary. [Tested+Neg tests/spec_03_types::bound_type_variable_in_a_type_annotation, tests/repl_introspection::constraint_inside_an_applied_type_is_displayed]
 
 ```
 :(Fn [a] a) user/id
@@ -243,13 +243,13 @@ nowhere else in the type. For example, with the `Lookup` declaration above:
 ```
 
 The displayed bound MUST NOT omit `a` by printing bare `:user/Lookup b`.
-[Uncovered S130]
+[Tested tests/spec_07_traits::lone_binding_variable_displays_and_pastes_back]
 
 The displayed `Fn` type MUST be accepted as a type annotation and preserve the
 stored scheme's associated-binding relation. Canonical names and ordinary
 lowercase variables follow the rules above; there is no display-only equation
 notation. Trait declaration introspection preserves the binder distinction
-through the declared-head display of [§4.1.4](04-self-documentation.md#414-traits-deftrait). [Uncovered S130 — was S127, no covering test named]
+through the declared-head display of [§4.1.4](04-self-documentation.md#414-traits-deftrait). [Tested tests/s127_impl_fixed::impl_fixed_display_pasteable, tests/spec_07_traits::lone_binding_variable_displays_and_pastes_back, src/repl/format_type.rs::trait_line_writes_the_head_as_declared — paste of the displayed type e2e; the declared head by unit]
 
 ### 1.5 Value Display
 

@@ -1,5 +1,5 @@
 # 1. Lexical Structure
-<!-- coverage: [S130 — rollup of children: §1.4 and §1.6 are partial; §1.4.9 is uncovered] -->
+<!-- coverage: [S131 — rollup of children: §1.4 and §1.6 are partial] -->
 
 This section defines the lexical grammar of Cranelisp — the rules for converting source text into tokens.
 
@@ -116,7 +116,7 @@ String literals are enclosed in double quotes. The following escape sequences ar
 > **Note (leading-string roles).** A bare string literal is lexically a single token wherever it appears; its *role* is positional. As the leading form of a definition it is a docstring (§5.12); elsewhere it is an ordinary string value. The lexer does not distinguish these — the position does. (The **module preamble** (§8.16) is *not* a leading string literal — it is the contiguous leading `;;` comment block at the head of a file; see the comment note in §1.2.)
 
 ## 1.4 Symbols
-<!-- coverage: [S130 — rollup of children: §1.4.8 is partial; §1.4.9 is uncovered; §1.4.1–§1.4.7 are covered as annotated] -->
+<!-- coverage: [S131 — rollup of children: §1.4.8 is partial; the others are covered as annotated] -->
 
 ### 1.4.1 Simple Symbols
 <!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_simple_symbol, Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow_minimal, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_le, tests/spec_05_definitions.rs::defn_name_with_arrow_in_symbol_parses] -->
@@ -260,16 +260,18 @@ Colon-prefixed symbols are used for type annotations. A bare colon `:` (not imme
 > The annotation is never carried as out-of-band metadata: an annotation **asserts** a type (§2.3.8), so it must be visible in the tree that macros and the type checker both see; a side-channel that could be silently dropped was explicitly rejected. Implementation contract: `design/arch/annotated-sexp-node.md`.
 
 ### 1.4.6 Gensym Symbols
-<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_gensym_shorthand] -->
+<!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_gensym_shorthand, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_gensym_shorthand_in_list — the lexical form] [Tested+Neg tests/spec_09_macros::s130_hy1_generated_name_outside_a_macro_body_is_refused, tests/spec_09_macros::s130_hy1_recursive_macro_keeps_each_accumulator — where it is legal and which name it gives, §9.8.1] -->
 
 ```ebnf
 gensym_symbol = symbol_start symbol_char* '#'
 ```
 
-Symbols ending in `#` are auto-gensym symbols, used inside quasiquote templates to generate unique names. Within a single quasiquote, all occurrences of the same `x#` produce the same generated name. Different quasiquotes produce different names, preventing macro hygiene issues.
+Symbols ending in `#` are auto-gensym symbols, used inside the quasiquote
+templates of a macro to generate names. §9.8.1 states where they are legal and
+which name each one gives.
 
 ```clojure
-`(let [x# 42] x#)  ; both x# expand to the same unique name
+(defmacro answer [] `(let [x# 42] x#))  ; both x# give the same name
 ```
 
 ### 1.4.7 Percent Parameters
@@ -297,7 +299,7 @@ The rest marker is read the same way wherever it occurs, including inside quoted
 A `&` with no parameter name after it is an error.
 
 ### 1.4.9 Names Introduced by Definitions
-<!-- coverage: [Uncovered S130] -->
+<!-- coverage: [Tested+Neg tests/spec_02_grammar::s130_dn8_type_constructor_and_trait_refusals_show_the_name, crates/cranelisp-frontend/src/ast_builder/definition_name_tests.rs::every_definition_head_refuses_an_unspellable_name, crates/cranelisp-frontend/src/module_extract/tests.rs::a_declared_module_name_is_a_simple_symbol, src/session_v4/cached_start_tests.rs::a_macro_call_cannot_define_a_name_source_cannot_spell — written and macro-made; field, method and module names by unit] -->
 
 Every name introduced by a definition, whether written in source or produced
 by a macro, MUST be one that source can spell under §1.4 in that position.

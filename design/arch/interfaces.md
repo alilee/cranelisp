@@ -985,7 +985,7 @@ each built row's statement is kept, beside its source rustdoc:
 **Reported to the user, who accepted it at S129 Phase 5 → 6a on 2026-12-12 ("baselines
 equal the approved rows"; [sprint record](../../sprints/archive/sprint-129.md#phase-approvals));
 the rows have left the record.** Each row's delta, consumers and three answers are in
-the [S129 architecture review](../../sprints/s129-architecture-review.md#3-the-rows); the
+the [S129 architecture review](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#3-the-rows); the
 contract is source rustdoc, the [platform interface](platform-interface.md) and
 [bounded contexts](bounded-contexts.md). Where each row's statement is kept:
 
@@ -999,7 +999,7 @@ contract is source rustdoc, the [platform interface](platform-interface.md) and
 - Rows [SR-5 to SR-7](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8), the
   intrinsics reader and mints, with the change to primitives' trusted base.
 - Row UI-1, `Type::unwrap_io`:
-  [S129 review §7](../../sprints/s129-architecture-review.md#7-audit-r4-typeunwrap_io).
+  [S129 review §7](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#7-audit-r4-typeunwrap_io).
 - **Row SR-8 is declined**, in
   [its section](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8), and carried by
   [ACT-1143](../../sprints/actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md).
@@ -2404,7 +2404,7 @@ workspace for callers; it ran nothing.
   which it forwards
   ([Principle 24](principles/24-resolve-once.md)).
 - *Strongly typed: yes.* Today the signature can express two states the
-  [representation contract](../../sprints/s129-architecture-review.md#21-one-value-for-each-sum-type)
+  [representation contract](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#21-one-value-for-each-sum-type)
   forbids: a classification without tables, and a category for a type whose case is
   unknown. Neither can be written afterwards. This is
   [rule R-1](safety-invariants.md#4-the-foundational-invariant-register) at the

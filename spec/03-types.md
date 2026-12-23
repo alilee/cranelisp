@@ -6,7 +6,7 @@ This section defines the type system of Cranelisp: the set of types, the type in
 Cranelisp uses Hindley-Milner type inference extended with traits, constrained polymorphism (monomorphisation), and higher-kinded types. All types can be inferred without annotations, but optional type annotations are available to constrain types or add trait requirements (see [Section 2](02-grammar.md) for annotation syntax).
 
 ## 3.1 Primitive Types
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_03_types::primitive_int_display, tests/spec_03_types::s124_trait_scalar_neg_unimported_parameter, tests/spec_03_types::s124_trait_scalar_neg_unimported_higher_kinded_argument, tests/spec_03_types::s124_trait_scalar_qualified_control, tests/spec_03_types::s124_trait_scalar_imported_control, tests/spec_03_types::s124_trait_scalar_unimported_return_inheriting_impl_refused_neg — an unimported bare primitive name in a trait signature's parameter or higher-kinded position is refused as an unknown type (green from S127 wave 4; S127 evidence delta §19.22, §19.24). In the trailing position it is a default body by §7.1 and, by S127-Q6, an undefined name refused at the declaration, with an inheriting or an overriding impl alike: tests/spec_03_types::s124_trait_scalar_unimported_return_refused_at_declaration_neg, tests/spec_03_types::s124_trait_scalar_unimported_return_inheriting_impl_refused_neg, tests/spec_03_types::s124_trait_scalar_unimported_return_overriding_impl_still_refused_neg (green from S127 wave 6; S127 evidence delta §19.40, §19.43). Partial only for the condition 55 rows below] -->
+<!-- coverage: [Tested+Neg tests/spec_03_types::primitive_int_display, tests/spec_03_types::s124_trait_scalar_neg_unimported_parameter, tests/spec_03_types::s124_trait_scalar_neg_unimported_higher_kinded_argument, tests/spec_03_types::s124_trait_scalar_qualified_control, tests/spec_03_types::s124_trait_scalar_imported_control, tests/spec_03_types::s124_trait_scalar_unimported_return_inheriting_impl_refused_neg — an unimported bare primitive name in a trait signature's parameter or higher-kinded position is refused as an unknown type (green from S127 wave 4; S127 evidence delta §19.22, §19.24). In the trailing position it is a default body by §7.1 and, by S127-Q6, an undefined name refused at the declaration, with an inheriting or an overriding impl alike: tests/spec_03_types::s124_trait_scalar_unimported_return_refused_at_declaration_neg, tests/spec_03_types::s124_trait_scalar_unimported_return_inheriting_impl_refused_neg, tests/spec_03_types::s124_trait_scalar_unimported_return_overriding_impl_still_refused_neg (green from S127 wave 6; S127 evidence delta §19.40, §19.43).] -->
 
 Cranelisp has four primitive types. All are immutable and unboxed at runtime.
 
@@ -113,7 +113,7 @@ Trace
 This mirrors the `Sexp`-in-`macros` precedent (see [Section 9.1](09-macros.md#91-sexp-data-model)): quasiquote works without import because the expander emits qualified `macros/Sexp...` constructors, while bare `Sexp` constructors must be imported. Likewise the `trace` form works without import, while destructuring the returned `Trace` value requires importing the ADT names. A standard library MAY re-export the ADT names through a convenience module (e.g., `core.tracing`) using the `export` mechanism (see [Section 8.4](08-modules.md#84-export)).
 
 ### 3.2.5 Result Type
-<!-- coverage: [S77 — tested-by /qa] -->
+<!-- coverage: [S131 — the text gives the placement before S130; the build has no `Result` in `primitives`, held by tests/spec_08_modules::empty_prelude_has_no_result_type (ACT-1117)] -->
 
 ```
 Result(A, B)
@@ -173,7 +173,7 @@ Vec(A)
 `Vec` is registered as a built-in type in the `primitives` module. It supports indexed access and functional update operations.
 
 ## 3.3 Type Variables
-<!-- coverage: [Uncovered S130 — was S127 — partial: Tested tests/spec_03_types::polymorphic_identity_at_int; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_03_types::polymorphic_identity_at_int, tests/s127_impl_fixed::impl_fixed_display_pasteable, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h1_a_method_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h5_two_target_variables_are_not_merged, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h6_a_body_that_uses_a_target_variable_abstractly_is_accepted — an impl target's variables are held abstract, by unit; the rest as annotated] -->
 
 Type variables are lowercase identifiers that stand for unknown or universally quantified types:
 
@@ -191,10 +191,10 @@ Type variables are implicitly universally quantified at function definition boun
 
 This applies equally to a type variable the source author **writes** in a parameter or return **type annotation** and to one the inference engine generates: a lowercase identifier appearing free in an annotation -- whether standing alone (`(defn id [:a x] :a x)`) or nested inside an applied type (`:(Maybe a)`) -- is a type variable in exactly the sense above. A written free lowercase variable MUST NOT be treated as a reference to an unknown named type; it is a genuine type variable. [S109]
 
-Inference already provides maximal generality (Algorithm W, [§3.5](#35-type-inference-algorithm-w)); a written type variable does not add rigidity of its own. What a written annotation means depends on **which** of three things is written — a **bare** variable, a **constraint**, or a **concrete type** — and **where** it is written: a **quantified position** (a parameter, or a binding that is generalized so a *caller* picks the type) versus a **value position** (a concrete expression). An impl target is also a quantified position: its variables are held abstract in the method bodies, whether bare or constrained, under [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets). The parameter rules below remain unchanged. [Uncovered S130 — was S109]
+Inference already provides maximal generality (Algorithm W, [§3.5](#35-type-inference-algorithm-w)); a written type variable does not add rigidity of its own. What a written annotation means depends on **which** of three things is written — a **bare** variable, a **constraint**, or a **concrete type** — and **where** it is written: a **quantified position** (a parameter, or a binding that is generalized so a *caller* picks the type) versus a **value position** (a concrete expression). An impl target is also a quantified position: its variables are held abstract in the method bodies, whether bare or constrained, under [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets). The parameter rules below remain unchanged. [Tested+Neg crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h1_a_method_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h5_two_target_variables_are_not_merged, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h6_a_body_that_uses_a_target_variable_abstractly_is_accepted — the impl target's clause, by unit; the parameter rules on their rows]
 
 ### 3.3.1 A bare type variable is an inference variable with a name
-<!-- coverage: [Uncovered S130 — was S109] -->
+<!-- coverage: [Tested+Neg tests/spec_03_types::written_var_concrete_ascription_pins, tests/spec_03_types::bare_vars_tied_by_body_merge, tests/spec_03_types::defn_param_bare_free_var_quantifies_and_uses_at_two_types, tests/spec_03_types::written_var_vs_inferred_var_identical_scheme_twin — the MUST rows as annotated] -->
 
 Except for a variable introduced by an impl target ([§7.3.5](07-traits.md#735-kind-checking-of-impl-targets)), a **bare** written type variable (a lowercase identifier standing alone, e.g. `:a x`) is an **inference variable with a name**. It is treated exactly as an inference-generated variable that survives generalization (see the generalization rule in [§3.5](#35-type-inference-algorithm-w)), except that it carries a display name. The name does two things and no more:
 
@@ -203,18 +203,18 @@ Except for a variable introduced by an impl target ([§7.3.5](07-traits.md#735-k
 
 A bare written variable that is not an impl target variable is **NOT** held abstract, **NOT** a rigid skolem, and imposes **NO** checking obligation. Inference determines what it is, and the **body MAY narrow it to a concrete type — this is never an error**. Ascribing a concrete-typed expression to a bare `:a` (`:a "hello"`, `:a 5`) simply pins `a` to that concrete type, exactly as unifying any inference variable with a concrete type would.
 
-> **MUST (a) — a bare written variable pins freely.** A bare written type variable that is not introduced by an impl target MUST NOT constrain the definition's body. For such a variable, a definition whose body forces a bare-`:a` parameter (or a bare value-position `:a`) to a concrete type MUST be accepted, and its inferred scheme MUST reflect that concrete type. (Rows 2, 4, 11 below.) [Uncovered S130 — was S109]
+> **MUST (a) — a bare written variable pins freely.** A bare written type variable that is not introduced by an impl target MUST NOT constrain the definition's body. For such a variable, a definition whose body forces a bare-`:a` parameter (or a bare value-position `:a`) to a concrete type MUST be accepted, and its inferred scheme MUST reflect that concrete type. (Rows 2, 4, 11 below.) [Tested+Neg tests/spec_03_types::written_var_concrete_ascription_pins, tests/spec_03_types::bare_vars_tied_by_body_merge, tests/spec_03_types::defn_param_bare_free_var_quantifies_and_uses_at_two_types, tests/spec_03_types::written_var_vs_inferred_var_identical_scheme_twin]
 
 > **MUST (g) — lexical co-reference including nested `fn`.** Every occurrence of one bare variable name within a definition MUST co-refer to a single variable, including occurrences inside nested `fn` closures; a nested `fn` MUST NOT open a fresh quantification boundary for a name already in scope. (Row 8: `(defn g [:a x] (fn [:a y] y))` has type `∀a. (Fn [a] (Fn [a] a))`.) [S109]
 
 > **MUST (h) — caller instantiation is not an error.** A name introduced by an inner `fn` and **not** in the enclosing scope is that lambda's own variable, quantified at the enclosing definition's boundary. Instantiating it by application at a concrete argument MUST NOT be an error — instantiation-at-use ([§3.10](#310-rank-1-hindley-milner)) always sound. (Row 9: `(defn h [x] ((fn [:b y] y) 3))` is accepted — `b` is lambda-owned and `3` instantiates it.) [S109]
 
 ### 3.3.2 A constraint is a checkable claim, at a quantified position
-<!-- coverage: [Uncovered S130 — was S127 — partial: before S127 the heading read S109, and its MUST rows keep their annotations; that determining an impl-fixed binding narrows no caller-chosen variable is unevidenced: tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::method_variable_bound_dispatches_at_two_types_run, tests/spec_07_traits::method_variable_bound_narrowed_by_impl_body_neg, tests/spec_07_traits::method_variable_bound_narrowed_by_inherited_default_neg, tests/spec_07_traits::method_variable_bound_unsatisfied_at_call_neg, tests/spec_07_traits::s130_do10_bounded_parameter_neg_overload_narrowing_at_definition, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h1_a_method_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h5_two_target_variables_are_not_merged, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h6_a_body_that_uses_a_target_variable_abstractly_is_accepted — the MUST rows as annotated; an impl target's variable by unit] -->
 
 A **constrained** written variable `:C x` — where `C` names a trait ([§3.9.2](#392-trait-constraint-annotations), [§7](07-traits.md)) — is a **claim the compiler checks**, not merely a name. At a **quantified position** (a parameter, or any binding generalized per [§3.5](#35-type-inference-algorithm-w) so that a **caller** chooses the concrete type) the type is **held abstract over `C`** while the body is checked: the body may use only the interface `C` provides. If the body narrows the held-abstract type to a **concrete** type, that is a **skolem escape** and MUST be rejected. The escape arises **only from the body** — never from a caller instantiating the variable at a concrete type, which is always sound (rank-1 instantiation-at-use, [§3.10](#310-rank-1-hindley-milner)). A constraint that the body merely *uses through its interface* keeps the scheme constrained-polymorphic (row 5); a `Num` that inference *derives* from the body's use — rather than the author *asserting* it — is likewise fine and is not held abstract (row 7).
 
-For variables introduced by an impl target, bare and constrained variables alike follow [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets); this parameter asymmetry does not apply to them. [Uncovered S130]
+For variables introduced by an impl target, bare and constrained variables alike follow [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets); this parameter asymmetry does not apply to them. [Tested+Neg crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h1_a_method_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h2_an_inherited_default_that_forces_a_target_variable_is_refused, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h5_two_target_variables_are_not_merged, crates/cranelisp-typecheck/src/traits/impl_check/held_target_tests.rs::h6_a_body_that_uses_a_target_variable_abstractly_is_accepted — unit; no end-to-end cell]
 
 Note the asymmetry with a bare variable: a bare `:a` narrowed to `Int` by the body (row 2) is accepted, but a constrained `:Num x` narrowed to `Int` by the body (row 6) is an error — because the caller relies on the **constraint**, not the name.
 
@@ -327,7 +327,7 @@ The following table is normative (EBNF `[:a x]` annotation order; `zed : ∀a. Z
 | 19 | `(defn apply2 [f] (pair (f "x") (f 5)))` | **error** | rank-2 argument: param `f` is one monotype, applied at two types (MUST j) |
 
 ## 3.4 Type Schemes
-<!-- coverage: [S127 — partial: Tested tests/spec_03_types::let_polymorphism_identity_two_types; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested tests/spec_03_types::let_polymorphism_identity_two_types; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg, tests/s127_impl_fixed::impl_fixed_display_pasteable] -->
 
 A **type scheme** (or **polytype**) is a type with universally quantified variables and optional trait constraints:
 
@@ -352,7 +352,7 @@ forall []. {} => Int
 A type scheme is introduced only at a definition boundary (generalization at `defn`, [§3.5.2](#352-two-pass-checking)); `let` bindings carry monotypes. For the full statement of where the language does and does not admit polymorphism, see [§3.5.5](#355-the-polymorphism-boundary).
 
 ### 3.4.1 Constraint Syntax in Display
-<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; the applied constraint `:(Trait Type) var` in display is unevidenced: tests/s127_impl_fixed::impl_fixed_display_pasteable fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: the section carried no annotation before S127 and its other text is not assessed; the applied constraint `:(Trait Type) var` in display: Tested tests/s127_impl_fixed::impl_fixed_display_pasteable] -->
 
 Constrained type schemes are displayed using the `:Trait var` notation in parameter position:
 
@@ -379,12 +379,12 @@ fmap     :: forall [f, a, b]. {f: [Functor]} => (Fn [(Fn [a] b) (f a)] (f b))
 ```
 
 ## 3.5 Type Inference (Algorithm W)
-<!-- coverage: [S127 — partial: Tested tests/spec_03_types::defn_return_type_inferred_from_body; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested tests/spec_03_types::defn_return_type_inferred_from_body; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_undetermined_or_conflicting_binding_neg, tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg] -->
 
 Cranelisp implements Algorithm W, the classic Hindley-Milner type inference algorithm. The typechecker maintains a mutable substitution map that accumulates type equalities as expressions are checked.
 
 ### 3.5.1 Core Operations
-<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; that substitution, instantiation and generalisation keep impl-fixed arguments and their relations is unevidenced: tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent and tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg fail at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: the section carried no annotation before S127 and its other text is not assessed; substitution, instantiation and generalisation keep impl-fixed arguments and their relations: Tested+Neg tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent, tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg] -->
 
 The inference algorithm relies on five core operations:
 
@@ -450,7 +450,7 @@ mutually recursive definitions are handled naturally; it does not make a macro
 available before that macro's source-ordered checkpoint succeeds.
 
 ### 3.5.3 Inference Rules
-<!-- coverage: [S127 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55); registration as the prerequisite of candidate selection is uncovered (S127 evidence delta §11, §12 condition 51)] -->
+<!-- coverage: [S131 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent, tests/s127_impl_fixed::impl_fixed_call_checked_before_specialisation_neg; registration as the prerequisite of candidate selection is uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
 The following typing judgments define how types are assigned to each expression form. The notation uses:
 
@@ -718,7 +718,7 @@ If a constrained function calls another constrained function, the inner call gen
 - **No constrained closures**: Closures that capture constrained functions are not supported.
 
 ## 3.7 Higher-Kinded Types
-<!-- coverage: [Uncovered S130 — inferred generic-wrapper requirement in §3.7.6; was Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::hkt_impl_on_primitive_type_is_rejected_neg] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::hkt_impl_on_primitive_type_is_rejected_neg; Tested tests/spec_07_traits::generic_function_over_every_functor_run_link_repl] -->
 
 Cranelisp supports **type constructor parameters** in trait declarations. This enables abstractions over type constructors -- types that take type arguments to produce concrete types (e.g., `Option`, `List`).
 
@@ -791,7 +791,7 @@ Primitive types (`Int`, `Bool`, `String`, `Float`) are rejected as HKT impl targ
 Kind checking is **implicit**. There is no explicit kind annotation syntax (e.g., `* -> *`). Instead, the arity of a constructor variable is determined by its usage in method signatures: if `f` appears as `(f a)`, it has arity 1; if as `(f a b)`, arity 2. Validation occurs at impl registration time when the target type's parameter count is checked against the expected arity.
 
 ### 3.7.6 Dispatch
-<!-- coverage: [Uncovered S130 — generic wrappers infer constructor requirements; was S126 — a higher-kinded method with no constructor-bearing parameter is refused at its declaration (§7.2.2, S125-Q3): unimplemented, no cell] -->
+<!-- coverage: [S131 — partial: a higher-kinded method with no constructor-bearing parameter (§7.2.2, S125-Q3) has no cell; otherwise Tested+Neg tests/spec_07_traits::generic_function_over_every_functor_run_link_repl] -->
 
 HKT trait methods dispatch through the standard trait resolution mechanism (see [Section 7](07-traits.md)). The dispatch parameter is determined by scanning the method's parameter types for the first one containing a constructor application. For `fmap`, the second parameter `(f a)` carries the constructor, so dispatch uses the second argument. Every HKT method must have such a parameter; declaration-time refusal when none exists is specified in [§7.2.2](07-traits.md#722-method-signatures).
 
@@ -892,7 +892,7 @@ unify(Int, Fn(..)):     ERROR "type mismatch"
 Unification is symmetric: `unify(A, B)` and `unify(B, A)` produce the same result.
 
 ## 3.9 Type Annotations
-<!-- coverage: [S127 — partial: Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, tests/spec_03_types::annotated_params_int, tests/spec_03_types::annotation_expression_standalone, tests/spec_03_types::annotation_expression_neg_not_variable_lookup; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_is_recursive_and_stacks, crates/cranelisp-frontend/src/reader/tests.rs::annotation_fold_rejects_dangling_delimiters_at_introducer, tests/spec_03_types::annotated_params_int, tests/spec_03_types::annotation_expression_standalone, tests/spec_03_types::annotation_expression_neg_not_variable_lookup; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent, tests/s127_impl_fixed::impl_fixed_contradiction_refused_at_definition_neg, tests/s127_impl_fixed::impl_fixed_display_pasteable] -->
 
 The annotation form is **`:Type form`** — the `:Type` (or `:(Applied Type)`) introducer is a reader-macro-style prefix that **binds the immediately-following form**, in **all** positions, and is never a standalone atom or variable reference (e.g. `:(Option Int) None`, `:(Vec Int) []`). It is **not** written `(: Type form)`: a parenthesised bare-colon (or leading-`:Type`) list is an ordinary application, not an annotation. This is the syntax used both to annotate a value expression (see [§4.9](04-expressions.md#49-type-annotation)) and to pin an otherwise-ambiguous polymorphic form to a concrete type (see [§3.11](#311-ambiguous-types)). The remainder of this section covers annotations in parameter position.
 
@@ -908,7 +908,7 @@ Type annotations constrain the inferred type of a parameter. They appear as colo
 A concrete type annotation (`:Int`, `:Bool`, `:String`, `:Float`, or a user-defined type name) unifies the parameter's type variable with the named type. This constrains inference and can catch type errors earlier.
 
 ### 3.9.2 Trait Constraint Annotations
-<!-- coverage: [Uncovered S130 — bare parameterized-trait bounds refused; was S130 — partial: the method-variable bound of ACT-0985 is uncovered and its cells are allocated (S130 evidence delta §6.7, condition 79); Tested+Neg tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_03_types::declared_trait_bound_is_checked_at_the_call_site, tests/spec_03_types::declared_bound_pinned_through_recursive_group_without_impl_neg, tests/spec_03_types::declared_bound_pinned_through_recursive_group_with_impl, tests/spec_03_types::declared_bound_same_argument_outside_the_group_neg — a declared bound pinned through a recursive group is checked against the impls (green from S127 wave 5; S127 evidence delta §19.31); the applied constraint `:(Trait Type) var` is uncovered; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_03_types::declared_trait_bound_is_checked_at_the_call_site, tests/spec_03_types::declared_bound_pinned_through_recursive_group_without_impl_neg, tests/spec_03_types::declared_bound_pinned_through_recursive_group_with_impl, tests/spec_03_types::declared_bound_same_argument_outside_the_group_neg — a declared bound pinned through a recursive group is checked against the impls (green from S127 wave 5; S127 evidence delta §19.31); Tested+Neg tests/spec_07_traits::bare_bound_on_a_parameterised_trait_is_refused_run_and_repl_neg, tests/spec_07_traits::applied_and_plain_bounds_and_impl_heads_are_unchanged_run_and_repl, tests/spec_07_traits::method_variable_bound_dispatches_at_two_types_run, tests/spec_07_traits::method_variable_bound_narrowed_by_impl_body_neg, tests/spec_07_traits::method_variable_bound_narrowed_by_inherited_default_neg, tests/spec_07_traits::method_variable_bound_unsatisfied_at_call_neg] -->
 
 A trait name annotation (`:Num`, `:Display`, `:Eq`, `:Ord`, etc.) adds a trait constraint to the parameter's type variable without fixing it to a concrete type. The parameter remains polymorphic but is restricted to types that implement the named trait.
 
@@ -944,13 +944,13 @@ write: an applied bound for an impl-fixed parameter, or method use with an
 inferred requirement for a constructor parameter. No exact diagnostic wording
 is prescribed. A trait without a declared parameter, such as `Display`, still
 admits `:Display x`. These rules concern bounds; `impl` heads are unchanged
-(§7.3). [Uncovered S130]
+(§7.3). [Tested+Neg tests/spec_07_traits::bare_bound_on_a_parameterised_trait_is_refused_run_and_repl_neg, tests/spec_07_traits::applied_and_plain_bounds_and_impl_heads_are_unchanged_run_and_repl]
 
 Without a written bound, inference MUST retain the impl-fixed binding relation
 determined by uses, as in §7.8.
 
 ### 3.9.3 Annotation Resolution
-<!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; an annotation head that resolves as a trait with an impl-fixed binder is unevidenced: tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [S131 — partial: the section carried no annotation before S127 and its other text is not assessed; an annotation head that resolves as a trait with an impl-fixed binder: Tested tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent] -->
 
 When the annotation name could denote either a type or a trait, the typechecker first considers visible concrete-type candidates. If exactly one exists, it supplies the type reading. If several exist, the annotation name is ambiguous and MUST be canonically qualified (§8.6.5). Only when no type candidate exists does the typechecker consider trait candidates, which likewise require qualification when several remain. If neither category has a candidate, a type error is produced. [Tested+Neg crates/cranelisp-typecheck/src/resolve/tests.rs::named_type_ignores_same_spelling_trait_method_candidate, crates/cranelisp-typecheck/src/resolve/tests.rs::named_type_reports_all_same_spelling_type_candidates]
 
@@ -961,7 +961,7 @@ constraint meaning of §3.9.2. Qualification disambiguates names under the same
 type-before-trait rule. [S127]
 
 ### 3.9.4 Bounds Inside Type Expressions
-<!-- coverage: [S130 — cells allocated, red: condition 84 (S130 evidence delta §6.8); the applied bound is held by tests/s127_impl_fixed::impl_fixed_display_pasteable, red] -->
+<!-- coverage: [Tested+Neg tests/spec_03_types::bound_type_variable_in_a_type_annotation, tests/repl_introspection::constraint_inside_an_applied_type_is_displayed, tests/s127_impl_fixed::impl_fixed_display_pasteable] -->
 
 A written type expression MAY constrain a type variable using the same trait
 annotation vocabulary as a parameter: `:Display a`, stacked bounds such as

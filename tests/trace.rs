@@ -1633,6 +1633,48 @@ fn s124_template_frame_name_repl() {
     s124_template_frame_name("repl");
 }
 
+/// Score: 10 for the method's one frame under its right name, 1 for the plain
+/// function's frame beside it, which is the control.
+fn s130_method_frame_name(mode: &str) {
+    let app = format!(
+        r#"{S124_COUNT_NAMED}
+(import [m [run]])
+(defn main [] (primitives/pure (match (run 1) [(TraceCall n p r c ns)
+  (add-i64 (mul-i64 10 (count-named "m/Sized.size$primitives/Int" c)) (count-named "m/plain" c))])))
+"#
+    );
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("m.cl", "(import [primitives [Int add-i64]])\n(deftrait Sized (size [self] Int))\n(impl Sized Int (defn size [n] (add-i64 n 1)))\n(defn plain [:Int n] (add-i64 n 1))\n(defn run [:Int n] (trace (plain (size n))))\n")
+        .file("app.cl", &app);
+    assert_eq!(
+        s124_trace_cold_warm(cr, mode, "m"),
+        [11, 11],
+        "{mode} [cold, warm]: the method's frame is m/Sized.size$primitives/Int, with nothing after the type (1 = only the control frame has its name)"
+    );
+}
+
+// spec: spec/04-expressions.md §4.12.4 — a trait method's frame carries the method's name, with no internal suffix
+// defect: class=wrong-diagnostic locus=trace-frame-name-of-a-trait-method found=S130 owner=/dev
+#[test]
+fn s130_trait_method_frame_name_run() {
+    s130_method_frame_name("run");
+}
+
+// spec: spec/04-expressions.md §4.12.4 — a trait method's frame carries the method's name, with no internal suffix
+// defect: class=wrong-diagnostic locus=trace-frame-name-of-a-trait-method found=S130 owner=/dev
+#[test]
+fn s130_trait_method_frame_name_link() {
+    s130_method_frame_name("link");
+}
+
+// spec: spec/04-expressions.md §4.12.4 — a trait method's frame carries the method's name, with no internal suffix
+// defect: class=wrong-diagnostic locus=trace-frame-name-of-a-trait-method found=S130 owner=/dev
+#[test]
+fn s130_trait_method_frame_name_repl() {
+    s130_method_frame_name("repl");
+}
+
 fn s124_mixed_restore_trace(remove_dependency_object: bool, launches: usize) {
     let mut app = S124_COUNT_NAMED.to_owned();
     app.push_str("(import [p [pf]])\n");

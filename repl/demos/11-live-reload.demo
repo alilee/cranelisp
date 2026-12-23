@@ -26,6 +26,26 @@
 /sh printf '%s\n' '(defn value [] 30)' > live.cl
 (value)
 
-; Restart in the same project: the repaired source still gives 30.
+; A child module can be typed too. Its body goes to user/cart.cl, and another
+; module can call it:
+(mod cart (defn total [:Int n] (* n 3)))
+/sh cat user/cart.cl
+/sh printf '%s\n' '(defn bill [] (user.cart/total 10))' > shop.cl
+(shop/bill)
+
+; Make it private: shop.cl may not call it now, and the session locks.
+(mod- cart)
+(shop/bill)
+
+; Make it public again: shop.cl compiles, and the lock is released.
+(mod cart)
+(shop/bill)
+
+; Type a new body: its caller follows at once.
+(mod cart (defn total [:Int n] (* n 5)))
+(shop/bill)
+
+; Restart in the same project: both modules answer from their saved source.
 /quit
 (value)
+(shop/bill)

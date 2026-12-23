@@ -206,7 +206,7 @@ scope.
 
 ## Architecture review (Phase 2)
 
-[`arch`'s review](../s129-architecture-review.md): the representation contract (§2), rows SR-1 to SR-6 and UI-1 (§3), sequencing (§4), measurements owed in the design window (§5), R2's subtraction (§6), R4 (§7), R3 and ACT-0966 (§8). User decisions D1 to D4 are in §9.
+[`arch`'s review](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md): the representation contract (§2), rows SR-1 to SR-6 and UI-1 (§3), sequencing (§4), measurements owed in the design window (§5), R2's subtraction (§6), R4 (§7), R3 and ACT-0966 (§8). User decisions D1 to D4 are in §9.
 
 ## Waves (Phase 4)
 

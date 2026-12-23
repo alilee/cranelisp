@@ -110,9 +110,9 @@ generated name:
 (let [value 100] (once 4))                    ; => 8
 ```
 
-The generated binding does not capture the caller's `value`. Each call makes its
-own name, so a call nested in another's argument, as in `(once (once 4))`, does
-not clash with it. A `value#` in a second template of the same macro is a
+The generated binding does not capture the caller's `value`. A call nested in
+another's argument, as in `(once (once 4))`, gets its own name, so the two do
+not clash. A `value#` in a second template of the same macro is a
 different name. To use one name in several templates, bind it with `let` and
 insert it with `~`, as `twice-of` does below.
 
@@ -156,6 +156,13 @@ This macro evaluates its arguments in order, then calls `f` with the results:
 `/expand` shows generated names in the expanded code. Do not rely on their
 spelling. A symbol that a macro builds from a string keeps its text, even if
 that text looks like a generated name.
+
+Identical top-level calls in one module give the same names. This matters when a
+macro generates a definition, as in ``(defmacro mk [] `(defn made# [] 1))``. A
+second `(mk)` replaces the first definition at the prompt, and is refused in a
+file as an `illegal redefinition`. To get two definitions, give the macro a
+parameter and call it with different arguments. See
+[spec §9.8.1](../../spec/09-macros.md#981-auto-gensym).
 
 Free references written in a template bind in the macro's defining module,
 including its imports, aliases and `super`. A caller's same-spelled local or

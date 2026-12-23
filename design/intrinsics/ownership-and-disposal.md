@@ -169,7 +169,7 @@ redefined here.
 
 A word this crate holds for a value is a tag or a block's base because of the
 value's type, and only the type says which
-([S129 review §2](../../sprints/s129-architecture-review.md#2-the-representation)).
+([S129 review §2](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#2-the-representation)).
 `cranelisp-types` derives one `SumRepr` for each sum type; this crate asks it
 and holds no number of its own. Every site falls into one of three kinds:
 

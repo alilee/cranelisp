@@ -1887,3 +1887,61 @@ fn s130_typed_child_is_not_refused_with_a_failed_siblings_error() {
     }
     ev.finish();
 }
+
+// spec: repl/spec/14-file-watching.md §14.5 — the lock's advice for a missing module file is enough to release it.
+// defect: class=wrong-diagnostic locus=lock-advice-for-a-missing-module-file found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13.217 item 4 and §13.219 (missing-file wording). The locus is the symptom.
+// Either repair is accepted: making the file releases the lock, or the message also says to save or to start again.
+#[test]
+fn s130_lock_advice_for_a_missing_file_is_enough_in_an_unwatched_folder() {
+    let mut ev = e::Evidence::default();
+    for (label, parent, watched) in [
+        ("watched folder control", "(mod zz)\n(mod jj)\n", true),
+        ("unwatched folder", "(mod jj)\n", false),
+    ] {
+        let cr = e::bare().user(parent);
+        let cr = if watched {
+            cr.file("user/zz.cl", "(defn z [] 2)\n")
+        } else {
+            // The folder exists, but holds no loaded source file, so it is not watched.
+            cr.file("user/notes.txt", "")
+        };
+        let saved = format!("{parent}(defn a [] 1)\n");
+        let o = cr.staged_output(&[
+            Stage::Line("1"),
+            Stage::Write("user/jj.cl", b"(defn c [] 3)\n"),
+            Stage::Wait(VC_SETTLE),
+            Stage::Line(""),
+            Stage::Line("(user.jj/c)"),
+            Stage::Write("user.cl", saved.as_bytes()),
+            Stage::Wait(VC_SETTLE),
+            Stage::Line(""),
+            Stage::Line("(user.jj/c)"),
+            Stage::Line("/quit"),
+        ]);
+        let lock = e::turn(&o, 0);
+        let further_step = lock
+            .lines()
+            .filter(|line| line.contains("is missing"))
+            .any(|line| {
+                ["save", "restart", "start again"]
+                    .iter()
+                    .any(|w| line.contains(w))
+            });
+        ev.leg(
+            &format!(
+                "{label}: locked on the missing file, and open once user.cl is saved, control"
+            ),
+            lock.contains("locked")
+                && lock.contains("jj.cl is missing")
+                && e::value(e::turn(&o, 4), 3),
+            &o,
+        );
+        ev.leg(
+            &format!("{label}: the advice is enough"),
+            e::value(e::turn(&o, 2), 3) || further_step,
+            &o,
+        );
+    }
+    ev.finish();
+}

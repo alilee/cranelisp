@@ -1084,7 +1084,7 @@ It fires if Phase 3's exact lines for IV-1's fourth part change one of those
 signatures. They add one method, `SymbolTable::written_trait_impl`, and change
 no existing signature and no consumer's. `arch` reads the trigger as not met;
 the reading is the user's to confirm (§7, D5). ACT-1123 needs no fix (§1.4). `arch` then presents
-[the S129 subtraction](s129-architecture-review.md#6-audit-r2-the-linker-axis)
+[the S129 subtraction](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/s129-architecture-review.md#6-audit-r2-the-linker-axis)
 as a batch in that change-set.
 
 ### 3.8 Row MC-1: the module-capacity diagnostic

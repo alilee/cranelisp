@@ -6,7 +6,7 @@ determination. The user confirmed the classification on 2026-11-22 and `spec`
 revised the chapters (`3d50766e`); the specification is now the authority for
 each row, and the table below is the evidence it was decided on. This record
 is retained as the cited source of
-[ACT-1112](../../sprints/actions/ACT-1112-move-race-from-built-in-to-library.md).
+[ACT-1112](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1112-move-race-from-built-in-to-library.md).
 Retire it when that action closes.
 
 **The rule applied.** [Spec §8.8.3](../../spec/08-modules.md#883-empty-prelude)

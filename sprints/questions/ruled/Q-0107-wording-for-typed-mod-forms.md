@@ -1,12 +1,12 @@
 ---
 id: Q-0107
 title: Approve the wording for a typed `mod` that changes privacy, and for when a typed `mod` is refused?
-status: open
+status: ruled
 owner: spec
 sprint: 130
 raised: 2026-12-23
 checkpoint: cacc2f7a plus Sprint 130 working tree; every "today" result run by `spec` 2026-12-23 on a copy of the build of 04:57 that day; nothing written in `spec/` or `repl/spec/`
-record: "[Q-0099](../ruled/Q-0099-typed-mod-that-changes-visibility.md)"
+record: "[Q-0099](Q-0099-typed-mod-that-changes-visibility.md)"
 blocks: "`spec` writing REPL §14.2 and §14.5 and language §8.2.3; the behaviour is built"
 ---
 
@@ -168,4 +168,9 @@ typed in `user` still answers, and one in `other.cl` is an error.
 
 ## Verdict
 
-Open.
+Ruled 2026-12-23. `sprint` asked "Do you approve the wording in Q-0105 and
+Q-0107?", with option A as the meaning of a yes. Verbatim:
+
+> yes to all
+
+That is A, the three edits as written in this file: a new module, too, waits until the parent's file parses.

@@ -122,7 +122,7 @@ Constructor names under `match:` are unqualified bare names. Trait names under `
 | related trait impls | [Tested+Neg tests/repl_introspection::bare_type_lookup_includes_match_section] |
 
 #### 4.1.4 Traits (deftrait)
-<!-- coverage: [Uncovered S130 — was tests/repl_introspection::bare_trait_lookup_includes_defn_section] -->
+<!-- coverage: [Tested tests/repl_introspection::bare_trait_lookup_includes_defn_section; Tested src/repl/format_type.rs::trait_line_writes_the_head_as_declared — the declared head, unit] -->
 
 Primary line plus related symbols. Classification `deftrait`. Related symbols show method names under `defn:` and implementing types under `impl:`. The examples illustrate display layout, not required library contents or operator placement.
 
@@ -134,7 +134,7 @@ If a docstring is present, its first line MUST follow the head with ` - `.
 A plain trait keeps its existing primary line, without an appended head.
 This format applies to definition confirmation (§1.3), bare-name entry and
 the shared symbol-inspection display, including `/sig` (§3.8).
-[Uncovered S130 — was tests/repl_introspection::bare_trait_lookup_includes_defn_section]
+[Tested tests/repl_introspection::bare_trait_lookup_includes_defn_section; Tested src/repl/format_type.rs::trait_line_writes_the_head_as_declared — the declared head, and none for a plain trait, unit; the docstring after a head has no cell [S131]]
 
 For example, the primary lines for parameterised traits are:
 

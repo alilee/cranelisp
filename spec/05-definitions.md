@@ -24,7 +24,7 @@ The **native binder special forms** are `defn`/`defn-`, `deftype`/`deftype-`, `d
 | `defmacro`/`defmacro-` head | §5.5 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `impl`-body method-defn head | §5.4, §7.3 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `const`/`const-`, `def`/`def-` head (stdlib macros) | §5.6, §5.7 | binder (post-expansion) | bare symbol; qualified/dotted rejects, **span at the written head** [S115] |
-| `mod`/`mod-` name | §5.8, §8.1.2 | binder (module) | simple symbol — not qualified, not dotted; reserved words rejected (§2.9); exact `platform` also prohibited when file-derived (§8.1.2), including at top level and as the entry [Uncovered S130] |
+| `mod`/`mod-` name | §5.8, §8.1.2 | binder (module) | simple symbol — not qualified, not dotted; reserved words rejected (§2.9); exact `platform` also prohibited when file-derived (§8.1.2), including at top level and as the entry [Tested+Neg tests/s130_platform_refusals::pn1_reserved_platform_entry_import_and_nested_child_are_refused, tests/s130_platform_refusals::pn1_legal_prefixes_and_loaded_platform_remain_usable, crates/cranelisp-frontend/src/module_extract/tests.rs::a_declared_module_name_is_a_simple_symbol, crates/cranelisp-frontend/src/module_extract/tests.rs::a_written_marked_or_operator_module_name_is_refused] |
 | `platform` name | §5.10 | binder (composes module path) | simple symbol — not qualified, not dotted |
 | `defn`/`defmacro` parameters | §5.1, §5.5 | local binder | bare symbol; qualified/dotted rejects [S115] |
 | `fn` (lambda) parameters | §4.5 | local binder | bare symbol; qualified/dotted rejects [S115] |
@@ -464,7 +464,7 @@ labels are non-structural. The complete rule and atomic-rejection guarantee are
 [`repl/spec/18-redefinition.md` §18.5](../repl/spec/18-redefinition.md#185-type-declaration-re-establishment).
 
 ## 5.3 Trait Declaration (`deftrait` / `deftrait-`)
-<!-- coverage: [S127 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [the children unchanged by S127 keep their annotations; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted, tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches] -->
 
 ```ebnf
 deftrait_form  = '(' ('deftrait' | 'deftrait-') trait_head docstring? method_sig+ ')'
@@ -485,7 +485,7 @@ type_expr      = 'self'                       (* implementing type *)
 A trait declaration introduces a named interface with one or more method signatures. All methods use named parameters in brackets. A method signature has exactly **one** element after the parameter bracket: a **type expression** makes the method **required**; any other **expression** makes it a **default** method whose type is inferred from that body, optionally pinned by an ordinary `:Type` annotation on the body. There is no three-element `[params] ret_type body` form. [S115] The trait head (`name` in the grammar above) is a **binder** — a **bare (unqualified) uppercase symbol** (§5, *Declaration heads are binders*, and [§7.1](07-traits.md#71-trait-declaration)); a qualified **or dotted** head is a compile-time error (§5, *Binder positions*). [S113] [S115]
 
 ### 5.3.1 Simple Traits
-<!-- coverage: [Uncovered S130 — was S127 — partial: Tested tests/spec_07_traits::user_trait_simple, tests/spec_05_definitions::deftrait_impl_and_dispatch; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::user_trait_simple, tests/spec_05_definitions::deftrait_impl_and_dispatch, tests/s127_impl_fixed::impl_fixed_display_pasteable, tests/repl_redefinition::s130_dt1_undetermined_default_is_refused_before_publication, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused] -->
 
 ```clojure
 (deftrait Display "Convert a value to its string representation"
@@ -497,7 +497,7 @@ A trait declaration introduces a named interface with one or more method signatu
 
 - All methods use named parameters in brackets. Bare parameter names default to the implementing type.
 - `self` (lowercase) in return type position refers to the implementing type.
-- A required method ends with a return **type expression**; a default method ends with a **body expression** whose type is inferred (§7.1.5). Which one it is, is discriminated at resolution — the trailing element is a return type iff it resolves as a type expression. The declaration MUST determine each method's result under §7.1.5's declaration-time result rule; a default with an undetermined result is refused at `deftrait` with the repairing annotation named. [Uncovered S130 — was S115]
+- A required method ends with a return **type expression**; a default method ends with a **body expression** whose type is inferred (§7.1.5). Which one it is, is discriminated at resolution — the trailing element is a return type iff it resolves as a type expression. The declaration MUST determine each method's result under §7.1.5's declaration-time result rule; a default with an undetermined result is refused at `deftrait` with the repairing annotation named. [Tested+Neg tests/repl_redefinition::s130_dt1_undetermined_default_is_refused_before_publication, tests/repl_redefinition::s130_dt1_annotations_repair_and_failed_clusters_publish_nothing, tests/repl_redefinition::s130_dt1_free_parts_and_unbroken_default_cycles_are_refused]
 - An optional docstring MAY appear on the trait itself and on each method.
 
 **Conventional trait with an impl-fixed variable. [S127]**
@@ -509,7 +509,7 @@ rules are [§7.1](07-traits.md#71-trait-declaration) and
 [§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments).
 
 ### 5.3.2 Higher-Kinded Traits
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::deftrait_bare_arg_convar_never_applied_rejected_neg — one constructor parameter; a second parameter is refused: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::deftrait_bare_return_convar_never_applied_rejected_neg, tests/spec_07_traits::deftrait_bare_arg_convar_never_applied_rejected_neg — one constructor parameter; a second parameter is refused: tests/spec_07_traits::s124_deftrait_second_parameter_located_parse_error_neg; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_declaration_accepted] -->
 
 When the trait head includes its single type constructor parameter, the trait operates on type constructors rather than concrete types.
 
@@ -541,7 +541,7 @@ boundary and atomic-rejection rule are
 [`repl/spec/18-redefinition.md` §18.6](../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment).
 
 ## 5.4 Trait Implementation (`impl`)
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_07_traits::trait_impl_concrete_type, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::trait_impl_concrete_type, tests/spec_07_traits::qualified_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name, tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_undetermined_or_conflicting_binding_neg, tests/s127_impl_fixed::impl_fixed_overlap_bindings_agree] -->
 
 ```ebnf
 impl_form      = '(' 'impl' impl_head impl_target method_defn+ ')'
@@ -634,7 +634,7 @@ This implements Display for `(Option Int)` specifically. The `(show x)` call in 
 - `(show (Some 42))` generates a specialization `show$Option$Int`.
 
 ### 5.4.4 Higher-Kinded Implementation
-<!-- coverage: [Uncovered S130 — constructor-variable renaming permitted; was Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg] -->
+<!-- coverage: [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg; Tested+Neg tests/spec_07_traits::hkt_impl_echo_renamed_convar_accepted, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb1_another_spelling_is_the_same_implementation, crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb2_shape_trait_and_arity_are_still_required — another spelling of the constructor variable is accepted] -->
 
 For HKT traits, the impl matches the declared head's **shape** in slot 1
 while referencing the trait either bare or qualified, and
@@ -655,7 +655,7 @@ is module `fmt`. The constructor-variable binder may have a different spelling
 from the declaration; §7.3 governs matching up to bound-variable renaming.
 
 ### 5.4.5 Implementation Semantics
-<!-- coverage: [S127 — partial: Tested+Neg tests/impl_redefinition_dispatch.rs::reimpl_same_type_hot_reloads_dispatch, tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default, tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles, tests/impl_redefinition_dispatch.rs::reimpl_neg_type_changing_body_rejected_and_prior_impl_keeps_dispatching; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] [S126 — two `impl` forms for one pair in one cluster refuse the cluster (S125-Q2): unimplemented, no cell] [S125 — a generated implementation is not redefined by a later form (§9.6.1): allocated, T-Q5] [Tested+Neg tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_run, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_repl, tests/impl_redefinition_dispatch.rs::s127_two_impls_of_distinct_pairs_in_one_cluster_control, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_later_turn_replacement_control — two `impl` forms for one pair in one cluster are refused as a duplicate, naming the trait and the type and located at the second; neither body dispatches; impls of distinct pairs and a later-turn replacement are accepted (green from S127 wave 4; S127 evidence delta §8.3, §19.19, §19.22)] -->
+<!-- coverage: [Tested+Neg tests/impl_redefinition_dispatch.rs::reimpl_same_type_hot_reloads_dispatch, tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default, tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles, tests/impl_redefinition_dispatch.rs::reimpl_neg_type_changing_body_rejected_and_prior_impl_keeps_dispatching; the impl-fixed trait variable: Tested+Neg tests/s127_impl_fixed::impl_fixed_binding_inferred_and_dispatches, tests/s127_impl_fixed::impl_fixed_undetermined_or_conflicting_binding_neg, tests/s127_impl_fixed::impl_fixed_reimpl_preserves_binding] [S125 — a generated implementation is not redefined by a later form (§9.6.1): allocated, T-Q5] [Tested+Neg tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_run, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_repl, tests/impl_redefinition_dispatch.rs::s127_two_impls_of_distinct_pairs_in_one_cluster_control, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_later_turn_replacement_control — two `impl` forms for one pair in one cluster are refused as a duplicate, naming the trait and the type and located at the second; neither body dispatches; impls of distinct pairs and a later-turn replacement are accepted (green from S127 wave 4; S127 evidence delta §8.3, §19.19, §19.22)] -->
 
 - `impl` has no private variant. All trait implementations are visible wherever both the trait and type are visible — i.e., wherever both are reachable through the current module's transitive import closure. See [§5.11.1](#5111-impl-visibility--transitive-import-closure) for the full visibility rule and worked example, and [§7.11.1](07-traits.md#7111-impl-visibility--transitive-import-closure) for resolution-side consequences.
 - Method definitions within `impl` follow `defn` syntax but MUST NOT include docstrings (the docstring comes from the trait declaration).

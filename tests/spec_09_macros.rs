@@ -3979,6 +3979,34 @@ fn s130_hy1_refused_at_name(
         && s130_refusal(out, &["g#", "defmacro", &place])
 }
 
+// spec: spec/09-macros.md §9.8.1 — MX1: a misplaced `x#` in a macro call's argument is reported at the `x#`, as one written directly is.
+// defect: class=wrong-diagnostic locus=macro-argument-place-after-expansion found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13, MX1. The locus is the symptom; the cause is open.
+#[test]
+fn s130_mx1_misplaced_generated_name_in_a_macro_argument_is_located() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for mode in ["run", "link", "repl"] {
+        for (label, forms) in [
+            (
+                "written directly, control",
+                "(defmacro idm [x] x) (defn w4 [] `g#)",
+            ),
+            (
+                "in a macro call's argument",
+                "(defmacro idm [x] x) (defn w4 [] (idm `g#))",
+            ),
+        ] {
+            let out = s130_capture(forms, "0", mode);
+            ev.leg(
+                &format!("MX1 {label} {mode}"),
+                s130_hy1_refused_at_name(&out, mode, "user.cl", forms),
+                &out,
+            );
+        }
+    }
+    ev.finish();
+}
+
 // spec: spec/09-macros.md §9.8.1 — HY1 (Q-0091 D): `x#` outside a macro's body, or in a `fn` inside one, is refused where it is written.
 // defect: class=silent-accept locus=crates/cranelisp-frontend/src/quasiquote.rs found=S130 owner=/dev
 // QA: tests/plan/s130-evidence-delta.md §13.215 item 1.

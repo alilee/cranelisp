@@ -687,7 +687,7 @@ there and `[:Disp y]` on a `defn` compile.
 - **The question is the user's:** may a method signature constrain a
   non-`Self` variable? Spec §3.9.2 names no position where the annotation
   is unavailable, and no text grants it to method signatures.
-  [ACT-0985](../../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md)
+  [ACT-0985](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md)
   now carries only this, addressed to `spec`.
 - **A defect stands under either answer,** grade C, typecheck,
   provisional. If the form is legal it is a wrong reject. If not, the
@@ -3160,7 +3160,7 @@ nothing new. `qa` ran nothing; a review holds the tree.
 - **To `design`(int):** the bare-call splice and the `begin` walk do the
   same work on two paths. Case (a) is what that costs.
 
-**The race: carried as [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md).**
+**The race: carried as [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md).**
 The unload check is not enough to dispose of it. It measures one
 mechanism, and `dev`'s ordered tests refuted that mechanism; the symptom
 is unexplained. The cached-restore lead is weakened too: the cache-on
@@ -3334,7 +3334,7 @@ of the built binary. `qa` ran no test.
 |---|---|---|
 | The three held shrinking cells | red; they assert that a refused shrinking re-entry returns its macros | the user's ruling on §9.6.1 against §9.12.1 |
 | Group 1, 27 cells and two `exemplar_web` cells unverified as the same cause | red | the user's ruling on the stdlib `testing` module |
-| [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md) | one unexplained failure; the cell and an armed unload check watch for it | `dev`(`src/`), carried |
+| [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md) | one unexplained failure; the cell and an armed unload check watch for it | `dev`(`src/`), carried |
 | Finding 7, the marshal releaser | not evidenced by `qa`; held for intrinsics | wave 5 |
 | The expanded-once clauses | measured, by `dev`(`src/`)'s account: with a second invocation planted in `invoke_recognized`, `a_gap_inside_a_calls_output_resumes_the_output` counted 2 for 1 and `a_gap_at_depth_invokes_each_held_call_once` counted (2,2) for (1,1); the plant was then removed. No e2e observer exists | closed; not a residual |
 | A file's top-level expression | red cells owed, above | `dev`(`src/`) |
@@ -5134,7 +5134,7 @@ in the file is not reported.
   program and what each mode prints; `qa` attributes it then. Until then
   it is a symptom reported second-hand and no cell.
 
-**Intake 1: [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
+**Intake 1: [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
 recurred.** `repl_refused_turn_succeeds_after_parent_is_fixed` failed as
 in run 12: after the repairing save, three turns answer that `p.c` has
 no member `f`. Second failure in about forty-six full runs; none in
@@ -5734,7 +5734,7 @@ three reruns. The failing output: the recovery save is announced as
   outcome whatever its rate. Its only earlier red, in wave 3's run 11,
   was the defect the cell was written for.
 - **Attributed to `dev`(`src/`), mechanism unknown.** It is the symptom
-  of [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md),
+  of [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md),
   a table without its definitions, by a different route: a rebuild after
   a refusal, not a retry after one. The entry here was refused and then
   rebuilt, the path §19.49's item 3 found closing an empty entry.
@@ -6514,7 +6514,7 @@ coordinator's relay of the user's ruling of 2026-12-10. Nothing run by
   settle wait and its hold. Its record is a module row by `dev`(`src/`),
   failing and not ignored, with
   `// defect: class=<nearest in tests/AGENTS.md> locus=src/scheduler.rs found=S127 owner=/dev`
-  and [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
+  and [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
   named beside it. `qa` rewrote that action to this one site; what it
   was filed for is closed.
 - **§19.57's condition is discharged.** The new required findings went
@@ -6634,7 +6634,7 @@ would spend its timeout in every suite run.
 - **Its falsifier is observable from outside:** a session that does not
   exit on `/quit` after a save.
 
-**4. [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
+**4. [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md)
 names the row as its record** and states the two-part closing condition.
 
 **The stream, as S127 leaves it.**
@@ -6794,11 +6794,11 @@ owner.
 
 | Reds | Count | Record | Owner |
 |---|---|---|---|
-| `tests/s127_impl_fixed.rs`, the impl-fixed trait variable | 10 | [ACT-1134](../../sprints/actions/ACT-1134-build-the-impl-fixed-trait-variable.md), filed now; specified in S127, built later by the user's decision | `dev`, after `design`(typecheck) |
+| `tests/s127_impl_fixed.rs`, the impl-fixed trait variable | 10 | [ACT-1134](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1134-build-the-impl-fixed-trait-variable.md), filed now; specified in S127, built later by the user's decision | `dev`, after `design`(typecheck) |
 | `module_capacity_diagnostic_is_located_at_the_exceeding_definition`, two modes | 2 | defect line; [ACT-1128](../../sprints/actions/ACT-1128-generated-definition-chain-compile-cost.md) | `dev`(`src/`) |
 | `long_list_release_does_not_exhaust_the_stack`, two modes | 2 | defect line, class `value-depth-stack-exhaustion` (§19.41) | `dev`(backend) |
 | `function_result_from_an_overloaded_call_is_typed_…`, two cells | 2 | defect line (§19.51, §19.53); older than S127 | `dev`(typecheck), on `design`'s drain order |
-| `a_load_claimed_before_the_rebuilds_hold_does_not_fail_the_rebuild` | 1 | defect line; [ACT-1127](../../sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md) | `dev`(`src/`) |
+| `a_load_claimed_before_the_rebuilds_hold_does_not_fail_the_rebuild` | 1 | defect line; [ACT-1127](https://github.com/alilee/cranelisp/blob/0c1e874f/sprints/actions/ACT-1127-partial-module-after-refused-turn-retry.md) | `dev`(`src/`) |
 | `public_api_check_runs_against_every_baselined_crate`, `platform_repr_c_field_order_frozen` | 2 | the phase checkpoint's baseline regeneration, under way | `arch` |
 
 - **The ten had no record naming an owner** until this section. They are

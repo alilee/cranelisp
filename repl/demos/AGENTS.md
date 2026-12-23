@@ -43,13 +43,15 @@ only: `./repl/showcase tour` (bare name) resolves to `01-tour.demo` just as
 | `08-sudoku.demo` | The centerpiece: ADT domain types, grid geometry, a backtracking solver, formatted output, and a single `print` effect — a 4×4 sibling of `exemplar/user.cl`. |
 | `09-library-discovery.demo` | `/search` across reachable public non-macro symbols; "is there already a function for this?" answered before importing, with exact in-scope matches marked as already available. |
 | `10-redefinition.demo` | Live-editing with guarded publication: body edits late-bind; a blocked type change is rejected atomically with the prior callable intact; an unblocked change publishes as one replacement. |
-| `11-live-reload.demo` | File saves update a running module; an invalid save locks expressions and definitions while help and source remain accessible; repair releases the lock and survives restart. |
+| `11-live-reload.demo` | File saves update a running module; an invalid save locks expressions and definitions while help and source remain accessible; repair releases the lock. A child module typed at the prompt, made private and public again, locks and releases its caller; both modules survive restart. |
 | `12-tracing-values.demo` | Trace result text; generic calls; nested Option equality, ordering and display; Display across library containers. |
 | `13-failures-and-inspection.demo` | Typed failures keep the prompt usable; Unicode scalar string operations; trace data and `#closure`; concrete-body selection, macro refusal and cache recompilation for `/clif` and `/disasm`. |
+| `14-macros.demo` | `defmacro` templates; `x#` generated names, one per macro call; `/expand`; nested calls; the refusal of `x#` outside a macro. |
 
 The language arc deliberately ends at `08-sudoku.demo`, which reuses every concept
 the prior demos introduced. The demos after it showcase the development *workflow*
-around that language — library discovery, live redefinition and file reload.
+around that language — library discovery, live redefinition and file reload —
+and macros.
 
 Known-defect output in the active set stays visible and attributed. Do not
 filter, respell or narrate it as intended output. Do not add a segment that
