@@ -589,7 +589,7 @@ stamping (§5.12).
 ### 5.7 The hold: a group is passed once it is fully expanded
 
 **Ruled** "build the hold" (user, 2026-12-15, J11 in the
-[S130 plan](../../sprints/SPRINT.md)). It is part of change-set B
+[S130 plan](../../sprints/archive/sprint-130.md)). It is part of change-set B
 unconditionally.
 
 **The case it closes.** A template's reference to a name that an *inner

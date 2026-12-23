@@ -91,7 +91,7 @@ explicitly choose this reading. `sprint` also recommends A.
 - [Language §7.1.5](../../../spec/07-traits.md#715-default-method-implementations): inference in the context of parameters, and the independently fixed result rule. It gives no definition deciding this example.
 - [Language §5.4.5](../../../spec/05-definitions.md#545-implementation-semantics): override conformance refers to the same rule.
 - [Language §7.8](../../../spec/07-traits.md#78-constrained-polymorphism-interaction): a generic caller may use a result determined without selecting the receiver; which result this body determines is the unresolved point.
-- [Recorded rulings](../../SPRINT.md): Q-0070 B, 2026-12-17.
+- [Recorded rulings](../../archive/sprint-130.md): Q-0070 B, 2026-12-17.
 - The linked design and its [generic-caller proposal](../../../design/typecheck/traits.md#38-a-caller-that-does-not-know-the-receiver-reads-what-the-default-fixes) choose A by separating argument requirements. That mechanism is a proposal, not an additional user ruling. No cargo or compiler probes ran for this reading.
 - Next: `sprint` presents this question, then routes the ruling to `spec`, typecheck `design`, `qa` and `test`.
 

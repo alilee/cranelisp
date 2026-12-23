@@ -4,9 +4,9 @@
 > for evidence and the falsifiers; `arch`, for §5, §7 to §10 and §12 to §14.
 > **Status:** designed 2026-12-13 (S130 Phase 3), against `main` at
 > `cacc2f7a`. A section built since says so at its head; for the others the
-> [sprint plan](../../sprints/SPRINT.md) records the state. Every source reading below was made by
+> [sprint plan](../../sprints/archive/sprint-130.md) records the state. Every source reading below was made by
 > opening the file named; nothing was built or run.
-> **Authority:** [S130 plan](../../sprints/SPRINT.md) items 2–4 and its user
+> **Authority:** [S130 plan](../../sprints/archive/sprint-130.md) items 2–4 and its user
 > decisions on the capacity floor;
 > [S130 architecture review](../../sprints/s130-architecture-review.md) §1,
 > §2.2, §3.1, §3.4, §3.6, §3.8, §4 and §5; the
@@ -281,7 +281,7 @@ superseded by a re-registration.
   compile completes with errors, then perhaps those errors should be
   suppressed in favour of the later version."
 
-Both are recorded in the [S130 plan](../../sprints/SPRINT.md). The
+Both are recorded in the [S130 plan](../../sprints/archive/sprint-130.md). The
 replaced-attempt race of ACT-1132 is not accepted as a residual. The rule is
 in [int §7.1](int.md#71-cache-hit-flow-inside-register_module), rule 6. This
 section answers `qa`'s seven statements
@@ -1445,7 +1445,7 @@ End to end:
 ## 10. A retired slot lasts for its table (row TS-1)
 
 **Decided** by the user on 2026-12-13, "build now"
-([S130 plan](../../sprints/SPRINT.md), user decisions on the capacity floor).
+([S130 plan](../../sprints/archive/sprint-130.md), user decisions on the capacity floor).
 Row TS-1 is `arch`'s: `retired_slots` is not persisted, and
 `CACHE_SCHEMA_VERSION` steps once. `arch` measured it with that attribute on a
 probe binary
@@ -2004,7 +2004,7 @@ compiled from a file holding an equivalent second, holds the second.
 | `sprint`, for the user | **§29, over Q-0084:** the crash needs no `$`, so neither answer repairs it, and it does not wait for one |
 | `sprint` | **§23.5:** closed, nothing built. XM1 is carried red to ACT-1148 |
 | `sprint` | **§23.2, *A second target*:** if typecheck's §3.7 does not land in S130, one refusal text in `src/worker.rs` is owed |
-| `sprint` | **§20.7:** the refusal stands. The user's direction is that the agent does only what a user can do ([S130 user rulings](../../sprints/SPRINT.md), Q-0066), so it works in the current module and switches with `/mod`. Nothing more is designed until the user rules |
+| `sprint` | **§20.7:** the refusal stands. The user's direction is that the agent does only what a user can do ([S130 user rulings](../../sprints/archive/sprint-130.md), Q-0066), so it works in the current module and switches with `/mod`. Nothing more is designed until the user rules |
 | `qa`, then `spec` | **§36:** an alias spelled as a child the module declares takes that child's full path in a function's body, in a file too. [Q-0089](../../sprints/questions/first/Q-0089-an-alias-that-changes-existing-paths.md) does not cover it |
 | `qa` | **§22.4 and §22.5, step 2:** the removal rule, changed and graded; its amendments in §13.51 are taken. Two cells now differ after `spec`'s answers: SV4 (an old `begin` keeps its wrapper) and SV1 (another layout replaces the form). `persist_file_loaded_begin_spanning_sections_written_once` joins the changed tests |
 | `qa` | **§22:** its rows. AG2's twin, clearing a preamble, has no route at the prompt, and the specification requires none (§22.2). Row 2 holds it at the module; the end-to-end leg goes. Step 2 has its own row |
@@ -3181,7 +3181,7 @@ step: no stored form changes meaning.
 ### 20.7 The agent's preamble edit, and a checked list of table makers
 
 **Built in S130 Wave 3f, not yet accepted**; rows accepted by `qa` with its
-amendments. The refusal stands. The user's direction (2026-12-17, [S130 user rulings](../../sprints/SPRINT.md), Q-0066): the agent should do only what a user can do, so it stays with the current module and switches with `/mod`. Grade B for the edit and D for the double read (evidence delta [§13.33 and §13.34](../../tests/plan/s130-evidence-delta.md),
+amendments. The refusal stands. The user's direction (2026-12-17, [S130 user rulings](../../sprints/archive/sprint-130.md), Q-0066): the agent should do only what a user can do, so it stays with the current module and switches with `/mod`. Grade B for the edit and D for the double read (evidence delta [§13.33 and §13.34](../../tests/plan/s130-evidence-delta.md),
 cell AG1). *Today* below means before this build.
 
 **The fault, observed.** `set-preamble ghost …` on a module not yet loaded
@@ -3420,7 +3420,7 @@ either.
 *The recorded text follows the edit*), and accepted. Step 2 is ready to build.** Found by binary `design` in source and reproduced by `qa` (evidence delta
 [§13.34 and §13.35](../../tests/plan/s130-evidence-delta.md)). Step 1 needed
 no ruling and is grade B; `qa` accepts its rows with three amendments, made
-below. Step 2 carries out the user's ruling of 2026-12-17 (REPL [§15.4](../../repl/spec/15-session-persistence.md#154-regeneration-integrity) rules 4 and 5; [S130 user rulings](../../sprints/SPRINT.md)); `qa`'s evidence for it is delta §13.50.
+below. Step 2 carries out the user's ruling of 2026-12-17 (REPL [§15.4](../../repl/spec/15-session-persistence.md#154-regeneration-integrity) rules 4 and 5; [S130 user rulings](../../sprints/archive/sprint-130.md)); `qa`'s evidence for it is delta §13.50.
 
 **The fault.** A save writes the whole file again from the session's table
 ([session persistence §1.2](session-persistence.md#12-stateless-generation)).

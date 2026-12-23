@@ -340,7 +340,7 @@ leg is `qa`'s W6.
 [Q-0106](../../sprints/questions/ruled/Q-0106-must-a-trait-default-state-its-result-type.md) gives a
 simpler inference, outlined [below](#planned-for-sprint-131-the-ruled-inference); this section
 describes the present one (`qa`'s cell DT1). Its authority: the user's rulings of
-2026-12-17 on Q-0076 and Q-0082 ([S130 user rulings](../../sprints/SPRINT.md)), as written in
+2026-12-17 on Q-0076 and Q-0082 ([S130 user rulings](../../sprints/archive/sprint-130.md)), as written in
 [language §7.1.5](../../spec/07-traits.md#715-default-method-implementations).
 
 **The rule.** An unannotated default's result must follow from the trait's own text. Otherwise
@@ -2411,7 +2411,7 @@ rulings on Q-0076 and Q-0082 nothing is matched.
 
 So an override owes nothing to what the body requires of its arguments, and always keeps
 the result (user ruling, 2026-12-17,
-[S130 user rulings](../../sprints/SPRINT.md); language §7.1.5).
+[S130 user rulings](../../sprints/archive/sprint-130.md); language §7.1.5).
 
 | Default | Written method | Verdict |
 |---|---|---|
@@ -2816,10 +2816,10 @@ the body, as `(defn pn [x] (let [f (fn [:u z] z)] 5))`, stays ambiguous.
 ### 3.10 A new default is refused when a live implementation could not inherit it
 
 **Designed; not in source.** To be built in S130, after row WI-1, by the user's ruling
-([S130 user rulings](../../sprints/SPRINT.md)) (cell RT2, grade B, older than S130;
+([S130 user rulings](../../sprints/archive/sprint-130.md)) (cell RT2, grade B, older than S130;
 [S130 evidence delta §13.52](../../tests/plan/s130-evidence-delta.md)). Authority: REPL
 [§18.6](../../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment), after the
-user's ruling of 2026-12-17 ([S130 user rulings](../../sprints/SPRINT.md)).
+user's ruling of 2026-12-17 ([S130 user rulings](../../sprints/archive/sprint-130.md)).
 
 **The fault.** The edit is accepted, live copies answer from the old body, the trait is
 saved, and the next start cannot load the file and locks. Five ways, each observed on

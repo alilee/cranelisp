@@ -550,44 +550,44 @@ established_by = "examples/AGENTS.md"
 # The active sprint plan exists only while a sprint is open. These exceptions
 # cover the gap between sprints; comment them out while a sprint is open,
 # because a present SPRINT.md makes them stale.
-# [[reference_exception]]
-# source = "AGENTS.md"
-# target = "sprints/SPRINT.md"
-# rule = "source-path"
-# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "AGENTS.md"
+target = "sprints/SPRINT.md"
+rule = "source-path"
+reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-# [[reference_exception]]
-# source = "AGENTS.md"
-# target = "sprints/SPRINT.md"
-# rule = "document-reference"
-# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "AGENTS.md"
+target = "sprints/SPRINT.md"
+rule = "document-reference"
+reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-# [[reference_exception]]
-# source = "sprints/METHOD.md"
-# target = "sprints/SPRINT.md"
-# rule = "source-path"
-# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "sprints/METHOD.md"
+target = "sprints/SPRINT.md"
+rule = "source-path"
+reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-# [[reference_exception]]
-# source = "sprints/METHOD.md"
-# target = "sprints/SPRINT.md"
-# rule = "document-reference"
-# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "sprints/METHOD.md"
+target = "sprints/SPRINT.md"
+rule = "document-reference"
+reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-# [[reference_exception]]
-# source = "sprints/ROADMAP.md"
-# target = "sprints/SPRINT.md"
-# rule = "document-reference"
-# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "sprints/ROADMAP.md"
+target = "sprints/SPRINT.md"
+rule = "document-reference"
+reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-# [[reference_exception]]
-# source = "tests/plan/PLAN.md"
-# target = "sprints/SPRINT.md"
-# rule = "document-reference"
-# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "tests/plan/PLAN.md"
+target = "sprints/SPRINT.md"
+rule = "document-reference"
+reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-# [[reference_exception]]
-# source = "standing-documents.toml"
-# target = "sprints/SPRINT.md"
-# rule = "source-path"
-# reason = "The sprint-delivery document class pattern names the active sprint plan, which is absent between sprints by design."
+[[reference_exception]]
+source = "standing-documents.toml"
+target = "sprints/SPRINT.md"
+rule = "source-path"
+reason = "The sprint-delivery document class pattern names the active sprint plan, which is absent between sprints by design."

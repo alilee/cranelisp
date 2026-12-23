@@ -4,7 +4,7 @@
 > position of §9 and the handoffs of §10; `test`, for the one dispatch of §6;
 > `dev`, `design` and `arch`, for the module evidence of §7 and the answers of
 > §5; the user, for the decisions of §9.3.
-> **Authority:** the [S130 sprint plan](../../sprints/SPRINT.md), Scope with
+> **Authority:** the [S130 sprint plan](../../sprints/archive/sprint-130.md), Scope with
 > its exit bar and user decisions D1 to D5; the
 > [architecture review](../../sprints/s130-architecture-review.md) §3 (rows
 > IV-1, EL-1, LH-1, CE-1, DG-1, R18-1 and MC-1); the
@@ -19246,7 +19246,7 @@ the close: "yes to all, close the sprint and push both". That is not a ruling on
 | XM1 | A | older | user, earlier; ACT-1148 |
 
 The record of the answer is the approval row Phase 6a to 6b of the
-[sprint plan](../../sprints/SPRINT.md).
+[sprint plan](../../sprints/archive/sprint-130.md).
 
 - *C and D with a failing test:* AD1 and TC1 (made by S130); LO1, MB1, CX2,
   VC8 and GS20; HK1, MX1 and TN1. The test is each row's record. G1 (C) was carried by the user.

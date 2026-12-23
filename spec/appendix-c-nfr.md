@@ -358,5 +358,5 @@ or macro clause-count change spends a slot until save or restart; tracking
 holders and recompiling to reclaim slots during the session is deferred.
 Retired slots currently survive a restart. Sprint 130 is building row TS-1
 (retired slots are not persisted), so restart returns capacity as save does.
-The [user's capacity decisions](../sprints/SPRINT.md#user-decisions-on-the-capacity-floor-2026-12-13-verbatim)
+The [user's capacity decisions](../sprints/archive/sprint-130.md#user-decisions-on-the-capacity-floor-2026-12-13-verbatim)
 authorize this counting rule, residual and scheduled correction.

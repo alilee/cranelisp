@@ -5,9 +5,9 @@ non-normative.
 
 ## S130 ruling batch — dispositions
 
-Framed on 2026-12-13 under [Sprint 130 scope item 1](../sprints/SPRINT.md#settling-target)
-and its [Phase 2 decisions D1–D5](../sprints/SPRINT.md#user-decisions-on-review-7-2026-12-13-verbatim).
-The ruled items below were transcribed on 2026-12-13 from [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim).
+Framed on 2026-12-13 under [Sprint 130 scope item 1](../sprints/archive/sprint-130.md#settling-target)
+and its [Phase 2 decisions D1–D5](../sprints/archive/sprint-130.md#user-decisions-on-review-7-2026-12-13-verbatim).
+The ruled items below were transcribed on 2026-12-13 from [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim).
 S130-Q2 was closed on 2026-12-14; S130-Q4 remains open; S130-Q3 has an open name/result
 sub-question. Proposals remain non-normative.
 Architectural costs are attributed to
@@ -703,7 +703,7 @@ This disposition changes no other refusal's state-preservation guarantee.
 ## S125-Q11: What does explicit restoration of a module's last known good state restore?
 
 **Deferred — user ruling, 2026-12-13:** "this is a low priority feature to defer for now"
-([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)). Previously deferred on 2026-11-27: "defer as long as there is an action."
+([Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)). Previously deferred on 2026-11-27: "defer as long as there is an action."
 Deferred to the existing
 [ACT-1009](../sprints/actions/ACT-1009-repl-restore-last-known-good.md);
 no normative change is made. The contract questions below remain for that
@@ -1344,7 +1344,7 @@ for the lone binding-variable display ruling.
 
 ### Decision 4: caller-chosen method-variable bounds
 
-**Closed — user ruling, 2026-12-13:** "A" ([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
+**Closed — user ruling, 2026-12-13:** "A" ([Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
 A constraint on a caller-chosen non-`self` method variable is permitted under
 §3.3.2's rigidity. The normative home is
 [§3.9.2](03-types.md#392-trait-constraint-annotations); it distinguishes this
@@ -1610,7 +1610,7 @@ On the in-session residual:
 
 > agreed - no tracking/recompiling yet
 
-Authority: [Sprint 130 capacity decisions](../sprints/SPRINT.md#user-decisions-on-the-capacity-floor-2026-12-13-verbatim).
+Authority: [Sprint 130 capacity decisions](../sprints/archive/sprint-130.md#user-decisions-on-the-capacity-floor-2026-12-13-verbatim).
 These refine the earlier 1,024-callable-symbol ruling. The normative home is
 [Appendix C §C.8](appendix-c-nfr.md#c8-implementation-limits); §C.8.1 records
 reference conformance, the accepted residual and TS-1's scheduled correction.
@@ -1632,7 +1632,7 @@ ACT-1128's separate generated-chain performance work remains with `dev` on
 ## S130-Q2: May a public type have private constructors?
 
 **Closed — user ruling, 2026-12-14:** "Q1 C - no need for opaque presentation".
-Authority and probe evidence: [Sprint 130, Q-0001](../sprints/SPRINT.md#user-rulings-on-open-questions).
+Authority and probe evidence: [Sprint 130, Q-0001](../sprints/archive/sprint-130.md#user-rulings-on-open-questions).
 The selected C was offered by `sprint` in conversation; it is not the earlier
 Appendix D alternative C (public deconstruction).
 
@@ -1691,7 +1691,7 @@ rule itself is unchanged. The repaired sentence is marked uncovered for
 
 **Capability closed; name/result open — user ruling, 2026-12-13:**
 "A - we need future spec sections for string and numeric primitive types."
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim). Whole-string scalar ordering is normative in
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim). Whole-string scalar ordering is normative in
 [§3.1](03-types.md#31-primitive-types), with new coverage left uncovered.
 The future type sections belong to ACT-1146 and are outside this transcription.
 
@@ -1776,7 +1776,7 @@ answer to `arch` before implementation and to `qa` for consumer evidence.
 
 ## S130-Q5: What does a successful mixed REPL begin echo?
 
-**Closed — user ruling, 2026-12-13:** "A" ([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
+**Closed — user ruling, 2026-12-13:** "A" ([Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
 [REPL §1.3](../repl/spec/01-display-format.md#13-definition-results) now
 requires confirmations of each installed definition in source order, followed
 by the input's expression result. The order left open in the proposal is now stated explicitly: source-order
@@ -1802,7 +1802,7 @@ feedback are unchanged by this ruling.
 
 ## S130-Q6: Does every per-member failure stop later begin members?
 
-**Closed — user ruling, 2026-12-13:** "yes" ([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
+**Closed — user ruling, 2026-12-13:** "yes" ([Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
 The existing [language §5.13.2](05-definitions.md#5132-repl-input-boundary-and-begin-clusters)
 all-failure stop rule stands. No normative prose or coverage annotation
 changes; `qa` allocates evidence for its existing second clause.
@@ -1875,7 +1875,7 @@ pending the ruling. `sprint` obtains the answer and routes it to `spec`,
 variable even when it occurs nowhere else: `:(user/Lookup a) b`, not bare
 `:user/Lookup b`. This follows from the user's bare-bound ruling below,
 verbatim: "yes, refuse both bare forms this sprint". Authority:
-[Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+[Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry “Bare requirement on a trait declared with a parameter is refused;
 Q-0005 follows”. The normative home is
 [REPL §1.4](../repl/spec/01-display-format.md#14-type-display).
@@ -1892,7 +1892,7 @@ Q-0016's constructor-variable display decision remain open.
 ## S130-Q9: A bound type variable inside a type expression
 
 **Closed — user ruling, 2026-12-13**, verbatim: "Q13 A", recorded in
-[Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions).
+[Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions).
 Alternative A permits trait bounds on type variables inside type expressions,
 including function types, with the bound rules of the surrounding position.
 The normative homes are [§2.4](02-grammar.md#24-type-expressions),
@@ -1904,7 +1904,7 @@ rank-2 polymorphism. The resolved question file is retired to Git history.
 ## S130-Q10: Applied bound on an impl target argument
 
 **Closed — A, user rulings, 2026-12-16.** Authority:
-[Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+[Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entries “Q-0014” and “Bare requirement on a trait declared with a parameter
 is refused; Q-0005 follows”. The user ruled, verbatim:
 
@@ -1958,7 +1958,7 @@ been retired by its owner.
 ## S130-Q11: Dotted import under a declared child
 
 **Closed — replacement user ruling, 2026-12-14:** "D".
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions).
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions).
 The user's preceding context, verbatim:
 
 > I'm re-thinking and maybe we just go to child module name shadows project modules, which shadow library modules. whichever way, there is a chance that some interaction between the repl and the filesystem could frustrate name clarity and module consistency. what's the simple answer here?
@@ -2043,7 +2043,7 @@ file was edited and no commit was made.
 ### Q-0054 follow-up: Superseded compilation attempts
 
 **Closed — user ruling, 2026-12-14:** "A, queue model".
-Authority and verbatim user model: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority and verbatim user model: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0054. Opened that entry, the question's Verdict and REPL §14.2–§14.3
 before transcription and question deletion.
 
@@ -2138,7 +2138,7 @@ that handoff.
 
 **Closed — user ruling, 2026-12-14, verbatim:** "Q57. B".
 User framing, verbatim: "I think the question here turns on whether, in principle, macros generate symbols for compilation, or whether they assemble named closures."
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0057, and the question's Verdict, opened before transcription and
 question deletion at `cacc2f7a` plus the Phase 3 working tree.
 
@@ -2197,7 +2197,7 @@ test file is edited by this transcription.
 
 **Closed — user ruling, 2026-12-15, verbatim:** "Q59 - I'm not happy with this example: (impl Show (Opt a) (defn show [o] (match o [(Som v) v Non 0]))) ;; Accepted: the body may infer a as Int. this claims to be an implementation of Show for (Opt a) but it only works for (Opt Int). I think that should be an error."
 
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0059, and the question's Verdict, both opened before transcription at
 `cacc2f7a` plus the Phase 5 working tree. The reading recorded by `sprint` and
 stated to the user holds impl target variables abstract in method bodies,
@@ -2227,7 +2227,7 @@ to the payload's trait operation rather than forcing its type.
 
 **Closed — user ruling, 2026-12-15, verbatim:** "Q58 C".
 User framing, verbatim: "Q58: can the FQ name be shown since it is bound?"
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0058, and the question's Verdict, both opened before transcription
 and deletion at `cacc2f7a` plus the Phase 5 working tree.
 
@@ -2256,7 +2256,7 @@ No design or test file is edited here.
 
 **Closed — user ruling, 2026-12-15, verbatim:** "Q18: A".
 User framing, verbatim: "Q18: how does that compare to how a defn with trait constraint is presented?"
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0018, and the question's Verdict and alternative A, opened before
 transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
 
@@ -2290,7 +2290,7 @@ edited here.
 ## Q-0060: Trace display module name
 
 **Closed — user ruling, 2026-12-15, verbatim:** "Q60: core.tracing".
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0060, and the question's Verdict and alternative A, opened before
 transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
 
@@ -2314,7 +2314,7 @@ line 54 and imports at lines 59 and 75 still use the retired module path.
 ## Q-0061: Import-alias targets before export-mount targets
 
 **Closed — user ruling, 2026-12-15, verbatim:** "Q61: A".
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0061, and the question's Verdict and alternative A, opened before
 transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
 
@@ -2340,7 +2340,7 @@ implementation nor evidence acceptance is asserted here.
 ## Q-0062: REPL numeric span unit
 
 **Closed — user ruling, 2026-12-15, verbatim:** "Q62: B".
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0062, and the question's Verdict and alternative B, opened before
 transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
 
@@ -2360,7 +2360,7 @@ or evidence acceptance is asserted here.
 ## Q-0063: Pending I/O deadlines — withdrawn as a language question
 
 **Withdrawn — user, 2026-12-16, verbatim:** "Q63: why is this a language feature? wouldn't the program write a race or the platform provide a timeout if bailing out of the io was a requirement?"
-Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry “Q-0063 withdrawn”, and the question's Verdict, both opened before
 transcription and deletion.
 
@@ -2383,7 +2383,7 @@ that removal is complete.
 ## Q-0064: Missing entry file keeps the placeholder position
 
 **Closed provisionally — user ruling, 2026-12-16, verbatim:** "Q64: B for now."
-Authority opened before transcription: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority opened before transcription: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0064, and the question's Verdict and alternative B. The ruling is
 provisional by its own words, “for now”; it may be raised again.
 
@@ -2410,7 +2410,7 @@ position question (Q-0004) remains open.
 
 **Closed — user ruling, 2026-12-16, verbatim:** "platform is an illegal name for a module".
 The full verdict records "Q65: platform is an illegal name for a module".
-Authority opened before transcription: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+Authority opened before transcription: [Sprint 130 user rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions),
 entry Q-0065, and Q-0065's Verdict. The question file is deleted under its
 lifecycle after transcription; its alternatives were not selected.
 

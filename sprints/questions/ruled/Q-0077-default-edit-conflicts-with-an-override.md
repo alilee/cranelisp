@@ -97,7 +97,7 @@ exemption for overrides means this admission rule needs a user decision;
 - [REPL §18.6](../../../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment): immutable interface, inheritor admission and the explicit override exemption.
 - [Language §7.1.5](../../../spec/07-traits.md#715-default-method-implementations): overrides preserve independently fixed results; the new literal fixes `Int`.
 - [REPL §15.4](../../../repl/spec/15-session-persistence.md#154-regeneration-integrity): round-trip promise and its existing template qualification, which addresses inherited bodies, not incompatible written overrides.
-- [Recorded rulings](../../SPRINT.md): Q-0068 A and Q-0070 B, 2026-12-17.
+- [Recorded rulings](../../archive/sprint-130.md): Q-0068 A and Q-0070 B, 2026-12-17.
 - The linked design proposes refusing live nonconformance. That is a lead, not authority to extend admission. This question concerns a direct trait edit; helper edits and other propagation paths need owner assessment after the ruling. No cargo or compiler probes ran.
 - Next: `sprint` presents this question, then routes the ruling to `spec`, typecheck `design`, `qa` and `test`; persistence consequences also go to binary `design`.
 

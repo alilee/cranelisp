@@ -60,7 +60,7 @@ behavior belongs to [the specification](../spec/index.md).
 
 **S130 Phase 6a, 2026-12-16; checkpoint `cacc2f7a` plus the working tree.**
 Read all 41 numbered lessons, the directory modules, local library and learner
-map against the [sprint rulings](../sprints/SPRINT.md#user-rulings-on-open-questions)
+map against the [sprint rulings](../sprints/archive/sprint-130.md#user-rulings-on-open-questions)
 and [Phase 6 allocation](../tests/plan/s130-evidence-delta.md#124-allocation-for-phase-6).
 
 - **Coverage:** the sequence teaches the delivered core well but lacks worked

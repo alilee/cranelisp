@@ -93,7 +93,7 @@ their inheritors. This is a proposal, not an interpretation already authorized.
 
 - [Language §7.1.5](../../../spec/07-traits.md#715-default-method-implementations): per-impl defaults, argument requirements and independently fixed results. Both alternatives preserve the `Int` result; an override returning `String` is refused.
 - [Language §7.3.6](../../../spec/07-traits.md#736-inline-constraints-on-type-arguments): explicit methods and inherited templates share one binding; it does not say an overridden template contributes a binding requirement.
-- [Recorded rulings](../../SPRINT.md): Q-0070 B, 2026-12-17. The user's quoted selection is preserved above; the question files have already been removed after transcription.
+- [Recorded rulings](../../archive/sprint-130.md): Q-0070 B, 2026-12-17. The user's quoted selection is preserved above; the question files have already been removed after transcription.
 - The linked design flags this exact case as undecided. Its implementation observations are leads, not language authority. This reading ran no cargo or compiler probes.
 - Next: `sprint` presents this question, then routes the ruling to `spec`, typecheck `design`, `qa` and `test`.
 

@@ -105,7 +105,7 @@ scope and cost, and `qa` must allocate restart evidence.
   affected. The build uses A's placement until the ruling.
 - [REPL persistence](../../../repl/spec/15-session-persistence.md#154-regeneration-integrity): rule 1 requires round-trip correctness; rule 4 puts session-added structural forms at the top; rule 5 preserves existing text.
 - [Module-path resolution](../../../spec/08-modules.md#81121-module-path-ambiguity): import targets read only earlier routes.
-- [Recorded ruling](../../SPRINT.md): Q-0067, 2026-12-17, “Q67: A”. It preserves existing forms but does not expressly choose the insertion point when import dependencies conflict with top placement.
+- [Recorded ruling](../../archive/sprint-130.md): Q-0067, 2026-12-17, “Q67: A”. It preserves existing forms but does not expressly choose the insertion point when import dependencies conflict with top placement.
 - [Design case 2](../../../design/int/s130-src-defects.md#224-one-writer-size-and-the-existing-tests): currently chooses placement after existing imports. This question is a text reading, not a compiler probe; no cargo was run.
 
 ## Verdict

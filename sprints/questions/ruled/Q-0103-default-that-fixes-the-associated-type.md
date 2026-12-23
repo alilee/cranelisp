@@ -6,7 +6,7 @@ owner: sprint
 sprint: 130
 raised: 2026-12-19
 checkpoint: cacc2f7a plus Sprint 130 working tree (cranelisp-step12-b)
-record: "[Language §7.3.6](../../../spec/07-traits.md); [traits design §7.0.11](../../../design/typecheck/traits.md); your Q-0068 rulings in sprints/SPRINT.md"
+record: "[Language §7.3.6](../../../spec/07-traits.md); [traits design §7.0.11](../../../design/typecheck/traits.md); your Q-0068 rulings in sprints/archive/sprint-130.md"
 blocks: two negative legs of step 12, which are marked as waiting; nothing in the build
 ---
 
